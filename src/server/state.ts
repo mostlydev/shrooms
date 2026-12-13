@@ -32,6 +32,8 @@ export interface WorkerModelChangeState {
   applying_generation?: number | null;
   /** Native turn id once bound for an in-flight next-turn override. */
   applying_turn_id?: string | null;
+  /** Which harness observation confirmed an applied change. */
+  applied_evidence?: "turn" | "thread_settings" | "startup" | null;
 }
 
 export function parseWorkerModelChange(raw: string | null | undefined): WorkerModelChangeState | null {

@@ -97,10 +97,16 @@ input.on("line", line => {
   if (m.method === "turn/start") {
     if (mode === "no-reply") return;
     const text = m.params.input[0].text;
+    if (text === "reject-rpc") {
+      return output({ id: m.id, error: { code: -32000, message: "model unavailable" } });
+    }
     const finishStart = () => {
       turn = `turn-${++counter}`;
       const id = turn;
-      if (m.params.model && text !== "ignore-model") {
+      if (text === "conflict-turn-wins" && m.params.model) {
+        activeModel = process.env.FIXTURE_CONFLICT_MODEL || "gpt-6.3-astra";
+        notify("thread/settings/updated", { threadSettings: { model: activeModel } });
+      } else if (m.params.model && text !== "ignore-model") {
         activeModel = m.params.model;
         notify("thread/settings/updated", { threadSettings: { model: activeModel } });
       }
@@ -114,7 +120,13 @@ input.on("line", line => {
       if (text === "explicit-turn-model") {
         notify("turn/completed", { turn: { id, status: "completed", model: activeModel } });
         turn = null;
-      } else if (text === "fast" || text === "reroute" || text === "ignore-model" || text === "late-reroute") {
+      } else if (text === "conflict-thread-wins") {
+        notify("turn/completed", { turn: { id, status: "completed", model: process.env.FIXTURE_CONFLICT_MODEL || "gpt-6-luna" } });
+        turn = null;
+      } else if (text === "conflict-turn-wins") {
+        notify("turn/completed", { turn: { id, status: "completed", model: m.params.model || activeModel } });
+        turn = null;
+      } else if (text === "fast" || text === "reroute" || text === "ignore-model" || text === "late-reroute" || text === "dup-prior-complete") {
         complete("completed");
       }
       reply(m.id, { turn: { id, status: "inProgress" } });
@@ -165,10 +177,20 @@ input.on("line", line => {
         if (text === "unload") complete("completed");
         unloaded = true;
         notify(mode === "closed" ? "thread/closed" : "thread/status/changed", { status: { type: "notLoaded" } });
-      } else if (text !== "busy" && text !== "fast" && text !== "reroute" && text !== "ignore-model" && text !== "late-reroute" && text !== "explicit-turn-model") {
+      } else if (
+        text !== "busy" && text !== "fast" && text !== "reroute" && text !== "ignore-model" &&
+        text !== "late-reroute" && text !== "explicit-turn-model" &&
+        text !== "conflict-thread-wins" && text !== "conflict-turn-wins" && text !== "dup-prior-complete"
+      ) {
         setTimeout(() => complete("completed"), 5);
       }
     };
+    if (text === "dup-prior-complete" && counter > 0) {
+      // Emit a duplicate completion for the previous turn BEFORE starting the new turn.
+      notify("turn/completed", { turn: { id: `turn-${counter}`, status: "completed" } });
+      setTimeout(finishStart, 25);
+      return;
+    }
     if (text === "defer-start" && process.env.FIXTURE_START_GATE) {
       const gate = setInterval(() => {
         if (!fs.existsSync(process.env.FIXTURE_START_GATE)) return;

@@ -511,7 +511,9 @@ class CodexHandle implements WorkerHandle {
           this.emit({ type: "model", last_turn_model: null, last_turn_model_source: null });
         }
       }
-      this.emit({ type: "turn_completed", native_turn_id: turn.id, outcome });
+      if (!alreadyCompleted) {
+        this.emit({ type: "turn_completed", native_turn_id: turn.id, outcome });
+      }
       if (authenticationError(turn.error)) { this.authRequired = true; this.emit({ type: "state", state: "auth_required" }); }
     } else if (method === "thread/settings/updated") {
       const updatedModel = object(params.threadSettings).model;

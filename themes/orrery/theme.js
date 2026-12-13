@@ -4587,9 +4587,11 @@
         : "default" + (change.target_model ? " (" + str(change.target_model) + ")" : "");
       var applyingLabel = change.mode === "restart_fresh" ? "new session"
         : change.mode === "restart_same_session" ? "same session" : "current turn";
+      var appliedPrefix = (change.applied_evidence === "thread_settings" || change.applied_evidence === "startup")
+        ? "Applied to thread: " : "Applied: ";
       var text = change.status === "queued" ? "Queued: " + targetLabel + " (next turn)"
         : change.status === "applying" ? "Applying: " + targetLabel + " (" + applyingLabel + ")"
-        : change.status === "applied" ? "Applied: " + targetLabel
+        : change.status === "applied" ? appliedPrefix + targetLabel
         : "Failed: " + (str(change.error) || "could not switch to " + targetLabel);
       statusRow.appendChild(el("span", "model-status-text", text));
       if (change.status === "queued" && change.mode === "next_turn" && model.supported && workerId && model.fence && actionAvailable("worker.set_model")) {

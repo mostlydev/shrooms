@@ -248,7 +248,16 @@ export class Server {
     threadModel: string | null;
     lastTurnModel: string | null;
     lastTurnSource: "observed" | "rerouted" | null;
+    earlyCompletions: Map<string, {
+      outcome: "success" | "error" | "interrupted";
+      at: string;
+      threadModel: string | null;
+      lastTurnModel: string | null;
+      lastTurnSource: "observed" | "rerouted" | null;
+    }>;
   }>();
+  /** Completed native turn ids per worker generation, so duplicate completions never consume newer claims. */
+  private completedTurns = new Map<string, Set<string>>();
 
   constructor(options: ServerOptions) {
     this.store = options.store;
@@ -2037,15 +2046,14 @@ export class Server {
       case "input":
         this.store.updateInput(event.input_id, workerId, generation, event.outcome, at, event.native_turn_id);
         this.observeSteerInput(workerId, generation, event.input_id);
+        if (event.outcome === "accepted" && event.native_turn_id) {
+          this.bindTurnModelCorrelation(workerId, generation, event.native_turn_id);
+        }
         break;
       case "turn_started": {
         if (event.input_id) this.store.updateInput(event.input_id, workerId, generation, "accepted", at, event.native_turn_id);
         this.observeSteerInput(workerId, generation, event.input_id);
-        const turnEv = this.turnModelEvidence.get(workerId);
-        if (turnEv && turnEv.generation === generation && turnEv.turnId === null) {
-          turnEv.turnId = event.native_turn_id;
-          this.store.bindApplyingModelTurn(workerId, generation, event.native_turn_id);
-        }
+        this.bindTurnModelCorrelation(workerId, generation, event.native_turn_id);
         const observed = this.turnObservation.get(workerId);
         if (observed?.nativeId === event.native_turn_id) break;
         const turn = observed?.nativeId === null ? observed : new TurnObservation(at);
@@ -2077,20 +2085,36 @@ export class Server {
       }
       case "turn_completed": {
         this.store.completeTurn(workerId, generation, event.native_turn_id, event.outcome, at);
+        const completedKey = `${workerId}\u0000${generation}`;
+        let seen = this.completedTurns.get(completedKey);
+        if (!seen) {
+          seen = new Set<string>();
+          this.completedTurns.set(completedKey, seen);
+        }
+        const alreadyCompleted = seen.has(event.native_turn_id);
+        seen.add(event.native_turn_id);
+        if (seen.size > 128) seen.delete(seen.values().next().value!);
+        const checkBootstrap = () => {
+          if (this.store.db.prepare(`SELECT 1 FROM inputs
+            WHERE worker_id = ? AND generation = ? AND native_turn_id = ? AND source = 'bootstrap'`)
+            .get(workerId, generation, event.native_turn_id) &&
+            (event.outcome !== "success" || !this.completeEnrollment(workerId, handle))) {
+            this.store.hold(workerId, "bootstrap_failed", at);
+          }
+        };
+        if (alreadyCompleted) {
+          checkBootstrap();
+          break;
+        }
         const active = this.activeTurn.get(workerId);
         if (active && active !== event.native_turn_id) break;
         this.activeTurn.delete(workerId);
         this.logTurn(workerId, "turn_completed", at, { text: event.outcome });
         this.turnLogs.delete(workerId);
         this.turnObservation.delete(workerId);
-        this.settleModelChangeOnTurnCompleted(workerId, generation, event.native_turn_id, event.outcome, at);
+        this.onFreshTurnCompletedForModel(workerId, generation, event.native_turn_id, event.outcome, at);
         report("idle", { last_model_activity_at: at, last_progress_at: null, turn_started_at: null, turn_phase: null, tool_started_at: null });
-        if (this.store.db.prepare(`SELECT 1 FROM inputs
-          WHERE worker_id = ? AND generation = ? AND native_turn_id = ? AND source = 'bootstrap'`)
-          .get(workerId, generation, event.native_turn_id) &&
-          (event.outcome !== "success" || !this.completeEnrollment(workerId, handle))) {
-          this.store.hold(workerId, "bootstrap_failed", at);
-        }
+        checkBootstrap();
         this.drain(workerId);
         break;
       }
@@ -2230,6 +2254,7 @@ export class Server {
     this.enrolmentInput.delete(workerId);
     this.turnObservation.delete(workerId);
     this.turnModelEvidence.delete(workerId);
+    this.completedTurns.delete(`${workerId}\u0000${handle.generation}`);
     this.queueEpisodes.delete(workerId);
     this.turnLogs.delete(workerId);
     this.denying.delete(`${workerId}\u0000${handle.generation}`);
@@ -2356,10 +2381,8 @@ export class Server {
         handle.setNextTurnModel?.(null);
         this.promptWriting.delete(workerId);
       }
-      if (claimedModelChange && outcome === "rejected") {
-        if (this.store.unclaimQueuedNextTurnModel(workerId, claimedModelChange.request_id, this.at())) {
-          this.turnModelEvidence.delete(workerId);
-        }
+      if (claimedModelChange) {
+        this.reconcileSubmittedModelChange(workerId, handle.generation, claimedModelChange.request_id, outcome);
       }
       this.intakeText.delete(input.input_id);
       this.store.updateInput(input.input_id, workerId, handle.generation, outcome, this.at());
@@ -2464,10 +2487,8 @@ export class Server {
       handle.setNextTurnModel?.(null);
       this.promptWriting.delete(workerId);
     }
-    if (claimedModelChange && outcome === "rejected") {
-      if (this.store.unclaimQueuedNextTurnModel(workerId, claimedModelChange.request_id, this.at())) {
-        this.turnModelEvidence.delete(workerId);
-      }
+    if (claimedModelChange) {
+      this.reconcileSubmittedModelChange(workerId, generation, claimedModelChange.request_id, outcome);
     }
     this.store.updateInput(inputId, workerId, generation, outcome, this.at());
     if ((outcome === "accepted" || outcome === "written") && mode === "start_turn" && !busy &&
@@ -2501,7 +2522,8 @@ export class Server {
         turnId: null,
         threadModel: null,
         lastTurnModel: null,
-        lastTurnSource: null
+        lastTurnSource: null,
+        earlyCompletions: new Map()
       });
       handle.setNextTurnModel?.(claimed.target_model);
     } else {
@@ -2509,6 +2531,97 @@ export class Server {
       handle.setNextTurnModel?.(null);
     }
     return claimed;
+  }
+
+  private bindTurnModelCorrelation(workerId: string, generation: number, nativeTurnId: string): void {
+    const turnEv = this.turnModelEvidence.get(workerId);
+    if (!turnEv || turnEv.generation !== generation || turnEv.turnId !== null) return;
+    turnEv.turnId = nativeTurnId;
+    this.store.bindApplyingModelTurn(workerId, generation, nativeTurnId);
+    const early = turnEv.earlyCompletions.get(nativeTurnId);
+    if (early) {
+      turnEv.earlyCompletions.delete(nativeTurnId);
+      this.settleModelChangeOnTurnCompleted(
+        workerId,
+        generation,
+        nativeTurnId,
+        early.outcome,
+        early.at,
+        {
+          threadModel: early.threadModel,
+          lastTurnModel: early.lastTurnModel,
+          lastTurnSource: early.lastTurnSource
+        }
+      );
+    }
+  }
+
+  private onFreshTurnCompletedForModel(
+    workerId: string,
+    generation: number,
+    nativeTurnId: string,
+    outcome: "success" | "error" | "interrupted",
+    at: string
+  ): void {
+    const ev = this.turnModelEvidence.get(workerId);
+    if (!ev || ev.generation !== generation) return;
+    if (ev.turnId === null) {
+      // Never treat an unbound turnId as a wildcard: stash until positive
+      // correlation arrives via input(accepted, native_turn_id).
+      ev.earlyCompletions.set(nativeTurnId, {
+        outcome,
+        at,
+        threadModel: ev.threadModel,
+        lastTurnModel: ev.lastTurnModel,
+        lastTurnSource: ev.lastTurnSource
+      });
+      return;
+    }
+    if (ev.turnId !== nativeTurnId) return;
+    this.settleModelChangeOnTurnCompleted(workerId, generation, nativeTurnId, outcome, at, {
+      threadModel: ev.threadModel,
+      lastTurnModel: ev.lastTurnModel,
+      lastTurnSource: ev.lastTurnSource
+    });
+  }
+
+  private reconcileSubmittedModelChange(
+    workerId: string,
+    generation: number,
+    requestId: string,
+    outcome: InputOutcome
+  ): void {
+    if (outcome === "rejected") {
+      if (this.store.unclaimQueuedNextTurnModel(workerId, requestId, this.at())) {
+        this.turnModelEvidence.delete(workerId);
+      }
+      return;
+    }
+    if (outcome !== "uncertain") return;
+    const worker = this.store.worker(workerId);
+    const change = parseWorkerModelChange(worker?.model_change_json);
+    if (
+      !worker || !change ||
+      change.request_id !== requestId ||
+      change.status !== "applying" ||
+      change.applying_phase !== "turn" ||
+      change.applying_generation !== generation ||
+      change.applying_turn_id
+    ) {
+      return;
+    }
+    const ev = this.turnModelEvidence.get(workerId);
+    if (ev && ev.generation === generation && ev.turnId !== null) return;
+    this.turnModelEvidence.delete(workerId);
+    const at = this.at();
+    const message = "Could not confirm the next-turn model change (turn start failed or timed out without starting a turn).";
+    const reverted = this.revertedSpecForChange(worker, change);
+    this.store.updateWorkerModelChange(workerId, {
+      ...change, status: "failed", error: message, updated_at: at, applying_phase: null
+    }, reverted);
+    this.store.audit(at, "server", "worker_model_failed", workerId, {
+      request_id: change.request_id, generation, mode: change.mode, target: change.target_model, error: message
+    });
   }
 
   private revertedSpecForChange(worker: WorkerRow, change: WorkerModelChangeState): WorkerSpec {
@@ -2524,10 +2637,11 @@ export class Server {
     if (!worker || !change || change.status !== "applying" || change.applying_phase === "turn") return;
     if (observed && (change.target_model === null || observed === change.target_model)) {
       this.store.updateWorkerModelChange(workerId, {
-        ...change, status: "applied", error: null, updated_at: at, applied_generation: generation, applying_phase: null
+        ...change, status: "applied", error: null, updated_at: at, applied_generation: generation,
+        applying_phase: null, applied_evidence: "startup"
       });
       this.store.audit(at, "server", "worker_model_applied", workerId, {
-        request_id: change.request_id, generation, model: observed, mode: change.mode
+        request_id: change.request_id, generation, model: observed, mode: change.mode, evidence: "startup"
       });
     } else {
       const message = observed
@@ -2547,11 +2661,14 @@ export class Server {
     generation: number,
     nativeTurnId: string,
     outcome: "success" | "error" | "interrupted",
-    at: string
+    at: string,
+    evidence: {
+      threadModel: string | null;
+      lastTurnModel: string | null;
+      lastTurnSource: "observed" | "rerouted" | null;
+    }
   ): void {
-    const ev = this.turnModelEvidence.get(workerId);
-    const matchesEvidence = Boolean(ev && ev.generation === generation && (ev.turnId === null || ev.turnId === nativeTurnId));
-    if (matchesEvidence) this.turnModelEvidence.delete(workerId);
+    this.turnModelEvidence.delete(workerId);
 
     const worker = this.store.worker(workerId);
     const change = parseWorkerModelChange(worker?.model_change_json);
@@ -2563,7 +2680,7 @@ export class Server {
     ) {
       return;
     }
-    if (change.applying_turn_id && change.applying_turn_id !== nativeTurnId) return;
+    if (change.applying_turn_id !== nativeTurnId) return;
 
     const fail = (message: string, observed: string | null) => {
       const reverted = this.revertedSpecForChange(worker, change);
@@ -2576,35 +2693,36 @@ export class Server {
     };
 
     if (outcome !== "success") {
-      fail(`Turn ended with ${outcome} before model switch to ${change.target_model} was confirmed.`, ev?.lastTurnModel ?? ev?.threadModel ?? null);
+      fail(`Turn ended with ${outcome} before model switch to ${change.target_model} was confirmed.`, evidence.lastTurnModel ?? evidence.threadModel ?? null);
       return;
     }
-    if (matchesEvidence && ev?.lastTurnSource === "rerouted" && ev.lastTurnModel && ev.lastTurnModel !== change.target_model) {
-      fail(`Harness rerouted the turn to ${ev.lastTurnModel} instead of requested ${change.target_model}.`, ev.lastTurnModel);
+    // Fail on conflicting evidence in EITHER direction: an observed or rerouted
+    // turn model that disagrees with target must never be trumped by thread settings,
+    // and conflicting thread settings must never be trumped by turn evidence.
+    if (evidence.lastTurnModel && evidence.lastTurnModel !== change.target_model) {
+      const verb = evidence.lastTurnSource === "rerouted" ? "rerouted the turn to" : "executed the turn on";
+      fail(`Harness ${verb} ${evidence.lastTurnModel} instead of requested ${change.target_model}.`, evidence.lastTurnModel);
       return;
     }
-    if (
-      matchesEvidence && ev && change.target_model !== null &&
-      (ev.lastTurnModel === change.target_model || ev.threadModel === change.target_model)
-    ) {
+    if (evidence.threadModel && evidence.threadModel !== change.target_model) {
+      fail(`Harness reported thread model ${evidence.threadModel} instead of requested ${change.target_model}.`, evidence.threadModel);
+      return;
+    }
+    if (change.target_model !== null && (evidence.lastTurnModel === change.target_model || evidence.threadModel === change.target_model)) {
+      const appliedEvidence = evidence.lastTurnModel === change.target_model ? "turn" : "thread_settings";
       this.store.updateWorkerModelChange(workerId, {
         ...change, status: "applied", error: null, updated_at: at, applied_generation: generation,
-        applying_phase: null, applying_turn_id: nativeTurnId
+        applying_phase: null, applying_turn_id: nativeTurnId, applied_evidence: appliedEvidence
       });
       this.store.audit(at, "server", "worker_model_applied", workerId, {
         request_id: change.request_id, generation, native_turn_id: nativeTurnId,
-        model: change.target_model, mode: change.mode,
-        evidence: ev.lastTurnModel === change.target_model ? "turn" : "thread_settings"
+        model: change.target_model, mode: change.mode, evidence: appliedEvidence
       });
-      return;
-    }
-    if (matchesEvidence && ev?.threadModel && ev.threadModel !== change.target_model) {
-      fail(`Harness reported thread model ${ev.threadModel} instead of requested ${change.target_model}.`, ev.threadModel);
       return;
     }
     fail(
       `Turn completed without confirming requested model ${change.target_model} (override ignored or unconfirmed by harness).`,
-      ev?.lastTurnModel ?? ev?.threadModel ?? null
+      evidence.lastTurnModel ?? evidence.threadModel ?? null
     );
   }
 

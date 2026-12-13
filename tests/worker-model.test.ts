@@ -277,8 +277,28 @@ test("fencing catches worker incarnation recreation, busy workers, unproved defa
     session_id: "thr-keeper", state: "idle", started_at: at
   });
 
-  // Unproved default reset fails closed when catalog has not proved default_model.
+  // Null and empty catalogs fail closed for explicit model choices with zero spec/revision changes.
   let codexSnap = readServerWorkers(store.db).find(w => w.worker_id === "w-codex")!;
+  const beforeNullRow = store.worker("w-codex")!;
+  expect(() => requestWorkerModelChange(store, {
+    worker_id: "w-codex", model: "invented-before-catalog", mode: "next_turn",
+    fence: codexSnap.model.fence!, request_id: "r-null-cat", actor: OPERATOR, at
+  })).toThrow(/live Codex model list is discovered/);
+  expect(store.worker("w-codex")!.spec_json).toBe(beforeNullRow.spec_json);
+  expect(store.worker("w-codex")!.model_change_json).toBeNull();
+  expect(store.worker("w-codex")!.model_revision).toBe(beforeNullRow.model_revision);
+
+  store.updateWorkerModelCatalog("w-codex", { models: [], default_model: null, fetched_at: at });
+  codexSnap = readServerWorkers(store.db).find(w => w.worker_id === "w-codex")!;
+  expect(() => requestWorkerModelChange(store, {
+    worker_id: "w-codex", model: "invented-empty-catalog", mode: "next_turn",
+    fence: codexSnap.model.fence!, request_id: "r-empty-cat", actor: OPERATOR, at
+  })).toThrow(/live Codex model list is discovered/);
+  expect(store.worker("w-codex")!.spec_json).toBe(beforeNullRow.spec_json);
+  expect(store.worker("w-codex")!.model_change_json).toBeNull();
+  expect(store.worker("w-codex")!.model_revision).toBe(beforeNullRow.model_revision);
+
+  // Unproved default reset fails closed when catalog has not proved default_model.
   expect(() => requestWorkerModelChange(store, {
     worker_id: "w-codex", model: null, mode: "next_turn",
     fence: codexSnap.model.fence!, request_id: "r-unproved", actor: OPERATOR, at
@@ -575,4 +595,76 @@ test("ServerDaemon catches ignored and rerouted next-turn overrides, closes defe
   expect(snap.model.thread_source).toBe("observed");
   expect(snap.model.last_turn).toBeNull();
   expect(snap.model.change?.status).toBe("applied");
+  expect(snap.model.change?.applied_evidence).toBe("thread_settings");
+
+  // 5. Rejected RPC (-32000) returning uncertain with no bound turn fails the model change, preserves input uncertainty, and does not replay or block.
+  const qReject = requestWorkerModelChange(store, {
+    worker_id: "w-codex", model: "gpt-6.2-sol", mode: "next_turn",
+    fence: snap.model.fence!, request_id: "q-rpc-reject", actor: OPERATOR, at
+  });
+  expect(qReject.change?.status).toBe("queued");
+  const rejectedSubmit = await daemon.submit("w-codex", "reject-rpc", "start_turn", "operator");
+  expect(rejectedSubmit.outcome).toBe("uncertain");
+  const rejectedInputRow = store.db.prepare("SELECT state FROM inputs WHERE input_id = ?").get(rejectedSubmit.input_id) as { state: string };
+  expect(rejectedInputRow.state).toBe("uncertain");
+  snap = readServerWorkers(store.db).find(w => w.worker_id === "w-codex")!;
+  expect(snap.model.change?.status).toBe("failed");
+  expect(snap.model.change?.error).toContain("without starting a turn");
+  expect(snap.model.configured).toBe("gpt-6-luna");
+  expect(snap.model.modes.some(m => m.enabled)).toBe(true);
+  // Next normal turn must NOT replay gpt-6.2-sol.
+  const traceCountBefore = fs.readFileSync(trace, "utf8").trim().split("\n").length;
+  await daemon.submit("w-codex", "fast", "start_turn", "operator");
+  await waitFor(() => readServerWorkers(store.db).find(w => w.worker_id === "w-codex")?.generation?.state === "idle");
+  const afterRejectStarts = fs.readFileSync(trace, "utf8").trim().split("\n").slice(traceCountBefore)
+    .map(line => JSON.parse(line)).filter(e => e.method === "turn/start");
+  expect(afterRejectStarts[0].params.model).toBeUndefined();
+
+  // 6. Duplicate prior-turn turn/completed arriving before new turn_started must NOT consume/fail the new claim.
+  snap = readServerWorkers(store.db).find(w => w.worker_id === "w-codex")!;
+  requestWorkerModelChange(store, {
+    worker_id: "w-codex", model: "gpt-6.2-sol", mode: "next_turn",
+    fence: snap.model.fence!, request_id: "q-dup-prior", actor: OPERATOR, at
+  });
+  await daemon.submit("w-codex", "dup-prior-complete", "start_turn", "operator");
+  await waitFor(() => {
+    const w = readServerWorkers(store.db).find(entry => entry.worker_id === "w-codex");
+    return w?.generation?.state === "idle" && w.model?.change?.status === "applied";
+  });
+  snap = readServerWorkers(store.db).find(w => w.worker_id === "w-codex")!;
+  expect(snap.model.thread).toBe("gpt-6.2-sol");
+  expect(snap.model.change?.status).toBe("applied");
+
+  // 7. Conflicting evidence fails in BOTH directions:
+  // 7a. Thread settings matches target (gpt-6.3-astra), but explicit observed turn model disagrees (gpt-6-luna).
+  requestWorkerModelChange(store, {
+    worker_id: "w-codex", model: "gpt-6.3-astra", mode: "next_turn",
+    fence: snap.model.fence!, request_id: "q-conflict-1", actor: OPERATOR, at
+  });
+  await daemon.submit("w-codex", "conflict-thread-wins", "start_turn", "operator");
+  await waitFor(() => {
+    const w = readServerWorkers(store.db).find(entry => entry.worker_id === "w-codex");
+    return w?.generation?.state === "idle" && w.model?.change?.status === "failed";
+  });
+  snap = readServerWorkers(store.db).find(w => w.worker_id === "w-codex")!;
+  expect(snap.model.change?.status).toBe("failed");
+  expect(snap.model.change?.error).toContain("executed the turn on gpt-6-luna");
+  expect(snap.model.last_turn).toBe("gpt-6-luna");
+  expect(snap.model.last_turn_source).toBe("observed");
+  expect(snap.model.configured).toBe("gpt-6.2-sol");
+
+  // 7b. Explicit observed turn model matches target (gpt-6.2-sol), but thread settings disagrees (gpt-6-luna).
+  requestWorkerModelChange(store, {
+    worker_id: "w-codex", model: "gpt-6.2-sol", mode: "next_turn",
+    fence: snap.model.fence!, request_id: "q-conflict-2", actor: OPERATOR, at
+  });
+  await daemon.submit("w-codex", "conflict-turn-wins", "start_turn", "operator");
+  await waitFor(() => {
+    const w = readServerWorkers(store.db).find(entry => entry.worker_id === "w-codex");
+    return w?.generation?.state === "idle" && w.model?.change?.status === "failed";
+  });
+  snap = readServerWorkers(store.db).find(w => w.worker_id === "w-codex")!;
+  expect(snap.model.change?.status).toBe("failed");
+  expect(snap.model.change?.error).toContain("reported thread model");
+  expect(snap.model.configured).toBe("gpt-6.2-sol");
 });

@@ -380,7 +380,13 @@ export function requestWorkerModelChange(
     }
 
     const requestedModel = input.model === null ? null : validateModelName(input.model);
-    if (requestedModel !== null && catalog && catalog.models.length > 0) {
+    if (requestedModel !== null) {
+      if (!catalog || catalog.models.length === 0) {
+        throw new ProtocolError(
+          "invalid_input",
+          "Cannot switch to an explicit model until the worker's live Codex model list is discovered."
+        );
+      }
       const known = catalog.models.some((entry) => entry.id === requestedModel);
       if (!known) {
         throw new ProtocolError("invalid_input", `Model "${requestedModel}" is not in this worker's verified Codex model list.`);
