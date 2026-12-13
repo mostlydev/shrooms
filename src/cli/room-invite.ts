@@ -29,7 +29,8 @@ import {
 } from "../folder-trust.js";
 import type { WorkerSpec } from "../server/adapter.js";
 import { parseOpenCodeModelRef } from "../server/adapters/opencode-gate.js";
-import { resolveLiveServerSocket, type ProcessLivenessReader } from "../server/daemon.js";
+import { readServerOwnerLock, resolveLiveServerSocket, type ProcessLivenessReader } from "../server/daemon.js";
+import { requiredModelCapability } from "../server/worker-model.js";
 import { systemLaunchctl, type LaunchctlRunner } from "../server/launchd.js";
 import { inspectServerState, prepareServerRoot } from "../server/root.js";
 import { serverPaths, systemProcessLiveness } from "../server/run.js";
@@ -164,17 +165,37 @@ export function parseInviteHarness(raw: string | undefined): LaunchAgent {
 function validateModelForInvite(harness: LaunchAgent, mode: InviteMode, model: string | undefined): string | undefined {
   if (model === undefined) return undefined;
   const trimmed = model.trim();
-  if (!trimmed) throw new Error("--model needs a value.");
+  if (!trimmed || trimmed.startsWith("-")) throw new Error("--model needs a value.");
   if (harness === "opencode") {
     parseOpenCodeModelRef(trimmed);
   }
   if (mode === "headless" && harness === "antigravity") {
-    throw new Error("Antigravity does not accept --model at add time. Start the worker first, then switch its model with tt server model or Orrery.");
-  }
-  if (mode === "headless" && harness === "grok") {
-    throw new Error("Grok headless workers do not support --model; set the default model in Grok settings.");
+    throw new Error("Antigravity does not accept --model at add time. Start the worker first, then switch its model with /model, tt server model or Orrery.");
   }
   return trimmed;
+}
+
+function assertLiveServerSupportsInviteModel(
+  harness: LaunchAgent,
+  mode: InviteMode,
+  model: string | undefined,
+  dataDir: string,
+  env: NodeJS.ProcessEnv,
+  liveness?: ProcessLivenessReader
+): void {
+  if (mode !== "headless" || harness !== "grok" || model === undefined) return;
+  const state = inspectServerState(dataDir, env);
+  const owner = readServerOwnerLock(serverPaths(state.root.dir).lock);
+  const requiredCap = requiredModelCapability("grok");
+  if (
+    typeof owner === "object" &&
+    (liveness ?? systemProcessLiveness())(owner.pid, owner.process_started_at) === "alive" &&
+    !(owner.capabilities ?? []).includes(requiredCap)
+  ) {
+    throw new Error(
+      "The running rooms server does not support Grok --model pins yet. Upgrade and restart the rooms server before retrying with --model, or omit --model to use Grok's default."
+    );
+  }
 }
 
 function chooseWorkerName(
@@ -339,6 +360,7 @@ export async function inviteToRoom(
   const model = validateModelForInvite(harness, mode, options.model);
 
   const dataDir = resolveDataDir({ env });
+  assertLiveServerSupportsInviteModel(harness, mode, model, dataDir, env, options.liveness);
   const members = readMembers();
   const snapshot = readSeatSnapshot(dataDir, { env, liveness: options.liveness });
   const occupied = findOccupiedSeat({
@@ -408,6 +430,7 @@ async function inviteHeadless(
   if (state.kind === "legacy" || state.kind === "migrating") {
     throw new Error(`Server state in ${state.root.dataDir} must move to ${state.root.dir} first: run tt server migrate.`);
   }
+  assertLiveServerSupportsInviteModel(harness, "headless", model, dataDir, env, options.liveness);
 
   const callerPath = workerSearchPath(env, options.homeDir, platform);
   const servicePath = matchingServiceSearchPath(dataDir, state.root, platform, options.homeDir);
@@ -861,7 +884,7 @@ export function renderHeadlessInvite(result: InviteHeadlessResult): string {
     : result.worker_action === "restart" ? `would restart stopped headless worker ${result.worker_id}`
     : `restarted stopped headless worker ${result.worker_id}`;
   const perms = result.restricted ? "restricted" : "unrestricted";
-  const modelText = result.model ? ` · model ${result.model}` : "";
+  const modelText = result.model ? ` · configured model ${result.model}` : "";
   lines.push(`${heading} ${label} to #${result.room} (${result.canonical_path}): ${verb} · ${perms}${modelText}`);
   if (result.restricted) {
     lines.push(RESTRICTED_WORKER_NOTE);
@@ -878,7 +901,7 @@ export function renderPaneInvite(
   trustDisplay: Pick<FolderTrustOptions, "env" | "homeDir"> = {}
 ): string {
   const label = seatHarnessLabel(result.harness);
-  const modelText = result.model ? ` · model ${result.model}` : "";
+  const modelText = result.model ? ` · configured model ${result.model}` : "";
   if (result.status === "preview" && result.plan) {
     const lines = [`Invite preview: ${label} in a pane for #${result.room} (${result.canonical_path})${modelText}`];
     const previewTrust = result.folder_trust ?? result.plan.folder_trust;
@@ -991,6 +1014,7 @@ async function handleSetInvite(
   if (state.kind === "legacy" || state.kind === "migrating") {
     throw new Error(`Server state in ${state.root.dataDir} must move to ${state.root.dir} first: run tt server migrate.`);
   }
+  assertLiveServerSupportsInviteModel(harness, "headless", model, dataDir, env, options.liveness);
   // Refuse the whole set upfront if the worker roster cannot be read or needs migration.
   const initialSnapshot = readSeatSnapshot(dataDir, { env, liveness: options.liveness });
   knownSeatWorkers(initialSnapshot);
