@@ -351,8 +351,8 @@ export class AcpWorkerHandle implements WorkerHandle {
           ? `Model "${targetToEnforce}" is not in ${this.native.name}'s live model list.`
           : `Configured model "${targetToEnforce}" cannot be verified in ${this.native.name}'s live model list` +
             ` (${catalog.models.length === 0 ? "catalog empty or omitted" : "model unavailable"}).` +
-            ` Stop and recreate this worker without --model (tt server stop ${workerRef} && tt server remove ${workerRef}),` +
-            ` or run tt server resume ${workerRef} once "${targetToEnforce}" is available.`;
+            ` Restore availability of "${targetToEnforce}" and run tt server resume ${workerRef};` +
+            ` if "${targetToEnforce}" is permanently unavailable, leave ${workerRef} held to preserve its records and start a separate worker (without implicit continuity).`;
         throw new StartProtocolError(recovery, { method: "session/set_model", phase: "rejected" });
       }
       if (explicitOverride && startupModel?.expectedResolved && targetToEnforce !== startupModel.expectedResolved) {

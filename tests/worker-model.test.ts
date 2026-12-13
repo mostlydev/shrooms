@@ -2377,8 +2377,9 @@ test("ACP enforces configured pins fail-closed on empty/omitted/missing catalog,
   const heldEmptyExit = JSON.parse(store.latestGeneration("w-pin-empty")?.exit_json ?? "{}") as { error?: string };
   expect(heldEmpty.generation?.ended_at).not.toBeNull();
   expect(heldEmptyExit.error).toContain("grok-4.6");
-  expect(heldEmptyExit.error).toContain("tt server stop w-pin-empty");
-  expect(heldEmptyExit.error).toContain("tt server remove w-pin-empty");
+  expect(heldEmptyExit.error).toContain("tt server resume w-pin-empty");
+  expect(heldEmptyExit.error).toContain("separate worker");
+  expect(heldEmptyExit.error).not.toMatch(/\bremove\b/i);
   await expect(daemon.submit("w-pin-empty", "must not run", "start_turn", "operator")).rejects.toThrow();
   expect(readTraceJsonl(traceEmptyCat).filter(m => m.method === "session/prompt")).toHaveLength(0);
 
