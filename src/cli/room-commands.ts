@@ -4,7 +4,8 @@ import { selectedRoom } from "./room-selector.js";
 import { sanitizeChatText } from "./chat-format.js";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import { deriveCliIdentity, resolveCliIdentity } from "./identity.js";
+import { deriveCliIdentity, isOperatorShellIdentity, resolveCliIdentity } from "./identity.js";
+import { runningInsideHarness } from "../identity.js";
 import {
   createSystemProcessInspector,
   findCliSessionForContextPath,
@@ -17,6 +18,8 @@ import {
   type RoomEvent,
   type RoomKeeperSummary
 } from "../index.js";
+import type { OverdueBlockerSummary } from "../types.js";
+import { formatOverdueBlockerSummaryLine } from "../keeper-overdue-blockers.js";
 import { checkGuardianLiveness, stopGuardian } from "./guardian.js";
 import {
   getStringOption,
@@ -299,7 +302,8 @@ export async function handleEventsCommand(
 
 export function handleHealthCommand(
   runtime: Runtime,
-  parsed: ParsedCommand
+  parsed: ParsedCommand,
+  deps: { insideHarness: () => boolean } = { insideHarness: () => runningInsideHarness() !== null }
 ): void {
   const set = statusSetTarget(runtime, parsed);
   if (set) {
@@ -307,6 +311,7 @@ export function handleHealthCommand(
     return;
   }
   const identity = deriveCliIdentity(parsed);
+  const isOperator = isOperatorShellIdentity(identity, deps.insideHarness);
   const contextPath = parsed.positionals[0] ?? process.cwd();
   const verbose = hasOption(parsed, "verbose") || hasOption(parsed, "all");
   const health = runtime.commands.getRoomHealth(identity, {
@@ -314,9 +319,15 @@ export function handleHealthCommand(
     include_all: hasOption(parsed, "all")
   });
   const keeper = runtime.commands.getRoomKeeper(health.room.room_id);
+  const overdueBlockers = runtime.commands.listOverdueBlockers(identity, {
+    room_id: health.room.room_id,
+    is_operator: isOperator,
+    include_active_waits: true
+  });
   const result: HealthCliResult = {
     ...health,
     ...(keeper ? { keeper } : {}),
+    ...(overdueBlockers.length ? { overdue_blockers: overdueBlockers } : {}),
     local: buildLocalHealth(
       identity.agent_id,
       contextPath,
@@ -340,6 +351,7 @@ export function handleHealthCommand(
 
 type HealthCliResult = GetRoomHealthResult & {
   keeper?: RoomKeeperSummary;
+  overdue_blockers?: OverdueBlockerSummary[];
   local: LocalHealth;
   workspace: {
     git: GitAdvisory;
@@ -445,7 +457,9 @@ interface HealthSummaryResult {
     legacy_failed: number;
     in_flight_unknown: number;
     failed_error?: string | null;
+    overdue_blockers?: number;
   };
+  overdue_blockers?: OverdueBlockerSummary[];
   git: {
     dirty: boolean;
     summary: string;
@@ -561,10 +575,12 @@ function buildHealthSummary(
             manual_failed: result.keeper.manual_failed ?? 0,
             legacy_failed: result.keeper.legacy_failed ?? 0,
             in_flight_unknown: result.keeper.in_flight_unknown ?? 0,
-            ...(result.keeper.failed_error ? { failed_error: result.keeper.failed_error } : {})
+            ...(result.keeper.failed_error ? { failed_error: result.keeper.failed_error } : {}),
+            ...(result.keeper.overdue_blockers ? { overdue_blockers: result.keeper.overdue_blockers } : {})
           }
         }
       : {}),
+    ...(result.overdue_blockers?.length ? { overdue_blockers: result.overdue_blockers } : {}),
     git: {
       dirty:
         result.workspace.git.status === "available" &&
@@ -656,6 +672,11 @@ function renderHealthSummaryText(summary: HealthSummaryResult): string {
       `Keeper:   ${sanitizeChatText(summary.keeper.alias)} (${bits.join(", ")}) · ${guide}`
     );
   }
+  if (summary.overdue_blockers?.length) {
+    for (const item of summary.overdue_blockers) {
+      lines.push(`Blocker:  ${sanitizeChatText(formatOverdueBlockerSummaryLine(item, false))}`);
+    }
+  }
   lines.push(`Git:      ${summary.git.summary}`);
   lines.push(`Next:     ${summary.next_action}`);
   return lines.join("\n");
@@ -686,6 +707,11 @@ function renderHealthText(result: HealthCliResult, callerAgentId: string): strin
         : ""
     ].filter(Boolean);
     lines.push(`  Keeper:   ${sanitizeChatText(result.keeper.alias)} (${bits.join(", ")})`);
+  }
+  if (result.overdue_blockers?.length) {
+    for (const item of result.overdue_blockers) {
+      lines.push(`  Blocker:  ${sanitizeChatText(formatOverdueBlockerSummaryLine(item, false))}`);
+    }
   }
 
   if (result.room.owner) {

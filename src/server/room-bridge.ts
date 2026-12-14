@@ -2,7 +2,7 @@ import os from "node:os";
 import type { HeldDelivery } from "../held-delivery.js";
 import type { TalkingStickService } from "../service.js";
 import type { EvaluateIdleRoomInput, EvaluateIdleRoomResult, IdleCheckFlushOutcome } from "../room-idle.js";
-import type { ProcessMetadata } from "../types.js";
+import type { KeeperOverdueBlockerSweepResult, ProcessMetadata } from "../types.js";
 import { readCliSessions, resolveCliSessionPath } from "../session-store.js";
 import { withImmediateTransaction } from "../db.js";
 import { findWorkerGcTarget, listReleasedManagedGuards, sharingGenerations, type ManagedGuard, type WorkerGcTarget } from "./membership-gc.js";
@@ -106,6 +106,8 @@ export interface RoomBridge {
   recordFailedIdleWake?(input: { room_id: string; episode_key: string; event_seq: number; lead_agent_id: string | null; now?: Date }): { event_seq: number; keeper_notified: boolean } | null;
   /** Flushes one committed idle-check wake with event-specific outcome reporting. */
   flushIdleCheckWake?(input: { room_id: string; agent_id: string; event_seq: number; endpoint?: { endpoint_address: string; delivery_secret: string } | null }): Promise<IdleCheckFlushOutcome>;
+  /** Dedicated server-side sweep for overdue tracked blockers and expired explicit waits. */
+  checkOverdueKeeperBlockers?(input?: { now?: Date; check_interval_ms?: number }): Promise<KeeperOverdueBlockerSweepResult>;
   recordWorkerSteer?(input: {
     cwd: string; room_id: string | null; actor: string; keeper_alias: string | null; worker_id: string;
     outcome: SteerOutcome; how: SteerMode | null; text: string | null; request_id: string;
@@ -409,6 +411,9 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
     beginHoldDigestStartup(bootId) { return service.beginHoldDigestStartup(bootId); },
     async flushHoldNotices() {
       for (const room of service.pendingWorkerHoldRooms()) await service.flushWakes(room);
+    },
+    checkOverdueKeeperBlockers(input) {
+      return service.sweepOverdueKeeperBlockers(input);
     },
     recordWorkerApprovalDenied(input) { service.recordWorkerApprovalDenied(input); },
     recordWorkerInterrupt(input) {

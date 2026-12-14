@@ -328,8 +328,54 @@ export class TalkingStickCommands {
     return this.service.closeSetGoal({ ...input, agent_id: identity.agent_id, process_metadata: identity.process_metadata });
   }
 
-  listBlockers(input: Parameters<TalkingStickService["listBlockers"]>[0]) {
-    return this.service.listBlockers(input);
+  listBlockers(input: {
+    room_id: string;
+    all?: boolean;
+    viewer?: { agent_id?: string; process_metadata?: DerivedIdentity["process_metadata"]; is_operator?: boolean };
+    now?: Date;
+    check_interval_ms?: number;
+  }) {
+    return this.service.listBlockers({
+      room_id: input.room_id,
+      ...(input.all !== undefined ? { all: input.all } : {}),
+      ...(input.now !== undefined ? { now: input.now } : {}),
+      ...(input.check_interval_ms !== undefined ? { check_interval_ms: input.check_interval_ms } : {}),
+      ...(input.viewer ? {
+        viewer: {
+          agent_id: input.viewer.agent_id,
+          process_metadata: input.viewer.process_metadata,
+          is_operator: input.viewer.is_operator === true
+        }
+      } : {})
+    });
+  }
+
+  listOverdueBlockers(
+    identity: DerivedIdentity | undefined,
+    input: Omit<NonNullable<Parameters<TalkingStickService["listOverdueBlockers"]>[0]>, "viewer"> & { is_operator?: boolean } = {}
+  ) {
+    const { is_operator, ...rest } = input;
+    return this.service.listOverdueBlockers({
+      ...rest,
+      ...(identity ? {
+        viewer: {
+          agent_id: identity.agent_id,
+          process_metadata: identity.process_metadata,
+          is_operator: is_operator === true
+        }
+      } : {})
+    });
+  }
+
+  recordKeeperBlockerWait(
+    identity: DerivedIdentity,
+    input: Omit<Parameters<TalkingStickService["recordKeeperBlockerWait"]>[0], "agent_id" | "process_metadata">
+  ) {
+    return this.service.recordKeeperBlockerWait({
+      ...input,
+      agent_id: identity.agent_id,
+      process_metadata: identity.process_metadata
+    });
   }
 
   getBlockerCounts() {

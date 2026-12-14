@@ -152,6 +152,7 @@ import {
 } from "./parser.js";
 import type { Runtime } from "./runtime.js";
 import { ENHANCED_KEYS_OFF, ENHANCED_KEYS_ON } from "./terminal-keys.js";
+import { isOperatorShellIdentity } from "./identity.js";
 import { readClipboardText } from "../clipboard.js";
 
 const DEFAULT_HISTORY = 20;
@@ -243,6 +244,8 @@ export interface ChatSessionOptions {
   profile_gc_apply?: boolean;
   /** Manage rooms only in a console launched by the operator. */
   room_management?: boolean;
+  /** Optional harness-environment detector override for operator-shell checks (defaults to runningInsideHarness). */
+  inside_harness?: () => boolean;
   input: Readable;
   output: Writable;
   terminal: boolean;
@@ -463,11 +466,20 @@ export async function runChatSession(
   });
   const roomId = joined.room_id;
   let downProgress = runtime.commands.getRoomDown(roomId);
+  const isOperator = isOperatorShellIdentity(identity, options.inside_harness ?? (() => runningInsideHarness() !== null));
   let keeper = joined.keeper;
   let keeperStatus = runtime.commands.getRoomKeeper(roomId);
+  let overdueBlockers = runtime.commands.listOverdueBlockers(identity, {
+    room_id: roomId,
+    is_operator: isOperator,
+    include_active_waits: true
+  });
   const roomKeeperBadge = (): string | null => {
     const current = keeperStatus ?? keeper;
-    if (!current) return null;
+    const overdueCount = overdueBlockers.filter((entry) => entry.state !== "waiting_for_operator").length;
+    if (!current) {
+      return overdueCount > 0 ? `No keeper · ${overdueCount} overdue` : null;
+    }
     const recoverable = keeperStatus?.recoverable_failed ?? 0;
     const manual = keeperStatus?.manual_failed ?? 0;
     const inFlight = keeperStatus?.in_flight_unknown ?? 0;
@@ -475,7 +487,8 @@ export async function runChatSession(
       !current.reachable ? "unverified" : "",
       recoverable > 0 ? `${recoverable} recoverable` : "",
       manual > 0 ? `${manual} manual` : "",
-      inFlight > 0 ? `${inFlight} in-flight` : ""
+      inFlight > 0 ? `${inFlight} in-flight` : "",
+      overdueCount > 0 ? `${overdueCount} overdue` : ""
     ].filter(Boolean);
     return alerts.length ? `${current.alias} · ${alerts.join(" · ")}` : current.alias;
   };
@@ -1033,14 +1046,34 @@ export async function runChatSession(
       return;
     }
     const add = /^add\s+([\s\S]+)$/.exec(args);
+    const waitMatch = /^wait\s+(B[1-9]\d*)\s+(\S+)\s+([\s\S]+)$/i.exec(args);
     const withdraw = /^withdraw\s+(B[1-9]\d*)\s+([\s\S]+)$/i.exec(args);
-    if (add || withdraw) {
+    if (add || waitMatch || withdraw) {
       try {
         let own: string | undefined;
         if (add) {
           const item = runtime.commands.addBlocker(identity, { room_id: roomId, body: add[1] });
           print(`Open blocker ${item.blocker_id}.`);
           own = item.blocker_id;
+        } else if (waitMatch) {
+          const rawTail = waitMatch[3].trim();
+          const askedOperator = /^--asked-operator(?:\s+|$)/.test(rawTail);
+          const waitReason = askedOperator ? rawTail.replace(/^--asked-operator\s*/, "") : rawTail;
+          const record = runtime.commands.recordKeeperBlockerWait(identity, {
+            room_id: roomId,
+            blocker_id: waitMatch[1],
+            until: waitMatch[2],
+            reason: waitReason,
+            is_operator: isOperator,
+            asked_operator: askedOperator
+          });
+          overdueBlockers = runtime.commands.listOverdueBlockers(identity, {
+            room_id: roomId,
+            is_operator: isOperator,
+            include_active_waits: true
+          });
+          print(`Recorded explicit wait #${record.wait_id} on ${record.blocker_id} until ${record.review_at}. Blocker remains open.`);
+          own = record.blocker_id;
         } else if (withdraw) {
           const item = runtime.commands.withdrawBlocker(identity, { room_id: roomId, blocker_id: withdraw[1], reason: withdraw[2] });
           print(`Withdrawn ${item.blocker_id}.`);
@@ -1056,17 +1089,28 @@ export async function runChatSession(
       }
       return;
     }
-    const rows = runtime.commands.listBlockers({ room_id: roomId });
+    const rows = runtime.commands.listBlockers({
+      room_id: roomId,
+      viewer: { agent_id: identity.agent_id, process_metadata: identity.process_metadata, is_operator: isOperator }
+    });
     if (args) {
       const id = /^show\s+(B[1-9]\d*)$/i.exec(args)?.[1]?.toUpperCase();
       const blocker = rows.find(item => item.blocker_id === id);
-      print(blocker ? `${reconfirmLabel(blocker.blocker_id, blocker.needs_reconfirm)} · ${sanitizeChatText(blocker.author_agent_id)}\n${sanitizeChatText(blocker.body)}`
-        : "Use /blockers, /blockers show ID, /blockers add <question>, /blockers confirm ID… | confirm all, or /blockers withdraw ID <reason>.");
+      const overdueLine = blocker?.overdue
+        ? `\nStatus: open ${blocker.overdue.age_label} · ${blocker.overdue.state_label}${blocker.overdue.explicit_wait?.reason ? ` — ${sanitizeChatText(blocker.overdue.explicit_wait.reason)}` : ""} · next: ${blocker.overdue.next_action}`
+        : "";
+      print(blocker ? `${reconfirmLabel(blocker.blocker_id, blocker.needs_reconfirm)} · ${sanitizeChatText(blocker.author_agent_id)}\n${sanitizeChatText(blocker.body)}${overdueLine}`
+        : "Use /blockers, /blockers show ID, /blockers add <question>, /blockers confirm ID… | confirm all, /blockers wait ID <duration|ISO> --asked-operator <reason>, or /blockers withdraw ID <reason>.");
       return;
     }
     if (!rows.length) { print("No open blockers."); return; }
     if (!editor) {
-      print(rows.map(item => `${reconfirmLabel(item.blocker_id, item.needs_reconfirm)} · ${sanitizeChatText(item.body)}`).join("\n") + "\n/resolve ID <answer>");
+      print(rows.map(item => {
+        const overdueTag = item.overdue
+          ? ` [${item.overdue.age_label} · ${item.overdue.state_label}${item.overdue.explicit_wait?.reason ? ` — ${sanitizeChatText(item.overdue.explicit_wait.reason)}` : ""}]`
+          : "";
+        return `${reconfirmLabel(item.blocker_id, item.needs_reconfirm)}${overdueTag} · ${sanitizeChatText(item.body)}`;
+      }).join("\n") + "\n/resolve ID <answer>");
       return;
     }
     if (roomTree || memberMenu || rolesPanel || setPanel || keeperPicker || goalsPanel) { print("Close the current menu first."); return; }
@@ -2161,6 +2205,11 @@ export async function runChatSession(
     members = state.members;
     keeper = state.keeper;
     keeperStatus = runtime.commands.getRoomKeeper(roomId);
+    overdueBlockers = runtime.commands.listOverdueBlockers(identity, {
+      room_id: roomId,
+      is_operator: isOperator,
+      include_active_waits: true
+    });
     downProgress = runtime.commands.getRoomDown(roomId);
     lostMembers = state.lost_members ?? [];
     if ((state.room.owner ?? null) !== owner) {
@@ -2279,11 +2328,22 @@ export async function runChatSession(
 
   const describeKeeper = () => {
     const current = keeperStatus ?? keeper;
-    if (!current) return "No keeper designated.";
+    const overdueLines = overdueBlockers.map((item) => {
+      const reason = item.explicit_wait?.reason ? ` — ${sanitizeChatText(item.explicit_wait.reason)}` : "";
+      return `  ${item.blocker_id} · open ${item.age_label} · ${item.state_label}${reason} · /blockers · /resolve ${item.blocker_id} <answer>`;
+    });
+    if (!current) {
+      if (overdueLines.length === 0) return "No keeper designated.";
+      return [
+        `No keeper designated · ${overdueLines.length} overdue ${overdueLines.length === 1 ? "blocker" : "blockers"} · /blockers · /keeper set <alias>`,
+        ...overdueLines
+      ].join("\n");
+    }
     const recoverable = keeperStatus?.recoverable_failed ?? 0;
     const manual = keeperStatus?.manual_failed ?? 0;
     const legacy = keeperStatus?.legacy_failed ?? 0;
     const inFlight = keeperStatus?.in_flight_unknown ?? 0;
+    const overdueCount = overdueBlockers.filter((entry) => entry.state !== "waiting_for_operator").length;
     const bits = [
       current.reachable ? "live" : "unverified",
       recoverable > 0 ? `${recoverable} recoverable` : "",
@@ -2291,15 +2351,18 @@ export async function runChatSession(
         ? `${manual} manual review${legacy > 0 ? ` (${legacy} pre-upgrade)` : ""}`
         : "",
       inFlight > 0 ? `${inFlight} in-flight` : "",
+      overdueCount > 0 ? `${overdueCount} overdue ${overdueCount === 1 ? "blocker" : "blockers"}` : "",
       (recoverable > 0 || manual > 0) && keeperStatus?.failed_error
         ? `latest: ${sanitizeChatText(keeperStatus.failed_error)}`
         : ""
     ].filter(Boolean);
     const nav = [
       !current.reachable || recoverable > 0 || manual > 0 || inFlight > 0 ? "/keeper" : "",
+      overdueLines.length > 0 ? "/blockers" : "",
       manual > 0 || inFlight > 0 ? "/goals" : ""
     ].filter(Boolean);
-    return `Keeper: ${sanitizeChatText(current.alias)} (${sanitizeChatText(current.agent_id)}, ${bits.join(", ")})${nav.length ? ` · ${nav.join(" · ")}` : ""}`;
+    const headline = `Keeper: ${sanitizeChatText(current.alias)} (${sanitizeChatText(current.agent_id)}, ${bits.join(", ")})${nav.length ? ` · ${nav.join(" · ")}` : ""}`;
+    return overdueLines.length ? [headline, ...overdueLines].join("\n") : headline;
   };
 
   const describeRoom = () => {
@@ -2331,7 +2394,7 @@ export async function runChatSession(
       ? "Room is down. Live membership is cleared. Type /up to reopen." : `In the room: ${who} · ${stick}${endedNote}`;
     const move = runtime.commands.getRoomMove(roomId);
     const moveLine = move ? `${move.completed_at ? "Moved to" : "Moving to"} ${sanitizeChatText(move.destination_path)} · /rooms` : "";
-    return [membership, keeper ? describeKeeper() : "", lost, shutdown, moveLine].filter(Boolean).join("\n");
+    return [membership, keeper || overdueBlockers.length > 0 ? describeKeeper() : "", lost, shutdown, moveLine].filter(Boolean).join("\n");
   };
 
   // This room's server workers, joined or not, each with its state and the

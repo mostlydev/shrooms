@@ -884,6 +884,76 @@ export interface RoomKeeperSummary extends KeeperInboxSummary {
   in_flight_unknown?: number;
   /** Most recent unacknowledged actionable failure code on the current keeper incarnation, if any. */
   failed_error?: string | null;
+  /** Number of currently overdue open blockers (age >= 15m or expired wait) in this room. */
+  overdue_blockers?: number;
+}
+
+export type OverdueBlockerState =
+  | "queued_unacked"
+  | "acked_no_disposition"
+  | "waiting_for_operator"
+  | "no_keeper"
+  | "keeper_unreachable"
+  | "wake_unavailable_or_unknown"
+  | "legacy_review";
+
+export interface OverdueBlockerWaitView {
+  wait_id: number;
+  review_at: string;
+  expired: boolean;
+  created_at: string;
+  created_by_agent_id: string;
+  asked_operator: boolean;
+  /** Private wait reason: populated ONLY for the operator or the room's verified current designated keeper. */
+  reason?: string;
+}
+
+export interface OverdueBlockerSummary {
+  room_id: string;
+  room_name: string;
+  room_path: string;
+  blocker_id: string;
+  created_at: string;
+  age_ms: number;
+  age_label: string;
+  provenance: "tracked" | "legacy";
+  state: OverdueBlockerState;
+  state_label: string;
+  keeper_alias: string | null;
+  keeper_reachable: boolean;
+  original_delivery_status: string | null;
+  original_acknowledged_at: string | null;
+  check_status: "none" | "dispatching" | "queued" | "woken" | "ambiguous" | "failed" | "acked";
+  check_kind: "initial_overdue" | "wait_expired" | null;
+  check_due_at: string | null;
+  check_claimed_at: string | null;
+  check_acknowledged_at: string | null;
+  check_error?: string | null;
+  explicit_wait?: OverdueBlockerWaitView | null;
+  next_action: string;
+}
+
+export interface KeeperBlockerWaitRecord {
+  wait_id: number;
+  room_id: string;
+  blocker_id: string;
+  review_at: string;
+  reason: string;
+  asked_operator: boolean;
+  created_at: string;
+  created_by_agent_id: string;
+  superseded_wait_ids: number[];
+}
+
+export interface KeeperOverdueBlockerSweepResult {
+  checked_rooms: number;
+  reserved_checks: number;
+  dispatched_batches: number;
+  delivered_batches: number;
+  failed_batches: number;
+  ambiguous_batches: number;
+  skipped_muted: number;
+  skipped_legacy: number;
 }
 
 export interface KeeperInboxRoomGap {
@@ -968,6 +1038,8 @@ export interface RoomBlocker {
   withdrawal_reason: string | null;
   resolution_event_seq: number | null;
   needs_reconfirm?: true;
+  /** Present when this open blocker is overdue (>= 15m) or has an active explicit wait. */
+  overdue?: OverdueBlockerSummary;
 }
 
 export interface AskRoomInput {

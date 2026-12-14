@@ -13,9 +13,14 @@ import type {
   KeeperInboxDeliveryGaps,
   KeeperInboxRoomGap,
   KeeperInboxSummary,
+  KeeperBlockerWaitRecord,
   KeeperConversationMessage,
+  KeeperOverdueBlockerSweepResult,
   ListPortalTrafficInput,
   ListPortalTrafficResult,
+  OverdueBlockerState,
+  OverdueBlockerSummary,
+  OverdueBlockerWaitView,
   PendingKeeperApproval,
   PendingSetKeeperApproval,
   PortalTrafficDeliveryState,
@@ -78,6 +83,18 @@ import {
   type PortalWorldSnapshot
 } from "./map-world.js";
 import { pruneRoomHistory, type RoomHistoryPruneResult } from "./room-history.js";
+import {
+  DEFAULT_KEEPER_BLOCKER_CHECK_MS,
+  DEFAULT_OVERDUE_CHECK_RETRY_COOLDOWN_MS,
+  MAX_BLOCKER_WAIT_REASON_BYTES,
+  MAX_OVERDUE_CHECK_PREWRITE_ATTEMPTS,
+  describeOverdueBlockerState,
+  formatOverdueAge,
+  formatOverdueBlockerCheckEnvelope,
+  parseBlockerWaitUntil,
+  probeOverdueBlockerSchema,
+  type OverdueBlockerCheckEnvelopeEntry
+} from "./keeper-overdue-blockers.js";
 import {
   DEFAULT_ROOM_IDLE_CHECK_MS,
   DEFAULT_ROOM_IDLE_GRACE_MS,
@@ -4152,15 +4169,37 @@ export class TalkingStickService {
     });
   }
 
-  listBlockers(input: { room_id: string; all?: boolean }): RoomBlocker[] {
+  listBlockers(input: {
+    room_id: string;
+    all?: boolean;
+    viewer?: { agent_id?: string; process_metadata?: ProcessMetadata; is_operator?: boolean; include_private_reason?: boolean };
+    now?: Date;
+    check_interval_ms?: number;
+  }): RoomBlocker[] {
     this.requireRoom(input.room_id);
     const pending = new Set(this.getRoomReconfirmation(input.room_id).blockers);
+    const overdueById = new Map(
+      this.listOverdueBlockers({
+        room_id: input.room_id,
+        viewer: input.viewer,
+        now: input.now,
+        check_interval_ms: input.check_interval_ms,
+        include_active_waits: true
+      }).map((entry) => [entry.blocker_id, entry])
+    );
     return this.db.prepare<[string, number], RoomBlocker>(`
       SELECT 'B' || id AS blocker_id, room_id, author_agent_id, body, created_at,
              closed_at, closed_by_agent_id, withdrawal_reason, resolution_event_seq, 'G' || goal_id AS goal_id
       FROM room_blockers WHERE room_id = ? AND (? OR closed_at IS NULL) ORDER BY id
     `).all(input.room_id, input.all ? 1 : 0)
-      .map(blocker => pending.has(blocker.blocker_id) ? { ...blocker, needs_reconfirm: true } : blocker);
+      .map(blocker => {
+        const overdue = blocker.closed_at === null ? overdueById.get(blocker.blocker_id) : undefined;
+        return {
+          ...blocker,
+          ...(pending.has(blocker.blocker_id) ? { needs_reconfirm: true as const } : {}),
+          ...(overdue ? { overdue } : {})
+        };
+      });
   }
 
   /**
@@ -4221,7 +4260,7 @@ export class TalkingStickService {
         throw new ProtocolError("blocker_limit", `This room has three open blockers (${open.map(b => b.blocker_id).join(", ")}). Finish safe cleanup and park.`);
       }
       const timestamp = this.now().toISOString();
-      const id = this.db.prepare("INSERT INTO room_blockers (room_id, author_agent_id, body, created_at, goal_id) VALUES (?, ?, ?, ?, ?)")
+      const id = this.db.prepare("INSERT INTO room_blockers (room_id, author_agent_id, body, created_at, goal_id, overdue_check_provenance) VALUES (?, ?, ?, ?, ?, 'tracked')")
         .run(input.room_id, input.agent_id, body, timestamp, goal?.goal_id.slice(1) ?? null).lastInsertRowid;
       const blocker = this.requireBlocker(input.room_id, `B${id}`);
       const seq = this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id, event_type: "blocker_added",
@@ -4245,6 +4284,7 @@ export class TalkingStickService {
       const timestamp = this.now().toISOString();
       this.db.prepare(`UPDATE room_blockers SET closed_at = ?, closed_by_agent_id = ?, withdrawal_reason = ? WHERE id = ?`)
         .run(timestamp, input.agent_id, reason, blocker.blocker_id.slice(1));
+      this.retireBlockerChecksForBlocker(input.room_id, Number(blocker.blocker_id.slice(1)), "withdrawn", timestamp);
       const room = this.requireRoom(input.room_id);
       const seq = this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id, event_type: "blocker_withdrawn",
         from_agent_id: input.agent_id, to_agent_id: null, handoff: null, reason: null, created_at: timestamp,
@@ -4320,6 +4360,7 @@ export class TalkingStickService {
         });
       this.db.prepare(`UPDATE room_blockers SET closed_at = ?, closed_by_agent_id = ?, resolution_event_seq = ? WHERE id = ?`)
         .run(timestamp, input.agent_id, sent.event_seq, blocker.blocker_id.slice(1));
+      this.retireBlockerChecksForBlocker(input.room_id, Number(blocker.blocker_id.slice(1)), "resolved", timestamp);
       this.queueKeeperEvent(input.room_id, sent.event_seq, input.agent_id);
       const warning = outsideVisitor ? [
         inbox ? `Designated keeper ${inbox.alias} is no longer running.` : "No keeper is designated.",
@@ -6946,6 +6987,28 @@ export class TalkingStickService {
         this.wakeRooms.add(reply.room_id);
       }
     }
+
+    // 4. Mark proven pre-write failed overdue-blocker checks ready for bounded retry
+    //    on the next sweep upon verified same-session recovery (preserving failed evidence
+    //    and hard attempt cap; never retrying ambiguous/in-flight/delivered checks).
+    if (probeOverdueBlockerSchema(this.db).hasChecksTable) {
+      this.db.prepare(`UPDATE keeper_blocker_checks
+        SET retry_ready_at = ?
+        WHERE inbox_id = ? AND agent_id = ? AND harness_session_id = ? AND host_id = ? AND transport = ?
+          ${scopeRoomId !== undefined ? "AND room_id = ?" : ""}
+          AND status = 'failed' AND acknowledged_at IS NULL
+          AND retry_eligible = 1 AND attempt_count < ?`)
+        .run(
+          this.now().toISOString(),
+          inbox.inbox_id,
+          inbox.agent_id,
+          inbox.harness_session_id,
+          inbox.host_id,
+          inbox.transport,
+          ...(scopeRoomId !== undefined ? [scopeRoomId] : []),
+          MAX_OVERDUE_CHECK_PREWRITE_ATTEMPTS
+        );
+    }
   }
 
   private captureKeeperProofRoot(inbox: KeeperInboxRow): string | null {
@@ -7081,9 +7144,17 @@ export class TalkingStickService {
   }
 
   private deleteKeeperInbox(inbox: KeeperInboxRow, actor: string): void {
-    // Delete every delivery row for the unregistered inbox, including any
-    // in-flight `dispatching` row (dispatchKeeperEvent only ever runs UPDATE
-    // and fails closed on missing designation, so it can never resurrect rows).
+    // Delete every delivery, overdue-blocker check, and inbox-scoped wait row for the
+    // unregistered inbox (including retired, superseded, and acknowledged rows) so no
+    // check tokens or private wait reasons outlive unregister. Unrelated operator waits
+    // with inbox_id IS NULL and other keepers' rows are preserved.
+    const overdueSchema = probeOverdueBlockerSchema(this.db);
+    if (overdueSchema.hasChecksTable) {
+      this.db.prepare("DELETE FROM keeper_blocker_checks WHERE inbox_id = ?").run(inbox.inbox_id);
+    }
+    if (overdueSchema.hasWaitsTable) {
+      this.db.prepare("DELETE FROM keeper_blocker_waits WHERE inbox_id = ?").run(inbox.inbox_id);
+    }
     this.db.prepare("DELETE FROM keeper_deliveries WHERE inbox_id = ?").run(inbox.inbox_id);
     this.db.prepare(`DELETE FROM keeper_automatic_approval_requests WHERE host_id = ? AND harness_session_id = ?`)
       .run(inbox.host_id, inbox.harness_session_id);
@@ -7195,16 +7266,20 @@ export class TalkingStickService {
   }
 
   private setRoomKeeperLocked(room: PathRoomRow, actor: string, inbox: KeeperInboxRow | null): void {
+    const nowIso = this.now().toISOString();
+    this.retireBlockerChecksForRoom(room.room_id, "keeper_changed", nowIso);
     this.db.prepare(`UPDATE keeper_deliveries
       SET status = 'failed', error = 'keeper_changed', error_detail = NULL, auto_rearm_eligible = 0
       WHERE room_id = ? AND acknowledged_at IS NULL AND (status = 'pending' OR ${keeperDeliveryDefinitelyUnsent("keeper_deliveries")})`).run(room.room_id);
     if (inbox) {
-      this.db.prepare(`INSERT INTO room_keepers (room_id, inbox_id) VALUES (?, ?)
-        ON CONFLICT (room_id) DO UPDATE SET inbox_id = excluded.inbox_id`).run(room.room_id, inbox.inbox_id);
+      const epoch = randomUUID();
+      this.db.prepare(`INSERT INTO room_keepers (room_id, inbox_id, designation_epoch) VALUES (?, ?, ?)
+        ON CONFLICT (room_id) DO UPDATE SET inbox_id = excluded.inbox_id, designation_epoch = excluded.designation_epoch`)
+        .run(room.room_id, inbox.inbox_id, epoch);
     } else {
       this.db.prepare("DELETE FROM room_keepers WHERE room_id = ?").run(room.room_id);
     }
-    ensureRoomMapSlot(this.db, room.room_id, inbox?.inbox_id ?? null, this.now().toISOString());
+    ensureRoomMapSlot(this.db, room.room_id, inbox?.inbox_id ?? null, nowIso);
     this.roomLifecycleEvent(room, actor, "keeper_changed", this.now(), null,
       inbox ? `Keeper set to ${inbox.alias}` : "Keeper cleared");
   }
@@ -7361,6 +7436,11 @@ export class TalkingStickService {
               AND acknowledged_at IS NULL
               AND (status IN ('pending', 'dispatching') OR ${visitorReplyDefinitelyUnsent("visitor_reply_deliveries")})`)
             .run(oldConvInbox, current.agent_id, current.harness_session_id, current.host_id, current.transport);
+          this.retireBlockerChecksForInbox(inbox.inbox_id, "keeper_changed", this.now().toISOString());
+          for (const room of rooms) {
+            this.db.prepare("UPDATE room_keepers SET designation_epoch = ? WHERE room_id = ? AND inbox_id = ?")
+              .run(randomUUID(), room.room_id, inbox.inbox_id);
+          }
         }
         this.db.prepare(`UPDATE keeper_inboxes SET agent_id = ?, harness_session_id = ?, host_id = ?, pid = ?,
           process_started_at = ?, transport = ?, address = ?, secret = ?, proof_root = ? WHERE inbox_id = ?`)
@@ -7697,6 +7777,7 @@ export class TalkingStickService {
       }
     }
 
+    const overdueCount = this.listOverdueBlockers({ room_id: roomId, include_active_waits: false }).length;
     return {
       room_id: roomId,
       ...this.publicKeeper(inbox),
@@ -7705,7 +7786,8 @@ export class TalkingStickService {
       manual_failed: manualFailed,
       legacy_failed: legacyFailed,
       in_flight_unknown: inFlightUnknown,
-      ...(latestActionableError ? { failed_error: latestActionableError } : {})
+      ...(latestActionableError ? { failed_error: latestActionableError } : {}),
+      ...(overdueCount > 0 ? { overdue_blockers: overdueCount } : {})
     };
   }
 
@@ -8925,14 +9007,990 @@ export class TalkingStickService {
             `Read oversized reply with tt room replies ${row.request_id} --after ${row.event_seq - 1} before tt ack ${row.token}` };
       });
       const deliveryGaps = this.readKeeperDeliveryGaps(keeper.row);
+      const overdueBlockers = this.listOverdueBlockers({
+        inbox_id: keeper.row.inbox_id,
+        viewer: { agent_id: input.agent_id, process_metadata: input.process_metadata, include_private_reason: true },
+        include_active_waits: false
+      });
       return {
         items,
         has_more: rows.length > limit,
-        ...(deliveryGaps ? { delivery_gaps: deliveryGaps } : {})
+        ...(deliveryGaps ? { delivery_gaps: deliveryGaps } : {}),
+        ...(overdueBlockers.length > 0 ? { overdue_blockers: overdueBlockers } : {})
       };
     } finally {
       this.db.exec("ROLLBACK");
     }
+  }
+
+  private roomDisplayName(room: Pick<PathRoomRow, "canonical_path">): string {
+    return readDeclaration(path.join(room.canonical_path, ROOM_DECLARATION_FILE)).name ??
+      (path.basename(room.canonical_path) || room.canonical_path);
+  }
+
+  private roomDesignationEpoch(roomId: string): string | null {
+    const schema = probeOverdueBlockerSchema(this.db);
+    if (!schema.hasDesignationEpochColumn) {
+      return this.designatedKeeper(roomId) ? "legacy" : null;
+    }
+    const row = this.db.prepare<[string], { designation_epoch: string }>(
+      "SELECT designation_epoch FROM room_keepers WHERE room_id = ?"
+    ).get(roomId);
+    return row?.designation_epoch ?? null;
+  }
+
+  private isRoomMutedForOverdueBlockerCheck(room: PathRoomRow): boolean {
+    if (room.state === "closed" || Boolean(room.archived_at)) return true;
+    if (this.roomDown.phase(room.room_id)) return true;
+    if (this.roomMoves.source(room.room_id) || this.roomMoves.destination(room.room_id)) return true;
+    return false;
+  }
+
+  private retireBlockerChecksForBlocker(roomId: string, blockerNum: number, reason: string, nowIso: string): void {
+    const schema = probeOverdueBlockerSchema(this.db);
+    if (schema.hasWaitsTable) {
+      this.db.prepare(`UPDATE keeper_blocker_waits
+        SET superseded_at = ?, retired_reason = ?
+        WHERE room_id = ? AND blocker_id = ? AND superseded_at IS NULL`)
+        .run(nowIso, reason, roomId, blockerNum);
+    }
+    if (schema.hasChecksTable) {
+      this.db.prepare(`UPDATE keeper_blocker_checks
+        SET status = 'retired', retired_at = ?, retired_reason = ?
+        WHERE room_id = ? AND blocker_id = ? AND status != 'retired' AND acknowledged_at IS NULL`)
+        .run(nowIso, reason, roomId, blockerNum);
+    }
+  }
+
+  private retireBlockerChecksForRoom(roomId: string, reason: string, nowIso: string): void {
+    const schema = probeOverdueBlockerSchema(this.db);
+    if (schema.hasWaitsTable) {
+      this.db.prepare(`UPDATE keeper_blocker_waits
+        SET superseded_at = ?, retired_reason = ?
+        WHERE room_id = ? AND superseded_at IS NULL`)
+        .run(nowIso, reason, roomId);
+    }
+    if (schema.hasChecksTable) {
+      this.db.prepare(`UPDATE keeper_blocker_checks
+        SET status = 'retired', retired_at = ?, retired_reason = ?
+        WHERE room_id = ? AND status != 'retired' AND acknowledged_at IS NULL`)
+        .run(nowIso, reason, roomId);
+    }
+  }
+
+  private retireBlockerChecksForInbox(inboxId: string, reason: string, nowIso: string): void {
+    const schema = probeOverdueBlockerSchema(this.db);
+    if (schema.hasWaitsTable) {
+      this.db.prepare(`UPDATE keeper_blocker_waits
+        SET superseded_at = ?, retired_reason = ?
+        WHERE superseded_at IS NULL AND (inbox_id = ? OR room_id IN (SELECT room_id FROM room_keepers WHERE inbox_id = ?))`)
+        .run(nowIso, reason, inboxId, inboxId);
+    }
+    if (schema.hasChecksTable) {
+      this.db.prepare(`UPDATE keeper_blocker_checks
+        SET status = 'retired', retired_at = ?, retired_reason = ?
+        WHERE inbox_id = ? AND status != 'retired' AND acknowledged_at IS NULL`)
+        .run(nowIso, reason, inboxId);
+    }
+  }
+
+  private canReadPrivateBlockerWaitReason(
+    roomId: string,
+    viewer?: { agent_id?: string; process_metadata?: ProcessMetadata; is_operator?: boolean; include_private_reason?: boolean }
+  ): boolean {
+    if (!viewer) return false;
+    if (viewer.include_private_reason === true) return true;
+    if (!viewer.agent_id) return false;
+    if (viewer.is_operator === true && viewer.agent_id.startsWith("human:")) return true;
+    return Boolean(this.verifiedKeeperAlias(roomId, {
+      agent_id: viewer.agent_id,
+      process_metadata: viewer.process_metadata
+    }));
+  }
+
+  /**
+   * Records an explicit finite waiting-for-operator deferral for one open blocker.
+   * Only a verified real operator shell (`is_operator: true` + `human:*`) or the room's
+   * verified current designated keeper may record one. Both roles must positively attest
+   * that an actual question was put to the operator (`asked_operator: true`).
+   * Defers reminders only until `review_at`; never closes/hides the blocker or grants authority.
+   */
+  recordKeeperBlockerWait(input: {
+    room_id: string;
+    blocker_id: string;
+    agent_id: string;
+    until: string;
+    reason: string;
+    asked_operator?: boolean;
+    is_operator?: boolean;
+    process_metadata?: ProcessMetadata;
+    now?: Date;
+  }): KeeperBlockerWaitRecord {
+    const reason = input.reason.trim();
+    if (!reason || Buffer.byteLength(reason, "utf8") > MAX_BLOCKER_WAIT_REASON_BYTES) {
+      throw new ProtocolError(
+        "invalid_body",
+        `Give a concise private wait reason in 1–${MAX_BLOCKER_WAIT_REASON_BYTES} bytes.`
+      );
+    }
+    const now = input.now ?? this.now();
+    const nowIso = now.toISOString();
+    let reviewAt: string;
+    try {
+      reviewAt = parseBlockerWaitUntil(input.until, now);
+    } catch (error) {
+      throw new ProtocolError("invalid_input", error instanceof Error ? error.message : String(error));
+    }
+
+    return this.writeTransaction(() => {
+      const room = this.requireRoom(input.room_id);
+      this.assertRoomNotArchived(room);
+      if (room.state === "closed") {
+        throw new ProtocolError("room_closed", "Cannot record a blocker wait in a closed room.");
+      }
+      const isOperator = input.is_operator === true && input.agent_id.startsWith("human:");
+      const verifiedAlias = isOperator
+        ? null
+        : this.verifiedKeeperAlias(input.room_id, {
+            agent_id: input.agent_id,
+            process_metadata: input.process_metadata
+          });
+      if (!isOperator && !verifiedAlias) {
+        throw new ProtocolError(
+          "operator_only",
+          "Only the operator (from an operator shell) or this room's verified designated keeper can record an explicit blocker wait."
+        );
+      }
+      if (input.asked_operator !== true) {
+        throw new ProtocolError(
+          "invalid_input",
+          "Record an explicit blocker wait only after putting a real question to the operator. Pass --asked-operator once the question has been asked."
+        );
+      }
+
+      const blocker = this.requireBlocker(input.room_id, input.blocker_id);
+      if (blocker.closed_at !== null) {
+        throw new ProtocolError(
+          blocker.resolution_event_seq !== null ? "blocker_resolved" : "blocker_withdrawn",
+          `${blocker.blocker_id} is already closed.`
+        );
+      }
+      const blockerNum = Number(blocker.blocker_id.slice(1));
+      const inbox = this.designatedKeeper(input.room_id);
+      const designationEpoch = this.roomDesignationEpoch(input.room_id);
+
+      const priorWaits = this.db.prepare<[string, number], { wait_id: number }>(
+        "SELECT wait_id FROM keeper_blocker_waits WHERE room_id = ? AND blocker_id = ? AND superseded_at IS NULL ORDER BY wait_id ASC"
+      ).all(input.room_id, blockerNum);
+      const supersededWaitIds = priorWaits.map((row) => row.wait_id);
+      if (supersededWaitIds.length > 0) {
+        this.db.prepare(`UPDATE keeper_blocker_waits
+          SET superseded_at = ?, retired_reason = 'superseded'
+          WHERE room_id = ? AND blocker_id = ? AND superseded_at IS NULL`)
+          .run(nowIso, input.room_id, blockerNum);
+      }
+
+      const waitId = Number(
+        this.db.prepare(`INSERT INTO keeper_blocker_waits
+          (room_id, blocker_id, inbox_id, agent_id, harness_session_id, host_id, transport, designation_epoch,
+           reason, review_at, asked_operator, created_at, created_by_agent_id)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`)
+          .run(
+            input.room_id,
+            blockerNum,
+            inbox?.inbox_id ?? null,
+            inbox?.agent_id ?? null,
+            inbox?.harness_session_id ?? null,
+            inbox?.host_id ?? null,
+            inbox?.transport ?? null,
+            designationEpoch,
+            reason,
+            reviewAt,
+            nowIso,
+            input.agent_id
+          ).lastInsertRowid
+      );
+
+      return {
+        wait_id: waitId,
+        room_id: input.room_id,
+        blocker_id: blocker.blocker_id,
+        review_at: reviewAt,
+        reason,
+        asked_operator: true,
+        created_at: nowIso,
+        created_by_agent_id: input.agent_id,
+        superseded_wait_ids: supersededWaitIds
+      };
+    });
+  }
+
+  /**
+   * Pure read-only projection of overdue open blockers (age >= 15m or expired explicit wait),
+   * optionally including active non-expired explicit waits. Works even with the daemon stopped
+   * and on pre-67 read-only profiles without mutating SQLite.
+   */
+  listOverdueBlockers(input: {
+    room_id?: string;
+    inbox_id?: string;
+    viewer?: { agent_id?: string; process_metadata?: ProcessMetadata; is_operator?: boolean; include_private_reason?: boolean };
+    now?: Date;
+    check_interval_ms?: number;
+    include_active_waits?: boolean;
+  } = {}): OverdueBlockerSummary[] {
+    const schema = probeOverdueBlockerSchema(this.db);
+    const now = input.now ?? this.now();
+    const nowMs = now.getTime();
+    const checkIntervalMs = Math.max(1, input.check_interval_ms ?? DEFAULT_KEEPER_BLOCKER_CHECK_MS);
+    const includeActiveWaits = input.include_active_waits ?? true;
+    const provenanceExpr = schema.hasProvenanceColumn
+      ? "b.overdue_check_provenance"
+      : "'legacy' AS overdue_check_provenance";
+    const archivedExpr = schema.hasArchivedAtColumn ? "p.archived_at" : "NULL AS archived_at";
+    const notArchivedClause = schema.hasArchivedAtColumn ? " AND p.archived_at IS NULL" : "";
+
+    type OpenBlockerJoinRow = {
+      id: number;
+      room_id: string;
+      canonical_path: string;
+      room_state: string;
+      archived_at: string | null;
+      created_at: string;
+      overdue_check_provenance: string;
+    };
+
+    let rows: OpenBlockerJoinRow[];
+    if (input.room_id) {
+      rows = this.db.prepare<[string], OpenBlockerJoinRow>(`
+        SELECT b.id, b.room_id, p.canonical_path, p.state AS room_state, ${archivedExpr},
+               b.created_at, ${provenanceExpr}
+        FROM room_blockers b
+        JOIN path_rooms p ON p.room_id = b.room_id
+        WHERE b.room_id = ? AND b.closed_at IS NULL${notArchivedClause} AND p.state != 'closed'
+        ORDER BY b.created_at ASC, b.id ASC
+      `).all(input.room_id);
+    } else if (input.inbox_id) {
+      rows = this.db.prepare<[string], OpenBlockerJoinRow>(`
+        SELECT b.id, b.room_id, p.canonical_path, p.state AS room_state, ${archivedExpr},
+               b.created_at, ${provenanceExpr}
+        FROM room_blockers b
+        JOIN path_rooms p ON p.room_id = b.room_id
+        JOIN room_keepers rk ON rk.room_id = b.room_id
+        WHERE rk.inbox_id = ? AND b.closed_at IS NULL${notArchivedClause} AND p.state != 'closed'
+        ORDER BY b.created_at ASC, b.id ASC
+      `).all(input.inbox_id);
+    } else {
+      rows = this.db.prepare<[], OpenBlockerJoinRow>(`
+        SELECT b.id, b.room_id, p.canonical_path, p.state AS room_state, ${archivedExpr},
+               b.created_at, ${provenanceExpr}
+        FROM room_blockers b
+        JOIN path_rooms p ON p.room_id = b.room_id
+        WHERE b.closed_at IS NULL${notArchivedClause} AND p.state != 'closed'
+        ORDER BY b.created_at ASC, b.id ASC
+      `).all();
+    }
+
+    type ActiveWaitRow = {
+      wait_id: number;
+      reason: string;
+      review_at: string;
+      asked_operator: number;
+      created_at: string;
+      created_by_agent_id: string;
+      designation_epoch: string | null;
+    };
+    type LatestCheckRow = {
+      check_kind: "initial_overdue" | "wait_expired";
+      status: "dispatching" | "queued" | "woken" | "ambiguous" | "failed" | "retired";
+      delivery_mode: string | null;
+      error: string | null;
+      due_at: string;
+      claimed_at: string;
+      acknowledged_at: string | null;
+    };
+
+    const results: OverdueBlockerSummary[] = [];
+    const privateAuthByRoom = new Map<string, boolean>();
+    const canSeeReason = (roomId: string): boolean => {
+      const cached = privateAuthByRoom.get(roomId);
+      if (cached !== undefined) return cached;
+      const allowed = this.canReadPrivateBlockerWaitReason(roomId, input.viewer);
+      privateAuthByRoom.set(roomId, allowed);
+      return allowed;
+    };
+
+    for (const row of rows) {
+      const blockerId = `B${row.id}`;
+      const createdMs = Date.parse(row.created_at);
+      const ageMs = Number.isFinite(createdMs) ? Math.max(0, nowMs - createdMs) : 0;
+      const provenance: "tracked" | "legacy" = row.overdue_check_provenance === "tracked" ? "tracked" : "legacy";
+      const inbox = this.designatedKeeper(row.room_id);
+      const designationEpoch = this.roomDesignationEpoch(row.room_id);
+
+      let activeWait: ActiveWaitRow | undefined;
+      if (schema.hasWaitsTable) {
+        const candidate = this.db.prepare<[string, number], ActiveWaitRow>(`
+          SELECT wait_id, reason, review_at, asked_operator, created_at, created_by_agent_id, designation_epoch
+          FROM keeper_blocker_waits
+          WHERE room_id = ? AND blocker_id = ? AND superseded_at IS NULL
+          ORDER BY wait_id DESC LIMIT 1
+        `).get(row.room_id, row.id);
+        if (candidate && (candidate.designation_epoch === designationEpoch || (!inbox && candidate.designation_epoch === null))) {
+          activeWait = candidate;
+        }
+      }
+
+      const waitExpired = activeWait ? Date.parse(activeWait.review_at) <= nowMs : false;
+      const isActiveUnexpiredWait = Boolean(activeWait && !waitExpired);
+      const isOverdueByClock = ageMs >= checkIntervalMs;
+      if (isActiveUnexpiredWait) {
+        if (!includeActiveWaits) continue;
+      } else if (!isOverdueByClock && !waitExpired) {
+        continue;
+      }
+
+      const keeperReachable = Boolean(inbox && this.keeperAlive(inbox));
+
+      // Inspect original blocker_added delivery for this exact designated keeper identity.
+      let origDelivery: { status: string; delivery_mode: string | null; acknowledged_at: string | null } | undefined;
+      if (inbox) {
+        const addedEvent = this.db.prepare<[string, string], { event_seq: number }>(`
+          SELECT event_seq FROM room_events
+          WHERE room_id = ? AND event_type = 'blocker_added' AND json_extract(payload_json, '$.blocker_id') = ?
+          ORDER BY event_seq DESC LIMIT 1
+        `).get(row.room_id, blockerId);
+        if (addedEvent) {
+          origDelivery = this.db.prepare<
+            [number, string, string, string, string, string, VisitorReturnTransportName],
+            { status: string; delivery_mode: string | null; acknowledged_at: string | null }
+          >(`
+            SELECT status, delivery_mode, acknowledged_at
+            FROM keeper_deliveries
+            WHERE event_seq = ? AND room_id = ? AND inbox_id = ? AND agent_id = ?
+              AND harness_session_id = ? AND host_id = ? AND transport = ?
+            LIMIT 1
+          `).get(
+            addedEvent.event_seq,
+            row.room_id,
+            inbox.inbox_id,
+            inbox.agent_id,
+            inbox.harness_session_id,
+            inbox.host_id,
+            inbox.transport
+          );
+        }
+      }
+
+      let latestCheck: LatestCheckRow | undefined;
+      if (schema.hasChecksTable && inbox && designationEpoch) {
+        latestCheck = this.db.prepare<
+          [string, number, string, string, string, string, string, VisitorReturnTransportName],
+          LatestCheckRow
+        >(`
+          SELECT check_kind, status, delivery_mode, error, due_at, claimed_at, acknowledged_at
+          FROM keeper_blocker_checks
+          WHERE room_id = ? AND blocker_id = ? AND designation_epoch = ?
+            AND inbox_id = ? AND agent_id = ? AND harness_session_id = ? AND host_id = ? AND transport = ?
+            AND status != 'retired'
+          ORDER BY check_id DESC LIMIT 1
+        `).get(
+          row.room_id,
+          row.id,
+          designationEpoch,
+          inbox.inbox_id,
+          inbox.agent_id,
+          inbox.harness_session_id,
+          inbox.host_id,
+          inbox.transport
+        );
+      }
+
+      const checkFailed = Boolean(latestCheck && (latestCheck.status === "failed" || latestCheck.status === "ambiguous"));
+      const origAcked = Boolean(origDelivery?.acknowledged_at);
+      const checkAcked = Boolean(latestCheck?.acknowledged_at);
+      const origQueued = Boolean(
+        origDelivery &&
+        (origDelivery.status === "queued" ||
+          origDelivery.status === "woken" ||
+          (origDelivery.status === "dispatching" && origDelivery.delivery_mode === "codex_queue_held"))
+      );
+      const checkQueued = Boolean(
+        latestCheck &&
+        (latestCheck.status === "queued" ||
+          latestCheck.status === "woken" ||
+          (latestCheck.status === "dispatching" && latestCheck.delivery_mode === "codex_queue_held"))
+      );
+
+      let state: OverdueBlockerState;
+      if (isActiveUnexpiredWait) {
+        state = "waiting_for_operator";
+      } else if (provenance === "legacy") {
+        state = "legacy_review";
+      } else if (!inbox) {
+        state = "no_keeper";
+      } else if (!keeperReachable) {
+        state = "keeper_unreachable";
+      } else if (checkFailed && !origAcked) {
+        state = "wake_unavailable_or_unknown";
+      } else if (origAcked || checkAcked) {
+        state = "acked_no_disposition";
+      } else if (origQueued || checkQueued) {
+        state = "queued_unacked";
+      } else {
+        state = "wake_unavailable_or_unknown";
+      }
+
+      const checkStatus: OverdueBlockerSummary["check_status"] = !latestCheck
+        ? "none"
+        : latestCheck.acknowledged_at
+          ? "acked"
+          : latestCheck.status === "retired"
+            ? "none"
+            : latestCheck.status;
+
+      const roomName = this.roomDisplayName({ canonical_path: row.canonical_path });
+      const explicitWaitView: OverdueBlockerWaitView | null = activeWait
+        ? {
+            wait_id: activeWait.wait_id,
+            review_at: activeWait.review_at,
+            expired: waitExpired,
+            created_at: activeWait.created_at,
+            created_by_agent_id: activeWait.created_by_agent_id,
+            asked_operator: Boolean(activeWait.asked_operator),
+            ...(canSeeReason(row.room_id) ? { reason: activeWait.reason } : {})
+          }
+        : null;
+
+      let nextAction: string;
+      if (state === "no_keeper") {
+        nextAction = `tt keeper set <alias> --in ${row.room_id} or /resolve ${blockerId} <answer>`;
+      } else if (state === "keeper_unreachable") {
+        nextAction = `tt keeper show --in ${row.room_id} or /resolve ${blockerId} <answer>`;
+      } else if (state === "waiting_for_operator") {
+        nextAction = `/resolve ${blockerId} <answer> (or review after ${activeWait!.review_at})`;
+      } else if (state === "legacy_review") {
+        nextAction = `tt room brief ${row.room_id} --json or /resolve ${blockerId} <answer>`;
+      } else {
+        nextAction = `tt room brief ${row.room_id} --json or /resolve ${blockerId} <answer>`;
+      }
+
+      results.push({
+        room_id: row.room_id,
+        room_name: roomName,
+        room_path: row.canonical_path,
+        blocker_id: blockerId,
+        created_at: row.created_at,
+        age_ms: ageMs,
+        age_label: formatOverdueAge(ageMs),
+        provenance,
+        state,
+        state_label: describeOverdueBlockerState(state, {
+          review_at: activeWait?.review_at ?? null,
+          check_failed: checkFailed
+        }),
+        keeper_alias: inbox?.alias ?? null,
+        keeper_reachable: keeperReachable,
+        original_delivery_status: origDelivery?.status ?? null,
+        original_acknowledged_at: origDelivery?.acknowledged_at ?? null,
+        check_status: checkStatus,
+        check_kind: latestCheck?.check_kind ?? null,
+        check_due_at: latestCheck?.due_at ?? null,
+        check_claimed_at: latestCheck?.claimed_at ?? null,
+        check_acknowledged_at: latestCheck?.acknowledged_at ?? null,
+        ...(latestCheck?.error ? { check_error: latestCheck.error } : {}),
+        ...(explicitWaitView ? { explicit_wait: explicitWaitView } : {}),
+        next_action: nextAction
+      });
+    }
+
+    return results;
+  }
+
+  /**
+   * Dedicated server-side sweep for overdue tracked blockers and expired explicit waits.
+   * Completely separate from room_idle_watch and generic keeper_deliveries retries:
+   * - Never emits room_events (zero room-idle reset or chatter loop).
+   * - Never auto-wakes pre-upgrade ('legacy') blockers.
+   * - Mutes archived, closed, down, and moving rooms (0 sends while muted; resumes cleanly on restore).
+   * - Atomically reserves at most ONE check per (room, blocker, designation_epoch, check_kind, wait_id).
+   * - Coalesces multiple due blockers for the same live designated keeper into ONE compact recheck envelope.
+   * - Never steers a busy turn or starts/resumes a stopped session, and never retries unknown/ambiguous writes.
+   */
+  async sweepOverdueKeeperBlockers(options?: {
+    now?: Date;
+    check_interval_ms?: number;
+    retry_cooldown_ms?: number;
+  }): Promise<KeeperOverdueBlockerSweepResult> {
+    const result: KeeperOverdueBlockerSweepResult = {
+      checked_rooms: 0,
+      reserved_checks: 0,
+      dispatched_batches: 0,
+      delivered_batches: 0,
+      failed_batches: 0,
+      ambiguous_batches: 0,
+      skipped_muted: 0,
+      skipped_legacy: 0
+    };
+    const schema = probeOverdueBlockerSchema(this.db);
+    if (!schema.hasProvenanceColumn || !schema.hasDesignationEpochColumn || !schema.hasWaitsTable || !schema.hasChecksTable) {
+      return result;
+    }
+
+    const now = options?.now ?? this.now();
+    const nowMs = now.getTime();
+    const nowIso = now.toISOString();
+    const checkIntervalMs = Math.max(1, options?.check_interval_ms ?? DEFAULT_KEEPER_BLOCKER_CHECK_MS);
+    const retryCooldownMs = Math.max(1, options?.retry_cooldown_ms ?? DEFAULT_OVERDUE_CHECK_RETRY_COOLDOWN_MS);
+
+    interface ReservedBatchEntry {
+      check_id: number;
+      room_id: string;
+      room_name: string;
+      blocker_num: number;
+      blocker_id: string;
+      designation_epoch: string;
+      check_kind: "initial_overdue" | "wait_expired";
+      wait_id: number;
+      due_at: string;
+      age_ms: number;
+      state: OverdueBlockerState;
+      was_retry: boolean;
+    }
+    interface ReservedBatch {
+      token: string;
+      inbox: KeeperInboxRow;
+      entries: ReservedBatchEntry[];
+      text: string;
+    }
+
+    const batches: ReservedBatch[] = this.writeTransaction(() => {
+      const rooms = this.db.prepare<[], PathRoomRow>(`
+        SELECT DISTINCT p.*
+        FROM path_rooms p
+        JOIN room_blockers b ON b.room_id = p.room_id
+        WHERE b.closed_at IS NULL
+        ORDER BY p.canonical_path ASC
+      `).all();
+
+      type Candidate = {
+        room: PathRoomRow;
+        room_name: string;
+        blocker_num: number;
+        blocker_id: string;
+        designation_epoch: string;
+        check_kind: "initial_overdue" | "wait_expired";
+        wait_id: number;
+        due_at: string;
+        age_ms: number;
+        state: OverdueBlockerState;
+        existing_check_id: number | null;
+      };
+      const candidatesByInbox = new Map<string, { inbox: KeeperInboxRow; items: Candidate[] }>();
+
+      for (const room of rooms) {
+        result.checked_rooms += 1;
+        if (this.isRoomMutedForOverdueBlockerCheck(room)) {
+          result.skipped_muted += 1;
+          continue;
+        }
+        const inbox = this.designatedKeeper(room.room_id);
+        if (!inbox || !this.keeperAlive(inbox)) continue;
+        const designationEpoch = this.roomDesignationEpoch(room.room_id);
+        if (!designationEpoch) continue;
+
+        const openBlockers = this.db.prepare<[string], { id: number; created_at: string; overdue_check_provenance: string }>(`
+          SELECT id, created_at, overdue_check_provenance
+          FROM room_blockers
+          WHERE room_id = ? AND closed_at IS NULL
+          ORDER BY created_at ASC, id ASC
+        `).all(room.room_id);
+
+        const roomName = this.roomDisplayName(room);
+        const overdueSummaries = new Map(
+          this.listOverdueBlockers({
+            room_id: room.room_id,
+            now,
+            check_interval_ms: checkIntervalMs,
+            include_active_waits: true
+          }).map((entry) => [entry.blocker_id, entry])
+        );
+
+        for (const blocker of openBlockers) {
+          if (blocker.overdue_check_provenance !== "tracked") {
+            result.skipped_legacy += 1;
+            continue;
+          }
+          const blockerId = `B${blocker.id}`;
+          const activeWait = this.db.prepare<[string, number, string], { wait_id: number; review_at: string }>(`
+            SELECT wait_id, review_at
+            FROM keeper_blocker_waits
+            WHERE room_id = ? AND blocker_id = ? AND superseded_at IS NULL AND designation_epoch = ?
+            ORDER BY wait_id DESC LIMIT 1
+          `).get(room.room_id, blocker.id, designationEpoch);
+
+          let checkKind: "initial_overdue" | "wait_expired";
+          let waitId: number;
+          let dueAt: string;
+
+          if (activeWait) {
+            const reviewMs = Date.parse(activeWait.review_at);
+            if (!Number.isFinite(reviewMs) || reviewMs > nowMs) {
+              continue;
+            }
+            checkKind = "wait_expired";
+            waitId = activeWait.wait_id;
+            dueAt = activeWait.review_at;
+          } else {
+            const createdMs = Date.parse(blocker.created_at);
+            if (!Number.isFinite(createdMs)) continue;
+            const initialDueMs = createdMs + checkIntervalMs;
+            if (initialDueMs > nowMs) continue;
+            checkKind = "initial_overdue";
+            waitId = 0;
+            dueAt = new Date(initialDueMs).toISOString();
+          }
+
+          type ExistingCheckRow = {
+            check_id: number;
+            status: string;
+            acknowledged_at: string | null;
+            attempt_count: number;
+            retry_eligible: number;
+            last_failed_at: string | null;
+            retry_ready_at: string | null;
+          };
+          const existing = this.db.prepare<[string, number, string, string, number], ExistingCheckRow>(`
+            SELECT check_id, status, acknowledged_at, attempt_count, retry_eligible, last_failed_at, retry_ready_at
+            FROM keeper_blocker_checks
+            WHERE room_id = ? AND blocker_id = ? AND designation_epoch = ? AND check_kind = ? AND wait_id = ?
+            LIMIT 1
+          `).get(room.room_id, blocker.id, designationEpoch, checkKind, waitId);
+
+          let existingCheckId: number | null = null;
+          if (existing) {
+            // Only proven pre-write failures under the hard attempt cap may retry,
+            // and only upon verified recovery (retry_ready_at) or after the finite cooldown.
+            // Never retry dispatching/in-flight, ambiguous, queued, woken, acked, or retired rows.
+            if (
+              existing.status !== "failed" ||
+              existing.acknowledged_at !== null ||
+              existing.retry_eligible !== 1 ||
+              existing.attempt_count >= MAX_OVERDUE_CHECK_PREWRITE_ATTEMPTS
+            ) {
+              continue;
+            }
+            const recoveryReady =
+              existing.retry_ready_at !== null &&
+              Number.isFinite(Date.parse(existing.retry_ready_at)) &&
+              Date.parse(existing.retry_ready_at) <= nowMs;
+            const cooldownReady =
+              existing.last_failed_at !== null &&
+              Number.isFinite(Date.parse(existing.last_failed_at)) &&
+              Date.parse(existing.last_failed_at) + retryCooldownMs <= nowMs;
+            if (!recoveryReady && !cooldownReady) {
+              continue;
+            }
+            existingCheckId = existing.check_id;
+          }
+
+          const summary = overdueSummaries.get(blockerId);
+          const createdMs = Date.parse(blocker.created_at);
+          const ageMs = Number.isFinite(createdMs) ? Math.max(0, nowMs - createdMs) : checkIntervalMs;
+          const state: OverdueBlockerState = summary?.state ?? "queued_unacked";
+
+          const group = candidatesByInbox.get(inbox.inbox_id) ?? { inbox, items: [] };
+          group.items.push({
+            room,
+            room_name: roomName,
+            blocker_num: blocker.id,
+            blocker_id: blockerId,
+            designation_epoch: designationEpoch,
+            check_kind: checkKind,
+            wait_id: waitId,
+            due_at: dueAt,
+            age_ms: ageMs,
+            state,
+            existing_check_id: existingCheckId
+          });
+          candidatesByInbox.set(inbox.inbox_id, group);
+        }
+      }
+
+      const reservedBatches: ReservedBatch[] = [];
+      for (const group of candidatesByInbox.values()) {
+        const token = this.newDeliveryToken();
+        const reservedEntries: ReservedBatchEntry[] = [];
+        for (const item of group.items) {
+          let checkId: number;
+          let wasRetry = false;
+          if (item.existing_check_id !== null) {
+            const reclaimed = this.db.prepare(`UPDATE keeper_blocker_checks
+              SET status = 'dispatching', token = ?, claimed_at = ?, attempted_at = ?,
+                  delivery_mode = NULL, retry_ready_at = NULL,
+                  attempt_count = attempt_count + 1
+              WHERE check_id = ? AND status = 'failed' AND acknowledged_at IS NULL
+                AND retry_eligible = 1 AND attempt_count < ?`)
+              .run(token, nowIso, nowIso, item.existing_check_id, MAX_OVERDUE_CHECK_PREWRITE_ATTEMPTS);
+            if (reclaimed.changes !== 1) continue;
+            checkId = item.existing_check_id;
+            wasRetry = true;
+          } else {
+            const inserted = this.db.prepare(`INSERT OR IGNORE INTO keeper_blocker_checks
+              (room_id, blocker_id, designation_epoch, check_kind, wait_id, token,
+               inbox_id, agent_id, harness_session_id, host_id, transport,
+               status, due_at, claimed_at, attempted_at, attempt_count, retry_eligible)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'dispatching', ?, ?, ?, 1, 0)`)
+              .run(
+                item.room.room_id,
+                item.blocker_num,
+                item.designation_epoch,
+                item.check_kind,
+                item.wait_id,
+                token,
+                group.inbox.inbox_id,
+                group.inbox.agent_id,
+                group.inbox.harness_session_id,
+                group.inbox.host_id,
+                group.inbox.transport,
+                item.due_at,
+                nowIso,
+                nowIso
+              );
+            if (inserted.changes !== 1) continue;
+            checkId = Number(inserted.lastInsertRowid);
+          }
+          result.reserved_checks += 1;
+          reservedEntries.push({
+            check_id: checkId,
+            room_id: item.room.room_id,
+            room_name: item.room_name,
+            blocker_num: item.blocker_num,
+            blocker_id: item.blocker_id,
+            designation_epoch: item.designation_epoch,
+            check_kind: item.check_kind,
+            wait_id: item.wait_id,
+            due_at: item.due_at,
+            age_ms: item.age_ms,
+            state: item.state,
+            was_retry: wasRetry
+          });
+        }
+        if (reservedEntries.length === 0) continue;
+        const envelopeEntries: OverdueBlockerCheckEnvelopeEntry[] = reservedEntries.map((entry) => ({
+          room_id: entry.room_id,
+          room_name: entry.room_name,
+          blocker_id: entry.blocker_id,
+          age_ms: entry.age_ms,
+          state: entry.state,
+          check_kind: entry.check_kind,
+          wait_id: entry.wait_id
+        }));
+        reservedBatches.push({
+          token,
+          inbox: group.inbox,
+          entries: reservedEntries,
+          text: formatOverdueBlockerCheckEnvelope({ token, entries: envelopeEntries })
+        });
+      }
+      return reservedBatches;
+    });
+
+    for (const batch of batches) {
+      result.dispatched_batches += 1;
+      const outcome = await this.dispatchCoalescedOverdueBlockerBatch(batch);
+      if (outcome === "delivered") result.delivered_batches += 1;
+      else if (outcome === "ambiguous") result.ambiguous_batches += 1;
+      else if (outcome === "failed") result.failed_batches += 1;
+    }
+
+    return result;
+  }
+
+  private async dispatchCoalescedOverdueBlockerBatch(batch: {
+    token: string;
+    inbox: KeeperInboxRow;
+    entries: Array<{
+      check_id: number;
+      room_id: string;
+      blocker_num: number;
+      designation_epoch: string;
+      check_kind: "initial_overdue" | "wait_expired";
+      wait_id: number;
+      was_retry: boolean;
+    }>;
+    text: string;
+  }): Promise<"delivered" | "ambiguous" | "failed" | "skipped"> {
+    let settledInGate = false;
+
+    const revalidateAndGate = (markCodexQueueHeld: boolean): boolean => {
+      try {
+        return this.writeTransaction(() => {
+          const gateNow = this.now();
+          const gateNowMs = gateNow.getTime();
+          const gateNowIso = gateNow.toISOString();
+          const toRetire: Array<{ check_id: number; reason: string }> = [];
+          const toUnwindPreWrite: Array<{ check_id: number; was_retry: boolean }> = [];
+          const validEntries: Array<{ check_id: number; was_retry: boolean }> = [];
+
+          for (const entry of batch.entries) {
+            const room = this.getRoomRow(entry.room_id);
+            if (!room) {
+              toRetire.push({ check_id: entry.check_id, reason: "room_deleted" });
+              continue;
+            }
+            if (this.isRoomMutedForOverdueBlockerCheck(room)) {
+              toUnwindPreWrite.push({ check_id: entry.check_id, was_retry: entry.was_retry });
+              continue;
+            }
+            const current = this.designatedKeeper(entry.room_id);
+            const currentEpoch = this.roomDesignationEpoch(entry.room_id);
+            if (
+              !current ||
+              current.inbox_id !== batch.inbox.inbox_id ||
+              currentEpoch !== entry.designation_epoch
+            ) {
+              // Genuine reassignment or epoch change: permanently retire this check.
+              toRetire.push({ check_id: entry.check_id, reason: "keeper_changed" });
+              continue;
+            }
+            if (!this.sameKeeperIncarnation(current, batch.inbox) || !this.keeperAlive(current)) {
+              // Same inbox and same epoch, but host PID/incarnation changed or liveness blipped
+              // before any bytes were written: unwind the pre-write reservation cleanly so the
+              // next sweep after reattach/recovery delivers once without losing this epoch's check.
+              toUnwindPreWrite.push({ check_id: entry.check_id, was_retry: entry.was_retry });
+              continue;
+            }
+            const blocker = this.db.prepare<[string, number], { closed_at: string | null }>(
+              "SELECT closed_at FROM room_blockers WHERE room_id = ? AND id = ?"
+            ).get(entry.room_id, entry.blocker_num);
+            if (!blocker || blocker.closed_at !== null) {
+              toRetire.push({ check_id: entry.check_id, reason: "blocker_closed" });
+              continue;
+            }
+            if (entry.check_kind === "wait_expired") {
+              const waitRow = this.db.prepare<[number], { superseded_at: string | null; review_at: string }>(
+                "SELECT superseded_at, review_at FROM keeper_blocker_waits WHERE wait_id = ?"
+              ).get(entry.wait_id);
+              if (!waitRow || waitRow.superseded_at !== null || Date.parse(waitRow.review_at) > gateNowMs) {
+                toRetire.push({ check_id: entry.check_id, reason: "wait_superseded" });
+                continue;
+              }
+            } else {
+              // Any unsuperseded explicit wait in this epoch (even if already expired by gate time)
+              // supersedes the pre-write initial_overdue check so wait_expired runs cleanly once.
+              const activeWait = this.db.prepare<[string, number, string], { wait_id: number }>(`
+                SELECT wait_id FROM keeper_blocker_waits
+                WHERE room_id = ? AND blocker_id = ? AND superseded_at IS NULL AND designation_epoch = ?
+                ORDER BY wait_id DESC LIMIT 1
+              `).get(entry.room_id, entry.blocker_num, entry.designation_epoch);
+              if (activeWait) {
+                toRetire.push({ check_id: entry.check_id, reason: "explicit_wait_recorded" });
+                continue;
+              }
+            }
+            validEntries.push({ check_id: entry.check_id, was_retry: entry.was_retry });
+          }
+
+          if (toRetire.length > 0 || toUnwindPreWrite.length > 0 || validEntries.length !== batch.entries.length) {
+            for (const item of toRetire) {
+              this.db.prepare(`UPDATE keeper_blocker_checks
+                SET status = 'retired', retired_at = ?, retired_reason = ?, retry_eligible = 0, retry_ready_at = NULL
+                WHERE check_id = ? AND status = 'dispatching' AND acknowledged_at IS NULL
+                  AND (delivery_mode IS NULL OR delivery_mode != 'codex_queue_held')`)
+                .run(gateNowIso, item.reason, item.check_id);
+            }
+            // Unwind muted rooms, same-session incarnation/liveness blips, AND any still-valid
+            // sibling rows in this aborted pre-write batch. Fresh claims are deleted; re-claimed
+            // prior failures restore their failed evidence without burning an attempt.
+            for (const item of [...toUnwindPreWrite, ...validEntries]) {
+              if (item.was_retry) {
+                this.db.prepare(`UPDATE keeper_blocker_checks
+                  SET status = 'failed', delivery_mode = NULL, attempt_count = MAX(1, attempt_count - 1)
+                  WHERE check_id = ? AND status = 'dispatching' AND acknowledged_at IS NULL
+                    AND (delivery_mode IS NULL OR delivery_mode != 'codex_queue_held')`)
+                  .run(item.check_id);
+              } else {
+                this.db.prepare(`DELETE FROM keeper_blocker_checks
+                  WHERE check_id = ? AND status = 'dispatching' AND acknowledged_at IS NULL
+                    AND (delivery_mode IS NULL OR delivery_mode != 'codex_queue_held')`)
+                  .run(item.check_id);
+              }
+            }
+            settledInGate = true;
+            return false;
+          }
+
+          if (markCodexQueueHeld) {
+            const held = this.db.prepare(`UPDATE keeper_blocker_checks
+              SET delivery_mode = 'codex_queue_held'
+              WHERE token = ? AND status = 'dispatching' AND acknowledged_at IS NULL`)
+              .run(batch.token);
+            return held.changes === batch.entries.length;
+          }
+          return true;
+        });
+      } catch {
+        return false;
+      }
+    };
+
+    let wakeResult: NativeWakeResult;
+    try {
+      if (!this.nativeWakeTransport) {
+        wakeResult = { outcome: "failed", error: "native_wake_unavailable" };
+      } else {
+        // Never steer a busy turn, never interrupt, and never start/resume stopped sessions.
+        wakeResult = await this.nativeWakeTransport.deliver({
+          transport: batch.inbox.transport,
+          address: batch.inbox.address,
+          secret: batch.inbox.secret,
+          text: batch.text,
+          interrupt: false,
+          steer: false,
+          start_queued: true,
+          can_send: () => revalidateAndGate(false),
+          ...(batch.inbox.transport === "codex_queue" ? { on_queue: () => revalidateAndGate(true) } : {})
+        });
+      }
+    } catch {
+      wakeResult = { outcome: "ambiguous", error: "native_wake_error" };
+    }
+
+    if (settledInGate) return "skipped";
+
+    const detail = safeWakeDetail(wakeResult.detail) ?? null;
+    const status =
+      wakeResult.outcome === "woken"
+        ? "woken"
+        : wakeResult.outcome === "queued"
+          ? "queued"
+          : wakeResult.outcome === "ambiguous"
+            ? "ambiguous"
+            : "failed";
+    const error =
+      status === "woken"
+        ? null
+        : wakeResult.error ?? (status === "queued" ? null : "delivery_failed");
+    const retryEligible = status === "failed" && isDefinitelyUnsentKeeperOutcome(wakeResult, detail) ? 1 : 0;
+    const settledIso = this.now().toISOString();
+
+    this.writeTransaction(() => {
+      if (status === "failed") {
+        this.db.prepare(`UPDATE keeper_blocker_checks
+          SET status = 'failed', error = ?, error_detail = ?, last_failed_at = ?, retry_eligible = ?, retry_ready_at = NULL
+          WHERE token = ? AND status = 'dispatching' AND acknowledged_at IS NULL`)
+          .run(error, detail, settledIso, retryEligible, batch.token);
+      } else {
+        this.db.prepare(`UPDATE keeper_blocker_checks
+          SET status = ?, error = ?, error_detail = ?, retry_eligible = 0, retry_ready_at = NULL
+          WHERE token = ? AND status = 'dispatching' AND acknowledged_at IS NULL`)
+          .run(status, error, detail, batch.token);
+      }
+    });
+
+    if (status === "woken" || status === "queued") return "delivered";
+    if (status === "ambiguous") return "ambiguous";
+    return "failed";
   }
 
   // A hook may report one bit only. Coalesce a burst across processes without
@@ -10591,8 +11649,10 @@ export class TalkingStickService {
       type Batch = { token: string; room_id: string; agent_id: string; harness_session_id: string;
         host_id: string; event_seqs_json: string; acknowledged_at: string | null };
       let batch = this.db.prepare<[string], Batch>("SELECT * FROM native_delivery_batches WHERE token = ?").get(input.token);
+      const hasChecksTable = probeOverdueBlockerSchema(this.db).hasChecksTable;
       if (!batch && !this.db.prepare("SELECT 1 FROM keeper_deliveries WHERE token = ? UNION ALL SELECT 1 FROM visitor_reply_deliveries WHERE token = ?")
-        .get(input.token, input.token)) {
+        .get(input.token, input.token) &&
+        !(hasChecksTable && this.db.prepare("SELECT 1 FROM keeper_blocker_checks WHERE token = ? LIMIT 1").get(input.token))) {
         // An envelope prints its ack token and a request's reply id side by
         // side. A reply id given here names exactly one open delivery to this
         // same session, so acknowledge that one instead of leaving it held.
@@ -10614,6 +11674,41 @@ export class TalkingStickService {
           if (keeper.acknowledged_at) return { status: "already_acknowledged", event_seqs: [keeper.event_seq] };
           this.db.prepare("UPDATE keeper_deliveries SET acknowledged_at = ? WHERE token = ?").run(this.now().toISOString(), input.token);
           return { status: "acknowledged", event_seqs: [keeper.event_seq] };
+        }
+        if (hasChecksTable) {
+          type CheckAckRow = {
+            check_id: number;
+            agent_id: string;
+            harness_session_id: string;
+            host_id: string;
+            status: string;
+            acknowledged_at: string | null;
+          };
+          const checks = this.db.prepare<[string], CheckAckRow>(
+            "SELECT check_id, agent_id, harness_session_id, host_id, status, acknowledged_at FROM keeper_blocker_checks WHERE token = ?"
+          ).all(input.token);
+          if (checks.length > 0) {
+            const expectedHost = input.host_id ?? this.hostId;
+            const ownerMatches = checks.every(
+              (c) =>
+                c.agent_id === input.agent_id &&
+                c.harness_session_id === input.harness_session_id &&
+                c.host_id === expectedHost
+            );
+            const hasLiveRow = checks.some((c) => c.status !== "failed" && c.status !== "retired");
+            if (!ownerMatches || !hasLiveRow) {
+              throw new ProtocolError("invalid_input", "Delivery token does not belong to this keeper session.");
+            }
+            const unacked = checks.filter((c) => c.acknowledged_at === null && c.status !== "failed" && c.status !== "retired");
+            if (unacked.length === 0) {
+              return { status: "already_acknowledged", event_seqs: [] };
+            }
+            this.db.prepare(`UPDATE keeper_blocker_checks
+              SET acknowledged_at = ?
+              WHERE token = ? AND acknowledged_at IS NULL AND status NOT IN ('failed', 'retired')`)
+              .run(this.now().toISOString(), input.token);
+            return { status: "acknowledged", event_seqs: [] };
+          }
         }
         const visitorDelivery = this.db.prepare<[string], VisitorReplyDeliveryRow>(
           "SELECT * FROM visitor_reply_deliveries WHERE token = ?"
@@ -13772,7 +14867,7 @@ export class TalkingStickService {
   }
 
   private pruneOrphanedKeeperDeliveries(limit = 50): number {
-    return this.db.prepare(`
+    let deleted = this.db.prepare(`
       DELETE FROM keeper_deliveries WHERE event_seq IN (
         SELECT event_seq FROM keeper_deliveries
         WHERE inbox_id NOT IN (SELECT inbox_id FROM keeper_inboxes)
@@ -13780,6 +14875,28 @@ export class TalkingStickService {
         LIMIT ?
       )
     `).run(limit).changes;
+    const overdueSchema = probeOverdueBlockerSchema(this.db);
+    if (overdueSchema.hasChecksTable) {
+      deleted += this.db.prepare(`
+        DELETE FROM keeper_blocker_checks WHERE check_id IN (
+          SELECT check_id FROM keeper_blocker_checks
+          WHERE inbox_id NOT IN (SELECT inbox_id FROM keeper_inboxes)
+          ORDER BY check_id ASC
+          LIMIT ?
+        )
+      `).run(limit).changes;
+    }
+    if (overdueSchema.hasWaitsTable) {
+      deleted += this.db.prepare(`
+        DELETE FROM keeper_blocker_waits WHERE wait_id IN (
+          SELECT wait_id FROM keeper_blocker_waits
+          WHERE inbox_id IS NOT NULL AND inbox_id NOT IN (SELECT inbox_id FROM keeper_inboxes)
+          ORDER BY wait_id ASC
+          LIMIT ?
+        )
+      `).run(limit).changes;
+    }
+    return deleted;
   }
 
   /**
@@ -13832,6 +14949,13 @@ export class TalkingStickService {
     this.db.prepare("DELETE FROM visitor_requests WHERE room_id = ?").run(roomId);
     this.db.prepare("DELETE FROM room_roles WHERE room_id = ?").run(roomId);
     this.db.prepare("DELETE FROM notes WHERE room_id = ?").run(roomId);
+    const overdueSchema = probeOverdueBlockerSchema(this.db);
+    if (overdueSchema.hasWaitsTable) {
+      this.db.prepare("DELETE FROM keeper_blocker_waits WHERE room_id = ?").run(roomId);
+    }
+    if (overdueSchema.hasChecksTable) {
+      this.db.prepare("DELETE FROM keeper_blocker_checks WHERE room_id = ?").run(roomId);
+    }
     this.db.prepare("DELETE FROM room_blockers WHERE room_id = ?").run(roomId);
     this.db.prepare("DELETE FROM room_events WHERE room_id = ?").run(roomId);
     this.db.prepare("DELETE FROM room_members WHERE room_id = ?").run(roomId);
