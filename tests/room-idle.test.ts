@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   TalkingStickCommands,
   TalkingStickService,
@@ -13,6 +13,7 @@ import {
 } from "../src/index.js";
 import { createChatIdentity, runChatSession } from "../src/cli/chat.js";
 import { createRoomBridge } from "../src/server/room-bridge.js";
+import { RoomMoveStore } from "../src/room-move.js";
 import { ROOM_DECLARATION_FILE } from "../src/path-resolution.js";
 import { Server } from "../src/server/daemon.js";
 import { ServerStore } from "../src/server/state.js";
@@ -471,7 +472,7 @@ describe("G53: automatic idle room lead check, silent 15m rechecks, escalation, 
   }
 
   function movingFixture() {
-    const { service, clock, room_id, roomDir, agent_id, root, joinAgent, tick, finishDown } = idleFixture();
+    const { service, clock, room_id, roomDir, agent_id, root, joinAgent, tick, finishDown, join, designate } = idleFixture();
     const target = path.join(root, "destination");
     fs.mkdirSync(target);
     const destination = fs.realpathSync(target);
@@ -491,15 +492,14 @@ describe("G53: automatic idle room lead check, silent 15m rechecks, escalation, 
       room_id: dest.room_id, now: clock.now(), has_busy_worker: false,
       idle_server_endpoints: [{ agent_id, endpoint_address: "sock#dest", delivery_secret: "sec-1" }]
     });
-    return { service, clock, room_id, agent_id, dest, tick, destinationTick };
+    return { service, clock, room_id, agent_id, dest, tick, destinationTick, join, designate };
   }
 
   test("an unfinished move mutes both ends until the destination is ready", () => {
     const { service, clock, room_id, tick, destinationTick } = movingFixture();
-    const initial = destinationTick();
+    expect(destinationTick()).toEqual({ action: "none", reason: "ineligible" });
     clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS);
     expect(destinationTick()).toEqual({ action: "none", reason: "ineligible" });
-    expect(initial).toEqual({ action: "none", reason: "ineligible" });
     service.finishRoomMove(room_id, OP);
     expect(tick()).toEqual({ action: "none", reason: "ineligible" });
     expect(destinationTick()).toEqual({ action: "none", reason: "idle_started" });
@@ -507,6 +507,49 @@ describe("G53: automatic idle room lead check, silent 15m rechecks, escalation, 
     expect(destinationTick()).toEqual({ action: "none", reason: "below_threshold" });
     clock.advanceMs(1);
     expect(destinationTick().action).toBe("woke_lead");
+  });
+
+  test("reopening the completed move source starts a fresh clock", () => {
+    const { service, room_id, clock, tick, join, designate } = movingFixture();
+    service.finishRoomMove(room_id, OP);
+    clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS);
+    expect(tick()).toEqual({ action: "none", reason: "ineligible" });
+    service.activateRoom(room_id, OP);
+    expect(service.getRoomMove(room_id)).toBeNull();
+    join();
+    designate();
+    expect(tick()).toEqual({ action: "none", reason: "idle_started" });
+    clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS - 1);
+    expect(tick()).toEqual({ action: "none", reason: "below_threshold" });
+    clock.advanceMs(1);
+    expect(tick().action).toBe("woke_lead");
+    expect(tick()).toEqual({ action: "none", reason: "within_grace" });
+  });
+
+  test("an unfinished destination rejects failed-wake escalation and retires a pre-upgrade check before dispatch", async () => {
+    const { service, clock, destinationTick, dest, agent_id } = movingFixture();
+    // Reproduce the old destination lookup only during enqueue. Both later
+    // fences see the real incomplete move and an otherwise valid lead check.
+    const guard = vi.spyOn(RoomMoveStore.prototype, "retainRoom").mockReturnValue(false);
+    let check;
+    try {
+      expect(destinationTick()).toEqual({ action: "none", reason: "idle_started" });
+      clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS);
+      check = destinationTick();
+    } finally {
+      guard.mockRestore();
+    }
+    if (check.action !== "woke_lead") throw new Error("Expected a pre-upgrade lead check");
+    const receipt = () => service.db.prepare(
+      "SELECT consumed_at, acknowledged_at FROM native_event_receipts WHERE room_id = ? AND agent_id = ? AND event_seq = ?"
+    ).get(dest.room_id, agent_id, check.event_seq);
+    expect(receipt()).toEqual({ consumed_at: null, acknowledged_at: null });
+    const changes = () => service.db.prepare("SELECT total_changes() AS count").get();
+    const before = changes();
+    expect(service.recordFailedIdleWake(check)).toBeNull();
+    expect(changes()).toEqual(before);
+    expect(await service.flushIdleCheckWake({ ...check, agent_id })).toBe("skipped");
+    expect(receipt()).toEqual({ consumed_at: clock.now().toISOString(), acknowledged_at: null });
   });
 
   test("finishing a move invalidates a wait recorded while the destination was opening", () => {
