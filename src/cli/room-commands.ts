@@ -274,7 +274,7 @@ export async function handleEventsCommand(
   if (hasOption(parsed, "read")) {
     const after = parseOptionalInteger(parsed, "after");
     if (after === undefined || !Number.isSafeInteger(after) || after < 0 || !hasOption(parsed, "json") ||
-        [...parsed.options.keys()].some(key => !["read", "after", "json", "path", "agent"].includes(key))) {
+        [...parsed.options.keys()].some(key => !["read", "after", "json", "path"].includes(key))) {
       throw new Error("Use tt events --read --after N --json to view complete pending messages.");
     }
     const rows = runtime.commands.pendingWorkerMessages(session.room_id, identity.agent_id, after);

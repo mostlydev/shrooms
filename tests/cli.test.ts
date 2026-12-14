@@ -3045,7 +3045,10 @@ describe("tt msg", () => {
       const receipts = () => service.db.prepare("SELECT event_seq, consumed_at, acknowledged_at FROM native_event_receipts WHERE room_id = ? AND agent_id = ? ORDER BY event_seq")
         .all(room_id, agent);
       expect(await captureStdout(["events", project, ...args])).toContain("check now");
-      const full = JSON.parse(await captureStdout(["events", project, "--agent", agent, "--read", "--after", String(earlier), "--json"]));
+      await expect(captureStdout(["events", project, "--agent", agent, "--read", "--after", String(earlier), "--json"]))
+        .rejects.toThrow(/Use tt events --read/);
+      vi.stubEnv("TT_HARNESS_AGENT_ID", agent);
+      const full = JSON.parse(await captureStdout(["events", project, "--read", "--after", String(earlier), "--json"]));
       expect(full).toMatchObject({ audit_only: true, events: [{ event_seq: next, payload: { body: "check now" } }] });
       service.sendMessage({ room_id, agent_id: agent, to_agent_id: "human:sender", body: "reply" });
       expect(receipts()).toEqual([earlier, next].map(event_seq => ({ event_seq, consumed_at: null, acknowledged_at: null })));
@@ -3057,6 +3060,7 @@ describe("tt msg", () => {
         { event_seq: next, consumed_at: expect.any(String), acknowledged_at: null }
       ]);
     } finally {
+      vi.unstubAllEnvs();
       service.close();
     }
   });

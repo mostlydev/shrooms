@@ -187,6 +187,7 @@ describe("GC owner completeness and orphan cleanup (G7 slice b)", () => {
         state: "idle",
         started_at: at
       });
+      expect(store.claimWorkerRead(id, 1, `sess-${id}`, "proof-hash")).toBe(true);
       store.claimBootstrap(id, `sess-${id}`, `boot-${id}`, 1, at);
       store.journalInput({ input_id: `inp-${id}`, worker_id: id, generation: 1, mode: "start_turn", source: "native", created_at: at });
       store.recordCrash(id, at);
@@ -206,7 +207,7 @@ describe("GC owner completeness and orphan cleanup (G7 slice b)", () => {
 
     const workerTables = tablesWithColumn(store.db, "worker_id");
     expect(workerTables).toEqual(expect.arrayContaining([
-      "workers", "generations", "bootstrap_sessions", "crashes", "inputs", "approvals", "control_requests", "audit", "keeper_sessions"
+      "workers", "generations", "bootstrap_sessions", "crashes", "inputs", "approvals", "control_requests", "audit", "keeper_sessions", "worker_read_proofs"
     ]));
 
     expect(store.removeWorker("w1")).toBe(true);
