@@ -841,6 +841,10 @@ export class TalkingStickCommands {
     return this.service.getRecentRoomEvents(input);
   }
 
+  pendingWorkerMessages(room: string, agent: string, after: number) {
+    return this.service.pendingWorkerMessages(room, agent, after);
+  }
+
   getRoomEventsView(input: GetRoomEventsInput): GetRoomEventsViewResult {
     return this.service.getRoomEventsView(input);
   }

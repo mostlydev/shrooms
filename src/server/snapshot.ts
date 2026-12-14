@@ -3,6 +3,7 @@ import { readHeldDeliveries, type HeldDelivery } from "../held-delivery.js";
 import { completedBootstrapHoldAt, heldSinceRoomDown, isDownRoomRecovery } from "./down-room-recovery.js";
 import fs from "node:fs";
 import path from "node:path";
+import { outstandingWork } from "../managed-work.js";
 import { openSqlite, type SqliteDatabase } from "../sqlite.js";
 import { resolveDatabasePath } from "../db.js";
 import { resolveContextPath, roomCandidatePaths } from "../path-resolution.js";
@@ -14,7 +15,7 @@ import { holdsSeat, LATEST_PANE_HANDOFF_SQL, parsePaneHandoff } from "./pane-han
 import { inspectServerState } from "./root.js";
 import { serverPaths, systemProcessLiveness } from "./run.js";
 import { longToolOverdue, queuedInputOverdue } from "./worker-attention.js";
-import { MEMBERSHIP_STOP_REASON_SQL, parseWorkerModelCatalog, parseWorkerModelChange, WAITING_INPUT_FILTER, type DesiredState, type GenerationState, type HoldReason } from "./state.js";
+import { MEMBERSHIP_STOP_REASON_SQL, parseWorkerModelCatalog, parseWorkerModelChange, WAITING_INPUT_FILTER, WAITING_JOURNAL, type DesiredState, type GenerationState, type HoldReason } from "./state.js";
 import { buildWorkerModelSnapshot } from "./worker-model.js";
 
 interface WorkerStatusRow {
@@ -52,6 +53,8 @@ interface WorkerStatusRow {
   last_turn_model_source: "observed" | "rerouted" | null;
   oldest_queued_at: string | null;
   exit_json: string | null;
+  waiting: string | null;
+  delivery_token_hash: string | null;
   queued_inputs: number;
   waiting_steers: number;
   uncertain_inputs: number;
@@ -78,7 +81,7 @@ export interface WorkerTurnStatus {
   tool_started_at?: string;
 }
 
-export function readServerWorkers(db: SqliteDatabase, now = Date.now()) {
+export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?: SqliteDatabase) {
   // A reader can be newer than the server that last opened this database;
   // until that server migrates it, nobody has counted held startups.
   const workerColumns = new Set(db.prepare<[], { name: string }>("SELECT name FROM pragma_table_info('workers')").all().map((column) => column.name));
@@ -88,6 +91,8 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now()) {
     : "0 AS model_revision, NULL AS model_change_json, NULL AS model_catalog_json";
   // Read-only callers can still open a server database that has not been migrated.
   const columns = new Set(db.prepare<[], { name: string }>("PRAGMA table_info(generations)").all().map(row => row.name));
+  const journal = columns.has("delivery_token_hash") && db.prepare("SELECT 1 FROM pragma_table_info('inputs') WHERE name='batch_token'").get()
+    ? WAITING_JOURNAL : "NULL";
   const turnColumns = columns.has("turn_phase") && columns.has("turn_started_at")
     ? "g.turn_started_at, g.turn_phase" : "NULL AS turn_started_at, NULL AS turn_phase";
   const attentionColumns = columns.has("tool_started_at")
@@ -110,7 +115,7 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now()) {
            ${bootCount} AS hold_boot_count, ${workerModelColumns},
            g.generation, g.state AS generation_state, g.pid, g.process_started_at, g.session_id,
            g.started_at, g.ended_at, g.last_model_activity_at, ${turnColumns}, ${attentionColumns}, ${genModelColumns},
-           g.exit_json,
+           g.exit_json, q.waiting, ${columns.has("delivery_token_hash") ? "g.delivery_token_hash" : "NULL"} AS delivery_token_hash,
            CASE WHEN w.desired != 'running' THEN ${MEMBERSHIP_STOP_REASON_SQL} END AS stop_reason,
            CASE WHEN w.desired != 'running' THEN ${LATEST_PANE_HANDOFF_SQL} END AS pane_handoff_json,
            COALESCE(q.count, 0) AS queued_inputs, q.oldest_at AS oldest_queued_at,
@@ -121,7 +126,8 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now()) {
       SELECT MAX(latest.generation) FROM generations latest WHERE latest.worker_id = w.worker_id
     )
     LEFT JOIN (
-      SELECT worker_id, generation, COUNT(*) AS count, MIN(created_at) AS oldest_at
+      SELECT worker_id, generation, COUNT(*) AS count, MIN(created_at) AS oldest_at,
+        ${journal} AS waiting
       FROM inputs
       WHERE ${WAITING_INPUT_FILTER}
       GROUP BY worker_id, generation
@@ -134,6 +140,8 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now()) {
   `).all();
   return rows.map((row) => {
     const spec = JSON.parse(row.spec_json) as WorkerSpec;
+    const projection: Partial<ReturnType<typeof outstandingWork>> = row.queued_inputs ? outstandingWork(roomDb, row) : {};
+    const oldest = projection.oldest_outstanding_at === undefined ? row.oldest_queued_at : projection.oldest_outstanding_at;
     const effectiveHold = row.stop_reason ? null : row.hold_reason;
     const executableEnv = effectiveHold === "start_failed" || effectiveHold === "crash_loop"
       ? executableFailure(spec.harness, row.exit_json, row.pid) : undefined;
@@ -225,13 +233,14 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now()) {
         catch { return {}; } // Older read-only server state may not have bootstrap_sessions.
       })() : {}),
       generation_process_started_at: row.process_started_at,
+      ...projection,
       queued_inputs: row.queued_inputs,
       waiting_steers: row.waiting_steers,
       oldest_queued_at: row.oldest_queued_at,
       ...(turn && longToolOverdue(row.tool_started_at, row.last_progress_at ?? row.last_model_activity_at, row.tool_notice_ms, now)
         ? { long_tool_at: row.tool_started_at! } : {}),
-      ...(turn && queuedInputOverdue(row.oldest_queued_at, row.last_progress_at ?? row.last_model_activity_at, row.queue_notice_ms, now)
-        ? { overdue_queue_at: row.oldest_queued_at! } : {}),
+      ...(turn && queuedInputOverdue(oldest, row.last_progress_at ?? row.last_model_activity_at, row.queue_notice_ms, now)
+        ? { overdue_queue_at: oldest! } : {}),
       uncertain_inputs: row.uncertain_inputs,
       denied_requests: row.denied_requests,
       model: buildWorkerModelSnapshot({
@@ -460,7 +469,13 @@ export function readServerSnapshot(dataDir: string, options: {
   try {
     const db = openSqlite(paths.database, { readonly: true, timeout: 25 });
     try {
-      workers = readServerWorkers(db);
+      let roomDb: SqliteDatabase | undefined;
+      try {
+        const file = resolveDatabasePath({ dataDir });
+        if (fs.existsSync(file)) roomDb = openSqlite(file, { readonly: true, timeout: 25 });
+      } catch { /* Unavailable receipts leave raw counts visible. */ }
+      try { workers = readServerWorkers(db, Date.now(), roomDb); }
+      finally { roomDb?.close(); }
     } finally {
       db.close();
     }

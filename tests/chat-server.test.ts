@@ -188,7 +188,7 @@ describe("what chat shows", () => {
     ], (id) => `name(${id})`, new Date("2026-04-01T10:04:00.000Z"))).toEqual([
       "w1 (claude) · held: auth_required · not joined · 2 denied (tt server approvals) → sign in to claude with your subscription (claude, then /login); after signing in, run tt server resume w1",
       "w2 (codex) · ready · joined as name(codex:abc) · 1 uncertain",
-      "w3 (antigravity) · working 4m · joined as name(antigravity:xyz) · 2 waiting"
+      "w3 (antigravity) · working 4m · joined as name(antigravity:xyz) · 2 waiting · delivery on idle"
     ]);
     expect(headlessCounts([view({ blocked: true }), view({})])).toEqual({ headless: 2, blocked: 1, held: 0, stale: 0, missing: 0 });
   });
@@ -196,7 +196,7 @@ describe("what chat shows", () => {
   test("routes busy_since and queued_inputs into headlessBusyMembers", () => {
     const routed = routeHeadlessWorkers({ kind: "ready", daemon: "running", workers: [
       worker({
-        worker_id: "w-agy", harness: "antigravity", queued_inputs: 1,
+        worker_id: "w-agy", harness: "antigravity", queued_inputs: 5, outstanding_inputs: 1, oldest_outstanding_at: null,
         generation: { generation: 2, state: "busy", pid: 10, session_id: "s1", started_at: "2026-04-01T09:00:00.000Z",
           ended_at: null, last_model_activity_at: "2026-04-01T10:00:00.000Z" }
       }),

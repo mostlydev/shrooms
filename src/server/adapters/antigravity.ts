@@ -91,6 +91,7 @@ export class AntigravityAdapter implements HarnessAdapter {
     });
     if (evidence) env.TT_SERVER_PROCESS_FILE = evidence.file;
     const handle = new AcpWorkerHandle(generation, {
+      recordViewTurn: turn => { if (evidence) evidence.recordViewTurn(turn); },
       name: "Antigravity", resumeEchoesSession: true, journalPermissions: true,
       requestTimeoutMs: this.options.requestTimeoutMs,
       modelProtocol: "antigravity"

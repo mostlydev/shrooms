@@ -23,6 +23,7 @@ const BOOLEAN_FLAGS = new Set([
   "full",
   "drop",
   "dry-run",
+  "read",
   "resend",
   "help",
   "interrupt",

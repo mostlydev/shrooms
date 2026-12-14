@@ -1,3 +1,4 @@
+import { readContext, renderWorkerView } from "../worker-view.js";
 import { detectsIdleResume, openSummaryForCli } from "./open-summary.js";
 import { formatRoomHandoffHeader } from "./room-handoff-view.js";
 import { selectedRoom } from "./room-selector.js";
@@ -273,6 +274,17 @@ export async function handleEventsCommand(
 ): Promise<void> {
   const identity = deriveCliIdentity(parsed);
   const session = resolveSessionForReads(runtime, parsed, identity);
+  if (hasOption(parsed, "read")) {
+    const after = parseOptionalInteger(parsed, "after");
+    if (after === undefined || !Number.isSafeInteger(after) || after < 0 || !hasOption(parsed, "json") ||
+        [...parsed.options.keys()].some(key => !["read", "after", "json", "path"].includes(key))) {
+      throw new Error("Use tt events --read --after N --json to view complete pending messages.");
+    }
+    const rows = runtime.commands.pendingWorkerMessages(session.room_id, identity.agent_id, after);
+    const ctx = readContext(process.env, identity.process_metadata.harness_session_id);
+    process.stdout.write(renderWorkerView(session.room_id, identity.agent_id, after, rows, ctx) + "\n");
+    return;
+  }
   if (hasOption(parsed, "wait") || hasOption(parsed, "follow")) {
     await runEventStream(runtime, parsed, identity, session.room_id, {
       event_type: parseEventTypeFilter(getStringOption(parsed, "event")),

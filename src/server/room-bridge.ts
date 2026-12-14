@@ -1,3 +1,4 @@
+import { outstandingWork, type WorkerQueue } from "../managed-work.js";
 import os from "node:os";
 import type { HeldDelivery } from "../held-delivery.js";
 import type { TalkingStickService } from "../service.js";
@@ -17,12 +18,14 @@ import { durationLabel, type WorkerAttentionNotice } from "./worker-attention.js
 // a worker it owns.
 
 export interface RoomBridge {
+  acceptWorkerView?: TalkingStickService["acceptWorkerView"];
+  outstandingWork?(queue: WorkerQueue): ReturnType<typeof outstandingWork>;
   noticeAttention?(input: WorkerAttentionNotice): void;
   /** Room scope for new turn content. Null means operator-only. */
   workerTurnRoom?(input: { cwd: string; harness: Harness; session_id: string | null; pid: number; process_started_at: string }): string | null;
   /** fenceManagedDelivery for one batch, proven by this generation's endpoint and token. */
   fence(input: { endpoint_address: string; delivery_secret: string; batch_token: string;
-    transition: "writing" | "written" | "unsent" }): void;
+    rebuild?: boolean; transition: "writing" | "written" | "unsent" }): void | { text?: string; status?: string };
   /** Flushes eligible pending server wakes for one exact verified generation endpoint. */
   flushServerEndpointWake?(input: { endpoint_address: string; delivery_secret: string }): Promise<number>;
   /** This endpoint's written delivery that is still unacknowledged while unread work waits behind it. */
@@ -258,7 +261,9 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
   const hostId = options.hostId ?? os.hostname();
   return {
     workerTurnRoom: input => service.workerTurnRoom(input),
-    fence: (input) => { service.fenceManagedBatch(input); },
+    outstandingWork: queue => outstandingWork(service.db, queue),
+    acceptWorkerView: (read, ctx) => service.acceptWorkerView(read, ctx),
+    fence: (input) => service.fenceManagedBatch(input),
     flushServerEndpointWake: (input) => service.flushServerEndpointWakes(input),
     listIdleWatchRooms: () => service.listIdleWatchRooms(),
     workerRoomId: (cwd) => service.workerRoomId(cwd),

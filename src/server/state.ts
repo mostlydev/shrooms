@@ -197,6 +197,10 @@ export interface InputRow {
 // Written/dispatching inputs are no longer known undelivered, and uncertain is reported separately.
 export const WAITING_INPUT_FILTER = "source != 'steer' AND ((source = 'tt_envelope' AND state = 'journalled') OR state = 'queued')";
 
+// Only the untouched server journal can be discounted by a verified read.
+export const WAITING_JOURNAL = `json_group_array(json_array(created_at,
+  CASE WHEN source='tt_envelope' AND state='journalled' THEN COALESCE(batch_token,'') END))`;
+
 export type InputState = "journalled" | "dispatching" | InputOutcome | "completed";
 
 const INPUT_RANK: Record<string, number> = { journalled: 0, dispatching: 1, written: 2, queued: 3, accepted: 4, completed: 5 };
@@ -439,6 +443,15 @@ const MIGRATIONS: Array<{ id: number; up: string }> = [{
   ALTER TABLE generations ADD COLUMN thread_model_source TEXT;
   ALTER TABLE generations ADD COLUMN last_turn_model TEXT;
   ALTER TABLE generations ADD COLUMN last_turn_model_source TEXT;`
+}, {
+  id: 16,
+  up: `CREATE TABLE worker_read_proofs (
+    worker_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    nonce_hash TEXT NOT NULL,
+    PRIMARY KEY (worker_id, generation, nonce_hash),
+    FOREIGN KEY (worker_id, generation) REFERENCES generations(worker_id, generation) ON DELETE CASCADE
+  );`
 }];
 
 export function serverDatabasePath(dataDir: string): string {
@@ -983,6 +996,13 @@ export class ServerStore {
 
   inputForBatch(batchToken: string): InputRow | null {
     return this.db.prepare<[string], InputRow>("SELECT * FROM inputs WHERE batch_token = ?").get(batchToken) ?? null;
+  }
+
+  claimWorkerRead(workerId: string, generation: number, session: string, nonceHash: string): boolean {
+    return this.db.prepare(`INSERT OR IGNORE INTO worker_read_proofs(worker_id,generation,nonce_hash)
+      SELECT worker_id,generation,? FROM generations
+      WHERE worker_id=? AND generation=? AND session_id=? AND ended_at IS NULL`)
+      .run(nonceHash, workerId, generation, session).changes === 1;
   }
 
   waitingWorkerInputs(workerId: string, generation: number): { count: number; oldest_at: string | null } {

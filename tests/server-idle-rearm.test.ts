@@ -1,3 +1,4 @@
+import { ReadObserver, renderWorkerView, turnDigest } from "../src/worker-view.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +10,7 @@ import {
   type ProcessMetadata
 } from "../src/index.js";
 import { BOOT_STAGGER_MS, Server } from "../src/server/daemon.js";
+import { readServerWorkers } from "../src/server/snapshot.js";
 import { startIntakeServer } from "../src/server/intake.js";
 import { createRoomBridge, type RoomBridge } from "../src/server/room-bridge.js";
 import { ServerStore, serverDatabasePath } from "../src/server/state.js";
@@ -33,7 +35,7 @@ async function settle(ms = 40): Promise<void> {
 }
 
 async function setup(options: {
-  harness?: "claude" | "codex";
+  harness?: "claude" | "codex" | "antigravity";
   wrapBridge?: (bridge: RoomBridge, ctx: { service: TalkingStickService; store: ServerStore }) => RoomBridge;
 } = {}) {
   const harness = options.harness ?? "claude";
@@ -84,7 +86,7 @@ async function setup(options: {
     cwd: project,
     permissions: harness === "codex"
       ? { harness: "codex", sandbox: "workspace-write", approval: "on-request" }
-      : { harness: "claude", mode: "default" },
+      : { harness, mode: "default" },
     env: []
   };
   store.addWorker(spec, "human:op", "t");
@@ -972,4 +974,188 @@ describe("G49-1 idle worker recovery after overlapping stale refusals", () => {
     ).get(roomId, codexAgent, m1) as { status: string; error: string | null };
     expect(interrupt).toEqual({ status: "queued", error: null });
   });
+});
+
+test("busy ACP worker sees five journalled envelopes, two outstanding after audit, one after verified full tool output", async () => {
+  const { workerJoins, startWorker, direct, ack, standby, store, openBatches, advance, service, roomId, agent, unreadSeqs } =
+    await setup({ harness: "antigravity" });
+  const handle = await startWorker();
+  workerJoins(handle);
+  const first = await direct("long task");
+  await until(() => handle.submitted.length === 1 && openBatches()[0]?.delivery_mode === "managed_written");
+  ack(handle.submitted[0].text);
+  const read = (after: number) => service.waitForEvents({
+    room_id: roomId, agent_id: agent, after_event_seq: after, event_type: "message_sent",
+    target_agent_id: "self", max_wait_ms: 0
+  });
+  const snapshot = () => readServerWorkers(store.db, Date.now(), service.db)[0];
+  for (let i = 0; i < 3; i++) {
+    standby();
+    await direct("consumed " + i);
+  }
+  const cursor = (await read(first)).cursor_event_seq;
+  expect(unreadSeqs()).toEqual([]);
+  advance(30_000);
+  standby();
+  const earlier = await direct("still pending");
+  const oldest = store.db.prepare<[], { at: string }>("SELECT MAX(created_at) at FROM inputs").get()!.at;
+  advance(10_000);
+  standby();
+  const urgent = await direct("check now");
+  advance(41_000);
+  const audit = service.getRoomEventsView({ room_id: roomId, agent_id: agent, after_event_seq: cursor, include_all: true });
+  expect(audit.events.some(event => event.event_seq === urgent)).toBe(true);
+  service.sendMessage({ room_id: roomId, agent_id: agent, to_agent_id: OP, body: "answered" });
+  expect(unreadSeqs()).toEqual([earlier, urgent]);
+  expect(snapshot()).toMatchObject({ queued_inputs: 5, outstanding_inputs: 2, oldest_outstanding_at: oldest });
+  handle.emit({ type: "turn_started", native_turn_id: "t1" });
+  const rows = service.pendingWorkerMessages(roomId, agent, earlier);
+  expect(rows.map(e => e.event_seq)).toEqual([urgent]);
+  const ctx = { endpoint: handle.spec.server_env!.TT_SERVER_ENDPOINT!, secret: handle.spec.server_env!.TT_SERVER_TOKEN!,
+    session: "harness:native-1", turn: turnDigest("t1") };
+  const large = { ...rows[0], payload: { ...rows[0].payload!, body: "x".repeat(8192) } };
+  expect(JSON.parse(renderWorkerView(roomId, agent, earlier, [large], ctx))).toEqual({
+    room_id: roomId, agent_id: agent, after: earlier, events: [], more: true, audit_only: true
+  });
+  const frame = renderWorkerView(roomId, agent, earlier, rows, ctx);
+  const command = "tt events --read --after " + earlier + " --json";
+  const observe = (output: string, cmd = command, status = "completed") => {
+    const observer = new ReadObserver();
+    observer.observe({ sessionUpdate: "tool_call", toolCallId: "r", rawInput: { command: cmd } }, true);
+    const result = observer.observe({ sessionUpdate: "tool_call_update", toolCallId: "r", status,
+      content: [{ type: "content", content: { type: "text", text: output } }] }, false);
+    if (result) handle.emit({ type: "activity", native_turn_id: "t1", kind: "tool_ended", read: result });
+  };
+  observe(frame, command + " | cat");
+  observe(frame, command, "failed");
+  observe(frame.slice(0, -1));
+  observe(frame.replace("check now", "edited"));
+  for (const change of [{ session: "harness:other" }, { secret: "other" }, { endpoint: "other" }, { turn: turnDigest("previous") }]) {
+    observe(renderWorkerView(roomId, agent, earlier, rows, { ...ctx, ...change }));
+  }
+  expect(unreadSeqs()).toEqual([earlier, urgent]);
+  observe(frame);
+  observe(frame);
+  expect(store.db.prepare("SELECT COUNT(*) AS n FROM worker_read_proofs").get()).toMatchObject({ n: 1 });
+  expect(service.acceptWorkerView({ frame, after: earlier }, ctx)).toBe(false);
+  expect(unreadSeqs()).toEqual([earlier]);
+  expect(snapshot()).toMatchObject({ queued_inputs: 5, outstanding_inputs: 1, oldest_outstanding_at: oldest });
+  expect(handle.submitted).toHaveLength(1);
+  standby();
+  const late = await direct("late arrival");
+  handle.emit({ type: "turn_completed", native_turn_id: "t1", outcome: "success" });
+  handle.emit({ type: "state", state: "idle" });
+  await until(() => handle.submitted.length === 2);
+  expect(handle.submitted[1].text).toContain(`#${earlier} `);
+  ack(handle.submitted[1].text);
+  standby();
+  handle.emit({ type: "turn_completed", native_turn_id: "t2", outcome: "success" });
+  handle.emit({ type: "state", state: "idle" });
+  await until(() => handle.submitted.length === 3);
+  expect(handle.submitted[2].text).toContain(`#${late} `);
+  expect(handle.submitted.slice(1).map(x => x.text).join("")).not.toContain("check now");
+  ack(handle.submitted[2].text);
+  standby();
+  handle.emit({ type: "turn_completed", native_turn_id: "t3", outcome: "success" });
+  handle.emit({ type: "state", state: "idle" });
+  await settle();
+  expect(handle.submitted).toHaveLength(3);
+  expect(unreadSeqs()).toEqual([]);
+});
+
+test.each([false, true])("mixed busy batch delivers remainder in order (later arrival %s)", async (later) => {
+  const ctx = await setup({ harness: "antigravity" });
+  const { service, workerJoins, startWorker, direct, ack, standby, roomId, agent, enqueueStaleBatch, unreadSeqs } = ctx;
+  const handle = await startWorker();
+  workerJoins(handle);
+  await direct("initial");
+  await until(() => handle.submitted.length === 1 && ctx.openBatches()[0]?.delivery_mode === "managed_written");
+  ack(handle.submitted[0].text);
+  const send = (body: string) => service.sendMessage({ room_id: roomId, agent_id: OP, to_agent_id: agent, body }).event_seq;
+  const pending = send("pending one");
+  const viewed = send("viewed two");
+  enqueueStaleBatch(handle, "mixed", [pending, viewed], "stale mixed");
+  await service.waitForEvents({ room_id: roomId, agent_id: agent, target_agent_id: "self",
+    event_type: "message_sent", after_event_seq: pending, max_wait_ms: 0 });
+  expect(unreadSeqs()).toEqual([pending]);
+  standby();
+  if (later) await direct("later three");
+  handle.emit({ type: "turn_completed", native_turn_id: "t1", outcome: "success" });
+  handle.emit({ type: "state", state: "idle" });
+  await until(() => handle.submitted.length === 2);
+  expect(handle.submitted[1].text).toContain("pending one");
+  expect(handle.submitted[1].text).not.toContain("viewed two");
+  expect(handle.submitted[1].text).toContain("tt ack mixed");
+  expect(ack(handle.submitted[1].text).event_seqs).toEqual([pending]);
+  expect(service.db.prepare<[string,string,number], { acknowledged_at: string | null }>("SELECT acknowledged_at FROM native_event_receipts WHERE room_id = ? AND agent_id = ? AND event_seq = ?")
+    .get(roomId, agent, viewed)?.acknowledged_at).toBeNull();
+  standby();
+  handle.emit({ type: "turn_completed", native_turn_id: "t2", outcome: "success" });
+  handle.emit({ type: "state", state: "idle" });
+  if (later) {
+    await until(() => handle.submitted.length === 3);
+    expect(handle.submitted[2].text).toContain("later three");
+    ack(handle.submitted[2].text);
+  }
+  await settle();
+  expect(handle.submitted).toHaveLength(later ? 3 : 2);
+  expect(unreadSeqs()).toEqual([]);
+});
+
+test("receipt projection retains unknown, mismatched, direct and potentially written work", async () => {
+  const ctx = await setup({ harness: "antigravity" });
+  const { service, workerJoins, startWorker, direct, ack, standby, roomId, agent, store } = ctx;
+  const handle = await startWorker();
+  workerJoins(handle);
+  const first = await direct("initial");
+  await until(() => handle.submitted.length === 1 && ctx.openBatches()[0]?.delivery_mode === "managed_written");
+  ack(handle.submitted[0].text);
+  standby();
+  const seq = await direct("seen");
+  await service.waitForEvents({ room_id: roomId, agent_id: agent, target_agent_id: "self",
+    event_type: "message_sent", after_event_seq: first, max_wait_ms: 0 });
+  const snapshot = () => readServerWorkers(store.db, Date.now(), service.db)[0];
+  expect(snapshot()).toMatchObject({ queued_inputs: 1, outstanding_inputs: 0, oldest_outstanding_at: null });
+  const token = ctx.openBatches()[0].token;
+  for (const change of ["harness_session_id = 'other'", "host_id = 'other'", "delivery_mode = 'managed_writing'",
+    "delivery_mode = 'managed_written'", "delivery_mode = 'uncertain'", "event_seqs_json = '[]'",
+    "event_seqs_json = '[9999999]'"]) {
+    service.db.exec("SAVEPOINT probe");
+    service.db.prepare(`UPDATE native_delivery_batches SET ${change} WHERE token = ?`).run(token);
+    expect(snapshot().outstanding_inputs, change).toBe(1);
+    service.db.exec("ROLLBACK TO probe; RELEASE probe");
+  }
+  service.db.prepare("DELETE FROM native_event_receipts WHERE room_id = ? AND agent_id = ? AND event_seq = ?")
+    .run(roomId, agent, seq);
+  expect(snapshot().outstanding_inputs).toBe(1);
+  store.journalInput({ input_id: "local", worker_id: "w1", generation: handle.generation,
+    mode: "start_turn", source: "operator", created_at: "2026-12-13T14:01:00.000Z" });
+  store.updateInput("local", "w1", handle.generation, "queued", "2026-12-13T14:01:00.000Z");
+  expect(snapshot()).toMatchObject({ queued_inputs: 2, outstanding_inputs: 2 });
+});
+
+test("a concurrent write, uncertain claim or generation change beats the full read", async () => {
+  const { service, workerJoins, startWorker, roomId, agent, unreadSeqs, enqueueStaleBatch } =
+    await setup({ harness: "antigravity" });
+  const handle = await startWorker();
+  workerJoins(handle);
+  handle.emit({ type: "turn_started", native_turn_id: "busy" });
+  const send = (body: string) => service.sendMessage({ room_id: roomId, agent_id: OP, to_agent_id: agent, body }).event_seq;
+  const a = send("one");
+  const b = send("two");
+  enqueueStaleBatch(handle, "competing", [a], "queued one");
+  const ctx = { endpoint: handle.spec.server_env!.TT_SERVER_ENDPOINT!, secret: handle.spec.server_env!.TT_SERVER_TOKEN!,
+    session: "harness:native-1", turn: turnDigest("busy") };
+  const events = service.pendingWorkerMessages(roomId, agent, 0);
+  const frame = renderWorkerView(roomId, agent, 0, events, ctx);
+  for (const mode of ["managed_writing", "managed_written", "codex_queue_held", "uncertain", "recovery_uncertain"]) {
+    service.db.prepare("UPDATE native_delivery_batches SET delivery_mode=? WHERE token='competing'").run(mode);
+    expect(service.acceptWorkerView({ after: 0, frame }, ctx)).toBe(false);
+    expect(service.pendingWorkerMessages(roomId, agent, 0).map(row => row.event_seq)).toEqual([b]);
+    expect(unreadSeqs()).toEqual([a, b]);
+  }
+  service.db.prepare("UPDATE native_delivery_batches SET delivery_mode=NULL WHERE token='competing'").run();
+  service.db.prepare("UPDATE member_wake_endpoints SET address='new' WHERE agent_id=?").run(agent);
+  expect(service.acceptWorkerView({ after: 0, frame }, ctx)).toBe(false);
+  expect(unreadSeqs()).toEqual([a, b]);
 });
