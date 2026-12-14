@@ -122,8 +122,47 @@ describe("GC owner completeness and orphan cleanup (G7 slice b)", () => {
       VALUES (?, ?, ?, 'approved'), (?, ?, ?, 'approved')`).run(roomA, HOST, "harness:alpha", roomB, HOST, "harness:beta");
     service.db.prepare(`INSERT INTO set_keeper_automatic_requests (set_name, host_id, harness_session_id, roster_hash, status)
       VALUES ('set-a', ?, ?, 'hash-a', 'approved'), ('set-b', ?, ?, 'hash-b', 'approved')`).run(HOST, "harness:alpha", HOST, "harness:beta");
-    service.addBlocker({ room_id: roomA, agent_id: "claude:a", body: "Question for alpha?" });
-    service.addBlocker({ room_id: roomB, agent_id: "claude:b", body: "Question for beta?" });
+    const blockerA = service.addBlocker({ room_id: roomA, agent_id: "claude:a", body: "Question for alpha?" });
+    const blockerB = service.addBlocker({ room_id: roomB, agent_id: "claude:b", body: "Question for beta?" });
+    const waitA = service.recordKeeperBlockerWait({
+      room_id: roomA,
+      blocker_id: blockerA.blocker_id,
+      agent_id: OPERATOR,
+      is_operator: true,
+      asked_operator: true,
+      until: "1h",
+      reason: "Alpha private wait"
+    });
+    const waitB = service.recordKeeperBlockerWait({
+      room_id: roomB,
+      blocker_id: blockerB.blocker_id,
+      agent_id: OPERATOR,
+      is_operator: true,
+      asked_operator: true,
+      until: "1h",
+      reason: "Beta private wait"
+    });
+    expect(waitA.wait_id).toBeGreaterThan(0);
+    expect(waitB.wait_id).toBeGreaterThan(0);
+
+    // Seed overdue-blocker checks (including an acknowledged alpha check) for both alpha and beta.
+    const epochA = service.db.prepare<[string], { designation_epoch: string }>(
+      "SELECT designation_epoch FROM room_keepers WHERE room_id = ?"
+    ).get(roomA)!.designation_epoch;
+    const epochB = service.db.prepare<[string], { designation_epoch: string }>(
+      "SELECT designation_epoch FROM room_keepers WHERE room_id = ?"
+    ).get(roomB)!.designation_epoch;
+    service.db.prepare(`INSERT INTO keeper_blocker_checks
+      (room_id, blocker_id, designation_epoch, check_kind, wait_id, token,
+       inbox_id, agent_id, harness_session_id, host_id, transport,
+       status, due_at, claimed_at, attempted_at, acknowledged_at)
+      VALUES
+        (?, ?, ?, 'initial_overdue', 0, 'chk-alpha', ?, 'codex:alpha', 'harness:alpha', ?, 'codex_queue', 'queued', ?, ?, ?, ?),
+        (?, ?, ?, 'initial_overdue', 0, 'chk-beta', ?, 'codex:beta', 'harness:beta', ?, 'codex_queue', 'queued', ?, ?, ?, NULL)`)
+      .run(
+        roomA, Number(blockerA.blocker_id.slice(1)), epochA, alphaInboxId, HOST, now.toISOString(), now.toISOString(), now.toISOString(), now.toISOString(),
+        roomB, Number(blockerB.blocker_id.slice(1)), epochB, betaInboxId, HOST, now.toISOString(), now.toISOString(), now.toISOString()
+      );
 
     await service.messageKeeper({ alias: "alpha", agent_id: OPERATOR, body: "Private question to alpha?" });
     await service.messageKeeper({ alias: "beta", agent_id: OPERATOR, body: "Private question to beta?" });
@@ -139,7 +178,8 @@ describe("GC owner completeness and orphan cleanup (G7 slice b)", () => {
 
     const inboxTables = tablesWithColumn(service.db, "inbox_id");
     expect(inboxTables).toEqual(expect.arrayContaining([
-      "keeper_inboxes", "room_keepers", "set_keepers", "keeper_deliveries", "keeper_conversation_messages"
+      "keeper_inboxes", "room_keepers", "set_keepers", "keeper_deliveries",
+      "keeper_conversation_messages", "keeper_blocker_waits", "keeper_blocker_checks"
     ]));
 
     expect(service.unregisterKeeper({ alias: "alpha", agent_id: OPERATOR })).toBe(true);

@@ -7144,10 +7144,17 @@ export class TalkingStickService {
   }
 
   private deleteKeeperInbox(inbox: KeeperInboxRow, actor: string): void {
-    // Delete every delivery row for the unregistered inbox, including any
-    // in-flight `dispatching` row (dispatchKeeperEvent only ever runs UPDATE
-    // and fails closed on missing designation, so it can never resurrect rows).
-    this.retireBlockerChecksForInbox(inbox.inbox_id, "keeper_changed", this.now().toISOString());
+    // Delete every delivery, overdue-blocker check, and inbox-scoped wait row for the
+    // unregistered inbox (including retired, superseded, and acknowledged rows) so no
+    // check tokens or private wait reasons outlive unregister. Unrelated operator waits
+    // with inbox_id IS NULL and other keepers' rows are preserved.
+    const overdueSchema = probeOverdueBlockerSchema(this.db);
+    if (overdueSchema.hasChecksTable) {
+      this.db.prepare("DELETE FROM keeper_blocker_checks WHERE inbox_id = ?").run(inbox.inbox_id);
+    }
+    if (overdueSchema.hasWaitsTable) {
+      this.db.prepare("DELETE FROM keeper_blocker_waits WHERE inbox_id = ?").run(inbox.inbox_id);
+    }
     this.db.prepare("DELETE FROM keeper_deliveries WHERE inbox_id = ?").run(inbox.inbox_id);
     this.db.prepare(`DELETE FROM keeper_automatic_approval_requests WHERE host_id = ? AND harness_session_id = ?`)
       .run(inbox.host_id, inbox.harness_session_id);
@@ -14860,7 +14867,7 @@ export class TalkingStickService {
   }
 
   private pruneOrphanedKeeperDeliveries(limit = 50): number {
-    return this.db.prepare(`
+    let deleted = this.db.prepare(`
       DELETE FROM keeper_deliveries WHERE event_seq IN (
         SELECT event_seq FROM keeper_deliveries
         WHERE inbox_id NOT IN (SELECT inbox_id FROM keeper_inboxes)
@@ -14868,6 +14875,28 @@ export class TalkingStickService {
         LIMIT ?
       )
     `).run(limit).changes;
+    const overdueSchema = probeOverdueBlockerSchema(this.db);
+    if (overdueSchema.hasChecksTable) {
+      deleted += this.db.prepare(`
+        DELETE FROM keeper_blocker_checks WHERE check_id IN (
+          SELECT check_id FROM keeper_blocker_checks
+          WHERE inbox_id NOT IN (SELECT inbox_id FROM keeper_inboxes)
+          ORDER BY check_id ASC
+          LIMIT ?
+        )
+      `).run(limit).changes;
+    }
+    if (overdueSchema.hasWaitsTable) {
+      deleted += this.db.prepare(`
+        DELETE FROM keeper_blocker_waits WHERE wait_id IN (
+          SELECT wait_id FROM keeper_blocker_waits
+          WHERE inbox_id IS NOT NULL AND inbox_id NOT IN (SELECT inbox_id FROM keeper_inboxes)
+          ORDER BY wait_id ASC
+          LIMIT ?
+        )
+      `).run(limit).changes;
+    }
+    return deleted;
   }
 
   /**

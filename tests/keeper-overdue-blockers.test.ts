@@ -1121,4 +1121,90 @@ describe("G49 overdue blocker checks and explicit waiting-for-operator deferrals
       expect(h.requests).toHaveLength(before + 1);
     }
   });
+
+  test("unregisterKeeper deletes all checks and waits for the unregistered inbox (including acked/retired/superseded) while preserving other keepers and unrelated no-keeper operator waits", async () => {
+    const h = makeHarness();
+    const ws3 = path.join(h.root, "room-no-keeper");
+    fs.mkdirSync(ws3, { recursive: true });
+    const roomNoKeeper = h.service.joinPath({ agent_id: MEMBER, context_path: ws3 }).room_id;
+
+    const pidA = 44001;
+    const pidB = 44002;
+    const started = "2026-12-14T11:55:00Z";
+    h.registerAndDesignate(h.service, "alpha", KEEPER_A, THREAD_A, pidA, started, [h.roomId]);
+    h.registerAndDesignate(h.service, "beta", KEEPER_B, THREAD_B, pidB, started, [h.room2Id]);
+
+    const alphaInboxId = h.service.db.prepare<[string], { inbox_id: string }>(
+      "SELECT inbox_id FROM keeper_inboxes WHERE alias = ?"
+    ).get("alpha")!.inbox_id;
+    const betaInboxId = h.service.db.prepare<[string], { inbox_id: string }>(
+      "SELECT inbox_id FROM keeper_inboxes WHERE alias = ?"
+    ).get("beta")!.inbox_id;
+
+    const bA = h.service.addBlocker({ room_id: h.roomId, agent_id: MEMBER, body: "Alpha blocker?" });
+    const bB = h.service.addBlocker({ room_id: h.room2Id, agent_id: MEMBER, body: "Beta blocker?" });
+    const bNoKeeper = h.service.addBlocker({ room_id: roomNoKeeper, agent_id: MEMBER, body: "No-keeper blocker?" });
+    await h.service.flushWakes(h.roomId);
+    await h.service.flushWakes(h.room2Id);
+
+    // Advance 15m and sweep so both alpha and beta get initial_overdue checks; ACK alpha's check.
+    h.advanceMs(15 * 60_000);
+    await h.service.sweepOverdueKeeperBlockers({ now: h.now() });
+    const alphaToken = h.service.db.prepare<[string], { token: string }>(
+      "SELECT token FROM keeper_blocker_checks WHERE inbox_id = ?"
+    ).get(alphaInboxId)!.token;
+    expect(h.service.acknowledgeNativeDelivery({
+      agent_id: KEEPER_A,
+      token: alphaToken,
+      harness_session_id: `harness:${THREAD_A}`,
+      host_id: HOST
+    }).status).toBe("acknowledged");
+
+    // Record superseded + active waits on alpha, active wait on beta, and operator wait (inbox_id IS NULL) on roomNoKeeper.
+    h.service.recordKeeperBlockerWait({
+      room_id: h.roomId, blocker_id: bA.blocker_id, agent_id: OPERATOR,
+      is_operator: true, asked_operator: true, until: "30m", reason: "ALPHA_SUPERSEDED_SECRET"
+    });
+    h.service.recordKeeperBlockerWait({
+      room_id: h.roomId, blocker_id: bA.blocker_id, agent_id: OPERATOR,
+      is_operator: true, asked_operator: true, until: "2h", reason: "ALPHA_ACTIVE_SECRET"
+    });
+    h.service.recordKeeperBlockerWait({
+      room_id: h.room2Id, blocker_id: bB.blocker_id, agent_id: OPERATOR,
+      is_operator: true, asked_operator: true, until: "2h", reason: "BETA_ACTIVE_SECRET"
+    });
+    const noKeeperWait = h.service.recordKeeperBlockerWait({
+      room_id: roomNoKeeper, blocker_id: bNoKeeper.blocker_id, agent_id: OPERATOR,
+      is_operator: true, asked_operator: true, until: "2h", reason: "NO_KEEPER_OPERATOR_WAIT"
+    });
+
+    // Unregister alpha: ALL alpha checks (even acked) and ALL alpha waits (even superseded) must be deleted.
+    expect(h.service.unregisterKeeper({ alias: "alpha", agent_id: OPERATOR })).toBe(true);
+
+    expect(h.service.db.prepare<[string], { n: number }>(
+      "SELECT COUNT(*) AS n FROM keeper_blocker_checks WHERE inbox_id = ?"
+    ).get(alphaInboxId)!.n).toBe(0);
+    expect(h.service.db.prepare<[string], { n: number }>(
+      "SELECT COUNT(*) AS n FROM keeper_blocker_waits WHERE inbox_id = ?"
+    ).get(alphaInboxId)!.n).toBe(0);
+    expect(h.service.db.prepare<[], { n: number }>(
+      "SELECT COUNT(*) AS n FROM keeper_blocker_waits WHERE reason LIKE 'ALPHA_%'"
+    ).get()!.n).toBe(0);
+
+    // Beta's checks and waits remain untouched.
+    expect(h.service.db.prepare<[string], { n: number }>(
+      "SELECT COUNT(*) AS n FROM keeper_blocker_checks WHERE inbox_id = ?"
+    ).get(betaInboxId)!.n).toBe(1);
+    expect(h.service.db.prepare<[string], { n: number }>(
+      "SELECT COUNT(*) AS n FROM keeper_blocker_waits WHERE inbox_id = ?"
+    ).get(betaInboxId)!.n).toBe(1);
+
+    // Unrelated operator wait without an inbox (inbox_id IS NULL) remains untouched even after maintenance.
+    h.advanceMs(5_000);
+    h.service.listRooms();
+    const preserved = h.service.db.prepare<[number], { inbox_id: string | null; reason: string }>(
+      "SELECT inbox_id, reason FROM keeper_blocker_waits WHERE wait_id = ?"
+    ).get(noKeeperWait.wait_id);
+    expect(preserved).toEqual({ inbox_id: null, reason: "NO_KEEPER_OPERATOR_WAIT" });
+  });
 });
