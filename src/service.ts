@@ -5336,6 +5336,12 @@ export class TalkingStickService {
       const now = this.now();
       this.roomDown.finishPhase(progress.attempt_id, "cancelled", now.toISOString());
       this.roomLifecycleEvent(room, actor, "room_down_cancelled", now, null, undefined, keeperAlias);
+      // Cancellation keeps the original members. Retire uncovered checks before
+      // another dispatch can pick up the old wake alongside other pending work.
+      const watch = this.db.prepare<[string], { woken_agent_id: string | null }>(
+        "SELECT woken_agent_id FROM room_idle_watch WHERE room_id = ?"
+      ).get(roomId);
+      if (watch?.woken_agent_id) this.retireStaleIdleCheckReceipts(roomId, watch.woken_agent_id, now);
       return this.roomDown.progress(roomId)!;
     });
   }
@@ -8186,11 +8192,7 @@ export class TalkingStickService {
       if (!room || room.state === "closed" || Boolean(room.archived_at)) {
         return { action: "none", reason: "ineligible" };
       }
-      if (this.roomDown.phase(room.room_id)) {
-        this.db.prepare("UPDATE room_idle_watch SET idle_since_at = NULL, updated_at = ? WHERE room_id = ?").run(nowIso, room.room_id);
-        return { action: "none", reason: "ineligible" };
-      }
-      if (this.roomMoves.source(room.room_id) || this.roomMoves.destination(room.room_id)) {
+      if (this.roomDown.phase(room.room_id) || this.roomMoves.retainRoom(room.room_id)) {
         this.db.prepare("UPDATE room_idle_watch SET idle_since_at = NULL, updated_at = ? WHERE room_id = ?").run(nowIso, room.room_id);
         return { action: "none", reason: "ineligible" };
       }
@@ -8427,7 +8429,7 @@ export class TalkingStickService {
     return this.writeTransaction(() => {
       const room = this.db.prepare<[string], PathRoomRow>("SELECT * FROM path_rooms WHERE room_id = ?").get(input.room_id);
       if (!room || room.state === "closed" || Boolean(room.archived_at)) return null;
-      if (this.roomDown.phase(room.room_id) || this.roomMoves.source(room.room_id) || this.roomMoves.destination(room.room_id)) {
+      if (this.roomDown.phase(room.room_id) || this.roomMoves.retainRoom(room.room_id)) {
         return null;
       }
       const existing = this.db.prepare<[string], RoomIdleWatchRow>(
@@ -10680,8 +10682,7 @@ export class TalkingStickService {
       room.state !== "closed" &&
       !room.archived_at &&
       !this.roomDown.phase(roomId) &&
-      !this.roomMoves.source(roomId) &&
-      !this.roomMoves.destination(roomId)
+      !this.roomMoves.retainRoom(roomId)
     );
     const currentLead = roomEligible ? this.resolveLiaison(roomId, now) : null;
     const episode = roomEligible ? computeRoomIdleEpisode(this.db, roomId) : null;
