@@ -56,7 +56,7 @@ test("orrery manifest validates and declares only what it reads", () => {
   expect(theme.allowedData.has("world")).toBe(true);
   expect(theme.manifest.optional.actions).toEqual([
     "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "keeper.open",
-    "keeper.start", "keeper.restart", "keeper.stop", "keeper.remove", "keeper.rename", "goal.confirm", "goal.close",
+    "keeper.start", "keeper.restart", "keeper.stop", "keeper.remove", "keeper.rename", "map.place_patch", "goal.confirm", "goal.close",
     "worker.resume", "worker.restart", "worker.set_model", "worker.ack_reminder", "room.up", "room.reopen", "room.invite", "room.start", "worker.pause", "worker.stop", "worker.remove", "worker.stop_remove",
     "room.delete", "room.close", "room.archive", "room.restore", "member.remove", "keeper.unassign", "portal.restart",
     "portal.update.check", "portal.update.build", "portal.update.install", "portal.update.discard"
@@ -7886,4 +7886,207 @@ test("G50 spatial continuity: continuous bidirectional camera/disk zoom, zero-re
   expect(Math.abs(tinyProj.y - tinyMid.disk!.y)).toBeLessThan(0.1);
   stepTo(7500);
   expect(tinyOrrery.getMotionState().active).toBe(false);
+});
+
+test("G51 Slice 2: Orrery explicit Place patch mode gates on map.place_patch, previews collisions, supports zoomed pointer & keyboard, reuses requestId on retry, and locks on stale SSE drift", async () => {
+  const eastInbox = "keeper-conv-east-place";
+  const westInbox = "keeper-conv-west-place";
+  function makePlaceSnap(overrides?: { topologyRevision?: number; eastVersion?: number; eastX?: number; eastY?: number; omitEast?: boolean }) {
+    const topo = overrides?.topologyRevision ?? 7;
+    const eastVer = overrides?.eastVersion ?? 2;
+    const eastX = overrides?.eastX ?? 480;
+    const eastY = overrides?.eastY ?? -20;
+    const patches: Array<Record<string, unknown>> = [
+      { key: "unassigned", kind: "unassigned", alias: null, x: 0, y: 0, radius: 136, version: 1 },
+      { key: westInbox, kind: "keeper", alias: "west-keeper", x: -460, y: 40, radius: 136, version: 1 }
+    ];
+    if (!overrides?.omitEast) {
+      patches.push({ key: eastInbox, kind: "keeper", alias: "east-keeper", x: eastX, y: eastY, radius: 136, version: eastVer });
+    }
+    return {
+      host: "local-host",
+      rooms: [
+        {
+          id: "room-east", name: "maple", path: "/w/maple", keeper: "east-keeper",
+          agents: [{ id: "claude:1", name: "claude", harness: "claude", state: "idle", menu: [] }],
+          goals: [], blockers: [], needs: [], management_menu: [], management_workers: []
+        },
+        {
+          id: "room-west", name: "cedar", path: "/w/cedar", keeper: "west-keeper",
+          agents: [{ id: "codex:1", name: "codex", harness: "codex", state: "idle", menu: [] }],
+          goals: [], blockers: [], needs: [], management_menu: [], management_workers: []
+        }
+      ],
+      archived_rooms: [],
+      keepers: [
+        ...(overrides?.omitEast ? [] : [{ alias: "east-keeper", harness: "codex", reachable: true, inbox: eastInbox, sets: [], menu: [] }]),
+        { alias: "west-keeper", harness: "claude", reachable: true, inbox: westInbox, sets: [], menu: [] }
+      ],
+      needs: [],
+      workers: [],
+      shared_goals: [],
+      world: {
+        world_id: "g51placeworld1",
+        layout_version: 1,
+        terrain_seed: "seed-g51-place",
+        topology_revision: topo,
+        patches,
+        rooms: {
+          "room-east": { patch_key: eastInbox, slot_index: 0, x: eastX + 120, y: eastY - 60, dx: 120, dy: -60 },
+          "room-west": { patch_key: westInbox, slot_index: 0, x: -460 - 110, y: 40 + 50, dx: -110, dy: 50 }
+        }
+      }
+    };
+  }
+
+  // 1. Read-only / missing map.place_patch catalogue hides Place patch completely.
+  const ro = await themeWithActions({
+    snapshot: makePlaceSnap() as unknown as ReturnType<typeof fixtureSnapshot>,
+    actions: () => [{ name: "room.message", confirm: false }]
+  });
+  await ro.click(ro.byKey("orbit:east-keeper")!);
+  expect(ro.byKey("keeper-place-patch:east-keeper")).toBeUndefined();
+
+  // 2. Operator catalogue with map.place_patch exposes Place patch on keeper sheet (never on No keeper).
+  const calls: Array<{ name: string; args: Record<string, unknown>; options: Record<string, unknown> | undefined }> = [];
+  let nextReply: Record<string, unknown> = { ok: true, result: { conversation_inbox: eastInbox, alias: "east-keeper", x: 640, y: -180, version: 3 } };
+  const t = await themeWithActions({
+    snapshot: makePlaceSnap() as unknown as ReturnType<typeof fixtureSnapshot>,
+    width: 1200,
+    storage: { "rooms.portal.pref.orrery.cam.g51placeworld1": "0,0,0.5" },
+    actions: () => [
+      { name: "room.message", confirm: false },
+      { name: "map.place_patch", confirm: false }
+    ],
+    act: async (name, args, options) => {
+      calls.push({ name: String(name), args: args as Record<string, unknown>, options: options as Record<string, unknown> | undefined });
+      return nextReply as { ok: true; result: unknown };
+    }
+  });
+  const stage = t.dom.byId.get("stage")!;
+  const fireKey = (key: string, shiftKey = false, repeat = false) => {
+    for (const fn of t.dom.documentListeners.keydown ?? []) {
+      fn({ key, shiftKey, repeat, target: t.dom.document.activeElement, defaultPrevented: false, preventDefault() {}, stopPropagation() {} });
+    }
+  };
+
+  // Ground drag outside placement mode pans camera and NEVER dispatches map.place_patch.
+  for (const fn of stage.listeners.pointerdown ?? []) fn({ pointerId: 1, button: 0, clientX: 600, clientY: 400, target: stage });
+  for (const fn of stage.listeners.pointermove ?? []) fn({ pointerId: 1, clientX: 660, clientY: 400, target: stage });
+  for (const fn of stage.listeners.pointerup ?? []) fn({ pointerId: 1, clientX: 660, clientY: 400, target: stage });
+  expect(calls).toHaveLength(0);
+
+  // Open east-keeper sheet and start Place patch.
+  await t.click(t.byKey("orbit:east-keeper")!);
+  const placeBtn = t.byKey("keeper-place-patch:east-keeper")!;
+  expect(placeBtn).toBeDefined();
+  await t.click(placeBtn);
+
+  const bar = () => findAll([t.dom.document.body], n => n.id === "place-patch-bar")[0]!;
+  expect(bar()).toBeDefined();
+  expect(bar().hidden).toBe(false);
+  expect(t.dom.document.body.classList.contains("is-placing-patch")).toBe(true);
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(true);
+
+  // Focusing a nudge button and activating it twice retains focus on that button across redraws
+  // (never dropping to BODY or firing global Enter confirm) with zero map.place_patch calls (#51082).
+  t.byKey("place-patch-nudge:right")!.focus();
+  await t.click(t.byKey("place-patch-nudge:right")!);
+  expect(bar().textContent).toContain("(520, -20)");
+  expect(t.dom.document.activeElement).toBe(t.byKey("place-patch-nudge:right"));
+  fireKey("Enter"); // button is focused -> global Enter must NOT dispatch confirm
+  await t.click(t.byKey("place-patch-nudge:right")!);
+  expect(bar().textContent).toContain("(560, -20)");
+  expect(t.dom.document.activeElement).toBe(t.byKey("place-patch-nudge:right"));
+  expect(calls).toHaveLength(0);
+
+  // Keyboard Arrow nudges update preview coordinates; Escape cancels with zero dispatch and returns to keeper sheet.
+  fireKey("ArrowRight", true); // +160 -> 720
+  fireKey("ArrowUp", true); // -160 -> -180
+  expect(bar().textContent).toContain("(720, -180)");
+  fireKey("Escape");
+  expect(calls).toHaveLength(0);
+  expect(bar().hidden).toBe(true);
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
+  expect(t.dom.document.activeElement).toBe(t.byKey("keeper-place-patch:east-keeper"));
+
+  // Re-enter Place patch, tap on zoomed map at (clientX=900, clientY=400) -> screenToWorld converts using current 0.5x zoom!
+  await t.click(t.byKey("keeper-place-patch:east-keeper")!);
+  for (const fn of stage.listeners.pointerdown ?? []) fn({ pointerId: 2, button: 0, clientX: 600, clientY: 400, target: stage });
+  for (const fn of stage.listeners.pointerup ?? []) fn({ pointerId: 2, clientX: 600, clientY: 400, target: stage });
+  // Screen center (600, 400) maps near camera center (~-120, 0), which collides with unassigned (0, 0) < 360!
+  expect(bar().classList.contains("is-blocked")).toBe(true);
+  expect(t.byKey("place-patch-confirm")!.disabled).toBe(true);
+  // Pressing Enter on colliding spot dispatches ZERO actions.
+  t.dom.document.body.focus();
+  fireKey("Enter");
+  expect(calls).toHaveLength(0);
+
+  // Drag pointer to clear eastern ground (clientX=1100, clientY=250 at 0.5x zoom -> wx > 800, wy = -300).
+  for (const fn of stage.listeners.pointerdown ?? []) fn({ pointerId: 3, button: 0, clientX: 1100, clientY: 250, target: stage });
+  for (const fn of stage.listeners.pointermove ?? []) fn({ pointerId: 3, clientX: 1120, clientY: 240, target: stage });
+  for (const fn of stage.listeners.pointerup ?? []) fn({ pointerId: 3, clientX: 1120, clientY: 240, target: stage });
+  expect(bar().classList.contains("is-blocked")).toBe(false);
+  expect(t.byKey("place-patch-confirm")!.disabled).toBe(false);
+
+  // Uncertain network outcome preserves request_id for idempotent retry!
+  // Even when the first write actually committed on the server and SSE delivers v+1 at the EXACT
+  // target (x, y) with matching world/topology fences, do NOT false-lock as stale; allow exact
+  // unchanged request_id replay to confirm the server outcome (#51081/#51083).
+  nextReply = { ok: false, retry: true, request_id: "req-place-retry-1", message: "Connection dropped." };
+  await t.click(t.byKey("place-patch-confirm")!);
+  expect(calls).toHaveLength(1);
+  expect(calls[0]!.name).toBe("map.place_patch");
+  expect(calls[0]!.args).toMatchObject({
+    world_id: "g51placeworld1",
+    layout_version: 1,
+    topology_revision: 7,
+    conversation_inbox: eastInbox,
+    expected_version: 2
+  });
+  const targetX = Number(calls[0]!.args.x);
+  const targetY = Number(calls[0]!.args.y);
+  await t.pushFrame("world", makePlaceSnap({ eastVersion: 3, eastX: targetX, eastY: targetY }).world);
+  expect(bar().hidden).toBe(false);
+  expect(bar().classList.contains("is-stale")).toBe(false);
+  expect(t.byKey("place-patch-confirm")!.disabled).toBe(false);
+  expect(t.byKey("place-patch-confirm")!.textContent).toBe("Retry confirm");
+
+  // Retrying Confirm at the same spot reuses exact requestId and closes placement cleanly on ok.
+  nextReply = { ok: true, result: { conversation_inbox: eastInbox, alias: "east-keeper", x: targetX, y: targetY, version: 3 } };
+  await t.click(t.byKey("place-patch-confirm")!);
+  expect(calls).toHaveLength(2);
+  expect(calls[1]!.options).toMatchObject({ requestId: "req-place-retry-1" });
+  expect(bar().hidden).toBe(true);
+  expect(t.dom.document.body.classList.contains("is-placing-patch")).toBe(false);
+
+  // 3. Uncertain retry followed by v+1 at a DIFFERENT spot locks as stale with zero dispatch (#51081).
+  await t.click(t.byKey("orbit:east-keeper")!);
+  await t.click(t.byKey("keeper-place-patch:east-keeper")!);
+  fireKey("ArrowRight", true);
+  nextReply = { ok: false, retry: true, request_id: "req-place-retry-other", message: "Connection dropped." };
+  await t.click(t.byKey("place-patch-confirm")!);
+  expect(calls).toHaveLength(3);
+  await t.pushFrame("world", makePlaceSnap({ eastVersion: 4, eastX: targetX + 320, eastY: targetY + 120 }).world);
+  expect(bar().classList.contains("is-stale")).toBe(true);
+  expect(t.byKey("place-patch-confirm")!.disabled).toBe(true);
+  t.dom.document.body.focus();
+  fireKey("Enter");
+  expect(calls).toHaveLength(3); // zero new dispatch!
+  fireKey("Escape");
+  expect(bar().hidden).toBe(true);
+
+  // 4. Stale topology_revision SSE drift while placing locks Confirm and refuses Enter with ZERO dispatch.
+  await t.click(t.byKey("orbit:east-keeper")!);
+  await t.click(t.byKey("keeper-place-patch:east-keeper")!);
+  fireKey("ArrowRight", true);
+  expect(t.byKey("place-patch-confirm")!.disabled).toBe(false);
+  await t.pushFrame("world", makePlaceSnap({ topologyRevision: 8, eastVersion: 4, eastX: targetX + 320, eastY: targetY + 120 }).world);
+  expect(bar().classList.contains("is-stale")).toBe(true);
+  expect(t.byKey("place-patch-confirm")!.disabled).toBe(true);
+  t.dom.document.body.focus();
+  fireKey("Enter");
+  expect(calls).toHaveLength(3); // zero new dispatch!
+  fireKey("Escape");
+  expect(bar().hidden).toBe(true);
 });

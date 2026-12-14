@@ -52,6 +52,7 @@ const actionInfo = {
   "keeper.remove": true,
   "keeper.rename": false,
   "keeper.unassign": false,
+  "map.place_patch": false,
   "member.remove": true,
   "goal.confirm": false,
   "goal.close": false,
@@ -124,6 +125,18 @@ type ActionInput =
   | { name: "keeper.remove"; args: { alias: string; inbox?: string } }
   | { name: "keeper.rename"; args: { alias: string; new_alias: string; inbox?: string } }
   | { name: "keeper.unassign"; args: { room_id: string; alias: string; move_fence?: RoomKeeperMoveFence } }
+  | {
+      name: "map.place_patch";
+      args: {
+        world_id: string;
+        layout_version: number;
+        topology_revision: number;
+        conversation_inbox: string;
+        expected_version: number;
+        x: number;
+        y: number;
+      };
+    }
   | { name: "member.remove"; args: { room_id: string; agent_id: string; joined_at: string } }
   | { name: "goal.confirm"; args: { room_id: string; goal_id: string } }
   | { name: "goal.close"; args: { room_id: string; goal_id: string; status: "done" | "failed" | "withdrawn"; evidence: string } }
@@ -497,6 +510,38 @@ function parseRequest(name: ActionName, value: unknown): Request {
       input = { name, args: { room_id: scope(args), goal_id: string(args, "goal_id"), status: args.status, evidence: string(args, "evidence", 4096) } };
       break;
     }
+    case "map.place_patch": {
+      const args = object(root.args, [
+        "world_id", "layout_version", "topology_revision", "conversation_inbox", "expected_version", "x", "y"
+      ]);
+      const world_id = string(args, "world_id", 64);
+      const conversation_inbox = string(args, "conversation_inbox", 128);
+      if (typeof args.layout_version !== "number" || !Number.isSafeInteger(args.layout_version) || args.layout_version < 1) {
+        throw new ProtocolError("invalid_input", "layout_version must be a positive integer.");
+      }
+      if (typeof args.topology_revision !== "number" || !Number.isSafeInteger(args.topology_revision) || args.topology_revision < 0) {
+        throw new ProtocolError("invalid_input", "topology_revision must be a non-negative integer.");
+      }
+      if (typeof args.expected_version !== "number" || !Number.isSafeInteger(args.expected_version) || args.expected_version < 1) {
+        throw new ProtocolError("invalid_input", "expected_version must be a positive integer.");
+      }
+      if (typeof args.x !== "number" || !Number.isFinite(args.x) || typeof args.y !== "number" || !Number.isFinite(args.y)) {
+        throw new ProtocolError("invalid_input", "x and y must be finite numbers.");
+      }
+      input = {
+        name,
+        args: {
+          world_id,
+          layout_version: args.layout_version,
+          topology_revision: args.topology_revision,
+          conversation_inbox,
+          expected_version: args.expected_version,
+          x: args.x,
+          y: args.y
+        }
+      };
+      break;
+    }
     default: {
       const args = object(root.args, name === "worker.stop" ? ["worker_id", "room_id", "desired_version"]
         : name === "worker.resume" ? ["worker_id", "room_id", "desired_version", "record"]
@@ -689,6 +734,13 @@ export class PortalActions {
     if (input.name === "room.reopen") {
       const room = reopenDownRoom(this.roomCommands(), this.dataDir, this.operator, input.args);
       return { room_id: room.room_id, lifecycle: room.lifecycle ?? null };
+    }
+    if (input.name === "map.place_patch") {
+      this.roomCommands();
+      return this.service!.placeKeeperMapPatch({
+        agent_id: this.operator.agent_id,
+        ...input.args
+      });
     }
     if (input.name === "room.delete") {
       return retirePortalRoom(this.roomCommands(), this.dataDir, input.args);

@@ -3888,3 +3888,83 @@ body.has-sheet .camera-controls {
 @media (prefers-reduced-motion: reduce) {
   .traffic-layer { display: none; }
 }
+body.is-placing-patch .stage {
+  cursor: crosshair;
+}
+body.is-placing-patch .orbit-group {
+  pointer-events: none;
+}
+.place-patch-bar {
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  z-index: 42;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  max-width: min(760px, calc(100vw - 24px));
+  padding: 10px 14px;
+  border-radius: var(--r-dialog);
+  background: var(--glass-strong);
+  border: 1px solid rgba(124, 224, 195, 0.34);
+  box-shadow: var(--shadow-float);
+  color: var(--text);
+}
+.place-patch-bar.is-blocked {
+  border-color: rgba(255, 190, 107, 0.56);
+}
+.place-patch-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.place-patch-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.place-patch-coords {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-2);
+}
+.place-patch-status {
+  font-size: 12px;
+  color: var(--text-2);
+}
+.place-patch-status.is-warn {
+  color: #ffbe6b;
+}
+.place-patch-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.place-patch-nudge {
+  min-width: 34px;
+  padding: 0 8px;
+}
+.place-patch-confirm {
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
+}
+.place-patch-confirm:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+@media (max-width: 899px) {
+  .place-patch-bar {
+    left: 10px;
+    right: 10px;
+    bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+    transform: none;
+    max-width: none;
+  }
+}

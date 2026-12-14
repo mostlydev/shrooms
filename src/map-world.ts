@@ -463,3 +463,93 @@ export function readMapWorldSnapshot(
     rooms
   };
 }
+
+export const MAP_COORD_LIMIT = 50_000;
+
+export interface PlaceKeeperPatchInput {
+  world_id: string;
+  layout_version: number;
+  topology_revision: number;
+  patch_key: string;
+  expected_version: number;
+  x: number;
+  y: number;
+}
+
+export type PlaceKeeperPatchResult =
+  | { ok: true; x: number; y: number; version: number }
+  | { ok: false; code: "invalid_input" | "stale_world" | "stale_patch" | "map_space_occupied"; message: string };
+
+/**
+ * Validates world/topology/version fences and occupied footprints (including
+ * archived rooms and other anchors), then atomically moves ONLY the named
+ * keeper patch to (x, y) and increments its patch version. Never moves
+ * neighbors and never writes on refusal. Must run inside a write transaction.
+ */
+export function placeKeeperMapPatch(
+  db: SqliteDatabase,
+  input: PlaceKeeperPatchInput,
+  nowIso: string
+): PlaceKeeperPatchResult {
+  if (!hasMapWorldTables(db)) {
+    return { ok: false, code: "stale_world", message: "Map world state is not initialized." };
+  }
+  if (!Number.isFinite(input.x) || !Number.isFinite(input.y) ||
+      Math.abs(input.x) > MAP_COORD_LIMIT || Math.abs(input.y) > MAP_COORD_LIMIT) {
+    return { ok: false, code: "invalid_input", message: "Choose finite coordinates within map bounds." };
+  }
+  if (!Number.isSafeInteger(input.expected_version) || input.expected_version < 1) {
+    return { ok: false, code: "invalid_input", message: "expected_version must be a positive integer." };
+  }
+  if (input.patch_key === UNASSIGNED_PATCH_KEY || !input.patch_key.startsWith("keeper:")) {
+    return { ok: false, code: "invalid_input", message: "Only keeper patches can be placed; No keeper stays fixed." };
+  }
+  const world = db.prepare<[], MapWorldRow>("SELECT * FROM map_world WHERE id = 1").get();
+  if (!world || world.world_id !== input.world_id ||
+      world.layout_version !== input.layout_version ||
+      world.topology_revision !== input.topology_revision) {
+    return { ok: false, code: "stale_world", message: "The map changed. Refresh before placing this keeper patch." };
+  }
+  const current = db.prepare<[string], MapPatchRow>("SELECT * FROM map_patches WHERE patch_key = ?").get(input.patch_key);
+  if (!current || current.version !== input.expected_version) {
+    return { ok: false, code: "stale_patch", message: "That keeper patch moved or changed. Refresh and try again." };
+  }
+  const nx = round2(input.x);
+  const ny = round2(input.y);
+  const otherPatches = allPatches(db).filter(entry => entry.patch_key !== input.patch_key);
+  const otherRooms = db.prepare<[string], { x: number; y: number; dx: number; dy: number }>(`
+    SELECT p.x, p.y, s.dx, s.dy
+    FROM map_room_slots s
+    JOIN map_patches p ON p.patch_key = s.patch_key
+    WHERE s.patch_key != ?
+  `).all(input.patch_key).map(row => ({ x: row.x + row.dx, y: row.y + row.dy }));
+  const ownSlots = db.prepare<[string], { dx: number; dy: number }>(
+    "SELECT dx, dy FROM map_room_slots WHERE patch_key = ?"
+  ).all(input.patch_key);
+
+  if (otherPatches.some(other => Math.hypot(nx - other.x, ny - other.y) < PATCH_CLEARANCE)) {
+    return { ok: false, code: "map_space_occupied", message: "That spot is too close to another patch." };
+  }
+  if (otherRooms.some(room => Math.hypot(nx - room.x, ny - room.y) < PATCH_ROOM_CLEARANCE)) {
+    return { ok: false, code: "map_space_occupied", message: "That spot overlaps another patch's rooms." };
+  }
+  for (const slot of ownSlots) {
+    const rx = nx + slot.dx;
+    const ry = ny + slot.dy;
+    if (otherRooms.some(room => Math.hypot(rx - room.x, ry - room.y) < ROOM_CLEARANCE)) {
+      return { ok: false, code: "map_space_occupied", message: "Moving this patch there would overlap another room." };
+    }
+    if (otherPatches.some(other => Math.hypot(rx - other.x, ry - other.y) < ANCHOR_CLEARANCE)) {
+      return { ok: false, code: "map_space_occupied", message: "Moving this patch there would overlap another patch anchor." };
+    }
+  }
+  const updated = db.prepare(`
+    UPDATE map_patches
+    SET x = ?, y = ?, version = version + 1, updated_at = ?
+    WHERE patch_key = ? AND version = ?
+  `).run(nx, ny, nowIso, input.patch_key, input.expected_version);
+  if (updated.changes !== 1) {
+    return { ok: false, code: "stale_patch", message: "That keeper patch moved or changed. Refresh and try again." };
+  }
+  return { ok: true, x: nx, y: ny, version: current.version + 1 };
+}
