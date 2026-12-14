@@ -9,7 +9,7 @@ export const DEFAULT_ROOM_IDLE_CHECK_MS = 15 * 60_000;
 export const DEFAULT_ROOM_IDLE_GRACE_MS = 15 * 60_000;
 
 /**
- * Non-message room events that represent real substantive work/progress
+ * Non-message room events that represent substantive progress or a fresh start
  * (advancing the stall episode key and rearming future idle detection).
  * Bare claim/release, generated idle checks/escalations, worker attention/hold
  * notices, ACKs, standby/join/leave chatter, and status pings are deliberately
@@ -26,14 +26,18 @@ export const SUBSTANTIVE_NON_MESSAGE_EVENT_TYPES = [
   "blocker_resolved",
   "blocker_withdrawn",
   "blocker_confirmed",
-  "room_reopened"
+  "room_reopened",
+  "room_down_cancelled",
+  "room_resumed",
+  "room_restored",
+  "room_moved"
 ] as const;
 
 const SUBSTANTIVE_NON_MESSAGE_SQL = SUBSTANTIVE_NON_MESSAGE_EVENT_TYPES.map((t) => `'${t}'`).join(", ");
 
 /**
  * SQL predicate for `room_events` rows that count as substantive progress:
- * - substantive non-message events (goal/blocker transitions, explicit pass/takeover, reopen)
+ * - substantive non-message events (goal/blocker transitions, explicit pass/takeover, room recovery)
  * - `message_sent` ONLY when it is an operator message (`human:*`), resolves a blocker,
  *   or explicitly addresses at least one other peer agent (excluding passive agent room
  *   broadcasts and self-messages so status chatter never resets grace or loops wakes).

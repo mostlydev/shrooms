@@ -503,6 +503,14 @@ when it changes for that caller. The line marks blockers the caller raised and i
 when nothing is open. In JSON it appears as `open_summary`. In chat, use `/goals` and
 `/blockers` to read those items.
 
+After 15 minutes of continuous inactivity in an up room with open goals, the server
+checks with the liaison. A queued check alone does not count as progress. After
+another 15 minutes without progress or an explained wait, the server escalates
+once to the designated keeper. Reopening, resuming, restoring, or cancelling
+shutdown starts a fresh idle interval. Reassess any earlier room-wide wait in
+`/goals` if the decisions are still pending. Both ends of a move stay quiet
+during the move, and the source stays down until reopened.
+
 A goal belongs to the room. Give it a brief and a completion criterion that the
 room can test. An outside manager can add a goal without joining the room.
 

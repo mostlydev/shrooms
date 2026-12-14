@@ -13,6 +13,7 @@ import {
 } from "../src/index.js";
 import { createChatIdentity, runChatSession } from "../src/cli/chat.js";
 import { createRoomBridge } from "../src/server/room-bridge.js";
+import { ROOM_DECLARATION_FILE } from "../src/path-resolution.js";
 import { Server } from "../src/server/daemon.js";
 import { ServerStore } from "../src/server/state.js";
 import { startIntakeServer } from "../src/server/intake.js";
@@ -75,11 +76,12 @@ function makeEnv(clock = new FakeClock(), options?: { useSystemTransport?: boole
   });
   cleanup.push(() => service.close());
 
-  const joinAgent = (agentId: string, pid: number, opts?: { sessionId?: string; address?: string; secret?: string; dir?: string }) => {
+  const joinAgent = (agentId: string, pid: number, opts?: { sessionId?: string; address?: string; secret?: string; dir?: string; resume?: boolean }) => {
     const sess = opts?.sessionId ?? `harness:sess-${agentId}`;
     const joined = service.joinPath({
       agent_id: agentId,
       context_path: opts?.dir ?? roomDir,
+      resume_if_idle: opts?.resume,
       process_metadata: {
         host_id: HOST,
         pid,
@@ -394,6 +396,204 @@ describe("G53: automatic idle room lead check, silent 15m rechecks, escalation, 
       blocker_ids: ["B2"],
       reason: "no lead"
     })).toThrow(/no live room lead/i);
+  });
+
+  function idleFixture() {
+    const env = makeEnv();
+    const { service, clock, joinAgent } = env;
+    const agent_id = "agy:lead";
+    const join = (resume = false) => joinAgent(agent_id, 101, { address: "sock#lead", resume });
+    const { room_id } = join();
+    const designate = () => service.setLiaison({ room_id, agent_id: OP, liaison_agent_id: agent_id });
+    designate();
+    service.addGoal({ room_id, agent_id, brief: "Finish review", completion_criterion: "Approved" });
+    const tick = (db = service, queued = false) => db.evaluateIdleRoom({
+      room_id, now: clock.now(), has_busy_worker: false, has_queued_input: queued,
+      idle_server_endpoints: [{ agent_id, endpoint_address: "sock#lead", delivery_secret: "sec-1" }]
+    });
+    const finishDown = (attempt: string, onStopping?: () => void) => {
+      service.prepareRoomDownStops(room_id, OP, attempt, []);
+      onStopping?.();
+      service.claimRoomDownStop(room_id, OP, attempt, agent_id, "stop");
+      service.recordRoomDownStop(room_id, OP, attempt, agent_id, "stop", "manual", "External");
+      expect(service.finishRoomDown(room_id, OP, attempt).phase).toBe("down");
+    };
+    return { ...env, room_id, agent_id, join, designate, tick, finishDown };
+  }
+
+  for (const woken of [false, true]) {
+    test.each(["cancel", "cancel without sweep", "reopen", "restore", "resume"] as const)(
+      `%s starts a fresh idle interval and grace (previously woken: ${woken})`, (recovery) => {
+        const { service, clock, room_id, agent_id, join, designate, tick, finishDown } = idleFixture();
+        expect(tick()).toEqual({ action: "none", reason: "idle_started" });
+        if (woken) {
+          clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS);
+          expect(tick().action).toBe("woke_lead");
+        }
+        const before = computeRoomIdleEpisode(service.db, room_id);
+        const muted = () => expect(tick()).toEqual({ action: "none", reason: "ineligible" });
+        if (recovery.startsWith("cancel") || recovery === "reopen") {
+          const { attempt_id } = service.startRoomDown({ room_id, agent_id: OP, timeout_ms: 0 });
+          if (recovery !== "cancel without sweep") muted();
+          if (recovery === "reopen") finishDown(attempt_id, muted);
+          clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS);
+          if (recovery !== "cancel without sweep") muted();
+          if (recovery.startsWith("cancel")) service.cancelRoomDown(room_id, OP);
+          else {
+            service.activateRoom(room_id, OP);
+            join();
+            designate();
+          }
+        } else {
+          service.leaveRoom({ room_id, agent_id });
+          if (recovery === "restore") {
+            service.setRoomArchived({ room_id, agent_id: OP, archived: true });
+            muted();
+          }
+          clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS);
+          if (recovery === "restore") {
+            muted();
+            service.setRoomArchived({ room_id, agent_id: OP, archived: false });
+          }
+          join(recovery === "resume");
+          designate();
+        }
+        expect(tick()).toEqual({ action: "none", reason: "idle_started" });
+        expect(computeRoomIdleEpisode(service.db, room_id).episode_key).not.toBe(before.episode_key);
+        clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS - 1);
+        expect(tick()).toEqual({ action: "none", reason: "below_threshold" });
+        clock.advanceMs(1);
+        expect(tick().action).toBe("woke_lead");
+        clock.advanceMs(DEFAULT_ROOM_IDLE_GRACE_MS - 1);
+        expect(tick()).toEqual({ action: "none", reason: "within_grace" });
+      }
+    );
+  }
+
+  function movingFixture() {
+    const { service, clock, room_id, roomDir, agent_id, root, joinAgent, tick, finishDown } = idleFixture();
+    const target = path.join(root, "destination");
+    fs.mkdirSync(target);
+    const destination = fs.realpathSync(target);
+    service.beginRoomMove({ room_id, actor: OP, destination, plan: { panes: [], workers: [] } });
+    expect(tick()).toEqual({ action: "none", reason: "ineligible" });
+    const { attempt_id } = service.startRoomDown({ room_id, agent_id: OP, timeout_ms: 0 });
+    finishDown(attempt_id);
+    const snapshot = service.moveSnapshot(room_id, OP);
+    fs.mkdirSync(path.dirname(path.join(destination, ROOM_DECLARATION_FILE)), { recursive: true });
+    fs.copyFileSync(path.join(roomDir, ROOM_DECLARATION_FILE), path.join(destination, ROOM_DECLARATION_FILE));
+    const move = service.openMoveDestination(room_id, OP, snapshot);
+    const dest = joinAgent(agent_id, 102, { dir: destination, address: "sock#dest" });
+    service.setLiaison({ room_id: dest.room_id, agent_id: OP, liaison_agent_id: agent_id });
+    expect(dest.room_id).toBe(move.destination_room_id);
+    service.addGoal({ room_id: dest.room_id, agent_id, brief: "Continue", completion_criterion: "Done" });
+    const destinationTick = () => service.evaluateIdleRoom({
+      room_id: dest.room_id, now: clock.now(), has_busy_worker: false,
+      idle_server_endpoints: [{ agent_id, endpoint_address: "sock#dest", delivery_secret: "sec-1" }]
+    });
+    return { service, clock, room_id, agent_id, dest, tick, destinationTick };
+  }
+
+  test("an unfinished move mutes both ends until the destination is ready", () => {
+    const { service, clock, room_id, tick, destinationTick } = movingFixture();
+    const initial = destinationTick();
+    clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS);
+    expect(destinationTick()).toEqual({ action: "none", reason: "ineligible" });
+    expect(initial).toEqual({ action: "none", reason: "ineligible" });
+    service.finishRoomMove(room_id, OP);
+    expect(tick()).toEqual({ action: "none", reason: "ineligible" });
+    expect(destinationTick()).toEqual({ action: "none", reason: "idle_started" });
+    clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS - 1);
+    expect(destinationTick()).toEqual({ action: "none", reason: "below_threshold" });
+    clock.advanceMs(1);
+    expect(destinationTick().action).toBe("woke_lead");
+  });
+
+  test("finishing a move invalidates a wait recorded while the destination was opening", () => {
+    const { service, room_id, agent_id, dest, destinationTick } = movingFixture();
+    // A lead can already join and explain a wait before the move completes.
+    service.addBlocker({ room_id: dest.room_id, agent_id, goal_id: "G1", body: "Need a decision" });
+    service.recordRoomIdleWait({
+      room_id: dest.room_id, agent_id, episode_key: computeRoomIdleEpisode(service.db, dest.room_id).episode_key,
+      goal_ids: ["G1"], blocker_ids: ["B1"], reason: "Awaiting a decision"
+    });
+    service.finishRoomMove(room_id, OP);
+    expect(service.getRoomIdleWait(dest.room_id)).toBeNull();
+    expect(destinationTick()).toEqual({ action: "none", reason: "idle_started" });
+  });
+
+  test("cancel without an intervening tick invalidates the old check before dispatch", () => {
+    const { service, clock, room_id, tick } = idleFixture();
+    tick();
+    clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS);
+    const check = tick();
+    if (check.action !== "woke_lead") throw new Error("Expected a lead check");
+    service.startRoomDown({ room_id, agent_id: OP, timeout_ms: 0 });
+    clock.advanceMs(DEFAULT_ROOM_IDLE_GRACE_MS);
+    service.cancelRoomDown(room_id, OP);
+    expect(service.db.prepare("SELECT consumed_at, acknowledged_at FROM native_event_receipts WHERE event_seq = ?")
+      .get(check.event_seq)).toEqual({ consumed_at: clock.now().toISOString(), acknowledged_at: null });
+    expect(service.db.prepare(`
+      SELECT n.consumed_at, n.acknowledged_at FROM native_event_receipts n
+      JOIN room_events e ON e.event_seq = n.event_seq WHERE e.event_type = 'down_requested'
+    `).all()).toEqual([{ consumed_at: null, acknowledged_at: null }]);
+    expect(service.recordFailedIdleWake(check)).toBeNull();
+    expect(tick()).toEqual({ action: "none", reason: "idle_started" });
+  });
+
+  test("cancel ends an explained wait even if the same goals and blockers remain", () => {
+    const { service, clock, room_id, agent_id, tick } = idleFixture();
+    service.addBlocker({ room_id, agent_id, goal_id: "G1", body: "Need a decision" });
+    tick();
+    service.recordRoomIdleWait({
+      room_id, agent_id, episode_key: computeRoomIdleEpisode(service.db, room_id).episode_key,
+      goal_ids: ["G1"], blocker_ids: ["B1"], reason: "Awaiting a decision"
+    });
+    clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS);
+    expect(tick().action).toBe("silent_recheck");
+    service.startRoomDown({ room_id, agent_id: OP, timeout_ms: 0 });
+    service.cancelRoomDown(room_id, OP);
+    expect(service.getRoomIdleWait(room_id)).toBeNull();
+    expect(tick()).toEqual({ action: "none", reason: "idle_started" });
+    clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS);
+    expect(tick().action).toBe("woke_lead");
+  });
+
+  test("queued check without pickup escalates once across restart and repeated ticks", () => {
+    const { service, dataDir, clock, registerKeeper, room_id, agent_id, tick } = idleFixture();
+    registerKeeper("desk", room_id);
+    tick();
+    clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS);
+    const check = tick();
+    if (check.action !== "woke_lead") throw new Error("Expected a lead check");
+    const pending = (reader: TalkingStickService) => reader.db.prepare(`
+      SELECT e.event_seq, n.consumed_at, n.acknowledged_at FROM room_events e
+      JOIN native_event_receipts n ON n.room_id = e.room_id AND n.event_seq = e.event_seq
+      WHERE e.room_id = ? AND e.event_type = 'room_idle_check' AND n.agent_id = ?
+    `).all(room_id, agent_id);
+    const untouched = [{ event_seq: check.event_seq, consumed_at: null, acknowledged_at: null }];
+    expect(pending(service)).toEqual(untouched);
+    clock.advanceMs(DEFAULT_ROOM_IDLE_GRACE_MS - 1);
+    expect(tick(service, true)).toEqual({ action: "none", reason: "within_grace" });
+    const restarted = new TalkingStickService({
+      dataDir, hostId: HOST, now: clock.now,
+      processLivenessChecker: () => "alive", receiverLivenessChecker: () => "gone"
+    });
+    cleanup.push(() => restarted.close());
+    expect(pending(restarted)).toEqual(untouched);
+    clock.advanceMs(1);
+    expect(tick(restarted, true)).toMatchObject({
+      action: "escalated", reason: "no_progress_after_wake", keeper_notified: true
+    });
+    for (let i = 0; i < 2; i++) {
+      clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS);
+      expect(tick(restarted, true)).toEqual({ action: "none", reason: "already_escalated" });
+    }
+    expect(pending(restarted)).toEqual(untouched);
+    expect(restarted.db.prepare(`
+      SELECT d.agent_id FROM room_events e LEFT JOIN keeper_deliveries d ON d.event_seq = e.event_seq
+      WHERE e.room_id = ? AND e.event_type = 'room_idle_escalated'
+    `).all(room_id)).toEqual([{ agent_id: "codex:keeper-desk" }]);
   });
 
   test("grace expiry escalates once to designated keeper (even with wedged queued input or brief pickup), revalidates real busy work, and survives restart without duplicate prompts", () => {
