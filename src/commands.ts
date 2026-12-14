@@ -503,6 +503,11 @@ export class TalkingStickCommands {
   roomCloseRefusal(roomId: string, archive: boolean) { return this.service.roomCloseRefusal(roomId, archive); }
   roomCloseMembers(roomId: string, workerIds?: ReadonlySet<string>) { return this.service.roomCloseMembers(roomId, workerIds); }
   roomCloseRunning(roomId: string) { return this.service.roomCloseRunning(roomId); }
+  roomCloseRunningMembers(roomId: string) { return this.service.roomCloseRunningMembers(roomId); }
+  inspectForeignHostedCandidates(roomId: string) { return this.service.inspectForeignHostedCandidates(roomId); }
+  detachForeignHostedMember(input: Parameters<TalkingStickService["detachForeignHostedMember"]>[0]) {
+    return this.service.detachForeignHostedMember(input);
+  }
   roomCloseAudience(roomId: string) { return this.service.roomCloseAudience(roomId); }
   roomCloseOpen(roomId: string) { return this.service.roomCloseOpen(roomId); }
   closeRoom(input: Parameters<TalkingStickService["closeRoom"]>[0]) { return this.service.closeRoom(input); }

@@ -5,7 +5,8 @@ import { resolveDataDir } from "../config.js";
 import { ProtocolError } from "../errors.js";
 import { createChatIdentity } from "../identity.js";
 import { ROOM_DECLARATION_FILE, resolveContextPath } from "../path-resolution.js";
-import { checkRoomCloseRefusal, closeNote, closePortalRoom, isActiveRoomCloseWorker, roomCloseFingerprint, roomCloseWorkerScope } from "../portal/room-management.js";
+import { checkRoomCloseRefusal, closeNote, closePortalRoom, detachPortalForeignMember, isActiveRoomCloseWorker, roomCloseFingerprint, roomCloseWorkerScope } from "../portal/room-management.js";
+import { getForeignHostedWorkers, resolveForeignHostedMembers } from "../portal/foreign-hosted.js";
 import { roomResolver, workerBelongsToRoom } from "../seat-census.js";
 import { readServerSnapshot } from "../server/snapshot.js";
 import { sanitizeChatText } from "./chat-format.js";
@@ -70,21 +71,37 @@ export async function handleRoomClose(runtime: Runtime, parsed: ParsedCommand, a
     throw new ProtocolError("target_active", "Worker state is unavailable. Check server status before closing this room.");
   }
   const all = snapshot.kind === "ready" ? snapshot.workers : [];
+  const foreignWorkerRecords = snapshot.kind === "ready" ? getForeignHostedWorkers(snapshot) : null;
   const resolve = roomResolver(context_path => commands.peekRoomForPath({ context_path }));
   const workers = all.filter(worker => !worker.keeper && workerBelongsToRoom(worker.cwd, room.canonical_path, resolve))
     .map(roomCloseWorkerScope);
-  const others = commands.roomCloseMembers(room.room_id, new Set(workers.map(worker => worker.worker_id)));
+  const workerIds = new Set(workers.map(worker => worker.worker_id));
+  const others = commands.roomCloseMembers(room.room_id, workerIds);
   const audience = commands.roomCloseAudience(room.room_id);
   const then = action === "archive" ? "archive" : "delete";
   checkRoomCloseRefusal(commands, room.room_id, then);
+  const foreignHosted = foreignWorkerRecords !== null
+    ? resolveForeignHostedMembers(commands.inspectForeignHostedCandidates(room.room_id), foreignWorkerRecords, room.canonical_path, resolve)
+    : new Map();
+  const detachableForeign = then === "archive"
+    ? [...foreignHosted.values()].filter(proof => proof.close_disabled_reason === null).sort((a, b) => a.agent_id.localeCompare(b.agent_id))
+    : [];
+  const detachableIds = new Set(detachableForeign.map(proof => proof.agent_id));
+  if (then === "delete" && foreignHosted.size > 0) {
+    throw new ProtocolError("target_active",
+      "Detach hosted members before deleting this room, or use tt room archive to detach and keep history.");
+  }
+  const detachedScopes = detachableForeign.map(proof => ({
+    agent_id: proof.agent_id, joined_at: proof.joined_at, owner_room_id: proof.owner_room_id, fence: proof.fence
+  }));
   const discarded = then === "delete" ? commands.roomCloseOpen(room.room_id) : [];
   const name = roomShortName(room);
-  const members = roomCloseFingerprint(workers, others, discarded, room.archived_at ?? null);
+  const members = roomCloseFingerprint(workers, others, discarded, room.archived_at ?? null, detachedScopes);
   const declarationBytes = declaration ? fs.readFileSync(declaration, "utf8") : null;
   const confirmation = createHash("sha256").update(JSON.stringify([
     room.room_id, room.canonical_path, name, then, members, declaration, declarationBytes
   ])).digest("hex").slice(0, 24);
-  const hasLive = workers.some(isActiveRoomCloseWorker) || audience.some(member => member.live);
+  const hasLive = workers.some(isActiveRoomCloseWorker) || detachableForeign.length > 0 || audience.some(member => member.live);
   if (supplied && supplied !== confirmation) {
     throw new Error("Confirmation no longer matches this room. Run the command again without --confirm to see the current scope.");
   }
@@ -92,7 +109,7 @@ export async function handleRoomClose(runtime: Runtime, parsed: ParsedCommand, a
     const leaving = closeNote(workers.map(worker => ({
       label: audience.find(member => member.worker_id === worker.worker_id)?.label ?? worker.worker_id,
       running: worker.run !== null, active: isActiveRoomCloseWorker(worker)
-    })), others, then === "archive");
+    })), others, then === "archive", detachableForeign);
     const note = then === "archive" ? "Keeps history. Restore brings the room back."
       : `${discarded.length ? `Discards open work (${discarded.join(", ")}). ` : ""}Deletes history for good.${declaration ? " Removes room.toml." : ""} Other folder files stay.`;
     const command = `tt room ${action} ${room.room_id} --confirm ${confirmation}`;
@@ -100,9 +117,9 @@ export async function handleRoomClose(runtime: Runtime, parsed: ParsedCommand, a
       () => `${then === "archive" ? "Archive" : "Delete"} ${sanitizeChatText(name)}?\n${sanitizeChatText(leaving + note)}\nConfirm: ${command}`);
   }
 
-  // A dead-room cleanup needs no observer and can work after the folder is gone.
+  // A dead-room or detach-only cleanup needs no observer and can work after the folder is gone.
   // For notices to living members use the same observer sender as the portal.
-  const observer = audience.some(member => member.live) && !room.archived_at ? createChatIdentity() : undefined;
+  const observer = audience.some(member => member.live && !detachableIds.has(member.agent_id)) && !room.archived_at ? createChatIdentity() : undefined;
   let result;
   try {
     if (observer) commands.joinPath(observer, { room_id: room.room_id, context_path: room.canonical_path });
@@ -140,4 +157,63 @@ export async function handleRoomClose(runtime: Runtime, parsed: ParsedCommand, a
     ...(removedDeclaration ? [`Removed ${removedDeclaration}. New joins use the parent room.`] : []),
     ...(declarationNote ? [sanitizeChatText(declarationNote)] : [])
   ].join("\n"));
+}
+
+export async function handleRoomDetach(runtime: Runtime, parsed: ParsedCommand,
+  target: string | undefined, rest: readonly string[]): Promise<void> {
+  const [agentId, ...extra] = rest;
+  if (!target || !agentId || extra.length || hasOption(parsed, "agent")) {
+    throw new Error("Usage: tt room detach <room> <agent_id> [--confirm TOKEN] (no --agent)");
+  }
+  const supplied = getStringOption(parsed, "confirm");
+  if (!supplied && hasOption(parsed, "confirm")) throw new Error("--confirm needs the token shown in the preview.");
+  const { room } = resolveTarget(runtime, target);
+  if (!room) throw new Error("No matching room. Run `tt room list --all`.");
+
+  const { commands } = runtime;
+  const operator = deriveCliIdentity(parsed);
+  commands.checkRoomCloseOperator(room.room_id, operator);
+  const dataDir = resolveDataDir();
+  const snapshot = readServerSnapshot(dataDir);
+  const foreignWorkerRecords = snapshot.kind === "ready" ? getForeignHostedWorkers(snapshot) : null;
+  if (snapshot.kind !== "ready" || !foreignWorkerRecords) {
+    throw new ProtocolError("target_active", "Worker state is unavailable. Check server status before detaching this member.");
+  }
+  const resolve = roomResolver(context_path => commands.peekRoomForPath({ context_path }));
+  const foreignHosted = resolveForeignHostedMembers(
+    commands.inspectForeignHostedCandidates(room.room_id),
+    foreignWorkerRecords,
+    room.canonical_path,
+    resolve
+  );
+  const proof = foreignHosted.get(agentId);
+  if (!proof) {
+    throw new ProtocolError("target_active",
+      `${agentId} is not proven as a live member hosted by another active room. Nothing was detached.`);
+  }
+  if (proof.detach_disabled_reason) {
+    throw new ProtocolError("target_active", `${proof.detach_disabled_reason}. Nothing was detached.`);
+  }
+  const name = roomShortName(room);
+  const confirmation = createHash("sha256").update(JSON.stringify([
+    "detach", room.room_id, proof.agent_id, proof.joined_at, proof.owner_room_id, proof.fence
+  ])).digest("hex").slice(0, 24);
+  if (supplied && supplied !== confirmation) {
+    throw new Error("Confirmation no longer matches this member. Run the command again without --confirm to see the current scope.");
+  }
+  if (!supplied) {
+    const note = `Detaches ${proof.label} (${proof.agent_id}) from ${name} only. Its worker (${proof.worker_id}) stays running in ${proof.owner_room_name}.`;
+    const command = `tt room detach ${room.room_id} ${proof.agent_id} --confirm ${confirmation}`;
+    return printResult(parsed, {
+      status: "confirmation_required", room_id: room.room_id, agent_id: proof.agent_id,
+      owner_room_id: proof.owner_room_id, owner_room_name: proof.owner_room_name, worker_id: proof.worker_id,
+      confirmation, command, note
+    }, () => `Detach ${sanitizeChatText(proof.label)} from ${sanitizeChatText(name)}?\n${sanitizeChatText(note)}\nConfirm: ${command}`);
+  }
+  const result = detachPortalForeignMember(commands, dataDir, operator, {
+    room_id: room.room_id, agent_id: proof.agent_id, joined_at: proof.joined_at,
+    owner_room_id: proof.owner_room_id, fence: proof.fence
+  });
+  printResult(parsed, { ...result, status: "detached" }, () =>
+    `Detached ${sanitizeChatText(proof.label)} from ${sanitizeChatText(name)}. Worker ${sanitizeChatText(result.worker_id)} stays running in ${sanitizeChatText(result.owner_room_name)}.`);
 }

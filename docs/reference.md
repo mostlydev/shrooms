@@ -480,6 +480,14 @@ Archive keeps the room's history and can be undone with Restore. Remove deletes 
 (after confirmation if it includes open goals or blockers), removes the room declaration when
 present, and detaches chat consoles. It leaves other files in the folder alone.
 
+If a room still holds a live managed member whose running server worker is proven to belong to
+another active room, `tt room detach <room> <agent_id> [--confirm TOKEN]` (and the member's
+**Detach from room** action in chat and the portal) detaches that membership from the target room
+only without stopping, notifying, or affecting the owning room or its worker. Confirmed
+`tt room archive <room>` (and portal **Close room**) can likewise detach proven foreign-hosted
+members while archiving the room with its history. Permanent deletion (`tt room remove` /
+**Delete room**) remains disabled and refused while any live foreign-hosted member is attached.
+
 On the local host, members whose harness process has definitely ended and whose last `tt`
 activity was over an hour ago are removed automatically, except the stick holder and reserved
 recipient. The hour also runs from the first reading that found the process gone: one such

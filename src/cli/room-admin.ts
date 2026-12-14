@@ -10,7 +10,7 @@ import { detectVisitorReturnAddress } from "../native-wake.js";
 import { requestKeeperApproval, type ApprovalPrompter } from "../keeper-approval.js";
 import { approveRoomKeeper, approveSetKeeper, describeSetKeeperOutcome, fulfillKeeperApproval } from "./keeper-approval.js";
 import { setKeeperLines } from "./set-status.js";
-import { handleRoomClose } from "./room-close.js";
+import { handleRoomClose, handleRoomDetach } from "./room-close.js";
 import { handleRoomMove, ROOM_MOVE_USAGE } from "./room-move.js";
 import { formatRoomDown, handleRoomDown, ROOM_DOWN_USAGE } from "./room-down.js";
 import { randomUUID } from "node:crypto";
@@ -66,6 +66,7 @@ export function handleRoomCommand(
     }
     case "archive":
     case "remove": return handleRoomClose(runtime, parsed, action, target, rest);
+    case "detach": return handleRoomDetach(runtime, parsed, target, rest);
     case "restore": {
       if (!target || rest.length || hasOption(parsed, "agent")) throw new Error(`Usage: tt room ${action} <room> (no --agent)`);
       const rooms = runtime.commands.listRooms({ read_only: true, include_archived: true }).rooms;
