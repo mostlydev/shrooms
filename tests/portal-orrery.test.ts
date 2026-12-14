@@ -8701,6 +8701,8 @@ test("G47 sheet header hover stability: keeper header keeps controls mounted acr
   }
 
   let scheduledTimers: Array<{ id: number; fn: () => void; cleared: boolean }> = [];
+  let heldRenderTimers: Array<() => void> = [];
+  let holdQueuedRender = false;
   let nextTimerId = 1;
   const t = await themeWithActions({
     snapshot: makeSnap() as unknown as ReturnType<typeof fixtureSnapshot>,
@@ -8717,6 +8719,10 @@ test("G47 sheet header hover stability: keeper header keeps controls mounted acr
           scheduledTimers.push(entry);
           return entry.id;
         }
+        if (holdQueuedRender) {
+          heldRenderTimers.push(fn);
+          return nextTimerId++;
+        }
         return setTimeout(fn, ms);
       },
       clearTimeout: (id: number) => {
@@ -8726,14 +8732,64 @@ test("G47 sheet header hover stability: keeper header keeps controls mounted acr
       }
     }
   });
+  const ctxRaf = t.context as unknown as { requestAnimationFrame?: (fn: () => void) => number };
+  const origRaf = ctxRaf.requestAnimationFrame;
+  ctxRaf.requestAnimationFrame = (fn: () => void) => {
+    if (holdQueuedRender) {
+      heldRenderTimers.push(fn);
+      return nextTimerId++;
+    }
+    return origRaf ? origRaf(fn) : (setTimeout(fn, 0) as unknown as number);
+  };
+  const flushHeldRenders = async () => {
+    holdQueuedRender = false;
+    while (heldRenderTimers.length) {
+      const fns = heldRenderTimers.splice(0);
+      for (const fn of fns) fn();
+    }
+    await sleep(20);
+  };
+  const spyContainerMutations = (node: MockNode) => {
+    let mutations = 0;
+    const origAppend = node.appendChild;
+    const origRemove = node.removeChild;
+    const origInsert = node.insertBefore;
+    const origDesc = Object.getOwnPropertyDescriptor(node, "textContent");
+    node.appendChild = (child: MockNode) => { mutations += 1; return origAppend(child); };
+    if (origRemove) node.removeChild = (child: MockNode) => { mutations += 1; return origRemove(child); };
+    if (origInsert) node.insertBefore = (child: MockNode, ref: MockNode | null) => { mutations += 1; return origInsert(child, ref); };
+    if (origDesc && origDesc.get && origDesc.set) {
+      Object.defineProperty(node, "textContent", {
+        configurable: true,
+        get: origDesc.get,
+        set(value: string) {
+          mutations += 1;
+          origDesc.set!.call(node, value);
+        }
+      });
+    }
+    return {
+      count: () => mutations,
+      restore: () => {
+        node.appendChild = origAppend;
+        if (origRemove) node.removeChild = origRemove;
+        if (origInsert) node.insertBefore = origInsert;
+        if (origDesc) Object.defineProperty(node, "textContent", origDesc);
+      }
+    };
+  };
 
   await t.click(t.byKey("orbit:east-keeper")!);
+  const sheet = t.dom.byId.get("sheet")!;
   const sheetSub = t.dom.byId.get("sheet-sub")!;
   const sheetActions = t.dom.byId.get("sheet-actions")!;
+  const objectMenu = findAll(t.roots(), hasClass("object-menu"))[0]!;
+  expect(objectMenu).toBeDefined();
   const startBtn = t.byKey("keeper-start-room:east-keeper")!;
   const placeBtn = t.byKey("keeper-place-patch:east-keeper")!;
   const menuBtn = t.byKey("manage-trigger:keeper||east-keeper")!;
   const expandBtn = t.byKey("sheet-expand")!;
+  const keeperMark = findAll([sheetSub], hasClass("keeper-mark"))[0]!;
   const openLink = findAll([sheetSub], hasClass("keeper-remote"))[0]!;
   const dotNode = findAll([sheetSub], hasClass("dot"))[0]!;
   expect(startBtn).toBeDefined();
@@ -8743,9 +8799,12 @@ test("G47 sheet header hover stability: keeper header keeps controls mounted acr
   expect(openLink).toBeDefined();
   expect(openLink.getAttribute("href") || (openLink as unknown as { href?: string }).href).toBe("https://claude.ai/code/one");
 
-  // 1. Five unchanged live SSE frames (realistic room/keeper ticks) preserve exact DOM identity, single listener count, keyed map, and active focus.
+  // 1. Five unchanged live SSE frames preserve exact DOM identity, ZERO container detaches/re-inserts, single listener count, and active focus.
   const initialStartClickCount = (startBtn.listeners.click ?? []).length;
   startBtn.focus();
+  const subSpy = spyContainerMutations(sheetSub);
+  const actSpy = spyContainerMutations(sheetActions);
+  const markSpy = spyContainerMutations(keeperMark);
   for (let i = 0; i < 5; i++) {
     await t.pushFrame("room", makeSnap().rooms[0]);
     expect(t.byKey("keeper-start-room:east-keeper")).toBe(startBtn);
@@ -8757,6 +8816,12 @@ test("G47 sheet header hover stability: keeper header keeps controls mounted acr
     expect(t.dom.document.activeElement).toBe(startBtn);
     expect((startBtn.listeners.click ?? []).length).toBe(initialStartClickCount);
   }
+  expect(subSpy.count()).toBe(0);
+  expect(actSpy.count()).toBe(0);
+  expect(markSpy.count()).toBe(0);
+  subSpy.restore();
+  actSpy.restore();
+  markSpy.restore();
 
   // 2. Click-through-refresh (pointerdown -> live SSE frame -> click) keeps same Place node and opens Place bar cleanly with 0 POSTs.
   for (const fn of placeBtn.listeners.pointerdown ?? []) fn({ stopPropagation() {} });
@@ -8792,8 +8857,18 @@ test("G47 sheet header hover stability: keeper header keeps controls mounted acr
   expect(t.byKey("keeper-start-room:east-keeper")).toBe(startBtn2);
   expect(t.byKey("keeper-place-patch:east-keeper")).toBe(placeBtn2);
 
-  // 4. Same alias replaced with a NEW inbox invalidates all old header controls and cancels/blocks pending 500ms touch timer!
+  // 4a. Positive control: 500ms touch long-press on a live keeper trigger opens .object-menu; already-open menu closes across inbox replacement.
   const menuBeforeReplace = t.byKey("manage-trigger:keeper||east-keeper")!;
+  scheduledTimers = [];
+  for (const fn of menuBeforeReplace.listeners.pointerdown ?? []) {
+    fn({ pointerType: "touch", isPrimary: true, clientX: 100, clientY: 100 });
+  }
+  expect(scheduledTimers.length).toBe(1);
+  scheduledTimers[0]!.fn();
+  expect(objectMenu.hidden).toBe(false);
+
+  // Start a second long-press while menu is already open, then replace same alias with a NEW inbox:
+  // old controls unmount, already-open old menu closes (cannot carry across replacement), and old touch timer is cancelled & blocked.
   scheduledTimers = [];
   for (const fn of menuBeforeReplace.listeners.pointerdown ?? []) {
     fn({ pointerType: "touch", isPrimary: true, clientX: 100, clientY: 100 });
@@ -8803,49 +8878,138 @@ test("G47 sheet header hover stability: keeper header keeps controls mounted acr
   await t.pushFrame("world", replacedSnap.world);
   await t.pushFrame("keeper", replacedSnap.keepers[0]);
   expect(menuBeforeReplace.isConnected).toBe(false);
+  expect(objectMenu.hidden).toBe(true);
   expect(t.byKey("keeper-start-room:east-keeper")).not.toBe(startBtn2);
   expect(t.byKey("keeper-place-patch:east-keeper")).not.toBe(placeBtn2);
   expect(t.byKey("manage-trigger:keeper||east-keeper")).not.toBe(menuBeforeReplace);
-  // Even if the old 500ms timer callback somehow ran, it was cleared AND detached guard refuses to open any menu.
   expect(scheduledTimers[0]!.cleared).toBe(true);
   scheduledTimers[0]!.fn();
-  expect(t.dom.byId.get("manage-menu")?.hidden ?? true).toBe(true);
+  expect(objectMenu.hidden).toBe(true);
 
-  // 5. Revoking eligibility removes buttons and keys immediately; clicking stale detached buttons dispatches ZERO POSTs.
+  // 4b. Pre-paint same-alias NEW inbox race (held render across both world + keeper data updates):
+  // old controls are still connected when data updates; pending 500ms timer, keyboard ContextMenu,
+  // menu click, Start click, and Place click on still-connected old nodes must ALL no-op before paint.
+  const menuPrePaint = t.byKey("manage-trigger:keeper||east-keeper")!;
+  const startPrePaint = t.byKey("keeper-start-room:east-keeper")!;
+  const placePrePaint = t.byKey("keeper-place-patch:east-keeper")!;
+  scheduledTimers = [];
+  for (const fn of menuPrePaint.listeners.pointerdown ?? []) {
+    fn({ pointerType: "touch", isPrimary: true, clientX: 100, clientY: 100 });
+  }
+  expect(scheduledTimers.length).toBe(1);
+  const replacedSnap3 = makeSnap({ eastInbox: "keeper-conv-hover-east-3" });
+  holdQueuedRender = true;
+  await t.pushFrame("world", replacedSnap3.world);
+  await t.pushFrame("keeper", replacedSnap3.keepers[0]);
+  expect(menuPrePaint.isConnected).toBe(true);
+  expect(startPrePaint.isConnected).toBe(true);
+  expect(placePrePaint.isConnected).toBe(true);
+  scheduledTimers[0]!.fn();
+  expect(objectMenu.hidden).toBe(true);
+  for (const fn of menuPrePaint.listeners.keydown ?? []) {
+    fn({ key: "ContextMenu", shiftKey: false, preventDefault() {} });
+  }
+  expect(objectMenu.hidden).toBe(true);
+  await t.click(menuPrePaint);
+  expect(objectMenu.hidden).toBe(true);
+  await t.click(startPrePaint);
+  expect(findAll(t.roots(), n => n.id === "room-start-panel")).toHaveLength(0);
+  await t.click(placePrePaint);
+  expect(placeBar.hidden).toBe(true);
+  await flushHeldRenders();
+  expect(menuPrePaint.isConnected).toBe(false);
+  expect(objectMenu.hidden).toBe(true);
+
+  // 5. Revoking eligibility: pre-paint clicks on still-connected Start/Place no-op; after paint controls & keys vanish.
   const stalePlace = t.byKey("keeper-place-patch:east-keeper")!;
   const staleStart = t.byKey("keeper-start-room:east-keeper")!;
+  const staleMenu = t.byKey("manage-trigger:keeper||east-keeper")!;
   offeredActions = [{ name: "room.message", confirm: false }];
-  await t.pushFrame("keeper", makeSnap({ eastInbox: "keeper-conv-hover-east-2", eastMenu: [] }).keepers[0]);
+  holdQueuedRender = true;
+  await t.pushFrame("keeper", makeSnap({ eastInbox: "keeper-conv-hover-east-3", eastMenu: [] }).keepers[0]);
+  expect(staleStart.isConnected).toBe(true);
+  expect(stalePlace.isConnected).toBe(true);
+  await t.click(staleStart);
+  expect(findAll(t.roots(), n => n.id === "room-start-panel")).toHaveLength(0);
+  await t.click(stalePlace);
+  expect(placeBar.hidden).toBe(true);
+  await flushHeldRenders();
   expect(stalePlace.isConnected).toBe(false);
   expect(staleStart.isConnected).toBe(false);
+  expect(staleMenu.isConnected).toBe(false);
   expect(t.byKey("keeper-place-patch:east-keeper")).toBeUndefined();
   expect(t.byKey("keeper-start-room:east-keeper")).toBeUndefined();
   expect(t.byKey("manage-trigger:keeper||east-keeper")).toBeUndefined();
-  await t.click(stalePlace);
-  await t.click(staleStart);
   expect(calls).toHaveLength(0);
-  expect(placeBar.hidden).toBe(true);
   expect(findAll([sheetActions], hasClass("sheet-expand-btn"))).toHaveLength(1);
 
-  // 6. Switching to west-keeper mounts fresh controls for west-keeper.
+  // 6a. Remove -> restore SAME alias & SAME inbox: old detached controls still cannot act; new mounted controls work.
   offeredActions = [
     { name: "room.message", confirm: false },
     { name: "room.start", confirm: false },
     { name: "map.place_patch", confirm: false },
     { name: "keeper.restart", confirm: true }
   ];
-  await t.pushFrame("keeper", makeSnap({ eastInbox: "keeper-conv-hover-east-2" }).keepers[0]);
+  await t.pushFrame("keeper", makeSnap({ eastInbox: "keeper-conv-hover-east-3" }).keepers[0]);
   const eastStartAfterRestore = t.byKey("keeper-start-room:east-keeper")!;
+  const eastPlaceAfterRestore = t.byKey("keeper-place-patch:east-keeper")!;
+  const eastExpandAfterRestore = t.byKey("sheet-expand")!;
+  const eastMenuAfterRestore = t.byKey("manage-trigger:keeper||east-keeper")!;
+  expect(eastStartAfterRestore).not.toBe(staleStart);
+  expect(eastPlaceAfterRestore).not.toBe(stalePlace);
+  await t.click(staleStart);
+  expect(findAll(t.roots(), n => n.id === "room-start-panel")).toHaveLength(0);
+  await t.click(stalePlace);
+  expect(placeBar.hidden).toBe(true);
+  await t.click(staleMenu);
+  expect(objectMenu.hidden).toBe(true);
+  // Positive control on live restored Start button: opens & toggles off cleanly.
+  await t.click(eastStartAfterRestore);
+  expect(findAll(t.roots(), n => n.id === "room-start-panel")).toHaveLength(1);
+  await t.click(eastStartAfterRestore);
+  expect(findAll(t.roots(), n => n.id === "room-start-panel")).toHaveLength(0);
+
+  // 6b. Switch east -> west while east stays eligible: clicking detached east Start, Place, Expand, or menu must ALL no-op.
   await t.click(t.byKey("orbit:west-keeper")!);
   expect(eastStartAfterRestore.isConnected).toBe(false);
-  expect(t.byKey("keeper-start-room:west-keeper")).toBeDefined();
+  expect(eastPlaceAfterRestore.isConnected).toBe(false);
+  expect(eastExpandAfterRestore.isConnected).toBe(false);
+  expect(eastMenuAfterRestore.isConnected).toBe(false);
+  const westExpand = t.byKey("sheet-expand")!;
+  const westStart = t.byKey("keeper-start-room:west-keeper")!;
+  const westPlace = t.byKey("keeper-place-patch:west-keeper")!;
+  const westMenu = t.byKey("manage-trigger:keeper||west-keeper")!;
+  expect(westStart).toBeDefined();
+  expect(westExpand.getAttribute("aria-pressed")).toBe("false");
   expect(t.byKey("keeper-start-room:east-keeper")).toBeUndefined();
+
+  await t.click(eastStartAfterRestore);
+  expect(findAll(t.roots(), n => n.id === "room-start-panel")).toHaveLength(0);
+  await t.click(eastPlaceAfterRestore);
+  expect(placeBar.hidden).toBe(true);
+  await t.click(eastExpandAfterRestore);
+  expect(westExpand.getAttribute("aria-pressed")).toBe("false");
+  await t.click(eastMenuAfterRestore);
+  expect(objectMenu.hidden).toBe(true);
+
+  // 6c. Close sheet: detached west controls must also no-op.
+  await t.click(t.byKey("sheet-close")!);
+  expect(sheet.hidden).toBe(true);
+  await t.click(westStart);
+  expect(findAll(t.roots(), n => n.id === "room-start-panel")).toHaveLength(0);
+  await t.click(westPlace);
+  expect(placeBar.hidden).toBe(true);
+  await t.click(westExpand);
+  expect(sheet.hidden).toBe(true);
+  await t.click(westMenu);
+  expect(objectMenu.hidden).toBe(true);
+  expect(calls).toHaveLength(0);
 });
 
-test("G47 sheet header hover stability: room header keeps keeper-link, narrow Expand, and ellipsis mounted across 5 SSE frames and replaces keeper-link on reassignment", async () => {
+test("G47 sheet header hover stability: room header keeps keeper-link, narrow Expand, and ellipsis mounted across 5 SSE frames and invalidates stale room controls", async () => {
   const eastInbox = "keeper-conv-roomhdr-e";
   const westInbox = "keeper-conv-roomhdr-w";
-  function makeRoomSnap(opts?: { keeper?: string | null; roomDown?: boolean }) {
+  function makeRoomSnap(opts?: { keeper?: string | null; roomDown?: boolean; memberMenu?: Array<Record<string, unknown>> }) {
     const keeper = opts?.keeper === undefined ? "east-keeper" : opts.keeper;
     return {
       api: 1,
@@ -8856,7 +9020,10 @@ test("G47 sheet header hover stability: room header keeps keeper-link, narrow Ex
         {
           id: "room-east", name: "maple", path: "/w/maple", keeper,
           state: opts?.roomDown ? "down" : "open",
-          agents: [{ id: "claude:1", name: "claude", harness: "claude", state: "idle", menu: [] }],
+          agents: [{
+            id: "claude:1", name: "claude", harness: "claude", state: "idle",
+            menu: opts?.memberMenu ?? [{ action: "worker.stop", label: "Stop worker", enabled: true }]
+          }],
           goals: [], blockers: [], needs: [],
           management_menu: [
             { action: "room.close", label: "Close room", enabled: true },
@@ -8896,11 +9063,16 @@ test("G47 sheet header hover stability: room header keeps keeper-link, narrow Ex
     actions: () => [
       { name: "room.message", confirm: false },
       { name: "room.close", confirm: true },
-      { name: "room.reopen", confirm: true }
+      { name: "room.reopen", confirm: true },
+      { name: "worker.stop", confirm: true }
     ]
   });
 
   await t.click(t.byKey("room:room-east")!);
+  const sheet = t.dom.byId.get("sheet")!;
+  const sheetSub = t.dom.byId.get("sheet-sub")!;
+  const sheetActions = t.dom.byId.get("sheet-actions")!;
+  const objectMenu = findAll(t.roots(), hasClass("object-menu"))[0]!;
   const keeperLink = t.byKey("keeper-link")!;
   const expandBtn = t.byKey("sheet-expand")!;
   const roomMenu = t.byKey("manage-trigger:room|room-east|room-east")!;
@@ -8908,8 +9080,34 @@ test("G47 sheet header hover stability: room header keeps keeper-link, narrow Ex
   expect(expandBtn).toBeDefined();
   expect(roomMenu).toBeDefined();
 
-  // 5 live SSE frames keep exact DOM identity and keyboard focus.
+  // Spy container mutations to prove zero detach/re-insert across 5 unchanged SSE frames.
+  let subMutations = 0;
+  let actMutations = 0;
+  const wrapMut = (node: MockNode, inc: () => void) => {
+    const origA = node.appendChild;
+    const origR = node.removeChild;
+    const origI = node.insertBefore;
+    const origD = Object.getOwnPropertyDescriptor(node, "textContent");
+    node.appendChild = (c: MockNode) => { inc(); return origA(c); };
+    if (origR) node.removeChild = (c: MockNode) => { inc(); return origR(c); };
+    if (origI) node.insertBefore = (c: MockNode, r: MockNode | null) => { inc(); return origI(c, r); };
+    if (origD && origD.get && origD.set) {
+      Object.defineProperty(node, "textContent", {
+        configurable: true, get: origD.get, set(v: string) { inc(); origD.set!.call(node, v); }
+      });
+    }
+    return () => {
+      node.appendChild = origA;
+      if (origR) node.removeChild = origR;
+      if (origI) node.insertBefore = origI;
+      if (origD) Object.defineProperty(node, "textContent", origD);
+    };
+  };
+
+  // 5 live SSE frames keep exact DOM identity, zero container mutations, and keyboard focus.
   keeperLink.focus();
+  const restoreSub = wrapMut(sheetSub, () => { subMutations += 1; });
+  const restoreAct = wrapMut(sheetActions, () => { actMutations += 1; });
   for (let i = 0; i < 5; i++) {
     await t.pushFrame("room", makeRoomSnap().rooms[0]);
     expect(t.byKey("keeper-link")).toBe(keeperLink);
@@ -8917,18 +9115,53 @@ test("G47 sheet header hover stability: room header keeps keeper-link, narrow Ex
     expect(t.byKey("manage-trigger:room|room-east|room-east")).toBe(roomMenu);
     expect(t.dom.document.activeElement).toBe(keeperLink);
   }
+  expect(subMutations).toBe(0);
+  expect(actMutations).toBe(0);
+  restoreSub();
+  restoreAct();
+
+  // managementTrigger does not register a key when wireManagement declines (member menu becomes empty).
+  await t.click(t.byKey("tab-members")!);
+  const memberTriggerKey = "manage-trigger:member|room-east|claude:1";
+  const memberTrigger = t.byKey(memberTriggerKey)!;
+  expect(memberTrigger).toBeDefined();
+  memberTrigger.focus();
+  await t.pushFrame("room", makeRoomSnap({ memberMenu: [] }).rooms[0]);
+  expect(t.byKey(memberTriggerKey)).toBeUndefined();
+  expect(t.dom.document.activeElement === null || t.dom.document.activeElement === memberTrigger).toBe(true);
 
   // Room going down mounts room-down-note without detaching keeper-link or room ellipsis.
-  await t.pushFrame("room", makeRoomSnap({ roomDown: true }).rooms[0]);
+  await t.pushFrame("room", makeRoomSnap({ roomDown: true, memberMenu: [] }).rooms[0]);
   expect(t.byKey("room-down-note")).toBeDefined();
   expect(t.byKey("keeper-link")).toBe(keeperLink);
   expect(t.byKey("manage-trigger:room|room-east|room-east")).toBe(roomMenu);
 
-  // Reassigning room to west-keeper replaces keeper-link cleanly while keeping room menu mounted for room-east.
-  await t.pushFrame("room", makeRoomSnap({ keeper: "west-keeper" }).rooms[0]);
-  const newLink = t.byKey("keeper-link")!;
-  expect(newLink).not.toBe(keeperLink);
+  // Reassigning east -> west -> east replaces keeper-link; clicking the first detached keeper-link must NOT leave room view.
+  await t.pushFrame("room", makeRoomSnap({ keeper: "west-keeper", memberMenu: [] }).rooms[0]);
+  const westLink = t.byKey("keeper-link")!;
+  expect(westLink).not.toBe(keeperLink);
   expect(keeperLink.isConnected).toBe(false);
-  expect(newLink.textContent).toBe("west-keeper");
+  expect(westLink.textContent).toBe("west-keeper");
   expect(t.byKey("manage-trigger:room|room-east|room-east")).toBe(roomMenu);
+
+  await t.pushFrame("room", makeRoomSnap({ keeper: "east-keeper", memberMenu: [] }).rooms[0]);
+  const secondEastLink = t.byKey("keeper-link")!;
+  expect(secondEastLink).not.toBe(keeperLink);
+  expect(secondEastLink).not.toBe(westLink);
+  expect(keeperLink.isConnected).toBe(false);
+  await t.click(keeperLink);
+  expect(sheet.classList.contains("is-room-chat")).toBe(true);
+  expect(t.dom.byId.get("sheet-title")!.textContent).toBe("maple");
+
+  // Switching from room to keeper via live mounted keeper-link works, and detached room Expand / room menu must no-op.
+  await t.click(secondEastLink);
+  expect(sheet.classList.contains("is-room-chat")).toBe(false);
+  expect(expandBtn.isConnected).toBe(false);
+  expect(roomMenu.isConnected).toBe(false);
+  const keeperExpand = t.byKey("sheet-expand")!;
+  expect(keeperExpand.getAttribute("aria-pressed")).toBe("false");
+  await t.click(expandBtn);
+  expect(keeperExpand.getAttribute("aria-pressed")).toBe("false");
+  await t.click(roomMenu);
+  expect(objectMenu.hidden).toBe(true);
 });

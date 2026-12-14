@@ -4467,7 +4467,12 @@
   }
 
   function managementItems(target) {
-    if (target.kind === "keeper") return list(data.keepers.get(target.id)?.menu);
+    if (target.kind === "keeper") {
+      var keeper = data.keepers.get(target.id);
+      if (!keeper) return [];
+      if (typeof target.inbox === "string" && str(keeper.inbox) !== target.inbox) return [];
+      return list(keeper.menu);
+    }
     var room = roomById(target.room);
     if (!room) return [];
     if (target.kind === "room") return list(room.management_menu);
@@ -4516,7 +4521,9 @@
     var remedyCmd = managementRemedy(target);
     var room = target.kind === "room" && (items.length || target.sheet) ? roomById(target.room) : null;
     var opener = keyed.get(ui.manage.opener);
-    if ((!items.length && !room && !remedyCmd) || (ui.manage.opener && !opener)) {
+    var staleKeeper = target.kind === "keeper" && typeof ui.manage.keeperInbox === "string" &&
+      (!data.keepers.has(target.id) || str(data.keepers.get(target.id)?.inbox) !== ui.manage.keeperInbox);
+    if (staleKeeper || (!items.length && !room && !remedyCmd) || (ui.manage.opener && !opener)) {
       closeManagement();
       managementBox.hidden = true;
       renderManagementNotice();
@@ -4673,9 +4680,13 @@
   }
 
   function wireManagement(node, targetOrRef, focusTarget) {
-    var resolveTarget = targetOrRef && typeof targetOrRef === "object" && Object.prototype.hasOwnProperty.call(targetOrRef, "current")
+    var hasRef = Boolean(targetOrRef && typeof targetOrRef === "object" && Object.prototype.hasOwnProperty.call(targetOrRef, "current"));
+    var resolveTarget = hasRef
       ? function () { return targetOrRef.current; }
       : function () { return targetOrRef; };
+    var isTargetActive = hasRef && typeof targetOrRef.isActive === "function"
+      ? targetOrRef.isActive
+      : null;
     var initialTarget = resolveTarget();
     if (typeof Portal.managementActions !== "function" || !initialTarget || !hasManagement(initialTarget)) return;
     var timer = null;
@@ -4689,7 +4700,7 @@
     node._clearManagementTouch = clear;
     function show(event, keyboard) {
       var currentTarget = resolveTarget();
-      if (!currentTarget || node.isConnected === false || !hasManagement(currentTarget)) return;
+      if (!currentTarget || node.isConnected === false || (isTargetActive && !isTargetActive()) || !hasManagement(currentTarget)) return false;
       if (event && typeof event.preventDefault === "function") event.preventDefault();
       var rect = typeof node.getBoundingClientRect === "function" && node.getBoundingClientRect();
       if (!ui.manage || managementKey(ui.manage.target) !== managementKey(currentTarget)) {
@@ -4699,7 +4710,12 @@
       ui.managementNotice = "";
       var x = keyboard ? rect?.left || 8 : event.clientX;
       var y = keyboard ? rect?.bottom || 8 : event.clientY;
+      var keeperInbox = currentTarget.kind === "keeper"
+        ? (typeof currentTarget.inbox === "string" ? currentTarget.inbox : str(data.keepers.get(currentTarget.id)?.inbox))
+        : null;
       ui.manage = { target: currentTarget, opener: node.getAttribute("data-key"),
+        openerNode: node,
+        keeperInbox: keeperInbox,
         focusKey: focusTarget || node.getAttribute("data-key"),
         x: x, y: y, dx: x - (rect?.left || 0), dy: y - (rect?.top || 0) };
       // A touch menu can open before the touch ends. Do not rebuild the
@@ -4707,6 +4723,7 @@
       renderManagement();
       var first = managementBox.querySelector ? managementBox.querySelector("button:not(:disabled)") : null;
       if (first && typeof first.focus === "function") first.focus();
+      return true;
     }
     node.addEventListener("contextmenu", function (event) {
       clear();
@@ -4721,7 +4738,7 @@
       if (event.pointerType !== "touch" || event.isPrimary === false) return;
       clear();
       press = { x: event.clientX, y: event.clientY };
-      timer = root.setTimeout(function () { timer = null; held = true; show(event, false); }, 500);
+      timer = root.setTimeout(function () { timer = null; if (show(event, false)) held = true; }, 500);
     });
     node.addEventListener("pointermove", function (event) {
       if (press && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 7) clear();
@@ -10272,6 +10289,28 @@
     if (entry.targetRef) entry.targetRef.current = null;
     var node = entry.node || entry;
     if (node && typeof node._clearManagementTouch === "function") node._clearManagementTouch();
+    if (node && ui.manage && ui.manage.openerNode === node) closeManagement();
+  }
+
+  function isLiveHeaderScope(expectedScope) {
+    if (!expectedScope || sheetEl.hidden || sheetHeaderState.scope !== expectedScope) return false;
+    if (expectedScope.indexOf("keeper:") === 0) {
+      if (ui.roomId || !ui.keeperAlias) return false;
+      var liveKeeper = data.keepers.get(ui.keeperAlias);
+      return Boolean(liveKeeper && ("keeper:" + ui.keeperAlias + "|" + str(liveKeeper.inbox)) === expectedScope);
+    }
+    if (expectedScope.indexOf("room:") === 0) {
+      var rid = expectedScope.slice(5);
+      return Boolean(ui.roomId === rid && roomById(rid));
+    }
+    return false;
+  }
+
+  function isMountedHeaderControl(store, slotKey, node, expectedScope) {
+    if (!node || node.isConnected === false || !isLiveHeaderScope(expectedScope)) return false;
+    var entry = store.get(slotKey);
+    if (!entry) return false;
+    return entry === node || entry.node === node;
   }
 
   function clearSheetHeaderState() {
@@ -10312,7 +10351,8 @@
   }
 
   function setNodeTextIfChanged(node, text) {
-    if (node && node.textContent !== text) node.textContent = text;
+    if (!node) return;
+    if ((node.children && node.children.length > 0) || node.textContent !== text) node.textContent = text;
   }
 
   function setNodeAttrIfChanged(node, attr, value) {
@@ -10325,7 +10365,7 @@
     if (node.getAttribute(attr) !== next) node.setAttribute(attr, next);
   }
 
-  function syncHeaderManagementTrigger(store, slotKey, target, keyPrefix) {
+  function syncHeaderManagementTrigger(store, slotKey, target, expectedScope, keyPrefix) {
     var existing = store.get(slotKey);
     if (!target || typeof Portal.managementActions !== "function" || !hasManagement(target)) {
       if (existing) {
@@ -10347,18 +10387,23 @@
       clearHeaderEntry(existing);
       store.delete(slotKey);
     }
-    var targetRef = { current: target };
     var button = el("button", "pill-btn management-trigger");
     button.type = "button";
     button.appendChild(svgMoreIcon());
     button.title = label;
     button.setAttribute("aria-label", label);
+    var targetRef = {
+      current: target,
+      isActive: function () {
+        return isMountedHeaderControl(store, slotKey, button, expectedScope);
+      }
+    };
     var show = wireManagement(button, targetRef);
     if (!show) return null;
     keep(button, dataKey);
     button.addEventListener("click", function (event) {
       var curTarget = targetRef.current;
-      if (!curTarget || button.isConnected === false || !hasManagement(curTarget)) return;
+      if (!curTarget || !targetRef.isActive() || !hasManagement(curTarget)) return;
       if (ui.manage?.opener === button.getAttribute("data-key")) {
         closeManagement();
         renderManagement();
@@ -10441,10 +10486,11 @@
         var link = el("button", "keeper-link", room.keeper);
         link.type = "button";
         link.setAttribute("aria-label", "Open keeper " + room.keeper);
-        var ctx = { roomId: room.id, alias: room.keeper };
+        var ctx = { roomId: room.id, alias: room.keeper, scope: nextScope, slotKey: linkKey };
         link.addEventListener("click", function () {
+          if (!isMountedHeaderControl(subStore, ctx.slotKey, link, ctx.scope)) return;
           var curRoom = roomById(ctx.roomId);
-          if (!curRoom || curRoom.keeper !== ctx.alias) return;
+          if (!curRoom || ui.roomId !== ctx.roomId || curRoom.keeper !== ctx.alias) return;
           openKeeper(ctx.alias);
         });
         linkEntry = { node: link, ctx: ctx };
@@ -10500,10 +10546,13 @@
       var expandBtn = actStore.get("sheet-expand");
       var expandLabel = ui.sheetExpanded ? (ui.showMap ? "Show map" : "Show room") : "Expand";
       if (!expandBtn) {
+        var expandRoomId = room.id;
+        var expandRoomScope = nextScope;
         expandBtn = el("button", "pill-btn sheet-expand-btn", expandLabel);
         expandBtn.type = "button";
         expandBtn.addEventListener("click", function () {
-          if (!ui.roomId) return;
+          if (!isMountedHeaderControl(actStore, "sheet-expand", expandBtn, expandRoomScope)) return;
+          if (ui.roomId !== expandRoomId || !roomById(expandRoomId) || viewport().w >= 900 || !isWorldMode()) return;
           if (ui.focusTransition) settleFocusTransition(ui.focusTransition);
           ui.sheetExpanded = !ui.sheetExpanded;
           render();
@@ -10520,7 +10569,7 @@
       actStore.delete("sheet-expand");
     }
 
-    var menu = syncHeaderManagementTrigger(actStore, "room-menu", { kind: "room", room: room.id, id: room.id, label: room.name, sheet: true });
+    var menu = syncHeaderManagementTrigger(actStore, "room-menu", { kind: "room", room: room.id, id: room.id, label: room.name, sheet: true }, nextScope);
     if (menu) desiredActions.push(menu);
     reconcileChildren(sheetActions, desiredActions);
   }
@@ -10565,7 +10614,7 @@
       activeSubKeys.add("unregistered");
     }
 
-    var keeperMenu = keeper ? syncHeaderManagementTrigger(subStore, "keeper-menu", { kind: "keeper", id: alias, label: alias }) : null;
+    var keeperMenu = keeper ? syncHeaderManagementTrigger(subStore, "keeper-menu", { kind: "keeper", id: alias, label: alias, inbox: kInbox }, nextScope) : null;
     if (keeperMenu) {
       desiredSub.push(keeperMenu);
       activeSubKeys.add("keeper-menu");
@@ -10580,14 +10629,15 @@
         var sheetStartBtn = el("button", "pill-btn keeper-sheet-start", "+ Start room");
         sheetStartBtn.type = "button";
         sheetStartBtn.setAttribute("aria-controls", "room-start-panel");
-        var startCtx = { alias: alias, inbox: kInbox };
+        var startCtx = { alias: alias, inbox: kInbox, scope: nextScope };
         sheetStartBtn.addEventListener("pointerdown", function (event) {
           if (event && typeof event.stopPropagation === "function") event.stopPropagation();
         });
         sheetStartBtn.addEventListener("click", function (event) {
           if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+          if (!isMountedHeaderControl(subStore, "keeper-start", sheetStartBtn, startCtx.scope)) return;
           var liveKeeper = data.keepers.get(startCtx.alias);
-          if (!liveKeeper || str(liveKeeper.inbox) !== startCtx.inbox || !canStartRooms()) return;
+          if (ui.roomId || ui.keeperAlias !== startCtx.alias || !liveKeeper || str(liveKeeper.inbox) !== startCtx.inbox || !canStartRooms()) return;
           if (ui.startRoom && ui.startRoom.orbitKey === startCtx.alias) {
             dismissFleetPanel(true);
             return;
@@ -10614,14 +10664,15 @@
       if (!placeEntry) {
         var sheetPlaceBtn = el("button", "pill-btn keeper-sheet-place", "Place patch");
         sheetPlaceBtn.type = "button";
-        var placeCtx = { alias: alias, inbox: kInbox };
+        var placeCtx = { alias: alias, inbox: kInbox, scope: nextScope };
         sheetPlaceBtn.addEventListener("pointerdown", function (event) {
           if (event && typeof event.stopPropagation === "function") event.stopPropagation();
         });
         sheetPlaceBtn.addEventListener("click", function (event) {
           if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+          if (!isMountedHeaderControl(subStore, "keeper-place", sheetPlaceBtn, placeCtx.scope)) return;
           var liveKeeper = data.keepers.get(placeCtx.alias);
-          if (!liveKeeper || str(liveKeeper.inbox) !== placeCtx.inbox || !canPlacePatch(placeCtx.alias)) return;
+          if (ui.roomId || ui.keeperAlias !== placeCtx.alias || !liveKeeper || str(liveKeeper.inbox) !== placeCtx.inbox || !canPlacePatch(placeCtx.alias)) return;
           startPlacePatch(placeCtx.alias, "keeper-place-patch:" + placeCtx.alias);
         });
         placeEntry = { node: sheetPlaceBtn, ctx: placeCtx };
@@ -10660,10 +10711,13 @@
       var expandKeeperBtn = actStore.get("sheet-expand");
       var expandLabel = ui.sheetExpanded ? "Show map" : "Expand";
       if (!expandKeeperBtn) {
+        var expandKeeperAlias = alias;
+        var expandKeeperScope = nextScope;
         expandKeeperBtn = el("button", "pill-btn sheet-expand-btn", expandLabel);
         expandKeeperBtn.type = "button";
         expandKeeperBtn.addEventListener("click", function () {
-          if (!ui.keeperAlias) return;
+          if (!isMountedHeaderControl(actStore, "sheet-expand", expandKeeperBtn, expandKeeperScope)) return;
+          if (ui.roomId || ui.keeperAlias !== expandKeeperAlias || viewport().w >= 900 || !isWorldMode()) return;
           ui.sheetExpanded = !ui.sheetExpanded;
           render();
           focusKey("sheet-expand");
