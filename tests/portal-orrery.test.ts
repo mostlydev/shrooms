@@ -9165,3 +9165,140 @@ test("G47 sheet header hover stability: room header keeps keeper-link, narrow Ex
   await t.click(roomMenu);
   expect(objectMenu.hidden).toBe(true);
 });
+
+test("G47 sheet header hover stability: Place patch requires exact keeper inbox and alias match across keeper-first SSE ordering, pre-paint world mismatch, and preserves unbound keepers", async () => {
+  const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  function makeWorld(eastPatch: { key: string; alias: string; x?: number; y?: number; version?: number }) {
+    return {
+      world_id: "g47placeinbox1",
+      layout_version: 1,
+      terrain_seed: "seed-g47-place-inbox",
+      topology_revision: 1,
+      patches: [
+        { key: "unassigned", kind: "unassigned", alias: null, x: 0, y: 0, radius: 136, version: 1 },
+        { key: eastPatch.key, kind: "keeper", alias: eastPatch.alias, x: eastPatch.x ?? 420, y: eastPatch.y ?? -20, radius: 136, version: eastPatch.version ?? 1 },
+        { key: "unbound-patch-1", kind: "keeper", alias: "unbound-keeper", x: -420, y: 40, radius: 136, version: 1 }
+      ],
+      rooms: {}
+    };
+  }
+  const initialSnap = {
+    api: 1,
+    launch: "g47-place-inbox-launch",
+    rev: 1,
+    host: "local-host",
+    rooms: [],
+    archived_rooms: [],
+    keepers: [
+      { alias: "east-keeper", harness: "claude", reachable: true, inbox: "inbox-east-1", sets: [], menu: [] },
+      { alias: "unbound-keeper", harness: "codex", reachable: true, sets: [], menu: [] }
+    ],
+    needs: [],
+    workers: [],
+    shared_goals: [],
+    world: makeWorld({ key: "inbox-east-1", alias: "east-keeper" })
+  };
+
+  let heldRenderTimers: Array<() => void> = [];
+  let holdQueuedRender = false;
+  let nextTimerId = 1;
+  const t = await themeWithActions({
+    snapshot: initialSnap as unknown as ReturnType<typeof fixtureSnapshot>,
+    width: 1200,
+    actions: () => [
+      { name: "room.message", confirm: false },
+      { name: "map.place_patch", confirm: false }
+    ],
+    act: async (name, args) => {
+      calls.push({ name: String(name), args: (args ?? {}) as Record<string, unknown> });
+      return { ok: true, result: { x: 444, y: -20 } };
+    },
+    globals: {
+      setTimeout: (fn: () => void, ms?: number) => {
+        if (holdQueuedRender) {
+          heldRenderTimers.push(fn);
+          return nextTimerId++;
+        }
+        return setTimeout(fn, ms);
+      }
+    }
+  });
+  const ctxRaf = t.context as unknown as { requestAnimationFrame?: (fn: () => void) => number };
+  const origRaf = ctxRaf.requestAnimationFrame;
+  ctxRaf.requestAnimationFrame = (fn: () => void) => {
+    if (holdQueuedRender) {
+      heldRenderTimers.push(fn);
+      return nextTimerId++;
+    }
+    return origRaf ? origRaf(fn) : (setTimeout(fn, 0) as unknown as number);
+  };
+  const flushHeldRenders = async () => {
+    holdQueuedRender = false;
+    while (heldRenderTimers.length) {
+      const fns = heldRenderTimers.splice(0);
+      for (const fn of fns) fn();
+    }
+    await sleep(20);
+  };
+
+  await t.click(t.byKey("orbit:east-keeper")!);
+  const getPlaceBar = () => findAll([t.dom.document.body], n => n.id === "place-patch-bar")[0] ?? null;
+  const isPlaceBarOpen = () => { const bar = getPlaceBar(); return Boolean(bar && !bar.hidden); };
+  const oldPlaceBtn = t.byKey("keeper-place-patch:east-keeper")!;
+  expect(oldPlaceBtn).toBeDefined();
+
+  // 1. Keeper frame arrives BEFORE world frame (stream.ts ordering): old Place unmounts, no stale Place opens.
+  await t.pushFrame("keeper", { alias: "east-keeper", harness: "claude", reachable: true, inbox: "inbox-east-2", sets: [], menu: [] });
+  expect(oldPlaceBtn.isConnected).toBe(false);
+  expect(t.byKey("keeper-place-patch:east-keeper")).toBeUndefined();
+  await t.click(oldPlaceBtn);
+  expect(isPlaceBarOpen()).toBe(false);
+  expect(calls).toHaveLength(0);
+
+  // 2. Matching world arrives: new Place mounts and targets exact conversation_inbox "inbox-east-2".
+  await t.pushFrame("world", makeWorld({ key: "inbox-east-2", alias: "east-keeper", x: 420, y: -20 }));
+  const newPlaceBtn = t.byKey("keeper-place-patch:east-keeper")!;
+  expect(newPlaceBtn).toBeDefined();
+  expect(newPlaceBtn).not.toBe(oldPlaceBtn);
+  await t.click(newPlaceBtn);
+  expect(isPlaceBarOpen()).toBe(true);
+  expect(calls).toHaveLength(0);
+  const confirmBtn = findAll([getPlaceBar()!], n => n.tag === "button" && n.textContent.includes("Confirm"))[0]!;
+  await t.click(confirmBtn);
+  expect(calls).toHaveLength(1);
+  expect(calls[0]!.name).toBe("map.place_patch");
+  expect(calls[0]!.args.conversation_inbox).toBe("inbox-east-2");
+  expect(isPlaceBarOpen()).toBe(false);
+
+  // 3a. Mismatched world (different patch key) arrives BEFORE click on still-mounted Place button (held paint): click no-ops.
+  await t.click(t.byKey("orbit:east-keeper")!);
+  const mountedPlace1 = t.byKey("keeper-place-patch:east-keeper")!;
+  expect(mountedPlace1).toBeDefined();
+  holdQueuedRender = true;
+  await t.pushFrame("world", makeWorld({ key: "inbox-east-3", alias: "east-keeper" }));
+  expect(mountedPlace1.isConnected).toBe(true);
+  await t.click(mountedPlace1);
+  expect(isPlaceBarOpen()).toBe(false);
+  await flushHeldRenders();
+  expect(t.byKey("keeper-place-patch:east-keeper")).toBeUndefined();
+
+  // 3b. Mismatched world (same inbox key, different alias) arrives BEFORE click on still-mounted Place button: click no-ops.
+  await t.pushFrame("world", makeWorld({ key: "inbox-east-2", alias: "east-keeper" }));
+  const mountedPlace2 = t.byKey("keeper-place-patch:east-keeper")!;
+  expect(mountedPlace2).toBeDefined();
+  holdQueuedRender = true;
+  await t.pushFrame("world", makeWorld({ key: "inbox-east-2", alias: "other-keeper" }));
+  expect(mountedPlace2.isConnected).toBe(true);
+  await t.click(mountedPlace2);
+  expect(isPlaceBarOpen()).toBe(false);
+  await flushHeldRenders();
+  expect(t.byKey("keeper-place-patch:east-keeper")).toBeUndefined();
+
+  // 4. Legitimate unbound keeper (no inbox) still resolves by alias and opens Place patch cleanly.
+  await t.click(t.byKey("orbit:unbound-keeper")!);
+  const unboundPlaceBtn = t.byKey("keeper-place-patch:unbound-keeper")!;
+  expect(unboundPlaceBtn).toBeDefined();
+  await t.click(unboundPlaceBtn);
+  expect(isPlaceBarOpen()).toBe(true);
+  expect(calls).toHaveLength(1);
+});

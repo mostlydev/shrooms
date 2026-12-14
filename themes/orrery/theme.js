@@ -3260,8 +3260,10 @@
     if (!isWorldMode() || !alias || !data.world) return null;
     var byPatch = worldPatchMap(data.world);
     var inbox = keeperInbox(alias);
-    var patch = (inbox && byPatch.byKey.get(inbox)) || byPatch.byAlias.get(alias) || null;
-    if (!patch || patch.kind !== "keeper") return null;
+    var patch = inbox
+      ? (byPatch.byKey.get(inbox) || null)
+      : (byPatch.byAlias.get(alias) || null);
+    if (!patch || patch.kind !== "keeper" || patch.alias !== alias) return null;
     return patch;
   }
 
