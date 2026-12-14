@@ -1050,4 +1050,75 @@ describe("G49 overdue blocker checks and explicit waiting-for-operator deferrals
     expect(b4Entry?.overdue?.state).toBe("waiting_for_operator");
     expect(b4Entry?.overdue?.explicit_wait?.reason).toBeUndefined();
   });
+
+  test("stale initial_overdue reservation retires at both can_send and on_queue when an explicit wait is recorded and already expires before gate resumes, leaving strictly one wait_expired check", async () => {
+    for (const gate of ["can_send", "on_queue"] as const) {
+      const h = makeHarness();
+      const pid = 43001;
+      const started = "2026-12-14T11:55:00Z";
+      h.registerAndDesignate(h.service, "keeper-a", KEEPER_A, THREAD_A, pid, started, [h.roomId]);
+
+      const blocker = h.service.addBlocker({ room_id: h.roomId, agent_id: MEMBER, body: `Gate race ${gate}?` });
+      await h.service.flushWakes(h.roomId);
+      const before = h.requests.length;
+
+      h.advanceMs(15 * 60_000);
+      let injected = false;
+      const injectExpiredWait = () => {
+        if (injected) return;
+        injected = true;
+        h.service.recordKeeperBlockerWait({
+          room_id: h.roomId,
+          blocker_id: blocker.blocker_id,
+          agent_id: OPERATOR,
+          is_operator: true,
+          asked_operator: true,
+          until: "1m",
+          reason: `Wait injected before ${gate}`
+        });
+        // Advance past the 1m wait's review_at BEFORE gate resumes!
+        h.advanceMs(2 * 60_000);
+      };
+
+      h.setDeliver(async (req) => {
+        if (gate === "can_send") {
+          injectExpiredWait();
+          if (req.can_send && !req.can_send()) return { outcome: "failed", error: "not_admitted" };
+        } else {
+          if (req.can_send && !req.can_send()) return { outcome: "failed", error: "not_admitted" };
+          injectExpiredWait();
+          if (req.on_queue && !req.on_queue()) return { outcome: "failed", error: "not_admitted" };
+        }
+        h.requests.push(req);
+        return { outcome: "queued" };
+      });
+
+      // Stale initial_overdue is retired with ZERO writes.
+      const raced = await h.service.sweepOverdueKeeperBlockers({ now: h.now() });
+      expect(raced.delivered_batches).toBe(0);
+      expect(h.requests).toHaveLength(before);
+
+      const initialRow = h.service.db.prepare<[string, number], { status: string; retired_reason: string | null }>(
+        "SELECT status, retired_reason FROM keeper_blocker_checks WHERE room_id = ? AND blocker_id = ? AND check_kind = 'initial_overdue'"
+      ).get(h.roomId, Number(blocker.blocker_id.slice(1)))!;
+      expect(initialRow.status).toBe("retired");
+      expect(initialRow.retired_reason).toBe("explicit_wait_recorded");
+
+      // Repeated sweeps send strictly ONE fresh wait_expired check for that wait_id.
+      h.setDeliver(undefined);
+      const [s1, s2] = await Promise.all([
+        h.service.sweepOverdueKeeperBlockers({ now: h.now() }),
+        h.service.sweepOverdueKeeperBlockers({ now: h.now() })
+      ]);
+      expect(s1.reserved_checks + s2.reserved_checks).toBe(1);
+      expect(s1.delivered_batches + s2.delivered_batches).toBe(1);
+      expect(h.requests).toHaveLength(before + 1);
+      expect(h.requests.at(-1)!.text).toContain("wait expired");
+
+      // One more sweep sends zero duplicates.
+      const s3 = await h.service.sweepOverdueKeeperBlockers({ now: h.now() });
+      expect(s3.reserved_checks).toBe(0);
+      expect(h.requests).toHaveLength(before + 1);
+    }
+  });
 });

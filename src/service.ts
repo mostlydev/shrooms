@@ -9869,13 +9869,14 @@ export class TalkingStickService {
                 continue;
               }
             } else {
-              // If an active non-expired explicit wait was recorded after claim, defer cleanly.
-              const activeWait = this.db.prepare<[string, number, string], { review_at: string }>(`
-                SELECT review_at FROM keeper_blocker_waits
+              // Any unsuperseded explicit wait in this epoch (even if already expired by gate time)
+              // supersedes the pre-write initial_overdue check so wait_expired runs cleanly once.
+              const activeWait = this.db.prepare<[string, number, string], { wait_id: number }>(`
+                SELECT wait_id FROM keeper_blocker_waits
                 WHERE room_id = ? AND blocker_id = ? AND superseded_at IS NULL AND designation_epoch = ?
                 ORDER BY wait_id DESC LIMIT 1
               `).get(entry.room_id, entry.blocker_num, entry.designation_epoch);
-              if (activeWait && Date.parse(activeWait.review_at) > gateNowMs) {
+              if (activeWait) {
                 toRetire.push({ check_id: entry.check_id, reason: "explicit_wait_recorded" });
                 continue;
               }
