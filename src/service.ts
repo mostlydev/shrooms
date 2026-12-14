@@ -6761,6 +6761,7 @@ export class TalkingStickService {
       .all(inbox.inbox_id, inbox.agent_id, inbox.harness_session_id, inbox.host_id, inbox.transport);
 
     for (const row of noticeCandidates) {
+      if (this.getRoomRow(row.room_id)?.archived_at) continue;
       const designated = Boolean(this.db.prepare(
         "SELECT 1 FROM room_keepers WHERE room_id = ? AND inbox_id = ?"
       ).get(row.room_id, inbox.inbox_id));
@@ -6832,6 +6833,7 @@ export class TalkingStickService {
       .all(convInbox, inbox.agent_id, inbox.harness_session_id, inbox.host_id, inbox.transport, inbox.address);
 
     for (const reply of replyCandidates) {
+      if (this.getRoomRow(reply.room_id)?.archived_at) continue;
       if (!this.isVisitorReplyDeliveryActionable(reply)) {
         this.db.prepare(`UPDATE visitor_reply_deliveries
           SET status = 'failed', error = 'superseded', error_detail = NULL, auto_rearm_eligible = 0
@@ -8861,6 +8863,7 @@ export class TalkingStickService {
   }
 
   private async dispatchKeeperEvent(row: KeeperDeliveryRow, retryOnReattach = true): Promise<void> {
+    if (this.getRoomRow(row.room_id)?.archived_at) return;
     const claimKey = `keeper:${row.event_seq}`;
     const claimToken = ++this.deliveryClaimSeq;
     let claimAt = "";
@@ -8894,6 +8897,7 @@ export class TalkingStickService {
     let shouldRedispatch = false;
     try {
       const claimed = this.writeTransaction(() => {
+        if (this.getRoomRow(row.room_id)?.archived_at) return null;
         claimAt = this.now().toISOString();
         const updated = this.db.prepare(`UPDATE keeper_deliveries
           SET status = 'dispatching', attempted_at = ?
@@ -9066,6 +9070,7 @@ export class TalkingStickService {
   }
 
   private async dispatchVisitorReplyDelivery(row: VisitorReplyDeliveryRow, retryOnReattach = true): Promise<void> {
+    if (this.getRoomRow(row.room_id)?.archived_at) return;
     const claimKey = `reply:${row.request_id}:${row.event_seq}`;
     const claimToken = ++this.deliveryClaimSeq;
     let claimAt = "";
@@ -9111,6 +9116,7 @@ export class TalkingStickService {
     let shouldRedispatch = false;
     try {
       const claimed = this.writeTransaction(() => {
+        if (this.getRoomRow(row.room_id)?.archived_at) return null;
         claimAt = this.now().toISOString();
         const updated = this.db.prepare(`UPDATE visitor_reply_deliveries
           SET status = 'dispatching', attempted_at = ?

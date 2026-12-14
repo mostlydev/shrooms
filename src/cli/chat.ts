@@ -2286,13 +2286,14 @@ export async function runChatSession(
     const inFlight = keeperStatus?.in_flight_unknown ?? 0;
     const bits = [
       current.reachable ? "live" : "unverified",
-      recoverable > 0
-        ? `${recoverable} recoverable${keeperStatus?.failed_error ? `: ${sanitizeChatText(keeperStatus.failed_error)}` : ""}`
-        : "",
+      recoverable > 0 ? `${recoverable} recoverable` : "",
       manual > 0
         ? `${manual} manual review${legacy > 0 ? ` (${legacy} pre-upgrade)` : ""}`
         : "",
-      inFlight > 0 ? `${inFlight} in-flight` : ""
+      inFlight > 0 ? `${inFlight} in-flight` : "",
+      (recoverable > 0 || manual > 0) && keeperStatus?.failed_error
+        ? `latest: ${sanitizeChatText(keeperStatus.failed_error)}`
+        : ""
     ].filter(Boolean);
     const nav = [
       !current.reachable || recoverable > 0 || manual > 0 || inFlight > 0 ? "/keeper" : "",

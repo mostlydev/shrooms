@@ -632,14 +632,15 @@ function renderHealthSummaryText(summary: HealthSummaryResult): string {
   if (keeperNeedsAttention && summary.keeper) {
     const bits = [
       summary.keeper.reachable ? "process live" : "process unverified",
-      summary.keeper.recoverable_failed > 0
-        ? `${summary.keeper.recoverable_failed} recoverable${summary.keeper.failed_error ? `: ${sanitizeChatText(summary.keeper.failed_error)}` : ""}`
-        : "",
+      summary.keeper.recoverable_failed > 0 ? `${summary.keeper.recoverable_failed} recoverable` : "",
       summary.keeper.manual_failed > 0
         ? `${summary.keeper.manual_failed} manual review${summary.keeper.legacy_failed > 0 ? ` (${summary.keeper.legacy_failed} pre-upgrade)` : ""}`
         : "",
       summary.keeper.in_flight_unknown > 0
         ? `${summary.keeper.in_flight_unknown} in-flight`
+        : "",
+      (summary.keeper.recoverable_failed > 0 || summary.keeper.manual_failed > 0) && summary.keeper.failed_error
+        ? `latest: ${sanitizeChatText(summary.keeper.failed_error)}`
         : ""
     ].filter(Boolean);
     const guide = summary.keeper.manual_failed > 0 || summary.keeper.in_flight_unknown > 0
@@ -669,13 +670,14 @@ function renderHealthText(result: HealthCliResult, callerAgentId: string): strin
     const inFlight = result.keeper.in_flight_unknown ?? 0;
     const bits = [
       result.keeper.reachable ? "process live" : "process unverified",
-      recoverable > 0
-        ? `${recoverable} recoverable${result.keeper.failed_error ? `: ${sanitizeChatText(result.keeper.failed_error)}` : ""}`
-        : "",
+      recoverable > 0 ? `${recoverable} recoverable` : "",
       manual > 0
         ? `${manual} manual review${legacy > 0 ? ` (${legacy} pre-upgrade)` : ""}`
         : "",
-      inFlight > 0 ? `${inFlight} in-flight` : ""
+      inFlight > 0 ? `${inFlight} in-flight` : "",
+      (recoverable > 0 || manual > 0) && result.keeper.failed_error
+        ? `latest: ${sanitizeChatText(result.keeper.failed_error)}`
+        : ""
     ].filter(Boolean);
     lines.push(`  Keeper:   ${sanitizeChatText(result.keeper.alias)} (${bits.join(", ")})`);
   }

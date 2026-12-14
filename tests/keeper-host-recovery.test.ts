@@ -678,7 +678,7 @@ describe("G49 keeper host-PID recovery, identity fencing, reconciliation, and vi
 
     // 2. tt status --text surfaces durable unreachable + recoverable keeper line independent of new events.
     handleHealthCommand(runtime, parseCommand(["status", h.workspace, "--text"]));
-    expect(readOut()).toContain("Keeper:   vis-keeper (process unverified, 1 recoverable: keeper_process_unverified)");
+    expect(readOut()).toContain("Keeper:   vis-keeper (process unverified, 1 recoverable, latest: keeper_process_unverified)");
 
     // 3. Provably legacy failed row (auto_rearm_eligible=0, recovery_provenance='legacy') on a live keeper:
     //    keeperInboxCatchUp is read-only and tt keeper inbox --text refuses a false all-clear.

@@ -4706,8 +4706,8 @@ describe("/keeper list and the /keeper set picker", () => {
     try {
       await until(() => state.out.includes("[beta · unverified · 1 recoverable]"));
       input.write("/keeper\r");
-      await until(() => state.out.includes("1 recoverable: keeper_process_unverified"));
-      expect(state.out).toContain("Keeper: beta (codex:beta, unverified, 1 recoverable: keeper_process_unverified) · /keeper");
+      await until(() => state.out.includes("latest: keeper_process_unverified"));
+      expect(state.out).toContain("Keeper: beta (codex:beta, unverified, 1 recoverable, latest: keeper_process_unverified) · /keeper");
     } finally {
       input.write("/quit\r");
       await session;
