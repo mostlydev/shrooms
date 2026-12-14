@@ -444,7 +444,7 @@
   }
 
   var CORE_D = 148;
-  var FOCUS_CAP_H = 22;
+  var FOCUS_CAP_H = 26;
   var FOCUS_EDGE_PAD = 8;
 
   /** The room core and its member satellites inside a width x height area. */
@@ -473,7 +473,7 @@
       var coreD = CORE_D * s;
       var satD = SAT_D * s;
       var satOuterR = satD * 0.57;
-      var coreGap = Math.max(8, 14 * s);
+      var coreGap = Math.max(10, 20 * s);
       var peerGap = Math.max(8, 12 * s);
       var capH = FOCUS_CAP_H * Math.max(0.82, s);
       var satHalfW = Math.max(satOuterR, 56 * Math.max(0.8, s));
@@ -1562,6 +1562,7 @@
     inviteOpener: null,
     inviteViews: new Map(),
     modelViews: new Map(),
+    modelPopover: null,
     keeperOpen: false,
     keeperPanelEl: null,
     keeperOpenView: {},
@@ -3731,6 +3732,7 @@
 
   function closeAll() {
     ui.placePatch = null;
+    closeModelPopover(false);
     var activeRoomId = ui.focusTransition && ui.focusTransition.roomId
       ? ui.focusTransition.roomId
       : ui.roomId;
@@ -4136,6 +4138,12 @@
   movePreviewBox.setAttribute("role", "dialog");
   movePreviewBox.setAttribute("aria-label", "Move room");
   body.appendChild(movePreviewBox);
+  var modelPopoverEl = el("section", "model-popover");
+  modelPopoverEl.id = "model-popover";
+  modelPopoverEl.hidden = true;
+  modelPopoverEl.setAttribute("role", "dialog");
+  modelPopoverEl.setAttribute("aria-label", "Model choices");
+  body.appendChild(modelPopoverEl);
   var managementNotice = el("p", "management-notice");
   managementNotice.setAttribute("role", "status");
   managementNotice.hidden = true;
@@ -5285,6 +5293,7 @@
     }
     renderPlacePatchBar();
     renderManagement();
+    renderModelPopover();
     renderMovePreview();
     // The field that had the focus may have been rebuilt: the node now kept under its key is the one to focus.
     if (previous && keyed.get(previous) !== doc.activeElement) {
@@ -7994,6 +8003,501 @@
     return state;
   }
 
+  function memberActivityKind(agent, state) {
+    if (state === "held") return "held";
+    if (state === "lost") return "lost";
+    if (state === "unknown") return "unknown";
+    var doing = str(agent && agent.doing);
+    if (state === "working" || (state === "stick" && doing)) {
+      if (/tool/i.test(doing)) return "tool";
+      if (/generat|model|think|writ/i.test(doing)) return "generating";
+      if (/permission|denying/i.test(doing)) return "permission";
+      if (state === "stick") return "stick";
+      return "working";
+    }
+    if (state === "stick") return "stick";
+    return "idle";
+  }
+
+  function svgActivityGlyph(kind) {
+    var svg = svgEl("svg", { "class": "activity-glyph is-" + kind, viewBox: "0 0 16 16", "aria-hidden": "true" });
+    if (kind === "tool") {
+      svg.appendChild(svgEl("path", { d: "M10.4 3.2a2.6 2.6 0 0 0-3.3 3.3L3.3 10.3a1.4 1.4 0 0 0 2 2l3.8-3.8a2.6 2.6 0 0 0 3.3-3.3l-1.5 1.5-1.6-1.6z" }));
+    } else if (kind === "generating") {
+      svg.appendChild(svgEl("path", { d: "M8 2.2v11.6M2.2 8h11.6M4.1 4.1l7.8 7.8M11.9 4.1l-7.8 7.8" }));
+    } else if (kind === "permission") {
+      svg.appendChild(svgEl("path", { d: "M8 2.2l4.8 2v3.6c0 2.9-2 5-4.8 6-2.8-1-4.8-3.1-4.8-6V4.2z" }));
+    } else if (kind === "stick") {
+      svg.appendChild(svgEl("path", { d: "M3 13l7.2-7.2M10.8 3.2l2 2M12.2 2.4l1.4 1.4" }));
+    } else if (kind === "held") {
+      svg.appendChild(svgEl("rect", { x: 4, y: 7.4, width: 8, height: 5.8, rx: 1.4 }));
+      svg.appendChild(svgEl("path", { d: "M5.8 7.4V5.6a2.2 2.2 0 0 1 4.4 0v1.8" }));
+    } else if (kind === "working") {
+      svg.appendChild(svgEl("path", { d: "M9.2 2.2L4.4 8.6h3.4L6.8 13.8l4.8-6.4H8.2z" }));
+    } else if (kind === "lost") {
+      svg.appendChild(svgEl("circle", { cx: 8, cy: 8, r: 4.8 }));
+      svg.appendChild(svgEl("path", { d: "M4.6 11.4l6.8-6.8" }));
+    } else if (kind === "unknown") {
+      svg.appendChild(svgEl("path", { d: "M6.1 6.1a2 2 0 1 1 3.1 1.7c-.8.5-1.2 1-1.2 1.9" }));
+      svg.appendChild(svgEl("circle", { cx: 8, cy: 12.2, r: 0.7 }));
+    } else {
+      svg.appendChild(svgEl("circle", { cx: 8, cy: 8, r: 3.2 }));
+    }
+    return svg;
+  }
+
+  function memberOrbCompactStateText(agent, state) {
+    if ((state === "working" || state === "lost" || (state === "stick" && str(agent && agent.doing))) && agent.since) {
+      var age = ago(agent.since);
+      if (age) return age;
+    }
+    return state;
+  }
+
+  function memberOrbAriaLabel(label, state, stateText, line, queued) {
+    var text = label + ", " + stateText;
+    if (line && line !== state && line !== stateText) text += ": " + line;
+    if (queued) text += ", " + queuedText(queued);
+    return text;
+  }
+
+  function memberOrbTooltip(agent, stateText, line, isHeld) {
+    var detail = Portal.memberDetail(agent);
+    if (isHeld) return detail + (line ? " · " + line : "");
+    var parts = [detail, stateText];
+    if (line && line !== stateText && line !== agentState(agent)) parts.push(line);
+    return parts.join(" · ");
+  }
+
+  function observedEffortOf(model) {
+    if (!model || typeof model !== "object") return "";
+    if (typeof model.thread_effort === "string" && model.thread_effort.trim() &&
+        model.thread_effort_source !== "configured" && model.thread_effort_source !== "unknown") {
+      return model.thread_effort.trim();
+    }
+    if (typeof model.effort === "string" && model.effort.trim() &&
+        model.effort_source !== "configured" && model.effort_source !== "unknown") {
+      return model.effort.trim();
+    }
+    if (model.effort && typeof model.effort === "object") {
+      if (typeof model.effort.thread === "string" && model.effort.thread.trim() &&
+          model.effort.thread_source === "observed") {
+        return model.effort.thread.trim();
+      }
+      if (typeof model.effort.observed === "string" && model.effort.observed.trim()) return model.effort.observed.trim();
+      if (typeof model.effort.last_turn === "string" && model.effort.last_turn.trim()) return model.effort.last_turn.trim();
+    }
+    return "";
+  }
+
+  function hasExplicitEffortSchema(model) {
+    if (!model || typeof model !== "object") return false;
+    var change = model.change || null;
+    return Object.prototype.hasOwnProperty.call(model, "thread_effort") ||
+      Object.prototype.hasOwnProperty.call(model, "configured_effort") ||
+      Object.prototype.hasOwnProperty.call(model, "default_effort") ||
+      Boolean(change && Object.prototype.hasOwnProperty.call(change, "requested_effort"));
+  }
+
+  function workerIdOfAgent(agent) {
+    if (!agent || typeof agent !== "object") return "";
+    if (agent.model && typeof agent.model.worker_id === "string" && agent.model.worker_id.trim()) {
+      return agent.model.worker_id.trim();
+    }
+    return typeof agent.worker_id === "string" && agent.worker_id.trim() ? agent.worker_id.trim() : "";
+  }
+
+  function workerIdOfKeeper(keeper) {
+    if (!keeper || typeof keeper !== "object" || !keeper.model) return "";
+    return typeof keeper.model.worker_id === "string" && keeper.model.worker_id.trim()
+      ? keeper.model.worker_id.trim()
+      : "";
+  }
+
+  function modelTargetIdentityKey(model, workerId, fallbackKey) {
+    var wid = (model && typeof model.worker_id === "string" && model.worker_id.trim())
+      ? model.worker_id.trim()
+      : (typeof workerId === "string" && workerId.trim() ? workerId.trim() : "");
+    return wid ? "worker:" + wid : fallbackKey;
+  }
+
+  function compactModelSummary(model, targetLabel) {
+    var who = targetLabel ? " for " + targetLabel : "";
+    if (!model) {
+      return {
+        text: "Model unknown",
+        ariaLabel: "Model unknown" + who + " — open model choices",
+        title: "Model unknown" + who,
+        isPending: false,
+        isUnknown: true,
+        isUnsupported: true
+      };
+    }
+    var observedModel = (model.thread && model.thread_source === "observed")
+      ? str(model.thread)
+      : (model.last_turn ? str(model.last_turn) : "");
+    var observedEffort = observedEffortOf(model);
+    var effortExplicit = hasExplicitEffortSchema(model);
+    var change = model.change || null;
+    var isPending = Boolean(change && (change.status === "queued" || change.status === "applying"));
+    var pendingModel = change ? (str(change.requested_model) || str(change.target_model) || "") : "";
+    var pendingEffort = change && typeof change.requested_effort === "string" ? change.requested_effort.trim() : "";
+    var pendingTarget = [pendingModel, pendingEffort].filter(Boolean).join(" · ") || "default";
+    var isUnsupported = model.supported === false;
+    var isUnknown = !observedModel && !isPending;
+    var effortPart = observedEffort
+      ? " · " + observedEffort
+      : (effortExplicit && observedModel ? " · unknown" : "");
+    var text = observedModel
+      ? observedModel + effortPart + (isPending ? " · pending" : "")
+      : isPending
+        ? "Model pending"
+        : "Model unknown";
+    var pendingNote = isPending ? ", pending " + pendingTarget : "";
+    var effortDetail = observedEffort ? " · effort " + observedEffort : " · effort unknown";
+    var detailBase = observedModel
+      ? "Model " + observedModel + effortDetail + " (observed)" + pendingNote
+      : isPending
+        ? "Model unknown, pending " + pendingTarget
+        : "Model unknown";
+    var actionHint = isUnsupported ? "inspect model details" : "choose model";
+    return {
+      text: text,
+      ariaLabel: detailBase + who + " — " + actionHint,
+      title: detailBase + (isUnsupported && model.unsupported_reason ? " · " + str(model.unsupported_reason) : ""),
+      isPending: isPending,
+      isUnknown: isUnknown,
+      isUnsupported: isUnsupported
+    };
+  }
+
+  function closeModelPopover(restoreFocus) {
+    var prev = ui.modelPopover;
+    ui.modelPopover = null;
+    if (prev && prev.openerKey) {
+      var prevBtn = keyed.get(prev.openerKey);
+      if (prevBtn) setNodeAttrIfChanged(prevBtn, "aria-expanded", "false");
+    }
+    if (modelPopoverEl) {
+      modelPopoverEl.hidden = true;
+      modelPopoverEl.textContent = "";
+    }
+    if (restoreFocus && prev && prev.openerKey) {
+      focusKey(prev.openerKey);
+    }
+  }
+
+  function openModelPopover(opts) {
+    if (!opts || !opts.workerId) return;
+    if (ui.modelPopover && ui.modelPopover.workerId === opts.workerId && ui.modelPopover.openerKey === opts.openerKey) {
+      closeModelPopover(true);
+      return;
+    }
+    if (ui.modelPopover && ui.modelPopover.openerKey) {
+      var oldBtn = keyed.get(ui.modelPopover.openerKey);
+      if (oldBtn) setNodeAttrIfChanged(oldBtn, "aria-expanded", "false");
+    }
+    closeManagement();
+    ui.modelPopover = {
+      workerId: opts.workerId,
+      roomId: opts.roomId || null,
+      alias: opts.alias || null,
+      openerKey: opts.openerKey || null
+    };
+    if (opts.openerKey) {
+      var nextBtn = keyed.get(opts.openerKey);
+      if (nextBtn) setNodeAttrIfChanged(nextBtn, "aria-expanded", "true");
+    }
+    renderModelPopover();
+    var firstKey = keyed.has("model-pop:choice:0") ? "model-pop:choice:0" : "model-pop:close";
+    focusKey(firstKey);
+  }
+
+  function resolveModelPopoverTarget() {
+    var pop = ui.modelPopover;
+    if (!pop || !pop.workerId) return null;
+    if (pop.roomId) {
+      if (ui.roomId !== pop.roomId) return null;
+      var room = roomById(pop.roomId);
+      if (!room) return null;
+      var agent = list(room.agents).find(function (a) { return workerIdOfAgent(a) === pop.workerId; }) || null;
+      if (!agent) return null;
+      return {
+        workerId: pop.workerId,
+        roomId: room.id,
+        alias: null,
+        label: Portal.memberLabel(agent, room),
+        model: agent.model || null
+      };
+    }
+    if (pop.alias) {
+      if (ui.roomId || ui.keeperAlias !== pop.alias) return null;
+      var keeper = data.keepers.get(pop.alias) || null;
+      if (!keeper || workerIdOfKeeper(keeper) !== pop.workerId) return null;
+      return {
+        workerId: pop.workerId,
+        roomId: null,
+        alias: pop.alias,
+        label: pop.alias,
+        model: keeper.model || null
+      };
+    }
+    return null;
+  }
+
+  function positionModelPopover() {
+    if (!ui.modelPopover || modelPopoverEl.hidden) return;
+    var vp = viewport();
+    var pad = 8;
+    var opener = ui.modelPopover.openerKey ? keyed.get(ui.modelPopover.openerKey) : null;
+    var anchor = opener && typeof opener.getBoundingClientRect === "function" ? opener.getBoundingClientRect() : null;
+    var popRect = typeof modelPopoverEl.getBoundingClientRect === "function" ? modelPopoverEl.getBoundingClientRect() : null;
+    var popW = popRect && popRect.width > 0 ? popRect.width : Math.min(272, Math.max(180, vp.w - 2 * pad));
+    var popH = popRect && popRect.height > 0 ? popRect.height : 220;
+    var left = anchor ? anchor.left : Math.round((vp.w - popW) / 2);
+    var top = anchor ? anchor.bottom + 6 : 80;
+    if (anchor && top + popH > vp.h - pad && anchor.top - popH - 6 >= pad) {
+      top = anchor.top - popH - 6;
+    }
+    left = Math.max(pad, Math.min(left, vp.w - popW - pad));
+    top = Math.max(pad, Math.min(top, vp.h - popH - pad));
+    modelPopoverEl.style.setProperty("left", px(Math.round(left)));
+    modelPopoverEl.style.setProperty("top", px(Math.round(top)));
+  }
+
+  function renderModelPopover() {
+    if (!modelPopoverEl) return;
+    modelPopoverEl.textContent = "";
+    var target = resolveModelPopoverTarget();
+    if (!target) {
+      ui.modelPopover = null;
+      modelPopoverEl.hidden = true;
+      return;
+    }
+    var model = target.model;
+    var workerId = target.workerId;
+    var roomId = target.roomId;
+    var summary = compactModelSummary(model, target.label);
+    var stateKey = "worker:" + workerId;
+    var state = modelViewState(stateKey, model, workerId);
+    modelPopoverEl.setAttribute("aria-label", "Model choices for " + target.label);
+    modelPopoverEl.hidden = false;
+
+    var head = el("div", "model-pop-head");
+    var meta = el("div", "model-pop-meta");
+    meta.appendChild(el("span", "model-pop-title", target.label));
+    meta.appendChild(el("span", "model-pop-sub", summary.text));
+    head.appendChild(meta);
+    var closeBtn = el("button", "icon-btn detail-close-btn");
+    closeBtn.type = "button";
+    closeBtn.setAttribute("aria-label", "Close model choices");
+    closeBtn.appendChild(svgCloseIcon());
+    keep(closeBtn, "model-pop:close");
+    closeBtn.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+      closeModelPopover(true);
+    });
+    head.appendChild(closeBtn);
+    modelPopoverEl.appendChild(head);
+
+    if (!model) {
+      modelPopoverEl.appendChild(el("p", "detail-line model-muted", "Model: unknown"));
+      positionModelPopover();
+      return;
+    }
+
+    var change = model.change || null;
+    var nextTurnModeObj = list(model.modes).find(function (m) { return m.mode === "next_turn"; }) || null;
+    var nextTurnTimingKind = (nextTurnModeObj && typeof nextTurnModeObj.applies === "string" && nextTurnModeObj.applies)
+      ? nextTurnModeObj.applies
+      : nextTurnModeObj && nextTurnModeObj.label === "Now" ? "now"
+      : nextTurnModeObj && nextTurnModeObj.label === "Next start" ? "next_start" : "next_turn";
+
+    if (change) {
+      var targetLabel = change.requested_model ? str(change.requested_model) : "default";
+      var statusText = change.status === "queued"
+        ? "Pending: " + targetLabel + " (" + (nextTurnTimingKind === "now" ? "applying now" : nextTurnTimingKind === "next_start" ? "next start" : "next turn") + ")"
+        : change.status === "applying" ? "Applying: " + targetLabel
+        : change.status === "applied" ? "Applied: " + targetLabel
+        : "Failed: " + (str(change.error) || "could not switch to " + targetLabel);
+      var statusRow = el("div", "model-status is-" + str(change.status));
+      statusRow.appendChild(el("span", "model-status-text", statusText));
+      if (change.status === "queued" && change.mode === "next_turn" && model.supported && model.fence && actionAvailable("worker.set_model")) {
+        var cancelQueuedBtn = el("button", "pill-btn model-inline-btn", "Cancel");
+        cancelQueuedBtn.type = "button";
+        cancelQueuedBtn.disabled = state.pending;
+        keep(cancelQueuedBtn, "model-pop:cancel-queued");
+        cancelQueuedBtn.addEventListener("click", function () {
+          submitModelChange(state, "model-pop", workerId, roomId, model.fence, null, "cancel_queued", false);
+        });
+        statusRow.appendChild(cancelQueuedBtn);
+      }
+      modelPopoverEl.appendChild(statusRow);
+    }
+
+    if (!model.supported) {
+      modelPopoverEl.appendChild(el("p", "detail-line model-muted", str(model.unsupported_reason) || "Model switching is not supported for this session."));
+      positionModelPopover();
+      return;
+    }
+    if (!model.fence || !actionAvailable("worker.set_model")) {
+      modelPopoverEl.appendChild(el("p", "detail-line model-muted", "Model changes are currently read-only."));
+      positionModelPopover();
+      return;
+    }
+
+    var choices = list(model.choices);
+    var rawModes = list(model.modes);
+    var currentFence = str(model.fence);
+    var currentDefault = model.default_model ? str(model.default_model) : null;
+    var observedCurrent = (model.thread && model.thread_source === "observed") ? str(model.thread) : "";
+    function choiceAppliesLive(selectedVal) {
+      if (selectedVal === MODEL_DEFAULT_VALUE) {
+        if (!currentDefault) return true;
+        var defEntry = choices.find(function (c) { return c.id === currentDefault; }) || null;
+        return defEntry ? defEntry.applies_live !== false : true;
+      }
+      var picked = choices.find(function (c) { return c.id === selectedVal; }) || null;
+      return picked ? picked.applies_live !== false : true;
+    }
+    function choiceVariant(selectedVal) {
+      if (selectedVal === MODEL_DEFAULT_VALUE) return null;
+      var picked = choices.find(function (c) { return c.id === selectedVal; }) || null;
+      return picked && typeof picked.variant === "string" ? picked.variant : null;
+    }
+    function effectiveModesFor(selectedVal) {
+      var liveAllowed = choiceAppliesLive(selectedVal);
+      if (liveAllowed || nextTurnTimingKind === "next_start") return rawModes;
+      return rawModes.map(function (m) {
+        if (m.mode !== "next_turn") return m;
+        return Object.assign({}, m, { enabled: false, reason: "Requires restart under this worker's current provider policy." });
+      });
+    }
+
+    // Invalidate stale confirmation or selection on fence/worker drift.
+    if (state.targetWorkerId && state.targetWorkerId !== workerId) {
+      state.targetWorkerId = workerId;
+      invalidateModelSelection(state, "Worker changed — review and select again.");
+    } else {
+      state.targetWorkerId = workerId;
+    }
+    if (state.confirmation && (state.confirmation.workerId !== workerId || state.confirmation.fence !== currentFence)) {
+      invalidateModelSelection(state, "Worker state changed — review and select again before confirming.");
+    }
+
+    var options = [];
+    if (currentDefault) {
+      options.push({
+        value: MODEL_DEFAULT_VALUE,
+        label: "Default (" + currentDefault + ")",
+        isCurrent: Boolean(!model.configured && observedCurrent && observedCurrent === currentDefault)
+      });
+    }
+    choices.forEach(function (choice) {
+      var isCur = Boolean(observedCurrent && (choice.id === observedCurrent || choice.resolved_model === observedCurrent));
+      options.push({
+        value: str(choice.id),
+        label: str(choice.label || choice.id),
+        isCurrent: isCur
+      });
+    });
+
+    var listEl = el("div", "model-pop-list");
+    listEl.setAttribute("role", "menu");
+    options.forEach(function (opt, idx) {
+      var btn = el("button", "model-pop-choice" + (opt.isCurrent ? " is-current" : ""));
+      btn.type = "button";
+      btn.disabled = state.pending;
+      btn.setAttribute("role", "menuitemradio");
+      btn.setAttribute("aria-checked", opt.isCurrent ? "true" : "false");
+      btn.appendChild(el("span", "model-pop-choice-label", opt.label));
+      if (opt.isCurrent) btn.appendChild(el("span", "model-pop-choice-tag", "✓"));
+      keep(btn, "model-pop:choice:" + idx);
+      btn.addEventListener("click", function (event) {
+        if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+        if (state.pending) return;
+        var resolved = resolvedModelForChoice(model, opt.value);
+        var optModes = effectiveModesFor(opt.value);
+        var directMode = optModes.find(function (m) { return m.mode === "next_turn" && m.enabled && !m.requires_confirmation; }) || null;
+        var fallbackMode = optModes.find(function (m) { return m.enabled; }) || null;
+        state.selectedModel = opt.value;
+        state.userTouchedModel = true;
+        state.selectedWorkerId = workerId;
+        state.selectedFence = currentFence;
+        state.selectedDefaultModel = currentDefault;
+        state.selectedResolvedModel = resolved;
+        state.error = "";
+        state.note = "";
+        if (directMode) {
+          state.mode = directMode.mode;
+          state.confirmation = null;
+          var modelArg = opt.value === MODEL_DEFAULT_VALUE ? null : opt.value;
+          submitModelChange(state, "model-pop", workerId, roomId, currentFence, modelArg, directMode.mode, false, nextTurnTimingKind);
+          return;
+        }
+        if (fallbackMode) {
+          state.mode = fallbackMode.mode;
+          state.userTouchedMode = true;
+          state.confirmation = {
+            workerId: workerId,
+            fence: currentFence,
+            selectedModel: opt.value,
+            mode: fallbackMode.mode,
+            resolvedModel: resolved,
+            appliesLive: choiceAppliesLive(opt.value),
+            variant: choiceVariant(opt.value),
+            defaultModel: currentDefault
+          };
+          renderModelPopover();
+          focusKey("model-pop:confirm");
+        } else {
+          state.error = "No switch mode is currently available for that model.";
+          renderModelPopover();
+        }
+      });
+      listEl.appendChild(btn);
+    });
+    if (!options.length) {
+      modelPopoverEl.appendChild(el("p", "detail-line model-muted", "Waiting for live model list…"));
+    } else {
+      modelPopoverEl.appendChild(listEl);
+    }
+
+    if (state.confirmation && state.confirmation.workerId === workerId) {
+      var confirmModes = effectiveModesFor(state.confirmation.selectedModel);
+      var confirmModeObj = confirmModes.find(function (m) { return m.mode === state.confirmation.mode; }) || null;
+      var confirmBox = el("div", "model-pop-confirm");
+      confirmBox.appendChild(el("p", "detail-line", (confirmModeObj && confirmModeObj.warning) || "This change requires restarting the worker."));
+      var actions = el("div", "model-pop-actions");
+      var confirmBtn = el("button", "pill-btn", confirmModeObj && confirmModeObj.mode === "restart_fresh" ? "Confirm new session" : "Confirm restart");
+      confirmBtn.type = "button";
+      confirmBtn.disabled = state.pending;
+      keep(confirmBtn, "model-pop:confirm");
+      confirmBtn.addEventListener("click", function () {
+        var c = state.confirmation;
+        if (!c || state.pending) return;
+        var modelArg = c.selectedModel === MODEL_DEFAULT_VALUE ? null : c.selectedModel;
+        submitModelChange(state, "model-pop", workerId, roomId, currentFence, modelArg, c.mode, true, nextTurnTimingKind);
+      });
+      var cancelBtn = el("button", "pill-btn", "Cancel");
+      cancelBtn.type = "button";
+      keep(cancelBtn, "model-pop:cancel-confirm");
+      cancelBtn.addEventListener("click", function () {
+        state.confirmation = null;
+        renderModelPopover();
+        focusKey("model-pop:choice:0");
+      });
+      actions.appendChild(confirmBtn);
+      actions.appendChild(cancelBtn);
+      confirmBox.appendChild(actions);
+      modelPopoverEl.appendChild(confirmBox);
+    }
+
+    if (state.note) modelPopoverEl.appendChild(el("p", "detail-line model-muted", state.note));
+    if (state.error) modelPopoverEl.appendChild(el("p", "reason", state.error));
+    positionModelPopover();
+  }
+
   function memberLine(agent) {
     if (agent.hold) return holdSummary(agent.hold);
     var doing = str(agent.doing);
@@ -8125,37 +8629,74 @@
       var isHeld = state === "held" || Boolean(hold);
       var label = Portal.memberLabel(agent, room);
       var stateText = memberOrbStateText(agent, state);
+      var compactStateText = memberOrbCompactStateText(agent, state);
+      var activityKind = memberActivityKind(agent, state);
       var line = memberLine(agent);
+      var queued = queuedOf(agent);
       var upper = spot.y < layout.cy - 1;
       var compact = layout.satD < 64;
-      var orb = el("button", "member-orb is-" + state + (upper ? " is-upper" : "") + (compact ? " is-compact" : "") +
+      var seatStateClasses = " is-" + state + (upper ? " is-upper" : "") + (compact ? " is-compact" : "") +
         (hold && hold.folder_missing ? " is-folder-missing" : "") +
-        (ui.memberId === agent.id ? " is-selected" : ""));
+        (ui.memberId === agent.id ? " is-selected" : "");
+      var seat = el("div", "member-seat" + seatStateClasses);
+      seat.style.setProperty("--sat-d", px(layout.satD));
+      seat.style.setProperty("--caption-max-w", px(layout.captionMaxW));
+      place(seat, area.x + spot.x, area.y + spot.y);
+
+      var orb = el("button", "member-orb" + seatStateClasses);
       orb.type = "button";
-      orb.title = Portal.memberDetail(agent) + (isHeld && line ? " · " + line : "");
+      orb.title = memberOrbTooltip(agent, stateText, line, isHeld);
       orb.setAttribute("aria-pressed", ui.memberId === agent.id ? "true" : "false");
-      orb.setAttribute("aria-label", label + ", " + stateText + (line ? ": " + line : ""));
-      orb.style.setProperty("--sat-d", px(layout.satD));
-      orb.style.setProperty("--caption-max-w", px(layout.captionMaxW));
-      place(orb, area.x + spot.x, area.y + spot.y);
+      orb.setAttribute("aria-label", memberOrbAriaLabel(label, state, stateText, line, queued));
       keep(orb, "member:" + agent.id);
       wireManagement(orb, { kind: "member", room: room.id, id: agent.id, label: label });
       var disc = el("span", "member-disc");
       disc.appendChild(memberRing(agent));
       disc.appendChild(harnessMark(agent));
       disc.appendChild(el("span", "member-label", label));
-      // For a held member, the amber ring carries the state on the orbit; the reason lives in the sheet.
-      if (!isHeld) disc.appendChild(el("span", "member-state", stateText));
-      var queued = queuedOf(agent);
+      // For a held member, the amber ring and static held glyph carry the state on the orbit; the reason lives in the sheet.
+      var stateBadge = el("span", "member-state");
+      stateBadge.appendChild(svgActivityGlyph(activityKind));
+      if (!isHeld) stateBadge.appendChild(el("span", "member-state-text", compactStateText));
+      disc.appendChild(stateBadge);
       if (queued) {
         var badge = el("span", "queued-badge", queued.count);
         badge.title = queuedText(queued);
         disc.appendChild(badge);
       }
       orb.appendChild(disc);
-      if (line && !isHeld) orb.appendChild(el("span", "member-doing", line));
       orb.addEventListener("click", function () { selectMember(agent.id); });
-      focusLayer.appendChild(orb);
+      seat.appendChild(orb);
+
+      var seatWorkerId = workerIdOfAgent(agent);
+      if (seatWorkerId) {
+        var modelInfo = compactModelSummary(agent.model || null, label);
+        var modelKey = "focus-model:worker:" + seatWorkerId;
+        var modelBtn = el("button", "member-model-btn" +
+          (modelInfo.isPending ? " is-pending" : "") +
+          (modelInfo.isUnknown ? " is-unknown" : "") +
+          (modelInfo.isUnsupported ? " is-unsupported" : ""), modelInfo.text);
+        modelBtn.type = "button";
+        modelBtn.title = modelInfo.title;
+        modelBtn.setAttribute("aria-label", modelInfo.ariaLabel);
+        modelBtn.setAttribute("aria-haspopup", "dialog");
+        modelBtn.setAttribute("aria-expanded", Boolean(ui.modelPopover && ui.modelPopover.workerId === seatWorkerId && ui.modelPopover.openerKey === modelKey) ? "true" : "false");
+        keep(modelBtn, modelKey);
+        modelBtn.addEventListener("pointerdown", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+        });
+        modelBtn.addEventListener("keydown", function (event) {
+          if (event && (event.key === "Enter" || event.key === " ") && typeof event.stopPropagation === "function") {
+            event.stopPropagation();
+          }
+        });
+        modelBtn.addEventListener("click", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+          openModelPopover({ workerId: seatWorkerId, roomId: room.id, openerKey: modelKey });
+        });
+        seat.appendChild(modelBtn);
+      }
+      focusLayer.appendChild(seat);
     });
     if (add) {
       var spot = layout.members[agents.length];
@@ -8445,7 +8986,11 @@
         state.error = str(answer && answer.message) || "Could not update model.";
       }
       render();
-      focusKey(key + ":apply");
+      if (key === "model-pop") {
+        focusKey(keyed.has("model-pop:choice:0") ? "model-pop:choice:0" : "model-pop:close");
+      } else {
+        focusKey(key + ":apply");
+      }
     }, function (error) {
       state.pending = false;
       state.confirmation = null;
@@ -8457,6 +9002,8 @@
 
   function modelControlBlock(model, workerId, roomId, keyPrefix) {
     var wrap = el("div", "model-box");
+    wrap.tabIndex = -1;
+    keep(wrap, keyPrefix + ":box");
     if (!model) {
       wrap.appendChild(el("p", "detail-line model-muted", "Model: unknown"));
       return wrap;
@@ -8468,6 +9015,14 @@
       threadRow.appendChild(el("span", "model-source", str(model.thread_source)));
     }
     wrap.appendChild(threadRow);
+
+    var observedEffort = observedEffortOf(model);
+    if (observedEffort) {
+      var effortRow = el("p", "detail-line model-kv");
+      effortRow.appendChild(el("span", "model-k", "Effort: "));
+      effortRow.appendChild(el("span", "model-v", observedEffort));
+      wrap.appendChild(effortRow);
+    }
 
     var turnRow = el("p", "detail-line model-kv");
     turnRow.appendChild(el("span", "model-k", "Last turn: "));
@@ -8483,7 +9038,8 @@
       : nextTurnModeObj && nextTurnModeObj.label === "Now" ? "now"
       : nextTurnModeObj && nextTurnModeObj.label === "Next start" ? "next_start" : "next_turn";
 
-    var state = modelViewState(keyPrefix, model, workerId);
+    var stateKey = modelTargetIdentityKey(model, workerId, keyPrefix);
+    var state = modelViewState(stateKey, model, workerId);
     var change = model.change || null;
     if (change) {
       var statusCls = "model-status is-" + str(change.status);
@@ -8950,13 +9506,43 @@
       var queued = queuedOf(agent);
       if (queued) left.appendChild(el("span", "row-state", "· " + queuedText(queued)));
       row.appendChild(left);
-      var note = holder && holder.id === agent.id && state !== "stick" ? "holds the stick" : memberLine(agent);
-      row.appendChild(el("span", "row-note", note));
+      var note = holder && holder.id === agent.id && state !== "stick"
+        ? "holds the stick"
+        : (hold ? memberLine(agent) : "");
+      if (note) row.appendChild(el("span", "row-note", note));
       row.addEventListener("click", function () { selectMember(agent.id); });
       var target = { kind: "member", room: room.id, id: agent.id, label: Portal.memberLabel(agent, room) };
       wireManagement(row, target);
       var line = el("div", "management-member");
       line.appendChild(row);
+      var rowWorkerId = workerIdOfAgent(agent);
+      if (rowWorkerId) {
+        var rowModelInfo = compactModelSummary(agent.model || null, Portal.memberLabel(agent, room));
+        var rowModelKey = "row-model:worker:" + rowWorkerId;
+        var rowModelBtn = el("button", "pill-btn member-row-model-btn" +
+          (rowModelInfo.isPending ? " is-pending" : "") +
+          (rowModelInfo.isUnknown ? " is-unknown" : "") +
+          (rowModelInfo.isUnsupported ? " is-unsupported" : ""), rowModelInfo.text);
+        rowModelBtn.type = "button";
+        rowModelBtn.title = rowModelInfo.title;
+        rowModelBtn.setAttribute("aria-label", rowModelInfo.ariaLabel);
+        rowModelBtn.setAttribute("aria-haspopup", "dialog");
+        rowModelBtn.setAttribute("aria-expanded", Boolean(ui.modelPopover && ui.modelPopover.workerId === rowWorkerId && ui.modelPopover.openerKey === rowModelKey) ? "true" : "false");
+        keep(rowModelBtn, rowModelKey);
+        rowModelBtn.addEventListener("pointerdown", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+        });
+        rowModelBtn.addEventListener("keydown", function (event) {
+          if (event && (event.key === "Enter" || event.key === " ") && typeof event.stopPropagation === "function") {
+            event.stopPropagation();
+          }
+        });
+        rowModelBtn.addEventListener("click", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+          openModelPopover({ workerId: rowWorkerId, roomId: room.id, openerKey: rowModelKey });
+        });
+        line.appendChild(rowModelBtn);
+      }
       var trigger = managementTrigger(target);
       if (trigger) line.appendChild(trigger);
       section.appendChild(line);
@@ -10688,6 +11274,52 @@
       activeSubKeys.add("keeper-place");
     }
 
+    var keeperModelWorkerId = workerIdOfKeeper(keeper);
+    if (keeper && keeper.model && keeperModelWorkerId) {
+      var keeperModelInfo = compactModelSummary(keeper.model, alias);
+      var keeperModelCls = "pill-btn keeper-sheet-model" +
+        (keeperModelInfo.isPending ? " is-pending" : "") +
+        (keeperModelInfo.isUnknown ? " is-unknown" : "") +
+        (keeperModelInfo.isUnsupported ? " is-unsupported" : "");
+      var keeperModelKey = "keeper-header-model:worker:" + keeperModelWorkerId;
+      var modelEntry = subStore.get("keeper-model");
+      if (!modelEntry) {
+        var modelBtn = el("button", keeperModelCls, keeperModelInfo.text);
+        modelBtn.type = "button";
+        modelBtn.setAttribute("aria-haspopup", "dialog");
+        var modelCtx = { alias: alias, inbox: kInbox, scope: nextScope, workerId: keeperModelWorkerId, key: keeperModelKey };
+        modelBtn.addEventListener("pointerdown", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+        });
+        modelBtn.addEventListener("keydown", function (event) {
+          if (event && (event.key === "Enter" || event.key === " ") && typeof event.stopPropagation === "function") {
+            event.stopPropagation();
+          }
+        });
+        modelBtn.addEventListener("click", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+          if (!isMountedHeaderControl(subStore, "keeper-model", modelBtn, modelCtx.scope)) return;
+          var liveKeeper = data.keepers.get(modelCtx.alias);
+          if (ui.roomId || ui.keeperAlias !== modelCtx.alias || !liveKeeper || str(liveKeeper.inbox) !== modelCtx.inbox || workerIdOfKeeper(liveKeeper) !== modelCtx.workerId) return;
+          openModelPopover({ workerId: modelCtx.workerId, alias: modelCtx.alias, openerKey: modelCtx.key });
+        });
+        modelEntry = { node: modelBtn, ctx: modelCtx };
+        subStore.set("keeper-model", modelEntry);
+      }
+      modelEntry.ctx.alias = alias;
+      modelEntry.ctx.inbox = kInbox;
+      modelEntry.ctx.workerId = keeperModelWorkerId;
+      modelEntry.ctx.key = keeperModelKey;
+      if (modelEntry.node.className !== keeperModelCls) modelEntry.node.className = keeperModelCls;
+      setNodeTextIfChanged(modelEntry.node, keeperModelInfo.text);
+      if (modelEntry.node.title !== keeperModelInfo.title) modelEntry.node.title = keeperModelInfo.title;
+      setNodeAttrIfChanged(modelEntry.node, "aria-label", keeperModelInfo.ariaLabel);
+      setNodeAttrIfChanged(modelEntry.node, "aria-expanded", Boolean(ui.modelPopover && ui.modelPopover.workerId === keeperModelWorkerId && ui.modelPopover.openerKey === keeperModelKey) ? "true" : "false");
+      keep(modelEntry.node, keeperModelKey);
+      desiredSub.push(modelEntry.node);
+      activeSubKeys.add("keeper-model");
+    }
+
     if (ui.rename && ui.rename.note) {
       var renameNote = subStore.get("rename-note");
       if (!renameNote) {
@@ -10993,6 +11625,12 @@
     });
   }
   doc.addEventListener("pointerdown", function (event) {
+    if (ui.modelPopover) {
+      var popOpener = ui.modelPopover.openerKey ? keyed.get(ui.modelPopover.openerKey) : null;
+      if (!containsNode(modelPopoverEl, event.target) && !containsNode(popOpener, event.target)) {
+        closeModelPopover(true);
+      }
+    }
     if (!ui.manage || managementBox.contains?.(event.target) || keyed.get(ui.manage.opener)?.contains?.(event.target)) return;
     closeManagement();
     managementBox.hidden = true;
@@ -11092,6 +11730,11 @@
         if (typeof event.preventDefault === "function") event.preventDefault();
         closeMovePreview(true);
       }
+      return;
+    }
+    if (ui.modelPopover) {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      closeModelPopover(true);
       return;
     }
     if (ui.manage) {
