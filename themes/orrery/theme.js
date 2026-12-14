@@ -3424,7 +3424,8 @@
       requestArgsKey: null,
       staleReason: "",
       note: "",
-      pointerId: null
+      pointerId: null,
+      pointerSnapshot: null
     };
     render();
     focusKey("place-patch-confirm");
@@ -3445,6 +3446,23 @@
     p.requestArgsKey = null;
     renderPlacePatchBar();
     try { drawRegionsCanvas(clearingCanvas); } catch (error) { /* ignore */ }
+  }
+
+  function restorePlacePatchPointerSnapshot(expectedPointerId) {
+    var p = ui.placePatch;
+    if (!p || p.pending || !p.pointerSnapshot) return false;
+    var snap = p.pointerSnapshot;
+    if (expectedPointerId !== undefined && expectedPointerId !== null && snap.pointerId !== expectedPointerId) return false;
+    p.pointerSnapshot = null;
+    p.pointerId = null;
+    p.x = snap.x;
+    p.y = snap.y;
+    p.note = snap.note;
+    p.requestId = snap.requestId;
+    p.requestArgsKey = snap.requestArgsKey;
+    renderPlacePatchBar();
+    try { drawRegionsCanvas(clearingCanvas); } catch (error) { /* ignore */ }
+    return true;
   }
 
   function nudgePlacePatch(dx, dy) {
@@ -3469,7 +3487,7 @@
 
   async function confirmPlacePatch() {
     var p = ui.placePatch;
-    if (!p || p.pending) return;
+    if (!p || p.pending || p.pointerId !== null) return;
     syncPlacePatchDrift();
     if (p.staleReason) {
       renderPlacePatchBar();
@@ -3552,7 +3570,7 @@
     var hadBarFocus = Boolean(prevBarKey && prevBarKey.indexOf("place-patch-") === 0);
     var bar = ensurePlacePatchBar();
     var check = evaluatePlacePatchCollision(p);
-    var blocked = Boolean(p.pending || p.staleReason || !check.ok);
+    var blocked = Boolean(p.pending || p.staleReason || !check.ok || p.pointerId !== null);
     bar.hidden = false;
     bar.textContent = "";
     bar.classList.toggle("is-stale", Boolean(p.staleReason));
@@ -6131,6 +6149,11 @@
   }
   root.addEventListener?.("pagehide", flushPendingWorldCamera);
   root.addEventListener?.("beforeunload", flushPendingWorldCamera);
+  if (doc && typeof doc.addEventListener === "function") {
+    doc.addEventListener("visibilitychange", function () {
+      if (doc.visibilityState === "hidden" && ui.cameraSaveTimer !== null) flushPendingWorldCamera();
+    });
+  }
 
   function safeWorldArea(area) {
     var view = viewport();
@@ -11388,7 +11411,17 @@
 
   var cameraPointers = new Map();
   var cameraPinch = null;
+  var cameraPinchMoved = false;
   var cameraPanAnchor = null;
+  function makeCameraPinchAnchor() {
+    var pts = Array.from(cameraPointers.values());
+    if (pts.length !== 2) return null;
+    return {
+      dist: Math.max(1, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y)),
+      midX: (pts[0].x + pts[1].x) / 2,
+      midY: (pts[0].y + pts[1].y) / 2
+    };
+  }
   function isCameraGroundTarget(target) {
     if (!target || typeof target.closest !== "function") return true;
     return !target.closest(
@@ -11411,22 +11444,34 @@
         }
         if (cameraPointers.size === 1 && !ui.placePatch.pending) {
           ui.placePatch.pointerId = event.pointerId;
+          ui.placePatch.pointerSnapshot = {
+            pointerId: event.pointerId,
+            x: ui.placePatch.x,
+            y: ui.placePatch.y,
+            note: ui.placePatch.note,
+            requestId: ui.placePatch.requestId,
+            requestArgsKey: ui.placePatch.requestArgsKey
+          };
           var pView = projectionViewport();
           var wp = screenToWorld(event.clientX, event.clientY, ui.camera, pView.w, pView.h);
+          var prevX = ui.placePatch.x;
+          var prevY = ui.placePatch.y;
           setPlacePatchWorldPos(wp.x, wp.y);
+          if (ui.placePatch && ui.placePatch.x === prevX && ui.placePatch.y === prevY) renderPlacePatchBar();
           cameraPanAnchor = null;
           cameraPinch = null;
+          cameraPinchMoved = false;
         } else if (cameraPointers.size === 2) {
+          restorePlacePatchPointerSnapshot();
           ui.placePatch.pointerId = null;
-          var pPts = Array.from(cameraPointers.values());
-          cameraPinch = {
-            dist: Math.max(1, Math.hypot(pPts[1].x - pPts[0].x, pPts[1].y - pPts[0].y)),
-            midX: (pPts[0].x + pPts[1].x) / 2,
-            midY: (pPts[0].y + pPts[1].y) / 2
-          };
+          cameraPinch = makeCameraPinchAnchor();
+          cameraPinchMoved = false;
           cameraPanAnchor = null;
           ui.cameraPanning = true;
           body.classList.add("is-camera-panning");
+        } else if (cameraPointers.size > 2) {
+          ui.placePatch.pointerId = null;
+          cameraPinch = null;
         }
         return;
       }
@@ -11445,16 +11490,15 @@
           moved: false
         };
         cameraPinch = null;
+        cameraPinchMoved = false;
       } else if (cameraPointers.size === 2) {
-        var pts = Array.from(cameraPointers.values());
-        cameraPinch = {
-          dist: Math.max(1, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y)),
-          midX: (pts[0].x + pts[1].x) / 2,
-          midY: (pts[0].y + pts[1].y) / 2
-        };
+        cameraPinch = makeCameraPinchAnchor();
+        cameraPinchMoved = false;
         cameraPanAnchor = null;
         ui.cameraPanning = true;
         body.classList.add("is-camera-panning");
+      } else if (cameraPointers.size > 2) {
+        cameraPinch = null;
       }
     });
     stageEl.addEventListener("pointermove", function (event) {
@@ -11466,6 +11510,7 @@
         var dist = Math.max(1, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
         var midX = (pts[0].x + pts[1].x) / 2;
         var midY = (pts[0].y + pts[1].y) / 2;
+        if (dist === cameraPinch.dist && midX === cameraPinch.midX && midY === cameraPinch.midY) return;
         var view = viewport();
         ui.camera.x -= (midX - cameraPinch.midX) / ui.camera.scale;
         ui.camera.y -= (midY - cameraPinch.midY) / ui.camera.scale;
@@ -11475,6 +11520,7 @@
         ui.camera.y = next.y;
         ui.camera.scale = next.scale;
         cameraPinch = { dist: dist, midX: midX, midY: midY };
+        cameraPinchMoved = true;
         applyCameraChange(false);
         return;
       }
@@ -11501,24 +11547,37 @@
         }
       }
     });
-    var endCameraPointer = function (event) {
+    var endCameraPointer = function (event, cancelled) {
       if (!cameraPointers.has(event.pointerId)) return;
       cameraPointers.delete(event.pointerId);
       if (ui.placePatch && ui.placePatch.pointerId === event.pointerId) {
-        ui.placePatch.pointerId = null;
+        if (cancelled) {
+          restorePlacePatchPointerSnapshot(event.pointerId);
+        } else {
+          ui.placePatch.pointerId = null;
+          ui.placePatch.pointerSnapshot = null;
+          renderPlacePatchBar();
+        }
       }
       if (cameraPanAnchor && cameraPanAnchor.pointerId === event.pointerId) {
         if (cameraPanAnchor.moved) persistWorldCamera(true);
         cameraPanAnchor = null;
       }
-      if (cameraPointers.size < 2) cameraPinch = null;
+      if (cameraPointers.size === 2) {
+        cameraPinch = makeCameraPinchAnchor();
+      } else if (cameraPointers.size < 2) {
+        if (cameraPinchMoved) persistWorldCamera(true);
+        cameraPinch = null;
+        cameraPinchMoved = false;
+      }
       if (cameraPointers.size === 0) {
         ui.cameraPanning = false;
         body.classList.remove("is-camera-panning");
       }
     };
-    stageEl.addEventListener("pointerup", endCameraPointer);
-    stageEl.addEventListener("pointercancel", endCameraPointer);
+    stageEl.addEventListener("pointerup", function (event) { endCameraPointer(event, false); });
+    stageEl.addEventListener("pointercancel", function (event) { endCameraPointer(event, true); });
+    stageEl.addEventListener("lostpointercapture", function (event) { endCameraPointer(event, true); });
     stageEl.addEventListener("wheel", function (event) {
       if (!isWorldMode() || (ui.roomId && !ui.showMap) || !ui.camera.initialized) return;
       if (event.target && typeof event.target.closest === "function" &&

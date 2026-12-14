@@ -8097,3 +8097,426 @@ test("G51 Slice 2: Orrery explicit Place patch mode gates on map.place_patch, pr
   fireKey("Escape");
   expect(bar().hidden).toBe(true);
 });
+
+test("G51 camera, wheel, pinch: off-center wheel cursor anchoring (incl. clamped zoom), moving-midpoint pinch anchoring, and 3rd-pointer pinch stability", async () => {
+  const width = 1200;
+  const height = 800;
+  const snap = {
+    ...fixtureSnapshot(),
+    world: {
+      world_id: "g51cammath1",
+      layout_version: 1,
+      terrain_seed: "seed-g51-math",
+      topology_revision: 1,
+      patches: [
+        { key: "keeper:k1", kind: "keeper", alias: "keeper-one", x: 0, y: 0, radius: 136, version: 1 },
+        { key: "unassigned", kind: "unassigned", alias: null, x: 420, y: -120, radius: 136, version: 1 }
+      ],
+      rooms: {
+        "room-a": { patch_key: "keeper:k1", slot_index: 0, x: -120, y: -40, dx: -120, dy: -40 },
+        "room-b": { patch_key: "unassigned", slot_index: 0, x: 420, y: -120, dx: 0, dy: 0 }
+      }
+    }
+  };
+  const t = await loadTheme({
+    snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>,
+    width,
+    storage: { "rooms.portal.pref.orrery.cam.g51cammath1": "50,-30,1" }
+  });
+  const orrery = (t.context as unknown as {
+    RoomsOrrery: {
+      getMotionState: () => { cam: { x: number; y: number; scale: number } };
+      projectWorldPoint: (wx: number, wy: number, cam: { x: number; y: number; scale: number }, vw: number, vh: number) => { x: number; y: number };
+    };
+  }).RoomsOrrery;
+  const stage = t.dom.byId.get("stage")!;
+  const screenToWorldLocal = (sx: number, sy: number, cam: { x: number; y: number; scale: number }) => ({
+    x: (sx - width / 2) / cam.scale + cam.x,
+    y: (sy - height / 2) / cam.scale + cam.y
+  });
+  const fireWheel = (clientX: number, clientY: number, deltaY: number, ctrlKey = false) => {
+    for (const fn of stage.listeners.wheel ?? []) {
+      fn({ clientX, clientY, deltaY, ctrlKey, target: stage, preventDefault() {} });
+    }
+  };
+
+  // 1. Off-center wheel zoom-in and zoom-out keep the world point under the cursor within <= 1 CSS px.
+  const cx = 860;
+  const cy = 240;
+  const beforeWheel = orrery.getMotionState().cam;
+  const worldUnderCursor = screenToWorldLocal(cx, cy, beforeWheel);
+  fireWheel(cx, cy, -240);
+  const afterWheelIn = orrery.getMotionState().cam;
+  expect(afterWheelIn.scale).toBeGreaterThan(beforeWheel.scale);
+  const projectedIn = orrery.projectWorldPoint(worldUnderCursor.x, worldUnderCursor.y, afterWheelIn, width, height);
+  expect(Math.hypot(projectedIn.x - cx, projectedIn.y - cy)).toBeLessThanOrEqual(1);
+
+  fireWheel(cx, cy, 180);
+  const afterWheelOut = orrery.getMotionState().cam;
+  expect(afterWheelOut.scale).toBeLessThan(afterWheelIn.scale);
+  const projectedOut = orrery.projectWorldPoint(worldUnderCursor.x, worldUnderCursor.y, afterWheelOut, width, height);
+  expect(Math.hypot(projectedOut.x - cx, projectedOut.y - cy)).toBeLessThanOrEqual(1);
+
+  // Clamped wheel zoom (extreme zoom-in to max scale) still anchors cursor within <= 1 CSS px.
+  fireWheel(cx, cy, -20000);
+  const atMax = orrery.getMotionState().cam;
+  const projectedMax = orrery.projectWorldPoint(worldUnderCursor.x, worldUnderCursor.y, atMax, width, height);
+  expect(Math.hypot(projectedMax.x - cx, projectedMax.y - cy)).toBeLessThanOrEqual(1);
+
+  // Reset via clamped zoom-out and check anchor stays within <= 1 CSS px.
+  const cx2 = 310;
+  const cy2 = 580;
+  const anchor2 = screenToWorldLocal(cx2, cy2, orrery.getMotionState().cam);
+  fireWheel(cx2, cy2, 400);
+  const projected2 = orrery.projectWorldPoint(anchor2.x, anchor2.y, orrery.getMotionState().cam, width, height);
+  expect(Math.hypot(projected2.x - cx2, projected2.y - cy2)).toBeLessThanOrEqual(1);
+
+  // 2. Moving-midpoint 2-finger pinch keeps the world point under the old midpoint anchored under the new midpoint (<= 1 CSS px).
+  const firePtr = (type: string, ev: Record<string, unknown>) => {
+    for (const fn of stage.listeners[type] ?? []) fn({ target: stage, ...ev });
+  };
+  const camBeforePinch = orrery.getMotionState().cam;
+  const p1Start = { x: 420, y: 340 };
+  const p2Start = { x: 620, y: 340 };
+  const midStart = { x: (p1Start.x + p2Start.x) / 2, y: (p1Start.y + p2Start.y) / 2 };
+  const worldUnderMid = screenToWorldLocal(midStart.x, midStart.y, camBeforePinch);
+  firePtr("pointerdown", { pointerId: 10, pointerType: "touch", clientX: p1Start.x, clientY: p1Start.y });
+  firePtr("pointerdown", { pointerId: 11, pointerType: "touch", clientX: p2Start.x, clientY: p2Start.y });
+  // Move both fingers right+down while spreading apart.
+  const p1Next = { x: 430, y: 410 };
+  const p2Next = { x: 730, y: 410 };
+  const midNext = { x: (p1Next.x + p2Next.x) / 2, y: (p1Next.y + p2Next.y) / 2 };
+  firePtr("pointermove", { pointerId: 10, pointerType: "touch", clientX: p1Next.x, clientY: p1Next.y });
+  firePtr("pointermove", { pointerId: 11, pointerType: "touch", clientX: p2Next.x, clientY: p2Next.y });
+  const camAfterPinch = orrery.getMotionState().cam;
+  expect(camAfterPinch.scale).toBeGreaterThan(camBeforePinch.scale);
+  const projectedMid = orrery.projectWorldPoint(worldUnderMid.x, worldUnderMid.y, camAfterPinch, width, height);
+  expect(Math.hypot(projectedMid.x - midNext.x, projectedMid.y - midNext.y)).toBeLessThanOrEqual(1);
+
+  // Clamped moving-midpoint pinch (extreme spread past max scale while translating midpoint) still stays <= 1 CSS px.
+  const p1Clamp = { x: 80, y: 460 };
+  const p2Clamp = { x: 1120, y: 460 };
+  const midClamp = { x: (p1Clamp.x + p2Clamp.x) / 2, y: (p1Clamp.y + p2Clamp.y) / 2 };
+  firePtr("pointermove", { pointerId: 10, pointerType: "touch", clientX: p1Clamp.x, clientY: p1Clamp.y });
+  firePtr("pointermove", { pointerId: 11, pointerType: "touch", clientX: p2Clamp.x, clientY: p2Clamp.y });
+  const camClampedPinch = orrery.getMotionState().cam;
+  const projectedClampedMid = orrery.projectWorldPoint(worldUnderMid.x, worldUnderMid.y, camClampedPinch, width, height);
+  expect(Math.hypot(projectedClampedMid.x - midClamp.x, projectedClampedMid.y - midClamp.y)).toBeLessThanOrEqual(1);
+
+  // 3. A 3rd pointer joining during pinch and removing finger 1 must NOT cause a camera jump when pointers 2 & 3 move,
+  //    and the surviving pair must still actively zoom (away from max clamp) with its moving midpoint anchored within <= 1 CSS px.
+  firePtr("pointerdown", { pointerId: 12, pointerType: "touch", clientX: 980, clientY: 620 });
+  firePtr("pointerup", { pointerId: 10, pointerType: "touch", clientX: p1Clamp.x, clientY: p1Clamp.y });
+  const camBeforeThirdMove = orrery.getMotionState().cam;
+  // Tiny 2px move on pointer 11 while pointer 12 stays at (980, 620) must not jump.
+  const p11Tiny = { x: p2Clamp.x - 2, y: p2Clamp.y };
+  const p12Pos = { x: 980, y: 620 };
+  firePtr("pointermove", { pointerId: 11, pointerType: "touch", clientX: p11Tiny.x, clientY: p11Tiny.y });
+  const camAfterThirdMove = orrery.getMotionState().cam;
+  expect(Math.abs(camAfterThirdMove.scale - camBeforeThirdMove.scale)).toBeLessThan(0.05);
+  expect(Math.abs(camAfterThirdMove.x - camBeforeThirdMove.x)).toBeLessThan(15);
+  expect(Math.abs(camAfterThirdMove.y - camBeforeThirdMove.y)).toBeLessThan(15);
+  // Now pinch pointer 11 meaningfully toward pointer 12 (away from max clamp) and verify scale ratio + midpoint anchor (<= 1 CSS px).
+  const distBeforeSurviving = Math.hypot(p11Tiny.x - p12Pos.x, p11Tiny.y - p12Pos.y);
+  const midBeforeSurviving = { x: (p11Tiny.x + p12Pos.x) / 2, y: (p11Tiny.y + p12Pos.y) / 2 };
+  const worldUnderSurvivingMid = screenToWorldLocal(midBeforeSurviving.x, midBeforeSurviving.y, camAfterThirdMove);
+  const p11Inward = { x: 1040, y: 560 };
+  const distAfterSurviving = Math.hypot(p11Inward.x - p12Pos.x, p11Inward.y - p12Pos.y);
+  const midAfterSurviving = { x: (p11Inward.x + p12Pos.x) / 2, y: (p11Inward.y + p12Pos.y) / 2 };
+  firePtr("pointermove", { pointerId: 11, pointerType: "touch", clientX: p11Inward.x, clientY: p11Inward.y });
+  const camAfterSurviving = orrery.getMotionState().cam;
+  const expectedSurvivingScale = camAfterThirdMove.scale * (distAfterSurviving / distBeforeSurviving);
+  expect(camAfterSurviving.scale).toBeLessThan(camAfterThirdMove.scale);
+  expect(Math.abs(camAfterSurviving.scale - expectedSurvivingScale)).toBeLessThan(0.02);
+  const projectedSurvivingMid = orrery.projectWorldPoint(worldUnderSurvivingMid.x, worldUnderSurvivingMid.y, camAfterSurviving, width, height);
+  expect(Math.hypot(projectedSurvivingMid.x - midAfterSurviving.x, projectedSurvivingMid.y - midAfterSurviving.y)).toBeLessThanOrEqual(1);
+  firePtr("pointerup", { pointerId: 11, pointerType: "touch", clientX: p11Inward.x, clientY: p11Inward.y });
+  firePtr("pointerup", { pointerId: 12, pointerType: "touch", clientX: p12Pos.x, clientY: p12Pos.y });
+});
+
+test("G51 camera, wheel, pinch: Place-mode pinch, pointercancel, and lostpointercapture restore exact pre-gesture retry snapshot once, block provisional Confirm/Enter, and survive trailing moves/clicks", async () => {
+  const eastInbox = "keeper-conv-east-pinch";
+  const westInbox = "keeper-conv-west-pinch";
+  function makeSnap(overrides?: { eastVersion?: number; eastX?: number; eastY?: number }) {
+    const eastVer = overrides?.eastVersion ?? 2;
+    const eastX = overrides?.eastX ?? 480;
+    const eastY = overrides?.eastY ?? -20;
+    return {
+      host: "local-host",
+      rooms: [
+        {
+          id: "room-east", name: "maple", path: "/w/maple", keeper: "east-keeper",
+          agents: [{ id: "claude:1", name: "claude", harness: "claude", state: "idle", menu: [] }],
+          goals: [], blockers: [], needs: [], management_menu: [], management_workers: []
+        }
+      ],
+      archived_rooms: [],
+      keepers: [
+        { alias: "east-keeper", harness: "codex", reachable: true, inbox: eastInbox, sets: [], menu: [] },
+        { alias: "west-keeper", harness: "claude", reachable: true, inbox: westInbox, sets: [], menu: [] }
+      ],
+      needs: [],
+      workers: [],
+      shared_goals: [],
+      world: {
+        world_id: "g51placepinch1",
+        layout_version: 1,
+        terrain_seed: "seed-g51-place-pinch",
+        topology_revision: 5,
+        patches: [
+          { key: "unassigned", kind: "unassigned", alias: null, x: 0, y: 0, radius: 136, version: 1 },
+          { key: westInbox, kind: "keeper", alias: "west-keeper", x: -460, y: 40, radius: 136, version: 1 },
+          { key: eastInbox, kind: "keeper", alias: "east-keeper", x: eastX, y: eastY, radius: 136, version: eastVer }
+        ],
+        rooms: {
+          "room-east": { patch_key: eastInbox, slot_index: 0, x: eastX + 120, y: eastY - 60, dx: 120, dy: -60 }
+        }
+      }
+    };
+  }
+
+  const width = 1200;
+  const height = 800;
+  const calls: Array<{ name: string; args: Record<string, unknown>; options: Record<string, unknown> | undefined }> = [];
+  let nextReply: Record<string, unknown> = { ok: false, retry: true, request_id: "req-pinch-retry-1", message: "Connection dropped." };
+  const t = await themeWithActions({
+    snapshot: makeSnap() as unknown as ReturnType<typeof fixtureSnapshot>,
+    width,
+    storage: { "rooms.portal.pref.orrery.cam.g51placepinch1": "0,0,0.5" },
+    actions: () => [
+      { name: "room.message", confirm: false },
+      { name: "map.place_patch", confirm: false }
+    ],
+    act: async (name, args, options) => {
+      calls.push({ name: String(name), args: args as Record<string, unknown>, options: options as Record<string, unknown> | undefined });
+      return nextReply as { ok: true; result: unknown };
+    }
+  });
+  const orrery = (t.context as unknown as {
+    RoomsOrrery: {
+      getMotionState: () => { cam: { x: number; y: number; scale: number } };
+      projectWorldPoint: (wx: number, wy: number, cam: { x: number; y: number; scale: number }, vw: number, vh: number) => { x: number; y: number };
+    };
+  }).RoomsOrrery;
+  const stage = t.dom.byId.get("stage")!;
+  const bar = () => findAll([t.dom.document.body], n => n.id === "place-patch-bar")[0]!;
+  const firePtr = (type: string, ev: Record<string, unknown>) => {
+    for (const fn of stage.listeners[type] ?? []) fn({ target: stage, ...ev });
+  };
+  const fireKey = (key: string, shiftKey = false) => {
+    for (const fn of t.dom.documentListeners.keydown ?? []) {
+      fn({ key, shiftKey, repeat: false, target: t.dom.document.activeElement, defaultPrevented: false, preventDefault() {}, stopPropagation() {} });
+    }
+  };
+
+  // Enter Place mode, move to a clear spot, verify provisional Confirm/Enter is blocked while a finger is held down on a clear spot.
+  await t.click(t.byKey("orbit:east-keeper")!);
+  await t.click(t.byKey("keeper-place-patch:east-keeper")!);
+  firePtr("pointerdown", { pointerId: 90, pointerType: "touch", clientX: 1050, clientY: 220 });
+  expect(bar().classList.contains("is-blocked")).toBe(false);
+  expect(t.byKey("place-patch-confirm")!.disabled).toBe(true);
+  t.dom.document.body.focus();
+  fireKey("Enter");
+  expect(calls).toHaveLength(0);
+  firePtr("pointercancel", { pointerId: 90, pointerType: "touch", clientX: 1050, clientY: 220 });
+  expect(bar().textContent).toContain("(480, -20)");
+  expect(t.byKey("place-patch-confirm")!.disabled).toBe(false);
+
+  // Move to a clear spot, trigger 502 retry + exact v+1 SSE so note/requestId/requestArgsKey are active.
+  fireKey("ArrowRight", true); // 480 + 160 = 640
+  fireKey("ArrowUp", true); // -20 - 160 = -180
+  await t.click(t.byKey("place-patch-confirm")!);
+  expect(calls).toHaveLength(1);
+  await t.pushFrame("world", makeSnap({ eastVersion: 3, eastX: 640, eastY: -180 }).world);
+  expect(bar().textContent).toContain("(640, -180)");
+  expect(bar().textContent).toContain("press Confirm to retry safely");
+  expect(t.byKey("place-patch-confirm")!.textContent).toBe("Retry confirm");
+  expect(t.byKey("place-patch-confirm")!.disabled).toBe(false);
+
+  // A. Finger 1 pointerdown (provisional move) blocks Confirm/Enter, then Finger 2 starts pinch and restores exact retry snapshot.
+  firePtr("pointerdown", { pointerId: 1, pointerType: "touch", clientX: 600, clientY: 400 });
+  // Provisional coordinate must NOT be dispatchable via Confirm button or Enter while pointer is held down.
+  expect(t.byKey("place-patch-confirm")!.disabled).toBe(true);
+  t.dom.document.body.focus();
+  fireKey("Enter");
+  expect(calls).toHaveLength(1);
+
+  // Finger 2 lands -> starts pinch and restores exact (640, -180), note, and Retry confirm!
+  firePtr("pointerdown", { pointerId: 2, pointerType: "touch", clientX: 800, clientY: 400 });
+  expect(bar().textContent).toContain("(640, -180)");
+  expect(bar().textContent).toContain("press Confirm to retry safely");
+  expect(t.byKey("place-patch-confirm")!.textContent).toBe("Retry confirm");
+  expect(t.byKey("place-patch-confirm")!.disabled).toBe(false);
+
+  // Pinch zooms camera; finger 1 lifts first, trailing move on finger 2, finger 2 lifts, synthetic click -> zero placement edit or pan jump.
+  const camPrePinch = orrery.getMotionState().cam;
+  firePtr("pointermove", { pointerId: 2, pointerType: "touch", clientX: 920, clientY: 400 });
+  const camPostPinch = orrery.getMotionState().cam;
+  expect(camPostPinch.scale).toBeGreaterThan(camPrePinch.scale);
+  firePtr("pointerup", { pointerId: 1, pointerType: "touch", clientX: 600, clientY: 400 });
+  firePtr("pointermove", { pointerId: 2, pointerType: "touch", clientX: 960, clientY: 440 });
+  expect(orrery.getMotionState().cam).toEqual(camPostPinch);
+  firePtr("pointerup", { pointerId: 2, pointerType: "touch", clientX: 960, clientY: 440 });
+  for (const fn of t.dom.documentListeners.click ?? []) fn({ target: stage });
+  expect(bar().textContent).toContain("(640, -180)");
+  expect(t.byKey("place-patch-confirm")!.textContent).toBe("Retry confirm");
+  expect(calls).toHaveLength(1);
+
+  // B. Reverse lift order (finger 2 up first, then trailing move on finger 1, then finger 1 up) also leaves candidate & camera untouched.
+  firePtr("pointerdown", { pointerId: 3, pointerType: "touch", clientX: 520, clientY: 360 });
+  firePtr("pointerdown", { pointerId: 4, pointerType: "touch", clientX: 760, clientY: 360 });
+  firePtr("pointermove", { pointerId: 4, pointerType: "touch", clientX: 820, clientY: 360 });
+  const camAfterRevPinch = orrery.getMotionState().cam;
+  firePtr("pointerup", { pointerId: 4, pointerType: "touch", clientX: 820, clientY: 360 });
+  firePtr("pointermove", { pointerId: 3, pointerType: "touch", clientX: 460, clientY: 310 });
+  expect(orrery.getMotionState().cam).toEqual(camAfterRevPinch);
+  firePtr("pointerup", { pointerId: 3, pointerType: "touch", clientX: 460, clientY: 310 });
+  expect(bar().textContent).toContain("(640, -180)");
+  expect(t.byKey("place-patch-confirm")!.textContent).toBe("Retry confirm");
+  expect(calls).toHaveLength(1);
+
+  // C. Wheel during Place zooms camera anchored at cursor (<= 1 CSS px) and leaves candidate & retry state unchanged.
+  const camBeforeWheel = orrery.getMotionState().cam;
+  const wcx = 820;
+  const wcy = 260;
+  const wAnchor = {
+    x: (wcx - width / 2) / camBeforeWheel.scale + camBeforeWheel.x,
+    y: (wcy - height / 2) / camBeforeWheel.scale + camBeforeWheel.y
+  };
+  for (const fn of stage.listeners.wheel ?? []) fn({ clientX: wcx, clientY: wcy, deltaY: -180, target: stage, preventDefault() {} });
+  const camAfterWheel = orrery.getMotionState().cam;
+  expect(camAfterWheel.scale).toBeGreaterThan(camBeforeWheel.scale);
+  const wProj = orrery.projectWorldPoint(wAnchor.x, wAnchor.y, camAfterWheel, width, height);
+  expect(Math.hypot(wProj.x - wcx, wProj.y - wcy)).toBeLessThanOrEqual(1);
+  expect(bar().textContent).toContain("(640, -180)");
+  expect(t.byKey("place-patch-confirm")!.textContent).toBe("Retry confirm");
+  expect(calls).toHaveLength(1);
+
+  // D. pointercancel mid-drag (after crossing >4px move) restores exact pre-gesture retry snapshot.
+  firePtr("pointerdown", { pointerId: 5, pointerType: "touch", clientX: 900, clientY: 220 });
+  firePtr("pointermove", { pointerId: 5, pointerType: "touch", clientX: 980, clientY: 280 });
+  firePtr("pointercancel", { pointerId: 5, pointerType: "touch", clientX: 980, clientY: 280 });
+  expect(bar().textContent).toContain("(640, -180)");
+  expect(bar().textContent).toContain("press Confirm to retry safely");
+  expect(t.byKey("place-patch-confirm")!.textContent).toBe("Retry confirm");
+  expect(t.byKey("place-patch-confirm")!.disabled).toBe(false);
+
+  // E. lostpointercapture before pointerup restores exact retry snapshot once; trailing pointerup is a no-op.
+  firePtr("pointerdown", { pointerId: 6, pointerType: "touch", clientX: 920, clientY: 260 });
+  firePtr("lostpointercapture", { pointerId: 6, pointerType: "touch" });
+  firePtr("pointerup", { pointerId: 6, pointerType: "touch", clientX: 920, clientY: 260 });
+  expect(bar().textContent).toContain("(640, -180)");
+  expect(t.byKey("place-patch-confirm")!.textContent).toBe("Retry confirm");
+  expect(t.byKey("place-patch-confirm")!.disabled).toBe(false);
+
+  // Retry confirm STILL dispatches the exact preserved requestId!
+  nextReply = { ok: true, result: { conversation_inbox: eastInbox, alias: "east-keeper", x: 640, y: -180, version: 3 } };
+  await t.click(t.byKey("place-patch-confirm")!);
+  expect(calls).toHaveLength(2);
+  expect(calls[1]!.options).toMatchObject({ requestId: "req-pinch-retry-1" });
+  expect(bar().hidden).toBe(true);
+
+  // F. Re-enter Place: normal 1-finger drag + pointerup + post-up lostpointercapture commits new coordinate;
+  //    then SSE moving patch elsewhere during a cancelled pointer restores coords AND locks as stale (never restores stale authority).
+  await t.click(t.byKey("orbit:east-keeper")!);
+  await t.click(t.byKey("keeper-place-patch:east-keeper")!);
+  firePtr("pointerdown", { pointerId: 7, pointerType: "touch", clientX: 1050, clientY: 200 });
+  firePtr("pointermove", { pointerId: 7, pointerType: "touch", clientX: 1080, clientY: 210 });
+  firePtr("pointerup", { pointerId: 7, pointerType: "touch", clientX: 1080, clientY: 210 });
+  firePtr("lostpointercapture", { pointerId: 7, pointerType: "touch" });
+  const committedCoordsText = bar().textContent;
+  expect(committedCoordsText).not.toContain("(640, -180)");
+
+  // Start another pointer, receive different-target SSE while held, then cancel -> must lock as stale!
+  firePtr("pointerdown", { pointerId: 8, pointerType: "touch", clientX: 700, clientY: 400 });
+  await t.pushFrame("world", makeSnap({ eastVersion: 4, eastX: 1200, eastY: 400 }).world);
+  firePtr("pointercancel", { pointerId: 8, pointerType: "touch", clientX: 700, clientY: 400 });
+  expect(bar().classList.contains("is-stale")).toBe(true);
+  expect(t.byKey("place-patch-confirm")!.disabled).toBe(true);
+  t.dom.document.body.focus();
+  fireKey("Enter");
+  expect(calls).toHaveLength(2);
+});
+
+test("G51 camera, wheel, pinch: pinch-end immediate persistence, visibilitychange hidden flush, unmoved 2-finger tap no-op, and Focus return", async () => {
+  const makeWorldSnap = () => ({
+    ...fixtureSnapshot(),
+    world: {
+      world_id: "g51persist1",
+      layout_version: 1,
+      terrain_seed: "seed-g51-persist",
+      topology_revision: 1,
+      patches: [
+        { key: "keeper:k1", kind: "keeper", alias: "keeper-one", x: 0, y: 0, radius: 136, version: 1 },
+        { key: "unassigned", kind: "unassigned", alias: null, x: 420, y: 0, radius: 136, version: 1 }
+      ],
+      rooms: {
+        "room-a": { patch_key: "keeper:k1", slot_index: 0, x: -120, y: -40, dx: -120, dy: -40 },
+        "room-b": { patch_key: "unassigned", slot_index: 0, x: 420, y: 0, dx: 0, dy: 0 }
+      }
+    }
+  });
+
+  // 1. Unmoved 2-finger tap (including zero-delta pointermove on both fresh world and temporarily framed map) does NOT write camera preference.
+  const t1 = await loadTheme({ snapshot: makeWorldSnap() as unknown as ReturnType<typeof fixtureSnapshot>, width: 1200 });
+  const stage1 = t1.dom.byId.get("stage")!;
+  const firePtr1 = (type: string, ev: Record<string, unknown>) => {
+    for (const fn of stage1.listeners[type] ?? []) fn({ target: stage1, ...ev });
+  };
+  firePtr1("pointerdown", { pointerId: 1, pointerType: "touch", clientX: 400, clientY: 360 });
+  firePtr1("pointerdown", { pointerId: 2, pointerType: "touch", clientX: 600, clientY: 360 });
+  firePtr1("pointermove", { pointerId: 1, pointerType: "touch", clientX: 400, clientY: 360 });
+  firePtr1("pointermove", { pointerId: 2, pointerType: "touch", clientX: 600, clientY: 360 });
+  firePtr1("pointerup", { pointerId: 2, pointerType: "touch", clientX: 600, clientY: 360 });
+  firePtr1("pointerup", { pointerId: 1, pointerType: "touch", clientX: 400, clientY: 360 });
+  expect(t1.storage.get("rooms.portal.pref.orrery.cam.g51persist1")).toBeUndefined();
+  await t1.click(t1.byKey("orbit:keeper-one")!);
+  firePtr1("pointerdown", { pointerId: 21, pointerType: "touch", clientX: 400, clientY: 360 });
+  firePtr1("pointerdown", { pointerId: 22, pointerType: "touch", clientX: 600, clientY: 360 });
+  firePtr1("pointermove", { pointerId: 21, pointerType: "touch", clientX: 400, clientY: 360 });
+  firePtr1("pointermove", { pointerId: 22, pointerType: "touch", clientX: 600, clientY: 360 });
+  firePtr1("pointerup", { pointerId: 22, pointerType: "touch", clientX: 600, clientY: 360 });
+  firePtr1("pointerup", { pointerId: 21, pointerType: "touch", clientX: 400, clientY: 360 });
+  expect(t1.storage.get("rooms.portal.pref.orrery.cam.g51persist1")).toBeUndefined();
+  await t1.click(t1.byKey("back")!);
+
+  // 2. Real 2-finger pinch flushes immediately on pinch end (before 120ms debounce, no pagehide) so immediate reload restores it.
+  firePtr1("pointerdown", { pointerId: 3, pointerType: "touch", clientX: 400, clientY: 360 });
+  firePtr1("pointerdown", { pointerId: 4, pointerType: "touch", clientX: 600, clientY: 360 });
+  firePtr1("pointermove", { pointerId: 4, pointerType: "touch", clientX: 740, clientY: 360 });
+  firePtr1("pointerup", { pointerId: 4, pointerType: "touch", clientX: 740, clientY: 360 });
+  firePtr1("pointerup", { pointerId: 3, pointerType: "touch", clientX: 400, clientY: 360 });
+  const savedAfterPinch = t1.storage.get("rooms.portal.pref.orrery.cam.g51persist1");
+  expect(savedAfterPinch).toBeDefined();
+  const expectedPinchPct = `${Math.round(Number(savedAfterPinch!.split(",")[2]) * 100)}%`;
+
+  // Immediate reload restores exact post-pinch camera, and Focus -> Map returns to that same camera.
+  const t2 = await loadTheme({
+    snapshot: makeWorldSnap() as unknown as ReturnType<typeof fixtureSnapshot>,
+    width: 1200,
+    storage: Object.fromEntries(t1.storage.entries())
+  });
+  expect(t2.dom.byId.get("camera-zoom-readout")!.textContent).toBe(expectedPinchPct);
+  const orrery2 = (t2.context as unknown as {
+    RoomsOrrery: { getMotionState: () => { cam: { x: number; y: number; scale: number } } };
+  }).RoomsOrrery;
+  const camBeforeFocus = orrery2.getMotionState().cam;
+  await t2.click(t2.byKey("room:room-a")!);
+  await t2.click(t2.byKey("back")!);
+  const camAfterFocusReturn = orrery2.getMotionState().cam;
+  expect(Math.abs(camAfterFocusReturn.scale - camBeforeFocus.scale)).toBeLessThan(0.01);
+  expect(Math.abs(camAfterFocusReturn.x - camBeforeFocus.x)).toBeLessThan(2);
+  expect(Math.abs(camAfterFocusReturn.y - camBeforeFocus.y)).toBeLessThan(2);
+
+  // 3. Mobile tab switch (visibilitychange -> hidden without pagehide) flushes a debounced wheel zoom immediately.
+  const stage2 = t2.dom.byId.get("stage")!;
+  for (const fn of stage2.listeners.wheel ?? []) {
+    fn({ clientX: 700, clientY: 320, deltaY: -220, target: stage2, preventDefault() {} });
+  }
+  expect(t2.storage.get("rooms.portal.pref.orrery.cam.g51persist1")).toBe(savedAfterPinch);
+  (t2.dom.document as unknown as { visibilityState: string }).visibilityState = "hidden";
+  for (const fn of t2.dom.documentListeners.visibilitychange ?? []) fn({});
+  const savedAfterHide = t2.storage.get("rooms.portal.pref.orrery.cam.g51persist1");
+  expect(savedAfterHide).toBeDefined();
+  expect(savedAfterHide).not.toBe(savedAfterPinch);
+});
