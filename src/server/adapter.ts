@@ -7,6 +7,11 @@ export type Harness = "claude" | "codex" | "grok" | "antigravity" | "opencode";
 
 /** One model advertised by a harness's live model catalog (never invented). */
 export interface WorkerModelOption {
+  efforts?: string[];
+  default_effort?: string;
+  /** ACP model IDs can encode both axes. Only expose mappings proved by configOptions. */
+  base_model?: string;
+  effort?: string;
   id: string;
   label: string;
   description?: string;
@@ -70,6 +75,7 @@ export interface WorkerSpec {
   harness: Harness;
   cwd: string;
   model?: string;
+  effort?: string;
   /**
    * Transient single-start model target set by the daemon (never persisted in spec_json),
    * for example passing a proven effective default to `thread/resume` during reset.
@@ -228,6 +234,7 @@ export type WorkerEvent =
   | { type: "session"; session_id: string }
   | {
       type: "model";
+      thread_effort?: string | null;
       thread_model?: string | null;
       thread_model_source?: "observed" | "configured" | "unknown";
       last_turn_model?: string | null;
@@ -300,7 +307,7 @@ export interface WorkerHandle {
    * Arms (or clears) a native next-turn model override on this running generation
    * without interrupting an active turn or restarting the process.
    */
-  setNextTurnModel?(model: string | null): void;
+  setNextTurnModel?(model: string | null, effort?: string): void;
   /**
    * Applies a model change immediately on an idle running generation via a native
    * control request (e.g. Claude Code `set_model`, OpenCode `POST /api/session/:id/model`) without restarting.

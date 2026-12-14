@@ -109,7 +109,10 @@ input.on("line", line => {
     const finishStart = () => {
       turn = `turn-${++counter}`;
       const id = turn;
-      if (text === "conflict-turn-wins" && m.params.model) {
+      if (m.params.effort && text !== "ignore-effort") {
+        activeModel = m.params.model || activeModel;
+        notify("thread/settings/updated", { threadSettings: { model: activeModel, effort: m.params.effort } });
+      } else if (text === "conflict-turn-wins" && m.params.model) {
         activeModel = process.env.FIXTURE_CONFLICT_MODEL || "gpt-6.3-astra";
         notify("thread/settings/updated", { threadSettings: { model: activeModel } });
       } else if (m.params.model && text !== "ignore-model") {

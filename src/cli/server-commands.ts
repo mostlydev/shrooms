@@ -48,7 +48,10 @@ import { formatWorkerTurn } from "./worker-turn-format.js";
 import { folderMissing, hasUnrestrictedPermissions, readRoomPresence, readServerDaemonStatus, readServerWorkers, withRoomStaleness,
   workerTotals, type ServerWorkerStatus, type WorkerTotals } from "../server/snapshot.js";
 import { holdRemedy, isAuthHold, staleLabel, staleRemedy } from "../server/hold-remedy.js";
-import { deriveCliIdentity, resolveCliIdentity } from "./identity.js";
+import { modelEnvironment } from "../server/model-members.js";
+import { modelsCommand, formatModels } from "./models.js";
+import { readLiveServerCapabilities } from "../server/daemon.js";
+import { isOperatorShellIdentity, deriveCliIdentity, resolveCliIdentity } from "./identity.js";
 import { printResult } from "./output.js";
 import { getStringOption, getStringOptions, hasOption, parseDurationMs, type ParsedCommand } from "./parser.js";
 import { displayText, safeDetail } from "../server/approval-detail.js";
@@ -67,6 +70,8 @@ export const SERVER_USAGE = [
   "  Headless workers bypass tool prompts by default. Use --restricted for standard harness permissions.",
   "tt server pause|resume|stop|remove <worker>",
   "tt server restart <worker> [--fresh]",
+  "tt server models <worker>|--harness H [--model M | --reset-model] [--effort E | --reset-effort] [--except IDs] [--retry ID] [--confirm ID]",
+  "tt server models --result ID",
   "tt server model <worker> [<model> | --default | --cancel] [--mode next-turn|restart|fresh] [--yes] [--json]",
   "tt server interrupt <worker> [--reason TEXT] [--or-restart]",
   "tt server steer <worker> [<text> | --stdin] [--interrupt] [--timeout S]",
@@ -82,7 +87,7 @@ export const RESTRICTED_WORKER_NOTE =
   "Restricted: anything this harness would ask about is refused, not prompted. It can only do what its own settings already allow.";
 
 const WORKER_ID = /^[a-z0-9][a-z0-9._-]{0,47}$/;
-const KNOWN_ACTIONS = new Set(["status", "approvals", "logs", "gc", "add", "pause", "resume", "stop", "restart", "model", "interrupt", "steer", "remove",
+const KNOWN_ACTIONS = new Set(["status", "approvals", "logs", "gc", "add", "pause", "resume", "stop", "restart", "model", "models", "interrupt", "steer", "remove",
   "run", "install", "uninstall", "migrate", "watch", "turn"]);
 const ALLOWED_OPTIONS: Record<string, ReadonlySet<string>> = {
   status: new Set(["json", "text", "agent"]),
@@ -97,6 +102,7 @@ const ALLOWED_OPTIONS: Record<string, ReadonlySet<string>> = {
   stop: new Set(["json", "text"]),
   remove: new Set(["json", "text"]),
   restart: new Set(["json", "text", "fresh"]),
+  models: new Set(["json", "text", "model", "effort", "reset-model", "reset-effort", "harness", "confirm", "result", "except", "retry"]),
   model: new Set(["json", "text", "default", "cancel", "mode", "yes", "fence"]),
   interrupt: new Set(["json", "text", "reason", "or-restart"]),
   steer: new Set(["json", "text", "stdin", "interrupt", "timeout", "status", "wait"]),
@@ -1220,6 +1226,13 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
           `within ${Math.round(TICK_INTERVAL_MS / 1000)}s. tt server status shows "restart pending" until the new generation starts.`);
       return;
     }
+    if (action === "models") {
+      const report = modelsCommand(parsed, store, () => modelEnvironment(dataDir,
+        readLiveServerCapabilities(serverPaths(root.dir).lock, options.liveness ?? systemProcessLiveness()).includes("model_plans")),
+        actor, isOperatorShellIdentity(deriveCliIdentity(parsed)));
+      printResult(parsed, report, () => formatModels(report));
+      return;
+    }
     if (action === "model") {
       const workerId = workerArg(parsed);
       const row = store.worker(workerId);
@@ -1231,6 +1244,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
         harness: spec.harness,
         created_at: row.created_at,
         configured_model: spec.model ?? null,
+        configured_effort: spec.effort ?? null,
         desired: row.desired,
         desired_version: row.desired_version,
         hold_reason: row.hold_reason,
@@ -1243,6 +1257,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
           state: latest.state,
           session_id: latest.session_id,
           ended_at: latest.ended_at,
+          thread_effort: latest.thread_effort,
           thread_model: latest.thread_model ?? null,
           thread_model_source: latest.thread_model_source ?? null,
           last_turn_model: latest.last_turn_model ?? null,

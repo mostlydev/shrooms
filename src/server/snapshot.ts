@@ -47,6 +47,7 @@ interface WorkerStatusRow {
   tool_started_at: string | null;
   tool_notice_ms: number | null;
   queue_notice_ms: number | null;
+  thread_effort: string | null;
   thread_model: string | null;
   thread_model_source: "observed" | "configured" | "unknown" | null;
   last_turn_model: string | null;
@@ -114,7 +115,7 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?:
     SELECT w.worker_id, w.spec_json, w.created_at, w.desired, w.desired_version, w.hold_reason, w.next_start_at, w.restart_next,
            ${bootCount} AS hold_boot_count, ${workerModelColumns},
            g.generation, g.state AS generation_state, g.pid, g.process_started_at, g.session_id,
-           g.started_at, g.ended_at, g.last_model_activity_at, ${turnColumns}, ${attentionColumns}, ${genModelColumns},
+           g.started_at, g.ended_at, g.last_model_activity_at, ${turnColumns}, ${attentionColumns}, ${genModelColumns}, ${columns.has("thread_effort") ? "g.thread_effort" : "NULL AS thread_effort"},
            g.exit_json, q.waiting, ${columns.has("delivery_token_hash") ? "g.delivery_token_hash" : "NULL"} AS delivery_token_hash,
            CASE WHEN w.desired != 'running' THEN ${MEMBERSHIP_STOP_REASON_SQL} END AS stop_reason,
            CASE WHEN w.desired != 'running' THEN ${LATEST_PANE_HANDOFF_SQL} END AS pane_handoff_json,
@@ -248,6 +249,7 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?:
         harness: spec.harness,
         created_at: row.created_at,
         configured_model: spec.model ?? null,
+        configured_effort: spec.effort ?? null,
         desired: row.desired,
         desired_version: row.desired_version,
         hold_reason: effectiveHold,
@@ -261,6 +263,7 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?:
           session_id: row.session_id,
           ended_at: row.ended_at,
           thread_model: row.thread_model,
+          thread_effort: row.thread_effort,
           thread_model_source: row.thread_model_source,
           last_turn_model: row.last_turn_model,
           last_turn_model_source: row.last_turn_model_source

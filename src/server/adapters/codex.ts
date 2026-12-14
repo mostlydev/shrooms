@@ -264,6 +264,7 @@ class CodexHandle implements WorkerHandle {
   private resumeFailed = false;
   private reloading: Promise<boolean> | null = null;
   private threadModel: string | null = null;
+  private pendingEffort?: string;
   private pendingNextTurnModel: string | null = null;
   private turnModels = new Map<string, { model: string; source: "observed" | "rerouted" }>();
   private seenTurns = new Set<string>();
@@ -307,13 +308,16 @@ class CodexHandle implements WorkerHandle {
     }
     // Discover the live model catalog asynchronously so startup never blocks on model/list.
     void this.fetchModelCatalog().then((catalog) => {
-      if (!this.closed && (catalog.models.length > 0 || catalog.default_model !== null)) {
+      if (!this.closed) {
         this.emit({ type: "model", catalog });
       }
-    }).catch(() => { /* Older app-server or stub without model/list leaves catalog empty. */ });
+    }).catch(() => {
+      if (!this.closed) this.emit({ type: "model", catalog: { models: [], default_model: null, fetched_at: new Date().toISOString() } });
+    });
   }
 
-  setNextTurnModel(model: string | null): void {
+  setNextTurnModel(model: string | null, effort?: string): void {
+    this.pendingEffort = effort;
     this.pendingNextTurnModel = model;
   }
 
@@ -338,7 +342,13 @@ class CodexHandle implements WorkerHandle {
           : typeof item.id === "string" && item.id.trim() ? item.id.trim() : null;
         if (!id || item.hidden === true || seen.has(id)) continue;
         seen.add(id);
+        const efforts = Array.isArray(item.supportedReasoningEfforts)
+          ? [...new Set(item.supportedReasoningEfforts.map(e => object(e).reasoningEffort)
+            .filter((v): v is string => typeof v === "string" && /^[a-z0-9_-]{1,64}$/.test(v)))] : [];
         models.push({
+          ...(efforts.length ? { efforts } : {}),
+          ...(typeof item.defaultReasoningEffort === "string" && efforts.includes(item.defaultReasoningEffort)
+            ? { default_effort: item.defaultReasoningEffort } : {}),
           id,
           label: typeof item.displayName === "string" && item.displayName.trim() ? item.displayName.trim() : id,
           ...(typeof item.description === "string" && item.description.trim() ? { description: item.description.trim().slice(0, 160) } : {}),
@@ -350,11 +360,21 @@ class CodexHandle implements WorkerHandle {
       cursor = next;
     }
     let configDefault: string | null = null;
+    let configEffort: unknown;
     try {
       const cfg = await this.rpc.request("config/read", { cwd: this.spec.cwd }, Math.min(timeout, 3_000));
       const configured = object(cfg.config).model;
+      configEffort = object(cfg.config).model_reasoning_effort;
       if (typeof configured === "string" && configured.trim()) configDefault = configured.trim();
     } catch { /* Older app-server or stub without config/read falls back to model/list isDefault. */ }
+    // An explicit profile default takes precedence. An unsupported profile
+    // value cannot be silently replaced by the model's built-in default.
+    if (configEffort != null) {
+      for (const entry of models) {
+        if (typeof configEffort === "string" && entry.efforts?.includes(configEffort)) entry.default_effort = configEffort;
+        else delete entry.default_effort;
+      }
+    }
     const listedDefault = models.find((m) => m.is_default)?.id ?? null;
     return {
       models,
@@ -370,6 +390,7 @@ class CodexHandle implements WorkerHandle {
     const dataDir = this.spec.server_env?.TALKING_STICK_DATA_DIR;
     const config: Json = { "sandbox_workspace_write.network_access": false };
     if (permissions.sandbox === "workspace-write" && dataDir) config["sandbox_workspace_write.writable_roots"] = [path.resolve(dataDir)];
+    if (this.spec.effort) config.model_reasoning_effort = this.spec.effort;
     const requestedModel = this.spec.model_override ?? this.spec.model;
     const result = await this.rpc.request(resume ? "thread/resume" : "thread/start", {
       ...(resume ? { threadId: resume, excludeTurns: true } : {}),
@@ -410,6 +431,7 @@ class CodexHandle implements WorkerHandle {
     this.threadModel = observedModel;
     this.emit({
       type: "model",
+      thread_effort: typeof result.reasoningEffort === "string" ? result.reasoningEffort : null,
       thread_model: observedModel,
       thread_model_source: observedModel ? "observed" : "unknown"
     });
@@ -525,11 +547,13 @@ class CodexHandle implements WorkerHandle {
       if (authenticationError(turn.error)) { this.authRequired = true; this.emit({ type: "state", state: "auth_required" }); }
     } else if (method === "thread/settings/updated") {
       const updatedModel = object(params.threadSettings).model;
+      const effort = object(params.threadSettings).effort;
       if (typeof updatedModel === "string" && updatedModel.trim()) {
         const normalized = updatedModel.trim();
         this.threadModel = normalized;
         // thread/settings/updated supports Thread model only, never last-turn proof.
-        this.emit({ type: "model", thread_model: normalized, thread_model_source: "observed" });
+        this.emit({ type: "model", thread_model: normalized, thread_model_source: "observed",
+          thread_effort: typeof effort === "string" ? effort : null });
       }
     } else if (method === "model/rerouted") {
       const turnId = typeof params.turnId === "string" ? params.turnId.trim() : "";
@@ -592,13 +616,17 @@ class CodexHandle implements WorkerHandle {
     if (this.inputStarting) return "rejected";
     const target = this.turn;
     const nextTurnModel = input.mode === "start_turn" ? this.pendingNextTurnModel : null;
-    if (input.mode === "start_turn") this.pendingNextTurnModel = null;
+    const effort = input.mode === "start_turn" ? this.pendingEffort : undefined;
+    if (input.mode === "start_turn") {
+      this.pendingNextTurnModel = null;
+      this.pendingEffort = undefined;
+    }
     this.inputStarting = input.input_id;
     try {
       const result = await this.rpc.request(input.mode === "steer" ? "turn/steer" : "turn/start", {
         threadId: this.thread, input: [{ type: "text", text: input.text }], clientUserMessageId: input.input_id,
         ...(input.mode === "steer" ? { expectedTurnId: target } : {}),
-        ...(nextTurnModel ? { model: nextTurnModel } : {}) }, this.options.requestTimeoutMs ?? 10_000,
+        ...(effort ? { effort } : {}), ...(nextTurnModel ? { model: nextTurnModel } : {}) }, this.options.requestTimeoutMs ?? 10_000,
       () => this.emit({ type: "input", input_id: input.input_id, outcome: "written" }));
       const id = input.mode === "steer" ? result.turnId : object(result.turn).id;
       if (typeof id !== "string" || (target && id !== target)) return "uncertain";
