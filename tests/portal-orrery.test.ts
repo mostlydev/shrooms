@@ -9895,3 +9895,315 @@ test("G54.1 #570 popover preserves mounted options/scroll across frames, re-reso
   await sleep(10);
   expect(pop.hidden).toBe(true);
 });
+
+test("G54.1 discriminating click-time guards, bidirectional draft key, alias-only resolution, confirmation-required next_turn, room/keeper fences, and Members/stick/effort pins", async () => {
+  const base = fixtureSnapshot();
+  const now = Date.parse(base.generated_at);
+  const directChoices = [
+    { id: "shared-fast", label: "Shared Fast", applies_live: true },
+    { id: "shared-slow", label: "Shared Slow", applies_live: true }
+  ];
+  const confirmChoices = [
+    { id: "shared-restart", label: "Shared Restart", applies_live: false }
+  ];
+  const mkDirectModel = (workerId: string, fence: string, extra: Record<string, unknown> = {}) => ({
+    worker_id: workerId,
+    configured: "shared-fast",
+    thread: "shared-fast",
+    thread_source: "observed",
+    last_turn: "shared-fast",
+    last_turn_source: "observed",
+    default_model: "shared-fast",
+    supported: true,
+    unsupported_reason: null,
+    can_switch: true,
+    disabled_reason: null,
+    choices: directChoices,
+    modes: [{ mode: "next_turn", label: "Next turn", enabled: true, reason: null, requires_confirmation: false }],
+    fence,
+    change: null,
+    ...extra
+  });
+  const mkConfirmModel = (workerId: string, fence: string, extra: Record<string, unknown> = {}) => ({
+    worker_id: workerId,
+    configured: "shared-fast",
+    thread: "shared-fast",
+    thread_source: "observed",
+    last_turn: "shared-fast",
+    last_turn_source: "observed",
+    default_model: "shared-fast",
+    supported: true,
+    unsupported_reason: null,
+    can_switch: true,
+    disabled_reason: null,
+    choices: confirmChoices,
+    modes: [{ mode: "restart_same_session", label: "Restart (same session)", enabled: true, reason: null, requires_confirmation: true }],
+    fence,
+    change: null,
+    ...extra
+  });
+
+  // --- Fixture 1: Choice guards (both A and B share identical direct choices!) ---
+  {
+    const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const room1 = {
+      ...base.rooms[0]!,
+      id: "room-disc-1",
+      name: "disc-one",
+      keeper: "keeper-disc",
+      stick_holder: "codex:a1",
+      agents: [
+        {
+          id: "codex:a1", harness: "codex", display_name: "codex-a",
+          state: "stick", hold: null, worker_id: "w-a",
+          doing: "Using a tool", since: new Date(now - 95_000).toISOString(),
+          model: mkDirectModel("w-a", "fence-a-1", { thread_effort: "high" })
+        },
+        {
+          id: "claude:b1", harness: "claude", display_name: "claude-b",
+          state: "working", hold: null, worker_id: "w-b",
+          doing: "Using a tool", since: new Date(now - 45_000).toISOString(),
+          model: mkDirectModel("w-b", "fence-b-1", {
+            // Decoys with absent thread_effort must stay unknown!
+            configured_effort: "high",
+            default_effort: "low",
+            effort: { observed: "high", last_turn: "high" }
+          })
+        },
+        {
+          id: "grok:c1", harness: "grok", display_name: "grok-c",
+          state: "held", hold: { reason: "auth_required", kind: "auth" }, worker_id: "w-c",
+          doing: "Sign in required", since: null,
+          model: mkDirectModel("w-c", "fence-c-1", {
+            // Contradictory source must stay unknown!
+            thread_effort: "high",
+            thread_effort_source: "configured"
+          })
+        },
+        {
+          id: "claude:alias1", harness: "claude", display_name: "claude-alias",
+          state: "idle", hold: null, worker_id: "w-alias-only",
+          doing: null, since: null,
+          // Alias-only resolution: configured=null, observed concrete ID absent from choice IDs, matched ONLY via resolved_model!
+          model: mkDirectModel("w-alias-only", "fence-alias-1", {
+            configured: null,
+            thread: "claude-sonnet-4-6",
+            thread_source: "observed",
+            default_model: "opus",
+            choices: [
+              { id: "sonnet", label: "Sonnet", resolved_model: "claude-sonnet-4-6", applies_live: true },
+              { id: "opus", label: "Opus", resolved_model: "claude-opus-4-6", applies_live: true }
+            ]
+          })
+        },
+        {
+          id: "codex:ntc1", harness: "codex", display_name: "codex-ntc",
+          state: "idle", hold: null, worker_id: "w-ntc",
+          doing: null, since: null,
+          // next_turn with requires_confirmation: true MUST open confirmation instead of direct POST!
+          model: mkDirectModel("w-ntc", "fence-ntc-1", {
+            modes: [{ mode: "next_turn", label: "Next turn", enabled: true, reason: null, requires_confirmation: true }]
+          })
+        }
+      ],
+      counts: { agents: 5, working: 1, held: 1, stale: 0, folder_missing: 0, lost: 0, open_goals: 0, open_blockers: 0 }
+    };
+    const room2 = {
+      ...base.rooms[0]!,
+      id: "room-disc-2",
+      name: "disc-two",
+      keeper: null,
+      agents: [],
+      counts: { agents: 0, working: 0, held: 0, stale: 0, folder_missing: 0, lost: 0, open_goals: 0, open_blockers: 0 }
+    };
+    const keeperDisc = {
+      ...base.keepers[0]!,
+      alias: "keeper-disc",
+      inbox: "inbox-disc-1",
+      model: mkDirectModel("w-kd-1", "fence-kd-1")
+    };
+    const t = await loadTheme({
+      width: 390,
+      snapshot: { ...base, needs: [], rooms: [room1, room2], keepers: [keeperDisc] } as unknown as ReturnType<typeof fixtureSnapshot>,
+      actions: () => [{ name: "worker.set_model", confirm: false }],
+      act: (name, args) => { calls.push({ name: String(name), args: args as Record<string, unknown> }); return { ok: true, result: {} }; }
+    });
+
+    await t.click(t.byKey("room:room-disc-1")!);
+    const pop = findAll(t.roots(), hasClass("model-popover"))[0]!;
+    const checkedRows = () => findAll([pop], hasClass("model-pop-choice")).filter(c => c.attributes.get("aria-checked") === "true");
+
+    // (b) Stick holder with doing + since has elapsed age in BOTH disc compact text AND aria-label / title!
+    const stickOrb = t.byKey("member:codex:a1")!;
+    const stickAge = findAll([stickOrb], hasClass("member-state"))[0]!.textContent;
+    expect(stickAge).toMatch(/^\d+[smh]$/);
+    expect(stickOrb.attributes.get("aria-label")).toContain(`stick ${stickAge}`);
+    expect(stickOrb.title).toContain(`stick ${stickAge}`);
+
+    // (c) Observed effort: plain thread_effort="high" (no source field) shows high; decoys & contradictory source stay unknown!
+    expect(t.byKey("focus-model:worker:w-a")!.textContent).toContain("high");
+    expect(t.byKey("focus-model:worker:w-b")!.textContent).toContain("unknown");
+    expect(t.byKey("focus-model:worker:w-b")!.textContent).not.toContain("high");
+    expect(t.byKey("focus-model:worker:w-c")!.textContent).toContain("unknown");
+    expect(t.byKey("focus-model:worker:w-c")!.textContent).not.toContain("high");
+
+    // (a) Members tab at narrow 390px: working member shows tool line in .row-state (no .row-note), held member keeps hold in .row-note.
+    await t.click(t.byKey("tab-members")!);
+    const workingRow = t.byKey("row:claude:b1")!;
+    expect(findAll([workingRow], hasClass("row-state")).map(n => n.textContent).join(" ")).toContain("Using a tool");
+    expect(findAll([workingRow], hasClass("row-note"))).toHaveLength(0);
+    const heldRow = t.byKey("row:grok:c1")!;
+    expect(findAll([heldRow], hasClass("row-note"))[0]!.textContent).toContain("auth_required");
+    await t.click(t.byKey("tab-conversation")!);
+
+    // 1. Detached choice after reopening the SAME worker with UNCHANGED fence & choice (isolates isMountedModelPopoverControl).
+    await t.click(t.byKey("focus-model:worker:w-a")!);
+    const oldSameWorkerChoice = t.byKey("model-pop:w-a:choice:shared-slow")!;
+    for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
+    await sleep(10);
+    await t.click(t.byKey("focus-model:worker:w-a")!);
+    expect(oldSameWorkerChoice.isConnected).toBe(false);
+    await t.click(oldSameWorkerChoice);
+    expect(calls).toHaveLength(0);
+
+    // 2. Detached choice after A -> B where B has the EXACT SAME direct choice ID "shared-slow" (isolates choice scope check).
+    const oldChoiceA = t.byKey("model-pop:w-a:choice:shared-slow")!;
+    await t.click(t.byKey("focus-model:worker:w-b")!);
+    expect(t.byKey("model-pop:w-b:choice:shared-slow")).toBeDefined();
+    expect(oldChoiceA.isConnected).toBe(false);
+    await t.click(oldChoiceA);
+    expect(calls).toHaveLength(0);
+
+    // 3. Pre-paint fence-only drift on choice: clone w-b's model changing ONLY fence (identical choices & direct mode!).
+    const liveChoiceB = t.byKey("model-pop:w-b:choice:shared-slow")!;
+    for (const fn of t.dom.documentListeners.pointerdown ?? []) fn({ target: pop, pointerId: 201 });
+    await t.pushFrame("room", {
+      ...room1,
+      agents: room1.agents.map(a => a.worker_id === "w-b" ? { ...a, model: { ...a.model, fence: "fence-b-2" } } : a)
+    });
+    expect(liveChoiceB.isConnected).toBe(true);
+    await t.click(liveChoiceB);
+    expect(calls).toHaveLength(0);
+    for (const fn of t.dom.documentListeners.pointerup ?? []) fn({ target: pop, pointerId: 201 });
+    await sleep(10);
+
+    // 4. Alias-only current row resolution (configured=null, observed concrete ID matched solely via resolved_model).
+    await t.click(t.byKey("focus-model:worker:w-alias-only")!);
+    expect(checkedRows()).toHaveLength(1);
+    expect(checkedRows()[0]!.textContent).toContain("Sonnet");
+
+    // 5. next_turn with requires_confirmation: true opens confirmation (0 POSTs on choice click, 1 POST on Confirm).
+    await t.click(t.byKey("focus-model:worker:w-ntc")!);
+    await t.click(t.byKey("model-pop:w-ntc:choice:shared-slow")!);
+    expect(calls).toHaveLength(0);
+    const ntcConfirm = t.byKey("model-pop:w-ntc:confirm")!;
+    expect(ntcConfirm).toBeDefined();
+    await t.click(ntcConfirm);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.args).toMatchObject({ worker_id: "w-ntc", model: "shared-slow", mode: "next_turn" });
+
+    // 6. Room fence (ui.roomId !== pop.roomId): switching to room-disc-2 while room-disc-1 still exists closes popover & blocks stale click.
+    await t.click(t.byKey("focus-model:worker:w-a")!);
+    const roomFenceChoice = t.byKey("model-pop:w-a:choice:shared-slow")!;
+    await t.click(t.byKey("room:room-disc-2")!);
+    expect(pop.hidden).toBe(true);
+    await t.click(roomFenceChoice);
+    expect(calls).toHaveLength(1);
+
+    // 7. Keeper worker_id check (same alias AND same inbox, changed model.worker_id): pre-paint click sends 0 POSTs and render closes popover!
+    await t.click(t.byKey("room:room-disc-1")!);
+    await t.click(t.byKey("keeper-link")!);
+    await t.click(t.byKey("keeper-header-model:worker:w-kd-1")!);
+    const keeperWorkerChoice = t.byKey("model-pop:w-kd-1:choice:shared-slow")!;
+    for (const fn of t.dom.documentListeners.pointerdown ?? []) fn({ target: pop, pointerId: 202 });
+    await t.pushFrame("keeper", { ...keeperDisc, model: mkDirectModel("w-kd-2", "fence-kd-2") });
+    expect(keeperWorkerChoice.isConnected).toBe(true);
+    await t.click(keeperWorkerChoice);
+    expect(calls).toHaveLength(1);
+    for (const fn of t.dom.documentListeners.pointerup ?? []) fn({ target: pop, pointerId: 202 });
+    await sleep(10);
+    expect(pop.hidden).toBe(true);
+  }
+
+  // --- Fixture 2: Separate fresh fixture for confirm guards + bidirectional draft sharing ---
+  {
+    const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const roomC = {
+      ...base.rooms[0]!,
+      id: "room-disc-confirm",
+      name: "disc-confirm",
+      keeper: null,
+      agents: [
+        {
+          id: "codex:ca", harness: "codex", display_name: "codex-ca",
+          state: "idle", hold: null, worker_id: "w-ca",
+          doing: null, since: null,
+          model: mkConfirmModel("w-ca", "fence-ca-1")
+        },
+        {
+          id: "claude:cb", harness: "claude", display_name: "claude-cb",
+          state: "idle", hold: null, worker_id: "w-cb",
+          doing: null, since: null,
+          model: mkConfirmModel("w-cb", "fence-cb-1")
+        }
+      ],
+      counts: { agents: 2, working: 0, held: 0, stale: 0, folder_missing: 0, lost: 0, open_goals: 0, open_blockers: 0 }
+    };
+    const t = await loadTheme({
+      width: 1360,
+      snapshot: { ...base, needs: [], rooms: [roomC], keepers: [] } as unknown as ReturnType<typeof fixtureSnapshot>,
+      actions: () => [{ name: "worker.set_model", confirm: false }],
+      act: (name, args) => { calls.push({ name: String(name), args: args as Record<string, unknown> }); return { ok: true, result: {} }; }
+    });
+
+    await t.click(t.byKey("room:room-disc-confirm")!);
+    const pop = findAll(t.roots(), hasClass("model-popover"))[0]!;
+
+    // 1. Detached confirm A -> B while B ALSO has a valid staged confirmation (isolates confirm mounted/scope checks!).
+    await t.click(t.byKey("focus-model:worker:w-ca")!);
+    await t.click(t.byKey("model-pop:w-ca:choice:shared-restart")!);
+    const oldConfirmA = t.byKey("model-pop:w-ca:confirm")!;
+    await t.click(t.byKey("focus-model:worker:w-cb")!);
+    await t.click(t.byKey("model-pop:w-cb:choice:shared-restart")!);
+    expect(t.byKey("model-pop:w-cb:confirm")).toBeDefined();
+    expect(oldConfirmA.isConnected).toBe(false);
+    await t.click(oldConfirmA);
+    expect(calls).toHaveLength(0);
+
+    // 2. Pre-paint fence-only drift on confirm (clone w-cb's model changing ONLY fence!).
+    const liveConfirmB = t.byKey("model-pop:w-cb:confirm")!;
+    for (const fn of t.dom.documentListeners.pointerdown ?? []) fn({ target: pop, pointerId: 203 });
+    await t.pushFrame("room", {
+      ...roomC,
+      agents: roomC.agents.map(a => a.worker_id === "w-cb" ? { ...a, model: { ...a.model, fence: "fence-cb-2" } } : a)
+    });
+    expect(liveConfirmB.isConnected).toBe(true);
+    await t.click(liveConfirmB);
+    expect(calls).toHaveLength(0);
+    for (const fn of t.dom.documentListeners.pointerup ?? []) fn({ target: pop, pointerId: 203 });
+    await sleep(10);
+
+    // 3. Bidirectional draft sharing under worker:ID (sheet -> popover AND popover -> sheet)!
+    for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
+    await sleep(10);
+    // Cancel any leftover draft on w-ca first, then stage in popover -> verify Members detail block sees it (popover -> sheet).
+    await t.click(t.byKey("focus-model:worker:w-ca")!);
+    if (t.byKey("model-pop:w-ca:cancel-confirm")) await t.click(t.byKey("model-pop:w-ca:cancel-confirm")!);
+    await t.click(t.byKey("model-pop:w-ca:choice:shared-restart")!);
+    expect(t.byKey("model-pop:w-ca:confirm")).toBeDefined();
+    await t.click(t.byKey("tab-members")!);
+    await t.click(t.byKey("row:codex:ca")!);
+    expect(t.byKey("member-model:codex:ca:confirm")).toBeDefined();
+    // Cancel in detail block -> verify popover cleared, then stage in detail block -> verify popover sees it (sheet -> popover).
+    await t.click(t.byKey("member-model:codex:ca:cancel-confirm")!);
+    const sheetSelect = t.byKey("member-model:codex:ca:model")!;
+    sheetSelect.value = "shared-restart";
+    for (const fn of sheetSelect.listeners.change ?? []) fn({});
+    await sleep(10);
+    await t.click(t.byKey("member-model:codex:ca:apply")!);
+    expect(t.byKey("member-model:codex:ca:confirm")).toBeDefined();
+    await t.click(t.byKey("row-model:worker:w-ca")!);
+    expect(t.byKey("model-pop:w-ca:confirm")).toBeDefined();
+    expect(calls).toHaveLength(0);
+  }
+});

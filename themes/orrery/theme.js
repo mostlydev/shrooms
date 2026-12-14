@@ -7996,7 +7996,7 @@
   }
 
   function memberOrbStateText(agent, state) {
-    if ((state === "working" || state === "lost") && agent.since) {
+    if ((state === "working" || state === "lost" || (state === "stick" && str(agent && agent.doing))) && agent.since) {
       var age = ago(agent.since);
       if (age) return state + " " + age;
     }
@@ -8072,20 +8072,8 @@
   function observedEffortOf(model) {
     if (!model || typeof model !== "object") return "";
     if (typeof model.thread_effort === "string" && model.thread_effort.trim() &&
-        model.thread_effort_source !== "configured" && model.thread_effort_source !== "unknown") {
+        (!model.thread_effort_source || model.thread_effort_source === "observed")) {
       return model.thread_effort.trim();
-    }
-    if (typeof model.effort === "string" && model.effort.trim() &&
-        model.effort_source !== "configured" && model.effort_source !== "unknown") {
-      return model.effort.trim();
-    }
-    if (model.effort && typeof model.effort === "object") {
-      if (typeof model.effort.thread === "string" && model.effort.thread.trim() &&
-          model.effort.thread_source === "observed") {
-        return model.effort.thread.trim();
-      }
-      if (typeof model.effort.observed === "string" && model.effort.observed.trim()) return model.effort.observed.trim();
-      if (typeof model.effort.last_turn === "string" && model.effort.last_turn.trim()) return model.effort.last_turn.trim();
     }
     return "";
   }
