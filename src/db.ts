@@ -1296,6 +1296,10 @@ const migrations: Migration[] = [
         acknowledged_at TEXT,
         retired_at TEXT,
         retired_reason TEXT,
+        attempt_count INTEGER NOT NULL DEFAULT 1,
+        retry_eligible INTEGER NOT NULL DEFAULT 0,
+        last_failed_at TEXT,
+        retry_ready_at TEXT,
         UNIQUE (room_id, blocker_id, designation_epoch, check_kind, wait_id)
       );
       CREATE INDEX keeper_blocker_checks_token ON keeper_blocker_checks (token);

@@ -85,7 +85,9 @@ import {
 import { pruneRoomHistory, type RoomHistoryPruneResult } from "./room-history.js";
 import {
   DEFAULT_KEEPER_BLOCKER_CHECK_MS,
+  DEFAULT_OVERDUE_CHECK_RETRY_COOLDOWN_MS,
   MAX_BLOCKER_WAIT_REASON_BYTES,
+  MAX_OVERDUE_CHECK_PREWRITE_ATTEMPTS,
   describeOverdueBlockerState,
   formatOverdueAge,
   formatOverdueBlockerCheckEnvelope,
@@ -4170,7 +4172,7 @@ export class TalkingStickService {
   listBlockers(input: {
     room_id: string;
     all?: boolean;
-    viewer?: { agent_id?: string; process_metadata?: ProcessMetadata; include_private_reason?: boolean };
+    viewer?: { agent_id?: string; process_metadata?: ProcessMetadata; is_operator?: boolean; include_private_reason?: boolean };
     now?: Date;
     check_interval_ms?: number;
   }): RoomBlocker[] {
@@ -6985,6 +6987,28 @@ export class TalkingStickService {
         this.wakeRooms.add(reply.room_id);
       }
     }
+
+    // 4. Mark proven pre-write failed overdue-blocker checks ready for bounded retry
+    //    on the next sweep upon verified same-session recovery (preserving failed evidence
+    //    and hard attempt cap; never retrying ambiguous/in-flight/delivered checks).
+    if (probeOverdueBlockerSchema(this.db).hasChecksTable) {
+      this.db.prepare(`UPDATE keeper_blocker_checks
+        SET retry_ready_at = ?
+        WHERE inbox_id = ? AND agent_id = ? AND harness_session_id = ? AND host_id = ? AND transport = ?
+          ${scopeRoomId !== undefined ? "AND room_id = ?" : ""}
+          AND status = 'failed' AND acknowledged_at IS NULL
+          AND retry_eligible = 1 AND attempt_count < ?`)
+        .run(
+          this.now().toISOString(),
+          inbox.inbox_id,
+          inbox.agent_id,
+          inbox.harness_session_id,
+          inbox.host_id,
+          inbox.transport,
+          ...(scopeRoomId !== undefined ? [scopeRoomId] : []),
+          MAX_OVERDUE_CHECK_PREWRITE_ATTEMPTS
+        );
+    }
   }
 
   private captureKeeperProofRoot(inbox: KeeperInboxRow): string | null {
@@ -9065,12 +9089,12 @@ export class TalkingStickService {
 
   private canReadPrivateBlockerWaitReason(
     roomId: string,
-    viewer?: { agent_id?: string; process_metadata?: ProcessMetadata; include_private_reason?: boolean }
+    viewer?: { agent_id?: string; process_metadata?: ProcessMetadata; is_operator?: boolean; include_private_reason?: boolean }
   ): boolean {
     if (!viewer) return false;
     if (viewer.include_private_reason === true) return true;
     if (!viewer.agent_id) return false;
-    if (viewer.agent_id.startsWith("human:")) return true;
+    if (viewer.is_operator === true && viewer.agent_id.startsWith("human:")) return true;
     return Boolean(this.verifiedKeeperAlias(roomId, {
       agent_id: viewer.agent_id,
       process_metadata: viewer.process_metadata
@@ -9079,8 +9103,9 @@ export class TalkingStickService {
 
   /**
    * Records an explicit finite waiting-for-operator deferral for one open blocker.
-   * Only the operator or the room's verified current designated keeper may record one.
-   * Keepers must attest that an actual question was put to the operator (`asked_operator: true`).
+   * Only a verified real operator shell (`is_operator: true` + `human:*`) or the room's
+   * verified current designated keeper may record one. Both roles must positively attest
+   * that an actual question was put to the operator (`asked_operator: true`).
    * Defers reminders only until `review_at`; never closes/hides the blocker or grants authority.
    */
   recordKeeperBlockerWait(input: {
@@ -9090,6 +9115,7 @@ export class TalkingStickService {
     until: string;
     reason: string;
     asked_operator?: boolean;
+    is_operator?: boolean;
     process_metadata?: ProcessMetadata;
     now?: Date;
   }): KeeperBlockerWaitRecord {
@@ -9115,20 +9141,20 @@ export class TalkingStickService {
       if (room.state === "closed") {
         throw new ProtocolError("room_closed", "Cannot record a blocker wait in a closed room.");
       }
-      const isHuman = input.agent_id.startsWith("human:");
-      const verifiedAlias = isHuman
+      const isOperator = input.is_operator === true && input.agent_id.startsWith("human:");
+      const verifiedAlias = isOperator
         ? null
         : this.verifiedKeeperAlias(input.room_id, {
             agent_id: input.agent_id,
             process_metadata: input.process_metadata
           });
-      if (!isHuman && !verifiedAlias) {
+      if (!isOperator && !verifiedAlias) {
         throw new ProtocolError(
           "operator_only",
-          "Only the operator or this room's verified designated keeper can record an explicit blocker wait."
+          "Only the operator (from an operator shell) or this room's verified designated keeper can record an explicit blocker wait."
         );
       }
-      if (!isHuman && input.asked_operator !== true) {
+      if (input.asked_operator !== true) {
         throw new ProtocolError(
           "invalid_input",
           "Record an explicit blocker wait only after putting a real question to the operator. Pass --asked-operator once the question has been asked."
@@ -9200,7 +9226,7 @@ export class TalkingStickService {
   listOverdueBlockers(input: {
     room_id?: string;
     inbox_id?: string;
-    viewer?: { agent_id?: string; process_metadata?: ProcessMetadata; include_private_reason?: boolean };
+    viewer?: { agent_id?: string; process_metadata?: ProcessMetadata; is_operator?: boolean; include_private_reason?: boolean };
     now?: Date;
     check_interval_ms?: number;
     include_active_waits?: boolean;
@@ -9486,6 +9512,7 @@ export class TalkingStickService {
   async sweepOverdueKeeperBlockers(options?: {
     now?: Date;
     check_interval_ms?: number;
+    retry_cooldown_ms?: number;
   }): Promise<KeeperOverdueBlockerSweepResult> {
     const result: KeeperOverdueBlockerSweepResult = {
       checked_rooms: 0,
@@ -9506,6 +9533,7 @@ export class TalkingStickService {
     const nowMs = now.getTime();
     const nowIso = now.toISOString();
     const checkIntervalMs = Math.max(1, options?.check_interval_ms ?? DEFAULT_KEEPER_BLOCKER_CHECK_MS);
+    const retryCooldownMs = Math.max(1, options?.retry_cooldown_ms ?? DEFAULT_OVERDUE_CHECK_RETRY_COOLDOWN_MS);
 
     interface ReservedBatchEntry {
       check_id: number;
@@ -9519,6 +9547,7 @@ export class TalkingStickService {
       due_at: string;
       age_ms: number;
       state: OverdueBlockerState;
+      was_retry: boolean;
     }
     interface ReservedBatch {
       token: string;
@@ -9547,6 +9576,7 @@ export class TalkingStickService {
         due_at: string;
         age_ms: number;
         state: OverdueBlockerState;
+        existing_check_id: number | null;
       };
       const candidatesByInbox = new Map<string, { inbox: KeeperInboxRow; items: Candidate[] }>();
 
@@ -9613,12 +9643,48 @@ export class TalkingStickService {
             dueAt = new Date(initialDueMs).toISOString();
           }
 
-          const exists = this.db.prepare<[string, number, string, string, number], { found: number }>(`
-            SELECT 1 AS found FROM keeper_blocker_checks
+          type ExistingCheckRow = {
+            check_id: number;
+            status: string;
+            acknowledged_at: string | null;
+            attempt_count: number;
+            retry_eligible: number;
+            last_failed_at: string | null;
+            retry_ready_at: string | null;
+          };
+          const existing = this.db.prepare<[string, number, string, string, number], ExistingCheckRow>(`
+            SELECT check_id, status, acknowledged_at, attempt_count, retry_eligible, last_failed_at, retry_ready_at
+            FROM keeper_blocker_checks
             WHERE room_id = ? AND blocker_id = ? AND designation_epoch = ? AND check_kind = ? AND wait_id = ?
             LIMIT 1
           `).get(room.room_id, blocker.id, designationEpoch, checkKind, waitId);
-          if (exists) continue;
+
+          let existingCheckId: number | null = null;
+          if (existing) {
+            // Only proven pre-write failures under the hard attempt cap may retry,
+            // and only upon verified recovery (retry_ready_at) or after the finite cooldown.
+            // Never retry dispatching/in-flight, ambiguous, queued, woken, acked, or retired rows.
+            if (
+              existing.status !== "failed" ||
+              existing.acknowledged_at !== null ||
+              existing.retry_eligible !== 1 ||
+              existing.attempt_count >= MAX_OVERDUE_CHECK_PREWRITE_ATTEMPTS
+            ) {
+              continue;
+            }
+            const recoveryReady =
+              existing.retry_ready_at !== null &&
+              Number.isFinite(Date.parse(existing.retry_ready_at)) &&
+              Date.parse(existing.retry_ready_at) <= nowMs;
+            const cooldownReady =
+              existing.last_failed_at !== null &&
+              Number.isFinite(Date.parse(existing.last_failed_at)) &&
+              Date.parse(existing.last_failed_at) + retryCooldownMs <= nowMs;
+            if (!recoveryReady && !cooldownReady) {
+              continue;
+            }
+            existingCheckId = existing.check_id;
+          }
 
           const summary = overdueSummaries.get(blockerId);
           const createdMs = Date.parse(blocker.created_at);
@@ -9636,7 +9702,8 @@ export class TalkingStickService {
             wait_id: waitId,
             due_at: dueAt,
             age_ms: ageMs,
-            state
+            state,
+            existing_check_id: existingCheckId
           });
           candidatesByInbox.set(inbox.inbox_id, group);
         }
@@ -9647,31 +9714,47 @@ export class TalkingStickService {
         const token = this.newDeliveryToken();
         const reservedEntries: ReservedBatchEntry[] = [];
         for (const item of group.items) {
-          const inserted = this.db.prepare(`INSERT OR IGNORE INTO keeper_blocker_checks
-            (room_id, blocker_id, designation_epoch, check_kind, wait_id, token,
-             inbox_id, agent_id, harness_session_id, host_id, transport,
-             status, due_at, claimed_at, attempted_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'dispatching', ?, ?, ?)`)
-            .run(
-              item.room.room_id,
-              item.blocker_num,
-              item.designation_epoch,
-              item.check_kind,
-              item.wait_id,
-              token,
-              group.inbox.inbox_id,
-              group.inbox.agent_id,
-              group.inbox.harness_session_id,
-              group.inbox.host_id,
-              group.inbox.transport,
-              item.due_at,
-              nowIso,
-              nowIso
-            );
-          if (inserted.changes !== 1) continue;
+          let checkId: number;
+          let wasRetry = false;
+          if (item.existing_check_id !== null) {
+            const reclaimed = this.db.prepare(`UPDATE keeper_blocker_checks
+              SET status = 'dispatching', token = ?, claimed_at = ?, attempted_at = ?,
+                  delivery_mode = NULL, retry_ready_at = NULL,
+                  attempt_count = attempt_count + 1
+              WHERE check_id = ? AND status = 'failed' AND acknowledged_at IS NULL
+                AND retry_eligible = 1 AND attempt_count < ?`)
+              .run(token, nowIso, nowIso, item.existing_check_id, MAX_OVERDUE_CHECK_PREWRITE_ATTEMPTS);
+            if (reclaimed.changes !== 1) continue;
+            checkId = item.existing_check_id;
+            wasRetry = true;
+          } else {
+            const inserted = this.db.prepare(`INSERT OR IGNORE INTO keeper_blocker_checks
+              (room_id, blocker_id, designation_epoch, check_kind, wait_id, token,
+               inbox_id, agent_id, harness_session_id, host_id, transport,
+               status, due_at, claimed_at, attempted_at, attempt_count, retry_eligible)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'dispatching', ?, ?, ?, 1, 0)`)
+              .run(
+                item.room.room_id,
+                item.blocker_num,
+                item.designation_epoch,
+                item.check_kind,
+                item.wait_id,
+                token,
+                group.inbox.inbox_id,
+                group.inbox.agent_id,
+                group.inbox.harness_session_id,
+                group.inbox.host_id,
+                group.inbox.transport,
+                item.due_at,
+                nowIso,
+                nowIso
+              );
+            if (inserted.changes !== 1) continue;
+            checkId = Number(inserted.lastInsertRowid);
+          }
           result.reserved_checks += 1;
           reservedEntries.push({
-            check_id: Number(inserted.lastInsertRowid),
+            check_id: checkId,
             room_id: item.room.room_id,
             room_name: item.room_name,
             blocker_num: item.blocker_num,
@@ -9681,7 +9764,8 @@ export class TalkingStickService {
             wait_id: item.wait_id,
             due_at: item.due_at,
             age_ms: item.age_ms,
-            state: item.state
+            state: item.state,
+            was_retry: wasRetry
           });
         }
         if (reservedEntries.length === 0) continue;
@@ -9725,6 +9809,7 @@ export class TalkingStickService {
       designation_epoch: string;
       check_kind: "initial_overdue" | "wait_expired";
       wait_id: number;
+      was_retry: boolean;
     }>;
     text: string;
   }): Promise<"delivered" | "ambiguous" | "failed" | "skipped"> {
@@ -9737,8 +9822,8 @@ export class TalkingStickService {
           const gateNowMs = gateNow.getTime();
           const gateNowIso = gateNow.toISOString();
           const toRetire: Array<{ check_id: number; reason: string }> = [];
-          const toUnwindMute: number[] = [];
-          const validIds: number[] = [];
+          const toUnwindPreWrite: Array<{ check_id: number; was_retry: boolean }> = [];
+          const validEntries: Array<{ check_id: number; was_retry: boolean }> = [];
 
           for (const entry of batch.entries) {
             const room = this.getRoomRow(entry.room_id);
@@ -9747,7 +9832,7 @@ export class TalkingStickService {
               continue;
             }
             if (this.isRoomMutedForOverdueBlockerCheck(room)) {
-              toUnwindMute.push(entry.check_id);
+              toUnwindPreWrite.push({ check_id: entry.check_id, was_retry: entry.was_retry });
               continue;
             }
             const current = this.designatedKeeper(entry.room_id);
@@ -9755,11 +9840,17 @@ export class TalkingStickService {
             if (
               !current ||
               current.inbox_id !== batch.inbox.inbox_id ||
-              !this.sameKeeperIncarnation(current, batch.inbox) ||
-              !this.keeperAlive(current) ||
               currentEpoch !== entry.designation_epoch
             ) {
+              // Genuine reassignment or epoch change: permanently retire this check.
               toRetire.push({ check_id: entry.check_id, reason: "keeper_changed" });
+              continue;
+            }
+            if (!this.sameKeeperIncarnation(current, batch.inbox) || !this.keeperAlive(current)) {
+              // Same inbox and same epoch, but host PID/incarnation changed or liveness blipped
+              // before any bytes were written: unwind the pre-write reservation cleanly so the
+              // next sweep after reattach/recovery delivers once without losing this epoch's check.
+              toUnwindPreWrite.push({ check_id: entry.check_id, was_retry: entry.was_retry });
               continue;
             }
             const blocker = this.db.prepare<[string, number], { closed_at: string | null }>(
@@ -9789,24 +9880,33 @@ export class TalkingStickService {
                 continue;
               }
             }
-            validIds.push(entry.check_id);
+            validEntries.push({ check_id: entry.check_id, was_retry: entry.was_retry });
           }
 
-          if (toRetire.length > 0 || toUnwindMute.length > 0 || validIds.length !== batch.entries.length) {
+          if (toRetire.length > 0 || toUnwindPreWrite.length > 0 || validEntries.length !== batch.entries.length) {
             for (const item of toRetire) {
               this.db.prepare(`UPDATE keeper_blocker_checks
-                SET status = 'retired', retired_at = ?, retired_reason = ?
+                SET status = 'retired', retired_at = ?, retired_reason = ?, retry_eligible = 0, retry_ready_at = NULL
                 WHERE check_id = ? AND status = 'dispatching' AND acknowledged_at IS NULL
                   AND (delivery_mode IS NULL OR delivery_mode != 'codex_queue_held')`)
                 .run(gateNowIso, item.reason, item.check_id);
             }
-            // Unwind muted rooms AND any still-valid sibling rows in this aborted pre-write batch
-            // so their current-state check can be freshly formatted without stale retired items.
-            for (const checkId of [...toUnwindMute, ...validIds]) {
-              this.db.prepare(`DELETE FROM keeper_blocker_checks
-                WHERE check_id = ? AND status = 'dispatching' AND acknowledged_at IS NULL
-                  AND (delivery_mode IS NULL OR delivery_mode != 'codex_queue_held')`)
-                .run(checkId);
+            // Unwind muted rooms, same-session incarnation/liveness blips, AND any still-valid
+            // sibling rows in this aborted pre-write batch. Fresh claims are deleted; re-claimed
+            // prior failures restore their failed evidence without burning an attempt.
+            for (const item of [...toUnwindPreWrite, ...validEntries]) {
+              if (item.was_retry) {
+                this.db.prepare(`UPDATE keeper_blocker_checks
+                  SET status = 'failed', delivery_mode = NULL, attempt_count = MAX(1, attempt_count - 1)
+                  WHERE check_id = ? AND status = 'dispatching' AND acknowledged_at IS NULL
+                    AND (delivery_mode IS NULL OR delivery_mode != 'codex_queue_held')`)
+                  .run(item.check_id);
+              } else {
+                this.db.prepare(`DELETE FROM keeper_blocker_checks
+                  WHERE check_id = ? AND status = 'dispatching' AND acknowledged_at IS NULL
+                    AND (delivery_mode IS NULL OR delivery_mode != 'codex_queue_held')`)
+                  .run(item.check_id);
+              }
             }
             settledInGate = true;
             return false;
@@ -9863,12 +9963,21 @@ export class TalkingStickService {
       status === "woken"
         ? null
         : wakeResult.error ?? (status === "queued" ? null : "delivery_failed");
+    const retryEligible = status === "failed" && isDefinitelyUnsentKeeperOutcome(wakeResult, detail) ? 1 : 0;
+    const settledIso = this.now().toISOString();
 
     this.writeTransaction(() => {
-      this.db.prepare(`UPDATE keeper_blocker_checks
-        SET status = ?, error = ?, error_detail = ?
-        WHERE token = ? AND status = 'dispatching' AND acknowledged_at IS NULL`)
-        .run(status, error, detail, batch.token);
+      if (status === "failed") {
+        this.db.prepare(`UPDATE keeper_blocker_checks
+          SET status = 'failed', error = ?, error_detail = ?, last_failed_at = ?, retry_eligible = ?, retry_ready_at = NULL
+          WHERE token = ? AND status = 'dispatching' AND acknowledged_at IS NULL`)
+          .run(error, detail, settledIso, retryEligible, batch.token);
+      } else {
+        this.db.prepare(`UPDATE keeper_blocker_checks
+          SET status = ?, error = ?, error_detail = ?, retry_eligible = 0, retry_ready_at = NULL
+          WHERE token = ? AND status = 'dispatching' AND acknowledged_at IS NULL`)
+          .run(status, error, detail, batch.token);
+      }
     });
 
     if (status === "woken" || status === "queued") return "delivered";

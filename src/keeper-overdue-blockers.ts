@@ -4,6 +4,12 @@ import type { OverdueBlockerState, OverdueBlockerSummary } from "./types.js";
 /** Default wall-clock delay from `blocker_added` before an unresolved blocker triggers one keeper recheck. */
 export const DEFAULT_KEEPER_BLOCKER_CHECK_MS = 15 * 60_000;
 
+/** Bounded retry cooldown after a proven pre-write overdue-check failure (no per-tick retry loop). */
+export const DEFAULT_OVERDUE_CHECK_RETRY_COOLDOWN_MS = 15 * 60_000;
+
+/** Hard attempt cap (1 initial + up to 2 bounded pre-write retries) per check key. */
+export const MAX_OVERDUE_CHECK_PREWRITE_ATTEMPTS = 3;
+
 /** Minimum explicit wait duration (1 minute). */
 export const MIN_BLOCKER_WAIT_MS = 60_000;
 

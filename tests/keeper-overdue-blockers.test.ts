@@ -1,16 +1,19 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, test } from "vitest";
 import { TalkingStickCommands } from "../src/commands.js";
 import { resolveDatabasePath } from "../src/db.js";
 import { TalkingStickService } from "../src/service.js";
 import { openSqlite } from "../src/sqlite.js";
-import type { NativeWakeRequest, NativeWakeResult } from "../src/native-wake.js";
+import { KEEPER_HINT, type NativeWakeRequest, type NativeWakeResult } from "../src/native-wake.js";
 import { handleBlockerCommand, handleKeeperCommand, handleRoomCommand } from "../src/cli/room-admin.js";
 import { handleHealthCommand } from "../src/cli/room-commands.js";
 import { parseCommand } from "../src/cli/parser.js";
+import { runChatSession } from "../src/cli/chat.js";
 import { renderBlockersMenu } from "../src/cli/chat-view.js";
+import { deriveHumanCliIdentity } from "../src/index.js";
 import { buildPortalSnapshot } from "../src/portal-model.js";
 import { createRoomBridge } from "../src/server/room-bridge.js";
 import { Server } from "../src/server/daemon.js";
@@ -464,7 +467,7 @@ describe("G49 overdue blocker checks and explicit waiting-for-operator deferrals
       until: "30m",
       reason: "Unauthorized wait",
       asked_operator: true
-    })).toThrow(/Only the operator or this room's verified designated keeper/);
+    })).toThrow(/verified designated keeper/);
 
     const wrongKeeperCaller = h.callerFor(KEEPER_B, THREAD_B, pidB, started);
     expect(() => h.service.recordKeeperBlockerWait({
@@ -474,7 +477,7 @@ describe("G49 overdue blocker checks and explicit waiting-for-operator deferrals
       until: "30m",
       reason: "Wrong keeper wait",
       asked_operator: true
-    })).toThrow(/Only the operator or this room's verified designated keeper/);
+    })).toThrow(/verified designated keeper/);
 
     // Attestation: verified designated keeper without asked_operator: true REFUSED.
     const keeperACaller = h.callerFor(KEEPER_A, THREAD_A, pidA, started);
@@ -517,10 +520,14 @@ describe("G49 overdue blocker checks and explicit waiting-for-operator deferrals
     });
     expect(wait1.wait_id).toBeGreaterThan(0);
 
-    // Privacy check: operator & verified designated keeper see reason; room member, foreign keeper & unauthenticated viewer do NOT.
-    const opView = h.service.listOverdueBlockers({ room_id: h.roomId, viewer: { agent_id: OPERATOR } });
+    // Privacy check: verified operator (is_operator:true) & verified designated keeper see reason;
+    // spoofed human: without is_operator, room member, foreign keeper & unauthenticated viewer do NOT.
+    const opView = h.service.listOverdueBlockers({ room_id: h.roomId, viewer: { agent_id: OPERATOR, is_operator: true } });
     expect(opView[0]!.state).toBe("waiting_for_operator");
     expect(opView[0]!.explicit_wait?.reason).toBe(privateReason1);
+    const spoofHumanView = h.service.listOverdueBlockers({ room_id: h.roomId, viewer: { agent_id: OPERATOR } });
+    expect(spoofHumanView[0]!.state).toBe("waiting_for_operator");
+    expect(spoofHumanView[0]!.explicit_wait?.reason).toBeUndefined();
     const keeperView = h.service.listOverdueBlockers({ room_id: h.roomId, viewer: keeperACaller });
     expect(keeperView[0]!.explicit_wait?.reason).toBe(privateReason1);
     const memberView = h.service.listOverdueBlockers({ room_id: h.roomId, viewer: { agent_id: MEMBER } });
@@ -528,6 +535,24 @@ describe("G49 overdue blocker checks and explicit waiting-for-operator deferrals
     expect(memberView[0]!.explicit_wait?.reason).toBeUndefined();
     const foreignView = h.service.listOverdueBlockers({ room_id: h.roomId, viewer: wrongKeeperCaller });
     expect(foreignView[0]!.explicit_wait?.reason).toBeUndefined();
+
+    // Service-level operator guards: spoofed human: without is_operator denied; real operator without asked_operator:true denied.
+    expect(() => h.service.recordKeeperBlockerWait({
+      room_id: h.roomId,
+      blocker_id: b1.blocker_id,
+      agent_id: OPERATOR,
+      until: "30m",
+      reason: "Spoofed human without operator shell",
+      asked_operator: true
+    })).toThrow(/from an operator shell/);
+    expect(() => h.service.recordKeeperBlockerWait({
+      room_id: h.roomId,
+      blocker_id: b1.blocker_id,
+      agent_id: OPERATOR,
+      is_operator: true,
+      until: "30m",
+      reason: "Operator missing positive attestation"
+    })).toThrow(/putting a real question to the operator/);
 
     // Blocker remains open (wait never closes or hides it), and 0 sends before review_at (even past initial 15m!).
     expect(h.service.listBlockers({ room_id: h.roomId })).toHaveLength(1);
@@ -694,10 +719,35 @@ describe("G49 overdue blocker checks and explicit waiting-for-operator deferrals
     delete process.env.OPENCODE;
     process.env.TT_HARNESS_AGENT_ID = OPERATOR;
 
+    const operatorShell = { insideHarness: () => false };
+    const harnessShell = { insideHarness: () => true };
+
+    // Operator shell without --asked-operator is refused (both roles require positive attestation).
+    await expect(handleBlockerCommand(
+      runtime,
+      parseCommand(["blocker", "wait", bKeeper.blocker_id, "--until", "1h", "--in", h.room2Id, "--agent", OPERATOR, "Missing attestation", "--text"]),
+      operatorShell
+    )).rejects.toThrow(/putting a real question to the operator/);
+
+    // Harness passing --agent human:operator override is DENIED even with --asked-operator (both injected and real CLAUDECODE env).
+    await expect(handleBlockerCommand(
+      runtime,
+      parseCommand(["blocker", "wait", bKeeper.blocker_id, "--until", "1h", "--in", h.room2Id, "--agent", OPERATOR, "--asked-operator", "Spoofed wait", "--text"]),
+      harnessShell
+    )).rejects.toThrow(/from an operator shell/);
+    process.env.CLAUDECODE = "1";
+    await expect(handleBlockerCommand(
+      runtime,
+      parseCommand(["blocker", "wait", bKeeper.blocker_id, "--until", "1h", "--in", h.room2Id, "--agent", OPERATOR, "--asked-operator", "Env spoofed wait", "--text"])
+    )).rejects.toThrow(/from an operator shell/);
+    delete process.env.CLAUDECODE;
+
+    // Real operator shell WITH --asked-operator succeeds.
     const readOut = captureStdout();
     await handleBlockerCommand(
       runtime,
-      parseCommand(["blocker", "wait", bKeeper.blocker_id, "--until", "1h", "--in", h.room2Id, "SECRET_OPERATOR_NOTE_5512", "--text"])
+      parseCommand(["blocker", "wait", bKeeper.blocker_id, "--until", "1h", "--in", h.room2Id, "--agent", OPERATOR, "--asked-operator", "SECRET_OPERATOR_NOTE_5512", "--text"]),
+      operatorShell
     );
     expect(readOut()).toContain("Recorded explicit wait #");
 
@@ -706,8 +756,8 @@ describe("G49 overdue blocker checks and explicit waiting-for-operator deferrals
     expect(need2?.overdue_blocker?.state).toBe("waiting_for_operator");
     expect(JSON.stringify(portalAfterWait)).not.toContain("SECRET_OPERATOR_NOTE_5512");
 
-    // 2. Chat /blockers panel shows overdue age & state (and private reason for operator).
-    const rowsOp = h.service.listBlockers({ room_id: h.room2Id, viewer: { agent_id: OPERATOR } });
+    // 2. Chat /blockers panel shows overdue age & state (and private reason for verified operator only).
+    const rowsOp = h.service.listBlockers({ room_id: h.room2Id, viewer: { agent_id: OPERATOR, is_operator: true } });
     const renderedOp = renderBlockersMenu(
       { rows: rowsOp, selected: 0, offset: 0, reading: false },
       12,
@@ -717,22 +767,99 @@ describe("G49 overdue blocker checks and explicit waiting-for-operator deferrals
     expect(renderedOp).toContain("explicit wait until");
     expect(renderedOp).toContain("SECRET_OPERATOR_NOTE_5512");
 
-    // 3. CLI `tt blocker list` hides private reason for ordinary room member, shows it for operator.
-    const readMemberOut = captureStdout();
-    process.env.TT_HARNESS_AGENT_ID = MEMBER;
-    await handleBlockerCommand(runtime, parseCommand(["blocker", "list", "--in", h.room2Id, "--text"]));
-    expect(readMemberOut()).toContain("explicit wait until");
-    expect(readMemberOut()).not.toContain("SECRET_OPERATOR_NOTE_5512");
+    // 3. CLI `tt blocker list`, `tt room brief`, and `tt status` redact private reason for harness with --agent human: override,
+    //    while real operator shell sees it.
+    const readSpoofList = captureStdout();
+    await handleBlockerCommand(
+      runtime,
+      parseCommand(["blocker", "list", "--in", h.room2Id, "--agent", OPERATOR, "--text"]),
+      harnessShell
+    );
+    expect(readSpoofList()).toContain("explicit wait until");
+    expect(readSpoofList()).not.toContain("SECRET_OPERATOR_NOTE_5512");
+
+    const readSpoofBrief = captureStdout();
+    await handleRoomCommand(
+      runtime,
+      parseCommand(["room", "brief", h.room2Id, "--agent", OPERATOR, "--text"]),
+      harnessShell
+    );
+    expect(readSpoofBrief()).toContain("explicit wait until");
+    expect(readSpoofBrief()).not.toContain("SECRET_OPERATOR_NOTE_5512");
+
+    const readSpoofStatus = captureStdout();
+    handleHealthCommand(
+      runtime,
+      parseCommand(["status", h.workspace2, "--agent", OPERATOR, "--text"]),
+      harnessShell
+    );
+    expect(readSpoofStatus()).toContain("explicit wait until");
+    expect(readSpoofStatus()).not.toContain("SECRET_OPERATOR_NOTE_5512");
+
+    const readOpList = captureStdout();
+    await handleBlockerCommand(
+      runtime,
+      parseCommand(["blocker", "list", "--in", h.room2Id, "--agent", OPERATOR, "--text"]),
+      operatorShell
+    );
+    expect(readOpList()).toContain("SECRET_OPERATOR_NOTE_5512");
+
+    // 3b. Chat session `/blockers wait` requires --asked-operator AND real operator shell, and redacts private reason inside harness.
+    const runChatScript = async (lines: string[], insideHarness: () => boolean) => {
+      const input = new PassThrough();
+      const output = new PassThrough();
+      let captured = "";
+      output.on("data", (chunk) => { captured += chunk.toString("utf8"); });
+      const done = runChatSession({
+        runtime,
+        identity: deriveHumanCliIdentity({ agentId: OPERATOR }),
+        context_path: h.workspace2,
+        room_id: h.room2Id,
+        input,
+        output,
+        terminal: false,
+        color: false,
+        history: 5,
+        show_turn_events: false,
+        inside_harness: insideHarness
+      });
+      for (const line of lines) input.write(`${line}\n`);
+      input.end();
+      await done;
+      return captured;
+    };
+    const harnessChatOut = await runChatScript([
+      `/blockers show ${bKeeper.blocker_id}`,
+      `/blockers wait ${bKeeper.blocker_id} 2h --asked-operator Spoofed chat wait`,
+      "/quit"
+    ], () => true);
+    expect(harnessChatOut).not.toContain("SECRET_OPERATOR_NOTE_5512");
+    expect(harnessChatOut).toContain("from an operator shell");
+
+    const opChatOut = await runChatScript([
+      `/blockers wait ${bKeeper.blocker_id} 2h Missing flag in chat`,
+      `/blockers wait ${bKeeper.blocker_id} 2h --asked-operator SECRET_CHAT_NOTE_6611`,
+      `/blockers show ${bKeeper.blocker_id}`,
+      "/quit"
+    ], () => false);
+    expect(opChatOut).toContain("putting a real question to the operator");
+    expect(opChatOut).toContain("Recorded explicit wait #");
+    expect(opChatOut).toContain("SECRET_CHAT_NOTE_6611");
+
+    // 3c. Compact Codex keeper hint never claims empty `items` means do nothing while delivery_gaps or overdue_blockers remain.
+    expect(KEEPER_HINT).toContain("items");
+    expect(KEEPER_HINT).toContain("delivery_gaps");
+    expect(KEEPER_HINT).toContain("overdue_blockers");
+    expect(KEEPER_HINT).not.toContain("If empty, do nothing.");
 
     // 4. CLI `tt status` & `tt room brief` show overdue no-keeper blocker cleanly.
     const readStatusOut = captureStdout();
-    process.env.TT_HARNESS_AGENT_ID = OPERATOR;
-    handleHealthCommand(runtime, parseCommand(["status", h.workspace, "--text"]));
+    handleHealthCommand(runtime, parseCommand(["status", h.workspace, "--agent", OPERATOR, "--text"]), operatorShell);
     expect(readStatusOut()).toContain("Blocker:");
     expect(readStatusOut()).toContain("no keeper designated");
 
     const readBriefOut = captureStdout();
-    await handleRoomCommand(runtime, parseCommand(["room", "brief", h.roomId, "--text"]));
+    await handleRoomCommand(runtime, parseCommand(["room", "brief", h.roomId, "--agent", OPERATOR, "--text"]), operatorShell);
     expect(readBriefOut()).toContain("no keeper designated");
 
     // 5. CLI `tt keeper inbox --text` with items: [] and overdue blocker NEVER prints "No unacknowledged keeper deliveries."
@@ -776,5 +903,151 @@ describe("G49 overdue blocker checks and explicit waiting-for-operator deferrals
     await handleKeeperCommand(fakeRuntime, parseCommand(["keeper", "inbox", "--text"]));
     expect(inboxCmdOut()).toContain("Overdue open blockers remain (not all clear)");
     expect(inboxCmdOut()).not.toContain("No unacknowledged keeper deliveries.");
+  });
+
+  test("R1/R2/Nit: same-session PID change between reserve and can_send unwinds cleanly; proven pre-write failures preserve evidence with bounded recovery/cooldown retry and hard attempt cap; ambiguous never retries; commands.listBlockers ignores include_private_reason", async () => {
+    const h = makeHarness();
+    const pid1 = 42001;
+    const pid2 = 42002;
+    const started1 = "2026-12-14T11:55:00Z";
+    const started2 = "2026-12-14T12:20:00Z";
+    h.registerAndDesignate(h.service, "keeper-a", KEEPER_A, THREAD_A, pid1, started1, [h.roomId, h.room2Id]);
+
+    // --- R1: PID change between reserve and can_send ---
+    const b1 = h.service.addBlocker({ room_id: h.roomId, agent_id: MEMBER, body: "R1 PID change blocker?" });
+    await h.service.flushWakes(h.roomId);
+    const reqsBeforeR1 = h.requests.length;
+
+    h.advanceMs(15 * 60_000);
+    let pidFlipped = false;
+    h.setDeliver(async (req) => {
+      if (!pidFlipped) {
+        pidFlipped = true;
+        // Same-session host PID changes between reserve and can_send (liveness of old PID drops, new PID reattaches).
+        h.setLive(pid1, started1, false);
+        h.setLive(pid2, started2, true);
+        h.service.prepareKeeperTakeover({
+          alias: "keeper-a",
+          agent_id: KEEPER_A,
+          endpoint: h.endpointFor(THREAD_A, pid2, started2)
+        }).commit();
+      }
+      if (req.can_send && !req.can_send()) return { outcome: "failed", error: "not_admitted" };
+      h.requests.push(req);
+      return { outcome: "queued" };
+    });
+    const r1Gate = await h.service.sweepOverdueKeeperBlockers({ now: h.now() });
+    expect(r1Gate.delivered_batches).toBe(0);
+    expect(h.requests).toHaveLength(reqsBeforeR1);
+    // Pre-write check was unwound (not permanently retired as keeper_changed).
+    const r1Rows = h.service.db.prepare<[string, number], { status: string }>(
+      "SELECT status FROM keeper_blocker_checks WHERE room_id = ? AND blocker_id = ?"
+    ).all(h.roomId, Number(b1.blocker_id.slice(1)));
+    expect(r1Rows).toHaveLength(0);
+
+    // Next sweep after reattach delivers strictly 1 check for that same epoch.
+    h.setDeliver(undefined);
+    const r1After = await h.service.sweepOverdueKeeperBlockers({ now: h.now() });
+    expect(r1After.reserved_checks).toBe(1);
+    expect(r1After.delivered_batches).toBe(1);
+    expect(h.requests).toHaveLength(reqsBeforeR1 + 1);
+    expect(h.requests.at(-1)!.text).toContain(b1.blocker_id);
+
+    // --- R2 (verified recovery path): connect:ECONNREFUSED preserves failed evidence, blocks per-tick loop, retries on verified recovery ---
+    const b2 = h.service.addBlocker({ room_id: h.room2Id, agent_id: MEMBER, body: "R2 recovery blocker?" });
+    await h.service.flushWakes(h.room2Id);
+    h.advanceMs(15 * 60_000);
+
+    h.setDeliver(async () => ({ outcome: "failed", error: "native_wake_error", detail: "connect:ECONNREFUSED" }));
+    const r2Fail = await h.service.sweepOverdueKeeperBlockers({ now: h.now() });
+    expect(r2Fail.failed_batches).toBe(1);
+    const failedRow = h.service.db.prepare<[string, number], { status: string; error_detail: string | null; attempt_count: number; retry_eligible: number; last_failed_at: string | null }>(
+      "SELECT status, error_detail, attempt_count, retry_eligible, last_failed_at FROM keeper_blocker_checks WHERE room_id = ? AND blocker_id = ?"
+    ).get(h.room2Id, Number(b2.blocker_id.slice(1)))!;
+    expect(failedRow.status).toBe("failed");
+    expect(failedRow.error_detail).toBe("connect:ECONNREFUSED");
+    expect(failedRow.attempt_count).toBe(1);
+    expect(failedRow.retry_eligible).toBe(1);
+    expect(failedRow.last_failed_at).not.toBeNull();
+
+    // Immediate next tick (within cooldown, no recovery) sends 0 (no per-tick retry loop).
+    h.advanceMs(60_000);
+    h.setDeliver(undefined);
+    const r2Immediate = await h.service.sweepOverdueKeeperBlockers({ now: h.now() });
+    expect(r2Immediate.reserved_checks).toBe(0);
+    expect(r2Immediate.dispatched_batches).toBe(0);
+
+    // Verified same-session recovery unlocks bounded retry immediately; next sweep sends strictly 1.
+    const pid3 = 42003;
+    const started3 = "2026-12-14T12:36:00Z";
+    h.setLive(pid2, started2, false);
+    h.setLive(pid3, started3, true);
+    h.service.prepareKeeperTakeover({
+      alias: "keeper-a",
+      agent_id: KEEPER_A,
+      endpoint: h.endpointFor(THREAD_A, pid3, started3)
+    }).commit();
+    const reqsBeforeRecoveryRetry = h.requests.length;
+    const r2Recovered = await h.service.sweepOverdueKeeperBlockers({ now: h.now() });
+    expect(r2Recovered.reserved_checks).toBe(1);
+    expect(r2Recovered.delivered_batches).toBe(1);
+    expect(h.requests).toHaveLength(reqsBeforeRecoveryRetry + 1);
+    const deliveredRow = h.service.db.prepare<[string, number], { status: string; attempt_count: number; retry_eligible: number }>(
+      "SELECT status, attempt_count, retry_eligible FROM keeper_blocker_checks WHERE room_id = ? AND blocker_id = ?"
+    ).get(h.room2Id, Number(b2.blocker_id.slice(1)))!;
+    expect(deliveredRow.status).toBe("queued");
+    expect(deliveredRow.attempt_count).toBe(2);
+    expect(deliveredRow.retry_eligible).toBe(0);
+
+    // --- R2 (finite cooldown + hard attempt cap = 3) ---
+    const b3 = h.service.addBlocker({ room_id: h.roomId, agent_id: MEMBER, body: "R2 cap blocker?" });
+    await h.service.flushWakes(h.roomId);
+    h.advanceMs(15 * 60_000);
+    h.setDeliver(async () => ({ outcome: "failed", error: "native_wake_error", detail: "connect:ECONNREFUSED" }));
+    expect((await h.service.sweepOverdueKeeperBlockers({ now: h.now() })).failed_batches).toBe(1); // attempt 1
+    h.advanceMs(14 * 60_000);
+    expect((await h.service.sweepOverdueKeeperBlockers({ now: h.now() })).reserved_checks).toBe(0); // still in cooldown
+    h.advanceMs(1 * 60_000);
+    expect((await h.service.sweepOverdueKeeperBlockers({ now: h.now() })).failed_batches).toBe(1); // attempt 2
+    h.advanceMs(15 * 60_000);
+    expect((await h.service.sweepOverdueKeeperBlockers({ now: h.now() })).failed_batches).toBe(1); // attempt 3 (cap)
+    h.advanceMs(60 * 60_000);
+    h.setDeliver(undefined);
+    expect((await h.service.sweepOverdueKeeperBlockers({ now: h.now() })).reserved_checks).toBe(0); // cap stops retries
+    const cappedRow = h.service.db.prepare<[string, number], { status: string; attempt_count: number; error_detail: string | null }>(
+      "SELECT status, attempt_count, error_detail FROM keeper_blocker_checks WHERE room_id = ? AND blocker_id = ?"
+    ).get(h.roomId, Number(b3.blocker_id.slice(1)))!;
+    expect(cappedRow.status).toBe("failed");
+    expect(cappedRow.attempt_count).toBe(3);
+    expect(cappedRow.error_detail).toBe("connect:ECONNREFUSED");
+
+    // --- R2 (ambiguous never retries even after cooldown and verified recovery) ---
+    const b4 = h.service.addBlocker({ room_id: h.room2Id, agent_id: MEMBER, body: "R2 ambiguous blocker?" });
+    await h.service.flushWakes(h.room2Id);
+    h.advanceMs(15 * 60_000);
+    h.setDeliver(async () => ({ outcome: "ambiguous", error: "codex_queue_unconfirmed" }));
+    expect((await h.service.sweepOverdueKeeperBlockers({ now: h.now() })).ambiguous_batches).toBe(1);
+    h.advanceMs(60 * 60_000);
+    h.setDeliver(undefined);
+    expect((await h.service.sweepOverdueKeeperBlockers({ now: h.now() })).reserved_checks).toBe(0);
+
+    // --- Claude Nit: commands.listBlockers strips include_private_reason ---
+    h.service.recordKeeperBlockerWait({
+      room_id: h.room2Id,
+      blocker_id: b4.blocker_id,
+      agent_id: OPERATOR,
+      is_operator: true,
+      asked_operator: true,
+      until: "2h",
+      reason: "SECRET_NIT_REASON_9988"
+    });
+    const commands = new TalkingStickCommands(h.service);
+    const leakedAttempt = commands.listBlockers({
+      room_id: h.room2Id,
+      viewer: { agent_id: MEMBER, include_private_reason: true } as unknown as { agent_id: string }
+    });
+    const b4Entry = leakedAttempt.find((item) => item.blocker_id === b4.blocker_id);
+    expect(b4Entry?.overdue?.state).toBe("waiting_for_operator");
+    expect(b4Entry?.overdue?.explicit_wait?.reason).toBeUndefined();
   });
 });

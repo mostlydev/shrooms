@@ -3,6 +3,7 @@ import {
   deriveHumanCliIdentity,
   type DerivedIdentity
 } from "../index.js";
+import { runningInsideHarness } from "../identity.js";
 import type { ProcessInspector } from "../process-utils.js";
 import { resolveDatabasePath } from "../db.js";
 import { resolveDataDir } from "../config.js";
@@ -28,6 +29,18 @@ export interface CliIdentityResolution {
 
 export function deriveCliIdentity(parsed: ParsedCommand): DerivedIdentity {
   return resolveCliIdentity(parsed).identity;
+}
+
+/**
+ * True ONLY when running from a real operator shell (outside any harness env or ancestry)
+ * with a `human:*` identity. Passing `--agent human:...` inside a harness session NEVER
+ * grants operator privilege or access to private blocker-wait reasons.
+ */
+export function isOperatorShellIdentity(
+  identity: DerivedIdentity,
+  insideHarness: () => boolean = () => runningInsideHarness() !== null
+): boolean {
+  return !insideHarness() && identity.agent_id.startsWith("human:");
 }
 
 export function resolveCliIdentity(

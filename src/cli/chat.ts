@@ -152,6 +152,7 @@ import {
 } from "./parser.js";
 import type { Runtime } from "./runtime.js";
 import { ENHANCED_KEYS_OFF, ENHANCED_KEYS_ON } from "./terminal-keys.js";
+import { isOperatorShellIdentity } from "./identity.js";
 import { readClipboardText } from "../clipboard.js";
 
 const DEFAULT_HISTORY = 20;
@@ -243,6 +244,8 @@ export interface ChatSessionOptions {
   profile_gc_apply?: boolean;
   /** Manage rooms only in a console launched by the operator. */
   room_management?: boolean;
+  /** Optional harness-environment detector override for operator-shell checks (defaults to runningInsideHarness). */
+  inside_harness?: () => boolean;
   input: Readable;
   output: Writable;
   terminal: boolean;
@@ -463,10 +466,12 @@ export async function runChatSession(
   });
   const roomId = joined.room_id;
   let downProgress = runtime.commands.getRoomDown(roomId);
+  const isOperator = isOperatorShellIdentity(identity, options.inside_harness ?? (() => runningInsideHarness() !== null));
   let keeper = joined.keeper;
   let keeperStatus = runtime.commands.getRoomKeeper(roomId);
   let overdueBlockers = runtime.commands.listOverdueBlockers(identity, {
     room_id: roomId,
+    is_operator: isOperator,
     include_active_waits: true
   });
   const roomKeeperBadge = (): string | null => {
@@ -1051,14 +1056,22 @@ export async function runChatSession(
           print(`Open blocker ${item.blocker_id}.`);
           own = item.blocker_id;
         } else if (waitMatch) {
+          const rawTail = waitMatch[3].trim();
+          const askedOperator = /^--asked-operator(?:\s+|$)/.test(rawTail);
+          const waitReason = askedOperator ? rawTail.replace(/^--asked-operator\s*/, "") : rawTail;
           const record = runtime.commands.recordKeeperBlockerWait(identity, {
             room_id: roomId,
             blocker_id: waitMatch[1],
             until: waitMatch[2],
-            reason: waitMatch[3],
-            asked_operator: identity.agent_id.startsWith("human:")
+            reason: waitReason,
+            is_operator: isOperator,
+            asked_operator: askedOperator
           });
-          overdueBlockers = runtime.commands.listOverdueBlockers(identity, { room_id: roomId, include_active_waits: true });
+          overdueBlockers = runtime.commands.listOverdueBlockers(identity, {
+            room_id: roomId,
+            is_operator: isOperator,
+            include_active_waits: true
+          });
           print(`Recorded explicit wait #${record.wait_id} on ${record.blocker_id} until ${record.review_at}. Blocker remains open.`);
           own = record.blocker_id;
         } else if (withdraw) {
@@ -1078,7 +1091,7 @@ export async function runChatSession(
     }
     const rows = runtime.commands.listBlockers({
       room_id: roomId,
-      viewer: { agent_id: identity.agent_id, process_metadata: identity.process_metadata }
+      viewer: { agent_id: identity.agent_id, process_metadata: identity.process_metadata, is_operator: isOperator }
     });
     if (args) {
       const id = /^show\s+(B[1-9]\d*)$/i.exec(args)?.[1]?.toUpperCase();
@@ -1087,7 +1100,7 @@ export async function runChatSession(
         ? `\nStatus: open ${blocker.overdue.age_label} · ${blocker.overdue.state_label}${blocker.overdue.explicit_wait?.reason ? ` — ${sanitizeChatText(blocker.overdue.explicit_wait.reason)}` : ""} · next: ${blocker.overdue.next_action}`
         : "";
       print(blocker ? `${reconfirmLabel(blocker.blocker_id, blocker.needs_reconfirm)} · ${sanitizeChatText(blocker.author_agent_id)}\n${sanitizeChatText(blocker.body)}${overdueLine}`
-        : "Use /blockers, /blockers show ID, /blockers add <question>, /blockers confirm ID… | confirm all, /blockers wait ID <duration|ISO> <reason>, or /blockers withdraw ID <reason>.");
+        : "Use /blockers, /blockers show ID, /blockers add <question>, /blockers confirm ID… | confirm all, /blockers wait ID <duration|ISO> --asked-operator <reason>, or /blockers withdraw ID <reason>.");
       return;
     }
     if (!rows.length) { print("No open blockers."); return; }
@@ -2194,6 +2207,7 @@ export async function runChatSession(
     keeperStatus = runtime.commands.getRoomKeeper(roomId);
     overdueBlockers = runtime.commands.listOverdueBlockers(identity, {
       room_id: roomId,
+      is_operator: isOperator,
       include_active_waits: true
     });
     downProgress = runtime.commands.getRoomDown(roomId);

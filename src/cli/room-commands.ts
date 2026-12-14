@@ -4,7 +4,8 @@ import { selectedRoom } from "./room-selector.js";
 import { sanitizeChatText } from "./chat-format.js";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import { deriveCliIdentity, resolveCliIdentity } from "./identity.js";
+import { deriveCliIdentity, isOperatorShellIdentity, resolveCliIdentity } from "./identity.js";
+import { runningInsideHarness } from "../identity.js";
 import {
   createSystemProcessInspector,
   findCliSessionForContextPath,
@@ -301,7 +302,8 @@ export async function handleEventsCommand(
 
 export function handleHealthCommand(
   runtime: Runtime,
-  parsed: ParsedCommand
+  parsed: ParsedCommand,
+  deps: { insideHarness: () => boolean } = { insideHarness: () => runningInsideHarness() !== null }
 ): void {
   const set = statusSetTarget(runtime, parsed);
   if (set) {
@@ -309,6 +311,7 @@ export function handleHealthCommand(
     return;
   }
   const identity = deriveCliIdentity(parsed);
+  const isOperator = isOperatorShellIdentity(identity, deps.insideHarness);
   const contextPath = parsed.positionals[0] ?? process.cwd();
   const verbose = hasOption(parsed, "verbose") || hasOption(parsed, "all");
   const health = runtime.commands.getRoomHealth(identity, {
@@ -318,6 +321,7 @@ export function handleHealthCommand(
   const keeper = runtime.commands.getRoomKeeper(health.room.room_id);
   const overdueBlockers = runtime.commands.listOverdueBlockers(identity, {
     room_id: health.room.room_id,
+    is_operator: isOperator,
     include_active_waits: true
   });
   const result: HealthCliResult = {

@@ -27,7 +27,7 @@ import { formatRelativeTime, printResult } from "./output.js";
 import { getStringOption, hasOption, parseOptionalInteger, parseWaitTimeout, type ParsedCommand } from "./parser.js";
 import { resolveRoomSelector, roomShortName, selectedRoom } from "./room-selector.js";
 import type { Runtime } from "./runtime.js";
-import { deriveCliIdentity, isKnownHarnessCliEnv } from "./identity.js";
+import { deriveCliIdentity, isKnownHarnessCliEnv, isOperatorShellIdentity } from "./identity.js";
 import { runningInsideHarness } from "../identity.js";
 import { keeperOpenLines, openKeeperSession, planKeeperOpen } from "../keeper-open.js";
 import { keeperRenameLines, keeperRenameNoticeLine, renameKeeper, tellRenamedKeeper } from "../keeper-rename.js";
@@ -40,7 +40,11 @@ import { handleInviteCommand, ROOM_INVITE_USAGE } from "./room-invite.js";
 
 // `tt room create|list|adopt|remove`. Declarations are files in the checkout;
 // the database row for a declared room appears on its first join.
-export function handleRoomCommand(runtime: Runtime, parsed: ParsedCommand): void | Promise<void> {
+export function handleRoomCommand(
+  runtime: Runtime,
+  parsed: ParsedCommand,
+  deps: { insideHarness: () => boolean } = { insideHarness: () => runningInsideHarness() !== null }
+): void | Promise<void> {
   const [action, target, ...rest] = parsed.positionals;
   switch (action) {
     case "ask":
@@ -79,7 +83,7 @@ export function handleRoomCommand(runtime: Runtime, parsed: ParsedCommand): void
       }).then(result => printResult(parsed, result, () => `Room reopened. Same-session restart queued for ${result.worker_id}.`));
     }
     case "down": return handleRoomDown(runtime, parsed, () => briefTarget(runtime, parsed, target, hasOption(parsed, "print")));
-    case "brief": return briefRoom(runtime, parsed, target);
+    case "brief": return briefRoom(runtime, parsed, target, deps);
     case "adopt": return adoptRoom(runtime, parsed, target);
     case "invite":
       return handleInviteCommand(
@@ -703,21 +707,26 @@ export async function handleLiaisonCommand(runtime: Runtime, parsed: ParsedComma
   throw new Error("Usage: tt liaison set <agent> | clear [--in ROOM]");
 }
 
-export const BLOCKER_USAGE = "tt blocker add <facts and question> [--goal G<N>] | list [--all] | confirm <B<N>...|all> | wait <id> --until <duration|ISO> [--asked-operator] <reason> | withdraw <id> <reason> [--in ROOM] [--stdin]";
+export const BLOCKER_USAGE = "tt blocker add <facts and question> [--goal G<N>] | list [--all] | confirm <B<N>...|all> | wait <id> --until <duration|ISO> --asked-operator <reason> | withdraw <id> <reason> [--in ROOM] [--stdin]";
 
 export function formatReconfirmed(ids: string[]): string {
   return ids.length ? `Reconfirmed ${compactOpenItems(ids)}.` : "No listed items need reconfirmation.";
 }
 
-export async function handleBlockerCommand(runtime: Runtime, parsed: ParsedCommand): Promise<void> {
+export async function handleBlockerCommand(
+  runtime: Runtime,
+  parsed: ParsedCommand,
+  deps: { insideHarness: () => boolean } = { insideHarness: () => runningInsideHarness() !== null }
+): Promise<void> {
   const [action, ...rest] = parsed.positionals;
   const room = briefTarget(runtime, parsed, undefined);
   const identity = deriveCliIdentity(parsed);
+  const isOperator = isOperatorShellIdentity(identity, deps.insideHarness);
   if (action === "list") {
     const blockers = runtime.commands.listBlockers({
       room_id: room.room_id,
       all: hasOption(parsed, "all"),
-      viewer: { agent_id: identity.agent_id, process_metadata: identity.process_metadata }
+      viewer: { agent_id: identity.agent_id, process_metadata: identity.process_metadata, is_operator: isOperator }
     });
     printResult(parsed, { room_id: room.room_id, blockers }, () => blockers.length
       ? blockers.map(formatBlocker).join("\n")
@@ -733,7 +742,8 @@ export async function handleBlockerCommand(runtime: Runtime, parsed: ParsedComma
       blocker_id: rest[0],
       until,
       reason,
-      asked_operator: hasOption(parsed, "asked-operator") || identity.agent_id.startsWith("human:")
+      is_operator: isOperator,
+      asked_operator: hasOption(parsed, "asked-operator")
     });
     printResult(parsed, record, () =>
       `Recorded explicit wait #${record.wait_id} on ${record.blocker_id} until ${record.review_at}. Blocker remains open.`);
@@ -1051,9 +1061,15 @@ function memberPresence(member: { live: boolean; process_liveness: string }): st
 
 // What a room is doing, for an outsider: holder, members, the latest handoff
 // in full, open notes, and recent conversation. Reads only, like list --all.
-function briefRoom(runtime: Runtime, parsed: ParsedCommand, target: string | undefined): void {
+function briefRoom(
+  runtime: Runtime,
+  parsed: ParsedCommand,
+  target: string | undefined,
+  deps: { insideHarness: () => boolean } = { insideHarness: () => runningInsideHarness() !== null }
+): void {
   const room = briefTarget(runtime, parsed, target);
   const viewerIdentity = deriveCliIdentity(parsed);
+  const isOperator = isOperatorShellIdentity(viewerIdentity, deps.insideHarness);
   const limit = Math.min(parseOptionalInteger(parsed, "limit") ?? BRIEF_DEFAULT_MESSAGES, BRIEF_MAX_MESSAGES);
   const before = parseOptionalInteger(parsed, "before");
   const state = runtime.commands.getRoomState({ room_id: room.room_id });
@@ -1154,7 +1170,7 @@ function briefRoom(runtime: Runtime, parsed: ParsedCommand, target: string | und
     idle_wait: idleWait,
     blockers: runtime.commands.listBlockers({
       room_id: room.room_id,
-      viewer: { agent_id: viewerIdentity.agent_id, process_metadata: viewerIdentity.process_metadata }
+      viewer: { agent_id: viewerIdentity.agent_id, process_metadata: viewerIdentity.process_metadata, is_operator: isOperator }
     }),
     recent,
     older: hasOlder ? `tt room brief ${room.room_id} --before ${oldest} --limit ${limit} --json` : null,
