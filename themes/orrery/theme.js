@@ -4672,8 +4672,12 @@
     managementBox.style.setProperty("transform-origin", (anchor && clampedX < anchor.left ? "top right" : "top left"));
   }
 
-  function wireManagement(node, target, focusTarget) {
-    if (typeof Portal.managementActions !== "function" || !hasManagement(target)) return;
+  function wireManagement(node, targetOrRef, focusTarget) {
+    var resolveTarget = targetOrRef && typeof targetOrRef === "object" && Object.prototype.hasOwnProperty.call(targetOrRef, "current")
+      ? function () { return targetOrRef.current; }
+      : function () { return targetOrRef; };
+    var initialTarget = resolveTarget();
+    if (typeof Portal.managementActions !== "function" || !initialTarget || !hasManagement(initialTarget)) return;
     var timer = null;
     var press = null;
     var held = false;
@@ -4682,17 +4686,20 @@
       timer = null;
       press = null;
     }
+    node._clearManagementTouch = clear;
     function show(event, keyboard) {
+      var currentTarget = resolveTarget();
+      if (!currentTarget || node.isConnected === false || !hasManagement(currentTarget)) return;
       if (event && typeof event.preventDefault === "function") event.preventDefault();
       var rect = typeof node.getBoundingClientRect === "function" && node.getBoundingClientRect();
-      if (!ui.manage || managementKey(ui.manage.target) !== managementKey(target)) {
+      if (!ui.manage || managementKey(ui.manage.target) !== managementKey(currentTarget)) {
         closeManagement();
         ui.keeperChoice = null;
       }
       ui.managementNotice = "";
       var x = keyboard ? rect?.left || 8 : event.clientX;
       var y = keyboard ? rect?.bottom || 8 : event.clientY;
-      ui.manage = { target: target, opener: node.getAttribute("data-key"),
+      ui.manage = { target: currentTarget, opener: node.getAttribute("data-key"),
         focusKey: focusTarget || node.getAttribute("data-key"),
         x: x, y: y, dx: x - (rect?.left || 0), dy: y - (rect?.top || 0) };
       // A touch menu can open before the touch ends. Do not rebuild the
@@ -4737,9 +4744,9 @@
     button.appendChild(svgMoreIcon());
     button.title = target.label + " actions";
     button.setAttribute("aria-label", button.title);
-    keep(button, (keyPrefix || "manage-trigger:") + managementKey(target));
     var show = wireManagement(button, target);
     if (!show) return null;
+    keep(button, (keyPrefix || "manage-trigger:") + managementKey(target));
     button.addEventListener("click", function (event) {
       if (ui.manage?.opener === button.getAttribute("data-key")) {
         closeManagement();
@@ -8152,35 +8159,6 @@
 
   function emptyNote(text) { return el("p", "s-empty", text); }
 
-  function renderRoomKeeper(room) {
-    sheetSub.textContent = "";
-    if (!room.keeper) {
-      sheetSub.appendChild(el("span", "reach", "No keeper"));
-      return;
-    }
-    var keeper = data.keepers.get(room.keeper);
-    var link = el("button", "keeper-link", room.keeper);
-    link.type = "button";
-    link.setAttribute("aria-label", "Open keeper " + room.keeper);
-    link.addEventListener("click", function () { openKeeper(room.keeper); });
-    keep(link, "keeper-link");
-    sheetSub.appendChild(link);
-    if (!keeper || keeper.reachable === false) {
-      sheetSub.appendChild(el("span", "reach is-offline", keeper ? " · unreachable" : " · not registered"));
-    }
-  }
-
-  /** A room that was shut down says so under its name, and where to open it again. */
-  function renderRoomDownNote(room) {
-    if (roomState(room) !== "down") return;
-    var offered = list(room.management_menu).some(function (item) {
-      return item && item.action === "room.reopen" && item.enabled === true;
-    }) && actionAvailable("room.reopen");
-    var note = el("span", "reach is-offline", " · Room down" + (offered ? " · Reopen room in the ⋯ menu" : ""));
-    keep(note, "room-down-note");
-    sheetSub.appendChild(note);
-  }
-
   function keeperControls(room) {
     var section = el("div", "room-keeper-controls");
     var change = el("div", "s-row");
@@ -10283,6 +10261,426 @@
     updateCompletions();
   }
 
+  var sheetHeaderState = {
+    scope: null,
+    subNodes: new Map(),
+    actionNodes: new Map()
+  };
+
+  function clearHeaderEntry(entry) {
+    if (!entry) return;
+    if (entry.targetRef) entry.targetRef.current = null;
+    var node = entry.node || entry;
+    if (node && typeof node._clearManagementTouch === "function") node._clearManagementTouch();
+  }
+
+  function clearSheetHeaderState() {
+    sheetHeaderState.subNodes.forEach(clearHeaderEntry);
+    sheetHeaderState.actionNodes.forEach(clearHeaderEntry);
+    sheetHeaderState.subNodes.clear();
+    sheetHeaderState.actionNodes.clear();
+    sheetHeaderState.scope = null;
+    if (sheetSub) sheetSub.textContent = "";
+    if (sheetActions) sheetActions.textContent = "";
+  }
+
+  function reconcileChildren(parent, desired) {
+    if (!parent) return;
+    var cur = parent.children;
+    if (cur && cur.length === desired.length) {
+      var same = true;
+      for (var s = 0; s < desired.length; s++) {
+        if (cur[s] !== desired[s]) { same = false; break; }
+      }
+      if (same) return;
+    }
+    if (typeof parent.removeChild === "function" && typeof parent.insertBefore === "function") {
+      var keepSet = new Set(desired);
+      var existing = Array.from(parent.children || []);
+      for (var r = 0; r < existing.length; r++) {
+        if (!keepSet.has(existing[r])) parent.removeChild(existing[r]);
+      }
+      for (var i = 0; i < desired.length; i++) {
+        var wanted = desired[i];
+        var current = parent.children[i] || null;
+        if (current !== wanted) parent.insertBefore(wanted, current);
+      }
+      return;
+    }
+    parent.textContent = "";
+    for (var j = 0; j < desired.length; j++) parent.appendChild(desired[j]);
+  }
+
+  function setNodeTextIfChanged(node, text) {
+    if (node && node.textContent !== text) node.textContent = text;
+  }
+
+  function setNodeAttrIfChanged(node, attr, value) {
+    if (!node) return;
+    if (value === null || value === undefined) {
+      if (node.getAttribute(attr) !== null) node.removeAttribute(attr);
+      return;
+    }
+    var next = String(value);
+    if (node.getAttribute(attr) !== next) node.setAttribute(attr, next);
+  }
+
+  function syncHeaderManagementTrigger(store, slotKey, target, keyPrefix) {
+    var existing = store.get(slotKey);
+    if (!target || typeof Portal.managementActions !== "function" || !hasManagement(target)) {
+      if (existing) {
+        clearHeaderEntry(existing);
+        store.delete(slotKey);
+      }
+      return null;
+    }
+    var dataKey = (keyPrefix || "manage-trigger:") + managementKey(target);
+    var label = target.label + " actions";
+    if (existing && existing.dataKey === dataKey) {
+      existing.targetRef.current = target;
+      if (existing.node.title !== label) existing.node.title = label;
+      setNodeAttrIfChanged(existing.node, "aria-label", label);
+      keep(existing.node, dataKey);
+      return existing.node;
+    }
+    if (existing) {
+      clearHeaderEntry(existing);
+      store.delete(slotKey);
+    }
+    var targetRef = { current: target };
+    var button = el("button", "pill-btn management-trigger");
+    button.type = "button";
+    button.appendChild(svgMoreIcon());
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    var show = wireManagement(button, targetRef);
+    if (!show) return null;
+    keep(button, dataKey);
+    button.addEventListener("click", function (event) {
+      var curTarget = targetRef.current;
+      if (!curTarget || button.isConnected === false || !hasManagement(curTarget)) return;
+      if (ui.manage?.opener === button.getAttribute("data-key")) {
+        closeManagement();
+        renderManagement();
+      } else show(event, true);
+    });
+    store.set(slotKey, { node: button, targetRef: targetRef, dataKey: dataKey });
+    return button;
+  }
+
+  function reconcileKeeperMark(existing, fresh) {
+    if (!existing || !fresh) return fresh;
+    if (existing.className !== fresh.className) existing.className = fresh.className;
+    function slotOf(n) {
+      var cls = String(n && n.className || "").split(/\s+/);
+      if (cls.indexOf("dot") >= 0) return "dot";
+      if (cls.indexOf("keeper-hold") >= 0) return "keeper-hold";
+      if (cls.indexOf("keeper-lock") >= 0) return "keeper-lock";
+      if (cls.indexOf("keeper-remote") >= 0) return "keeper-remote";
+      return null;
+    }
+    var bySlot = new Map();
+    Array.from(existing.children || []).forEach(function (ch) {
+      var s = slotOf(ch);
+      if (s) bySlot.set(s, ch);
+    });
+    var desired = [];
+    Array.from(fresh.children || []).forEach(function (fch) {
+      var s = slotOf(fch);
+      var cur = s ? bySlot.get(s) : null;
+      if (cur && cur.tagName === fch.tagName && cur.tag === fch.tag) {
+        if (cur.className !== fch.className) cur.className = fch.className;
+        if (cur.title !== fch.title) cur.title = fch.title;
+        setNodeAttrIfChanged(cur, "aria-label", fch.getAttribute("aria-label"));
+        setNodeAttrIfChanged(cur, "aria-hidden", fch.getAttribute("aria-hidden"));
+        setNodeAttrIfChanged(cur, "role", fch.getAttribute("role"));
+        if (s === "keeper-hold" || s === "keeper-remote") {
+          setNodeTextIfChanged(cur, fch.textContent);
+        }
+        if (s === "keeper-remote") {
+          var nextHref = fch.getAttribute("href") || fch.href || "";
+          var curHref = cur.getAttribute("href") || cur.href || "";
+          if (curHref !== nextHref) {
+            cur.href = nextHref;
+            cur.setAttribute("href", nextHref);
+          }
+        }
+        desired.push(cur);
+      } else {
+        desired.push(fch);
+      }
+    });
+    reconcileChildren(existing, desired);
+    return existing;
+  }
+
+  function renderRoomHeader(room, narrow) {
+    var nextScope = "room:" + room.id;
+    if (sheetHeaderState.scope !== nextScope) {
+      clearSheetHeaderState();
+      sheetHeaderState.scope = nextScope;
+    }
+    var subStore = sheetHeaderState.subNodes;
+    var actStore = sheetHeaderState.actionNodes;
+    var desiredSub = [];
+    var activeSubKeys = new Set();
+
+    if (!room.keeper) {
+      var noKeeper = subStore.get("no-keeper");
+      if (!noKeeper) {
+        noKeeper = el("span", "reach", "No keeper");
+        subStore.set("no-keeper", noKeeper);
+      }
+      desiredSub.push(noKeeper);
+      activeSubKeys.add("no-keeper");
+    } else {
+      var keeper = data.keepers.get(room.keeper);
+      var linkKey = "keeper-link:" + room.keeper;
+      var linkEntry = subStore.get(linkKey);
+      if (!linkEntry) {
+        var link = el("button", "keeper-link", room.keeper);
+        link.type = "button";
+        link.setAttribute("aria-label", "Open keeper " + room.keeper);
+        var ctx = { roomId: room.id, alias: room.keeper };
+        link.addEventListener("click", function () {
+          var curRoom = roomById(ctx.roomId);
+          if (!curRoom || curRoom.keeper !== ctx.alias) return;
+          openKeeper(ctx.alias);
+        });
+        linkEntry = { node: link, ctx: ctx };
+        subStore.set(linkKey, linkEntry);
+      }
+      linkEntry.ctx.roomId = room.id;
+      linkEntry.ctx.alias = room.keeper;
+      setNodeTextIfChanged(linkEntry.node, room.keeper);
+      setNodeAttrIfChanged(linkEntry.node, "aria-label", "Open keeper " + room.keeper);
+      keep(linkEntry.node, "keeper-link");
+      desiredSub.push(linkEntry.node);
+      activeSubKeys.add(linkKey);
+
+      if (!keeper || keeper.reachable === false) {
+        var statusText = keeper ? " · unreachable" : " · not registered";
+        var statusNode = subStore.get("keeper-offline");
+        if (!statusNode) {
+          statusNode = el("span", "reach is-offline", statusText);
+          subStore.set("keeper-offline", statusNode);
+        }
+        setNodeTextIfChanged(statusNode, statusText);
+        desiredSub.push(statusNode);
+        activeSubKeys.add("keeper-offline");
+      }
+    }
+
+    if (roomState(room) === "down") {
+      var offered = list(room.management_menu).some(function (item) {
+        return item && item.action === "room.reopen" && item.enabled === true;
+      }) && actionAvailable("room.reopen");
+      var downText = " · Room down" + (offered ? " · Reopen room in the ⋯ menu" : "");
+      var downNode = subStore.get("room-down-note");
+      if (!downNode) {
+        downNode = el("span", "reach is-offline", downText);
+        subStore.set("room-down-note", downNode);
+      }
+      setNodeTextIfChanged(downNode, downText);
+      keep(downNode, "room-down-note");
+      desiredSub.push(downNode);
+      activeSubKeys.add("room-down-note");
+    }
+
+    Array.from(subStore.keys()).forEach(function (k) {
+      if (!activeSubKeys.has(k)) {
+        clearHeaderEntry(subStore.get(k));
+        subStore.delete(k);
+      }
+    });
+    reconcileChildren(sheetSub, desiredSub);
+
+    var desiredActions = [];
+    if (narrow && isWorldMode()) {
+      var expandBtn = actStore.get("sheet-expand");
+      var expandLabel = ui.sheetExpanded ? (ui.showMap ? "Show map" : "Show room") : "Expand";
+      if (!expandBtn) {
+        expandBtn = el("button", "pill-btn sheet-expand-btn", expandLabel);
+        expandBtn.type = "button";
+        expandBtn.addEventListener("click", function () {
+          if (!ui.roomId) return;
+          if (ui.focusTransition) settleFocusTransition(ui.focusTransition);
+          ui.sheetExpanded = !ui.sheetExpanded;
+          render();
+          focusKey("sheet-expand");
+        });
+        actStore.set("sheet-expand", expandBtn);
+      }
+      setNodeTextIfChanged(expandBtn, expandLabel);
+      setNodeAttrIfChanged(expandBtn, "aria-pressed", ui.sheetExpanded ? "true" : "false");
+      keep(expandBtn, "sheet-expand");
+      desiredActions.push(expandBtn);
+    } else if (actStore.has("sheet-expand")) {
+      clearHeaderEntry(actStore.get("sheet-expand"));
+      actStore.delete("sheet-expand");
+    }
+
+    var menu = syncHeaderManagementTrigger(actStore, "room-menu", { kind: "room", room: room.id, id: room.id, label: room.name, sheet: true });
+    if (menu) desiredActions.push(menu);
+    reconcileChildren(sheetActions, desiredActions);
+  }
+
+  function renderKeeperHeader(alias, keeper) {
+    var kInbox = keeper ? str(keeper.inbox) : "";
+    var nextScope = "keeper:" + alias + "|" + kInbox;
+    if (sheetHeaderState.scope !== nextScope) {
+      clearSheetHeaderState();
+      sheetHeaderState.scope = nextScope;
+    }
+    var subStore = sheetHeaderState.subNodes;
+    var actStore = sheetHeaderState.actionNodes;
+    var desiredSub = [];
+    var activeSubKeys = new Set();
+
+    var harnessText = keeper ? str(keeper.harness) : "";
+    if (harnessText) {
+      var harnessNode = subStore.get("harness");
+      if (!harnessNode) {
+        harnessNode = el("span", "reach", harnessText);
+        subStore.set("harness", harnessNode);
+      }
+      setNodeTextIfChanged(harnessNode, harnessText);
+      desiredSub.push(harnessNode);
+      activeSubKeys.add("harness");
+    }
+
+    var freshMark = keeper ? Portal.keeperMark(keeper, true) : null;
+    if (freshMark) {
+      var markNode = reconcileKeeperMark(subStore.get("mark"), freshMark);
+      subStore.set("mark", markNode);
+      desiredSub.push(markNode);
+      activeSubKeys.add("mark");
+    } else {
+      var unregNode = subStore.get("unregistered");
+      if (!unregNode) {
+        unregNode = el("span", "reach is-offline", "not registered");
+        subStore.set("unregistered", unregNode);
+      }
+      desiredSub.push(unregNode);
+      activeSubKeys.add("unregistered");
+    }
+
+    var keeperMenu = keeper ? syncHeaderManagementTrigger(subStore, "keeper-menu", { kind: "keeper", id: alias, label: alias }) : null;
+    if (keeperMenu) {
+      desiredSub.push(keeperMenu);
+      activeSubKeys.add("keeper-menu");
+    } else if (subStore.has("keeper-menu")) {
+      clearHeaderEntry(subStore.get("keeper-menu"));
+      subStore.delete("keeper-menu");
+    }
+
+    if (keeper && canStartRooms()) {
+      var startEntry = subStore.get("keeper-start");
+      if (!startEntry) {
+        var sheetStartBtn = el("button", "pill-btn keeper-sheet-start", "+ Start room");
+        sheetStartBtn.type = "button";
+        sheetStartBtn.setAttribute("aria-controls", "room-start-panel");
+        var startCtx = { alias: alias, inbox: kInbox };
+        sheetStartBtn.addEventListener("pointerdown", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+        });
+        sheetStartBtn.addEventListener("click", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+          var liveKeeper = data.keepers.get(startCtx.alias);
+          if (!liveKeeper || str(liveKeeper.inbox) !== startCtx.inbox || !canStartRooms()) return;
+          if (ui.startRoom && ui.startRoom.orbitKey === startCtx.alias) {
+            dismissFleetPanel(true);
+            return;
+          }
+          var br = typeof sheetStartBtn.getBoundingClientRect === "function" ? sheetStartBtn.getBoundingClientRect() : null;
+          var ax = br && br.width > 0 ? br.left : Math.max(24, viewport().w - sheetWidth() - 36);
+          var ay = br && br.height > 0 ? br.bottom + 8 : 110;
+          openStartRoom({ id: startCtx.alias, alias: startCtx.alias, keeper: liveKeeper }, ax, ay, "keeper-start-room:" + startCtx.alias);
+        });
+        startEntry = { node: sheetStartBtn, ctx: startCtx };
+        subStore.set("keeper-start", startEntry);
+      }
+      startEntry.ctx.alias = alias;
+      startEntry.ctx.inbox = kInbox;
+      setNodeAttrIfChanged(startEntry.node, "aria-label", "Start room under " + alias);
+      setNodeAttrIfChanged(startEntry.node, "aria-expanded", Boolean(ui.startRoom && ui.startRoom.orbitKey === alias) ? "true" : "false");
+      keep(startEntry.node, "keeper-start-room:" + alias);
+      desiredSub.push(startEntry.node);
+      activeSubKeys.add("keeper-start");
+    }
+
+    if (keeper && canPlacePatch(alias)) {
+      var placeEntry = subStore.get("keeper-place");
+      if (!placeEntry) {
+        var sheetPlaceBtn = el("button", "pill-btn keeper-sheet-place", "Place patch");
+        sheetPlaceBtn.type = "button";
+        var placeCtx = { alias: alias, inbox: kInbox };
+        sheetPlaceBtn.addEventListener("pointerdown", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+        });
+        sheetPlaceBtn.addEventListener("click", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+          var liveKeeper = data.keepers.get(placeCtx.alias);
+          if (!liveKeeper || str(liveKeeper.inbox) !== placeCtx.inbox || !canPlacePatch(placeCtx.alias)) return;
+          startPlacePatch(placeCtx.alias, "keeper-place-patch:" + placeCtx.alias);
+        });
+        placeEntry = { node: sheetPlaceBtn, ctx: placeCtx };
+        subStore.set("keeper-place", placeEntry);
+      }
+      placeEntry.ctx.alias = alias;
+      placeEntry.ctx.inbox = kInbox;
+      setNodeAttrIfChanged(placeEntry.node, "aria-label", "Place " + alias + " patch on map");
+      keep(placeEntry.node, "keeper-place-patch:" + alias);
+      desiredSub.push(placeEntry.node);
+      activeSubKeys.add("keeper-place");
+    }
+
+    if (ui.rename && ui.rename.note) {
+      var renameNote = subStore.get("rename-note");
+      if (!renameNote) {
+        renameNote = el("span", "keeper-rename-note", ui.rename.note);
+        renameNote.setAttribute("role", "alert");
+        subStore.set("rename-note", renameNote);
+      }
+      setNodeTextIfChanged(renameNote, ui.rename.note);
+      desiredSub.push(renameNote);
+      activeSubKeys.add("rename-note");
+    }
+
+    Array.from(subStore.keys()).forEach(function (k) {
+      if (!activeSubKeys.has(k)) {
+        clearHeaderEntry(subStore.get(k));
+        subStore.delete(k);
+      }
+    });
+    reconcileChildren(sheetSub, desiredSub);
+
+    var desiredActions = [];
+    if (viewport().w < 900 && isWorldMode()) {
+      var expandKeeperBtn = actStore.get("sheet-expand");
+      var expandLabel = ui.sheetExpanded ? "Show map" : "Expand";
+      if (!expandKeeperBtn) {
+        expandKeeperBtn = el("button", "pill-btn sheet-expand-btn", expandLabel);
+        expandKeeperBtn.type = "button";
+        expandKeeperBtn.addEventListener("click", function () {
+          if (!ui.keeperAlias) return;
+          ui.sheetExpanded = !ui.sheetExpanded;
+          render();
+          focusKey("sheet-expand");
+        });
+        actStore.set("sheet-expand", expandKeeperBtn);
+      }
+      setNodeTextIfChanged(expandKeeperBtn, expandLabel);
+      setNodeAttrIfChanged(expandKeeperBtn, "aria-pressed", ui.sheetExpanded ? "true" : "false");
+      keep(expandKeeperBtn, "sheet-expand");
+      desiredActions.push(expandKeeperBtn);
+    } else if (actStore.has("sheet-expand")) {
+      clearHeaderEntry(actStore.get("sheet-expand"));
+      actStore.delete("sheet-expand");
+    }
+    reconcileChildren(sheetActions, desiredActions);
+  }
+
   function renderSheet() {
     var room = roomById(ui.roomId);
     var alias = room ? null : ui.keeperAlias;
@@ -10301,20 +10699,17 @@
     sheetEl.classList.toggle("is-room-chat", Boolean(room));
     sheetBody.textContent = "";
     sheetGoals.textContent = "";
-    sheetActions.textContent = "";
+    if (!room && !alias) clearSheetHeaderState();
     sheetTitle.title = room ? str(room.path) : "";
     if (room) {
       sheetEl.setAttribute("aria-label", "Room " + str(room.name));
-      sheetTitle.textContent = str(room.name) || "room";
-      renderRoomKeeper(room);
-      renderRoomDownNote(room);
+      setNodeTextIfChanged(sheetTitle, str(room.name) || "room");
+      var narrow = viewport().w < 900;
+      renderRoomHeader(room, narrow);
       sheetGoals.appendChild(goalsBlock(room));
       var goalCards = sheetGoals.querySelector?.(".room-goal-cards");
       if (goalCards) goalCards.scrollTop = goalScroll;
-      var menu = managementTrigger({ kind: "room", room: room.id, id: room.id, label: room.name, sheet: true });
-      if (menu) sheetActions.appendChild(menu);
       var tools = el("div", "room-sheet-tools");
-      var narrow = viewport().w < 900;
       var picker = renderInvitePicker(room);
       var needs = roomNeedsLink(room);
       if (needs) tools.appendChild(needs);
@@ -10329,20 +10724,6 @@
         });
         button.setAttribute("aria-pressed", String(active));
         tabs.appendChild(button);
-      }
-      if (narrow && isWorldMode()) {
-        var expandRoomBtn = el("button", "pill-btn sheet-expand-btn", ui.sheetExpanded ? (ui.showMap ? "Show map" : "Show room") : "Expand");
-        expandRoomBtn.type = "button";
-        expandRoomBtn.setAttribute("aria-pressed", ui.sheetExpanded ? "true" : "false");
-        keep(expandRoomBtn, "sheet-expand");
-        expandRoomBtn.addEventListener("click", function () {
-          if (ui.focusTransition) settleFocusTransition(ui.focusTransition);
-          ui.sheetExpanded = !ui.sheetExpanded;
-          render();
-          focusKey("sheet-expand");
-        });
-        if (typeof sheetActions.prepend === "function") sheetActions.prepend(expandRoomBtn);
-        else sheetActions.appendChild(expandRoomBtn);
       }
       tab("Conversation", "tab-conversation", !ui.showRoster, function () {
         ui.showRoster = false;
@@ -10384,73 +10765,16 @@
     if (alias) {
       var keeper = data.keepers.get(alias) || null;
       sheetEl.setAttribute("aria-label", "Keeper " + alias);
-      sheetTitle.textContent = "";
       if (ui.rename && ui.rename.alias !== alias) ui.rename = null;
-      if (ui.rename) sheetTitle.appendChild(renameField(alias));
-      else sheetTitle.textContent = alias;
+      if (ui.rename) {
+        sheetTitle.textContent = "";
+        sheetTitle.appendChild(renameField(alias));
+      } else {
+        setNodeTextIfChanged(sheetTitle, alias);
+      }
       // One line says who this is: the harness, a state mark, and the keeper's own menu.
       // The ring on the map already shows its rooms.
-      sheetSub.textContent = "";
-      if (keeper && str(keeper.harness)) sheetSub.appendChild(el("span", "reach", str(keeper.harness)));
-      var mark = keeper ? Portal.keeperMark(keeper, true) : null;
-      if (mark) sheetSub.appendChild(mark);
-      else sheetSub.appendChild(el("span", "reach is-offline", "not registered"));
-      if (viewport().w < 900 && isWorldMode()) {
-        var expandKeeperBtn = el("button", "pill-btn sheet-expand-btn", ui.sheetExpanded ? "Show map" : "Expand");
-        expandKeeperBtn.type = "button";
-        expandKeeperBtn.setAttribute("aria-pressed", ui.sheetExpanded ? "true" : "false");
-        keep(expandKeeperBtn, "sheet-expand");
-        expandKeeperBtn.addEventListener("click", function () {
-          ui.sheetExpanded = !ui.sheetExpanded;
-          render();
-          focusKey("sheet-expand");
-        });
-        sheetActions.appendChild(expandKeeperBtn);
-      }
-      var keeperMenu = keeper ? managementTrigger({ kind: "keeper", id: alias, label: alias }) : null;
-      if (keeperMenu) sheetSub.appendChild(keeperMenu);
-      if (keeper && canStartRooms()) {
-        var sheetStartBtn = el("button", "pill-btn keeper-sheet-start", "+ Start room");
-        sheetStartBtn.type = "button";
-        sheetStartBtn.setAttribute("aria-label", "Start room under " + alias);
-        sheetStartBtn.setAttribute("aria-expanded", Boolean(ui.startRoom && ui.startRoom.orbitKey === alias) ? "true" : "false");
-        sheetStartBtn.setAttribute("aria-controls", "room-start-panel");
-        keep(sheetStartBtn, "keeper-start-room:" + alias);
-        sheetStartBtn.addEventListener("pointerdown", function (event) {
-          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
-        });
-        sheetStartBtn.addEventListener("click", function (event) {
-          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
-          if (ui.startRoom && ui.startRoom.orbitKey === alias) {
-            dismissFleetPanel(true);
-            return;
-          }
-          var br = typeof sheetStartBtn.getBoundingClientRect === "function" ? sheetStartBtn.getBoundingClientRect() : null;
-          var ax = br && br.width > 0 ? br.left : Math.max(24, viewport().w - sheetWidth() - 36);
-          var ay = br && br.height > 0 ? br.bottom + 8 : 110;
-          openStartRoom({ id: alias, alias: alias, keeper: keeper }, ax, ay, "keeper-start-room:" + alias);
-        });
-        sheetSub.appendChild(sheetStartBtn);
-      }
-      if (keeper && canPlacePatch(alias)) {
-        var sheetPlaceBtn = el("button", "pill-btn keeper-sheet-place", "Place patch");
-        sheetPlaceBtn.type = "button";
-        sheetPlaceBtn.setAttribute("aria-label", "Place " + alias + " patch on map");
-        keep(sheetPlaceBtn, "keeper-place-patch:" + alias);
-        sheetPlaceBtn.addEventListener("pointerdown", function (event) {
-          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
-        });
-        sheetPlaceBtn.addEventListener("click", function (event) {
-          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
-          startPlacePatch(alias, "keeper-place-patch:" + alias);
-        });
-        sheetSub.appendChild(sheetPlaceBtn);
-      }
-      if (ui.rename && ui.rename.note) {
-        var renameNote = el("span", "keeper-rename-note", ui.rename.note);
-        renameNote.setAttribute("role", "alert");
-        sheetSub.appendChild(renameNote);
-      }
+      renderKeeperHeader(alias, keeper);
       if (keeperThreadsReady()) renderThread(null, alias, keeper ? str(keeper.harness) : "", position);
       else sheetBody.appendChild(keeperTalkBlock(alias, "", []));
       if (keeper && keeper.model) {
@@ -10815,7 +11139,8 @@
     if (headerEl) dockClearObserver.observe(headerEl);
   }
   if (sheetEl && typeof sheetEl.addEventListener === "function") {
-    sheetEl.addEventListener("transitionend", function () {
+    sheetEl.addEventListener("transitionend", function (event) {
+      if (event && event.target && event.target !== sheetEl) return;
       if (isWorldMode() && (ui.keeperAlias || (ui.roomId && ui.showMap)) && !ui.sheetExpanded) {
         scheduleRender();
       }
