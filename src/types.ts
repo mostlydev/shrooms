@@ -874,6 +874,33 @@ export interface RoomKeeperSummary extends KeeperInboxSummary {
   pending: number;
   unconfirmed: number;
   failed: number;
+  /** Most recent unacknowledged actionable failure code on the current keeper incarnation, if any. */
+  failed_error?: string | null;
+}
+
+export interface KeeperInboxRoomGap {
+  room_id: string;
+  path: string;
+  open_blockers: number;
+  open_blocker_ids: string[];
+  pending_deliveries: number;
+  failed_deliveries: number;
+  legacy_failed_deliveries: number;
+  idle_wait: {
+    open_goal_ids: string[];
+    open_blocker_ids: string[];
+    reason: string;
+  } | null;
+}
+
+export interface KeeperInboxDeliveryGaps {
+  pending_notices: number;
+  failed_notices: number;
+  legacy_failed_notices: number;
+  pending_replies: number;
+  failed_replies: number;
+  legacy_failed_replies: number;
+  rooms: KeeperInboxRoomGap[];
 }
 
 /** Versioned fence pinning a room's keeper, revision, and pending delivery set before a move. */

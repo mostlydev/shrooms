@@ -10,6 +10,8 @@ import type {
   CreateRoomInviteResult,
   GoalOutcome,
   InviteMode,
+  KeeperInboxDeliveryGaps,
+  KeeperInboxRoomGap,
   KeeperInboxSummary,
   KeeperConversationMessage,
   ListPortalTrafficInput,
@@ -392,11 +394,72 @@ function keeperDigestInvalidatable(d: string): string {
     AND NOT ${keeperDeliverySendable(d)}`;
 }
 
-/** A keeper delivery that definitely never left and, by the one rule, may be tried again. */
-function keeperDeliveryRetryable(d: string): string {
+/** Whether a keeper_deliveries row belongs to the exact current keeper_inboxes identity (never inbox_id alone). */
+function keeperDeliveryMatchesInbox(d: string, i: string): string {
+  return `(${d}.inbox_id = ${i}.inbox_id AND ${d}.agent_id = ${i}.agent_id AND ${d}.harness_session_id = ${i}.harness_session_id AND ${d}.host_id = ${i}.host_id AND ${d}.transport = ${i}.transport)`;
+}
+
+/**
+ * A keeper delivery that definitely never left the host before a write.
+ * Intentionally excludes keeperDeliverySendable() so genuine transfer retirement
+ * also catches archived rooms and temporarily invalid digest coverage.
+ */
+function keeperDeliveryDefinitelyUnsent(d: string): string {
   return `${d}.status = 'failed' AND ${d}.acknowledged_at IS NULL
-    AND (${d}.error IN ('keeper_process_unverified', 'native_wake_unavailable') OR ${d}.error_detail LIKE 'connect:%')
+    AND (${d}.error IS NULL OR ${d}.error NOT IN ('keeper_changed', 'keeper_changed_in_flight', 'superseded', 'digest_ineligible', 'digest_invalid', 'keeper_event_too_large'))
+    AND (${d}.error IN ('keeper_process_unverified', 'native_wake_unavailable') OR ${d}.error_detail LIKE 'connect:%')`;
+}
+
+/** A keeper delivery that definitely never left, was recorded under post-fix eligibility, and is sendable. */
+function keeperDeliveryRetryable(d: string): string {
+  return `${keeperDeliveryDefinitelyUnsent(d)}
+    AND ${d}.auto_rearm_eligible = 1
     AND ${keeperDeliverySendable(d)}`;
+}
+
+/** A visitor reply delivery that definitely never left the host before a write. */
+function visitorReplyDefinitelyUnsent(v: string): string {
+  return `${v}.status = 'failed' AND ${v}.acknowledged_at IS NULL
+    AND (${v}.error IS NULL OR ${v}.error NOT IN ('keeper_changed', 'keeper_changed_in_flight', 'superseded', 'request_not_found', 'return_host_mismatch'))
+    AND (${v}.error IN ('return_process_gone', 'keeper_process_unverified', 'native_wake_unavailable') OR ${v}.error_detail LIKE 'connect:%')`;
+}
+
+const TERMINAL_KEEPER_DELIVERY_ERRORS = new Set([
+  "keeper_changed",
+  "keeper_changed_in_flight",
+  "superseded",
+  "digest_ineligible",
+  "digest_invalid",
+  "keeper_event_too_large"
+]);
+
+const TERMINAL_VISITOR_REPLY_ERRORS = new Set([
+  "keeper_changed",
+  "keeper_changed_in_flight",
+  "superseded",
+  "request_not_found",
+  "return_host_mismatch"
+]);
+
+function isDefinitelyUnsentKeeperOutcome(result: NativeWakeResult, detail: string | null): boolean {
+  return (
+    result.outcome === "failed" &&
+    (!result.error || !TERMINAL_KEEPER_DELIVERY_ERRORS.has(result.error)) &&
+    (result.error === "keeper_process_unverified" ||
+      result.error === "native_wake_unavailable" ||
+      Boolean(detail?.startsWith("connect:")))
+  );
+}
+
+function isDefinitelyUnsentVisitorReplyOutcome(result: NativeWakeResult, detail: string | null): boolean {
+  return (
+    result.outcome === "failed" &&
+    (!result.error || !TERMINAL_VISITOR_REPLY_ERRORS.has(result.error)) &&
+    (result.error === "return_process_gone" ||
+      result.error === "keeper_process_unverified" ||
+      result.error === "native_wake_unavailable" ||
+      Boolean(detail?.startsWith("connect:")))
+  );
 }
 
 /** One held worker a post-boot summary may list; `body` is its own room line. */
@@ -410,10 +473,16 @@ interface KeeperDeliveryRow {
   agent_id: string;
   harness_session_id: string;
   host_id: string;
+  transport: VisitorReturnTransportName;
   status: string;
+  error?: string | null;
+  error_detail?: string | null;
+  attempted_at?: string | null;
   acknowledged_at: string | null;
+  auto_rearm_eligible?: number;
   /** A post-boot digest's text; it replaces the event's own body in the envelope. */
   digest_body?: string | null;
+  digest_boot?: string | null;
   keeper_inbox?: string | null;
   keeper_alias?: string | null;
 }
@@ -434,6 +503,7 @@ interface VisitorReplyDeliveryRow {
   created_at: string;
   attempted_at: string | null;
   acknowledged_at: string | null;
+  auto_rearm_eligible?: number;
   keeper_inbox?: string | null;
   keeper_alias?: string | null;
 }
@@ -841,6 +911,8 @@ export class TalkingStickService {
   readonly db: SqliteDatabase;
   readonly policy: Policy;
   private readonly wakeRooms = new Set<string>();
+  private readonly activeDeliveryClaims = new Map<string, number>();
+  private deliveryClaimSeq = 0;
   // Batches this process already failed to deliver for local reasons. Another
   // process may retry them; this one never repeats the same attempt.
   private readonly localWakeFailures = new Set<string>();
@@ -5731,8 +5803,8 @@ export class TalkingStickService {
           : null;
         this.db.prepare(`INSERT OR IGNORE INTO visitor_reply_deliveries (
           request_id, event_seq, room_id, requester_agent_id, transport, token,
-          harness_session_id, host_id, status, created_at, keeper_inbox, keeper_alias, cross_group
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)`).run(
+          harness_session_id, host_id, status, created_at, keeper_inbox, keeper_alias, cross_group, auto_rearm_eligible
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, 1)`).run(
           request.request_id, sent.event_seq, request.room_id, request.requester_agent_id,
           request.return_transport, token, sessionId, hostId, timestamp,
           boundReturnKeeper?.inbox ?? null, boundReturnKeeper?.alias ?? null, replyCrossGroup
@@ -6438,7 +6510,7 @@ export class TalkingStickService {
       if (!moved) return false;
       inbox.pid = pid;
       inbox.process_started_at = startedAt;
-      this.rearmUnsentKeeperDeliveries(inbox.inbox_id);
+      this.recoverSameSessionKeeperDeliveries(inbox);
       bumpTopologyRevision(this.db, this.now().toISOString());
       return true;
     };
@@ -6477,6 +6549,25 @@ export class TalkingStickService {
     return KEEPER_INCARNATION_FIELDS.every(field => left[field] === right[field]);
   }
 
+  /**
+   * True only when `candidate` proves the same logical keeper session on the same host,
+   * agent, harness session, transport, and (for Codex) exact thread address — never alias alone.
+   */
+  private isSameKeeperContinuity(existing: KeeperInboxRow, candidate: KeeperInboxRow): boolean {
+    if (
+      existing.host_id !== candidate.host_id ||
+      existing.agent_id !== candidate.agent_id ||
+      existing.harness_session_id !== candidate.harness_session_id ||
+      existing.transport !== candidate.transport
+    ) {
+      return false;
+    }
+    if (existing.transport === "codex_queue" && existing.address !== candidate.address) {
+      return false;
+    }
+    return true;
+  }
+
   /** The inbox row and the incarnation behind it, as one token that is safe to show. */
   private keeperIncarnation(inbox: KeeperInboxRow): string {
     return createHash("sha256").update(JSON.stringify([inbox.inbox_id, ...KEEPER_INCARNATION_FIELDS.map(field => inbox[field])]))
@@ -6493,7 +6584,13 @@ export class TalkingStickService {
     return this.writeTransaction(() => {
       const existing = this.keeperInbox(inbox.alias);
       if (existing) {
-        if (this.sameKeeperIncarnation(inbox, existing)) return this.publicKeeper(existing);
+        if (this.sameKeeperIncarnation(inbox, existing)) {
+          // Idempotent verified reconciliation on an already-repaired registration:
+          // refresh matching keeper-bound visitor return processes and recover only
+          // post-fix actionable unsent rows without touching legacy or non-matching rows.
+          this.recoverSameSessionKeeperDeliveries(existing);
+          return this.publicKeeper(existing);
+        }
         if (this.canReattachKeeper(existing, inbox, input.allow_reattach !== false)) {
           return this.reattachKeeperInbox(existing, inbox);
         }
@@ -6506,12 +6603,7 @@ export class TalkingStickService {
 
   private canReattachKeeper(existing: KeeperInboxRow, candidate: KeeperInboxRow, allowReattach: boolean): boolean {
     if (!allowReattach) return false;
-    if (
-      existing.host_id !== candidate.host_id ||
-      existing.agent_id !== candidate.agent_id ||
-      existing.harness_session_id !== candidate.harness_session_id ||
-      existing.transport !== candidate.transport
-    ) {
+    if (!this.isSameKeeperContinuity(existing, candidate)) {
       return false;
     }
     // Fail closed when the prior process is still live or its liveness is unknown, unless it is
@@ -6538,8 +6630,6 @@ export class TalkingStickService {
       candidate.secret,
       existing.inbox_id
     );
-    this.rearmUnsentKeeperDeliveries(existing.inbox_id);
-    bumpTopologyRevision(this.db, this.now().toISOString());
     const updated: KeeperInboxRow = {
       ...existing,
       pid: candidate.pid,
@@ -6547,26 +6637,185 @@ export class TalkingStickService {
       address: candidate.address,
       secret: candidate.secret
     };
+    this.recoverSameSessionKeeperDeliveries(updated);
+    bumpTopologyRevision(this.db, this.now().toISOString());
     return { ...this.publicKeeper(updated), reattached: true };
   }
 
   /**
-   * Re-arms only deliveries that definitely never reached the old process; never replays
-   * dispatching, queued, woken, ambiguous, acknowledged, or post-write failures.
+   * Current-state reconciliation for one keeper delivery row: a blocker notice whose
+   * blocker is already resolved or withdrawn, an idle escalation whose episode is no
+   * longer active, or a notice in an archived room is stale and must be marked
+   * `superseded` with zero sends.
    */
-  private rearmUnsentKeeperDeliveries(inboxId: string): void {
-    this.db.prepare(`UPDATE keeper_deliveries AS d
-      SET status = 'pending', error = NULL, error_detail = NULL
-      WHERE d.inbox_id = ?
-        AND ${keeperDeliveryRetryable("d")}
-        AND EXISTS (SELECT 1 FROM room_keepers k WHERE k.room_id = d.room_id AND k.inbox_id = d.inbox_id)`)
-      .run(inboxId);
-    const pendingRooms = this.db.prepare<[string], { room_id: string }>(`SELECT DISTINCT d.room_id
+  private isKeeperDeliveryActionable(row: Pick<KeeperDeliveryRow, "event_seq" | "room_id" | "digest_body">): boolean {
+    const room = this.getRoomRow(row.room_id);
+    if (!room || room.archived_at) return false;
+    if (row.event_seq < 0 && row.digest_body) return true;
+    const event = this.getEventBySeq(row.event_seq);
+    if (!event || event.room_id !== row.room_id) return false;
+    if (event.event_type === "blocker_added" || event.event_type === "blocker_confirmed") {
+      let blockerId: string | null = null;
+      if (event.payload_json) {
+        try {
+          const parsed = JSON.parse(event.payload_json) as { blocker_id?: unknown };
+          if (typeof parsed.blocker_id === "string") blockerId = parsed.blocker_id;
+        } catch {
+          blockerId = null;
+        }
+      }
+      const match = blockerId ? /^B(\d+)$/.exec(blockerId) : null;
+      if (match) {
+        const blockerRow = this.db.prepare<[string, number], { closed_at: string | null }>(
+          "SELECT closed_at FROM room_blockers WHERE room_id = ? AND id = ?"
+        ).get(row.room_id, Number(match[1]));
+        if (!blockerRow || blockerRow.closed_at !== null) return false;
+      }
+    } else if (event.event_type === "room_idle_escalated" || event.event_type === "room_idle_check") {
+      if (room.state === "closed") return false;
+      if (hasMapIdleWatchTable(this.db)) {
+        const watch = this.db.prepare<[string], RoomIdleWatchRow>(
+          "SELECT * FROM room_idle_watch WHERE room_id = ?"
+        ).get(row.room_id);
+        const episode = computeRoomIdleEpisode(this.db, row.room_id);
+        const explained = Boolean(watch && watch.wait_episode_key === episode.episode_key && episode.open_blockers.length > 0);
+        if (event.event_type === "room_idle_escalated") {
+          if (!watch || watch.escalated_event_seq !== event.event_seq || watch.episode_key !== episode.episode_key ||
+              episode.open_goals.length === 0 || explained) {
+            return false;
+          }
+        } else {
+          if (!watch || watch.woken_event_seq !== event.event_seq || watch.escalated_at !== null ||
+              watch.episode_key !== episode.episode_key || episode.open_goals.length === 0 || explained) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  private isVisitorReplyDeliveryActionable(row: Pick<VisitorReplyDeliveryRow, "request_id" | "event_seq" | "room_id" | "requester_agent_id">): boolean {
+    const room = this.getRoomRow(row.room_id);
+    if (!room || room.archived_at) return false;
+    if (this.getMember(row.room_id, row.requester_agent_id)) return false;
+    const request = this.db.prepare<[string], VisitorRequestRow>(
+      "SELECT * FROM visitor_requests WHERE request_id = ?"
+    ).get(row.request_id);
+    if (!request || request.room_id !== row.room_id || !request.return_transport || !request.return_address) return false;
+    const event = this.getEventBySeq(row.event_seq);
+    if (!event || event.room_id !== row.room_id) return false;
+    return true;
+  }
+
+  /**
+   * Shared atomic recovery for same-session keeper reattach, approved same-session move,
+   * ancestor-anchor upgrade, and idempotent registration reconciliation. Must run inside a
+   * write transaction. Never replays dispatching, queued, woken, ambiguous, acknowledged,
+   * post-write, cross-keeper, or legacy pre-fix (auto_rearm_eligible = 0) rows.
+   */
+  private recoverSameSessionKeeperDeliveries(inbox: KeeperInboxRow): void {
+    // 1. Reconcile keeper_deliveries belonging to this exact keeper identity.
+    const noticeCandidates = this.db.prepare<
+      [string, string, string, string, VisitorReturnTransportName],
+      KeeperDeliveryRow
+    >(`SELECT d.*
       FROM keeper_deliveries d
-      JOIN room_keepers k ON k.room_id = d.room_id AND k.inbox_id = d.inbox_id
-      WHERE d.inbox_id = ? AND d.status = 'pending'`).all(inboxId);
-    for (const row of pendingRooms) {
-      this.wakeRooms.add(row.room_id);
+      WHERE d.inbox_id = ? AND d.agent_id = ? AND d.harness_session_id = ? AND d.host_id = ? AND d.transport = ?
+        AND d.acknowledged_at IS NULL
+        AND (d.status = 'pending' OR ${keeperDeliveryDefinitelyUnsent("d")})`)
+      .all(inbox.inbox_id, inbox.agent_id, inbox.harness_session_id, inbox.host_id, inbox.transport);
+
+    for (const row of noticeCandidates) {
+      const designated = Boolean(this.db.prepare(
+        "SELECT 1 FROM room_keepers WHERE room_id = ? AND inbox_id = ?"
+      ).get(row.room_id, inbox.inbox_id));
+      if (!designated) continue;
+
+      if (!this.isKeeperDeliveryActionable(row)) {
+        // Stale row (resolved/withdrawn blocker, superseded idle escalation, archived room):
+        // mark superseded with zero sends for both legacy and post-fix rows.
+        this.db.prepare(`UPDATE keeper_deliveries
+          SET status = 'failed', error = 'superseded', error_detail = NULL, auto_rearm_eligible = 0
+          WHERE event_seq = ? AND acknowledged_at IS NULL
+            AND (status = 'pending' OR ${keeperDeliveryDefinitelyUnsent("keeper_deliveries")})`)
+          .run(row.event_seq);
+        continue;
+      }
+      if (!this.keeperDigestSendable(row.event_seq)) continue;
+      if (row.status === "failed" && row.auto_rearm_eligible === 1) {
+        const rearmed = this.db.prepare(`UPDATE keeper_deliveries AS d
+          SET status = 'pending', error = NULL, error_detail = NULL
+          WHERE d.event_seq = ? AND ${keeperDeliveryRetryable("d")}
+            AND EXISTS (SELECT 1 FROM room_keepers k WHERE k.room_id = d.room_id AND k.inbox_id = d.inbox_id)`)
+          .run(row.event_seq);
+        if (rearmed.changes > 0) this.wakeRooms.add(row.room_id);
+      } else if (row.status === "pending") {
+        this.wakeRooms.add(row.room_id);
+      }
+    }
+
+    // 2. Refresh return_pid / return_process_started_at ONLY for exact keeper-bound
+    //    unarchived non-member visitor_requests so existing and future replies deliver.
+    const convInbox = this.keeperConversationInbox(inbox);
+    this.db.prepare(`UPDATE visitor_requests
+      SET return_pid = ?, return_process_started_at = ?
+      WHERE return_keeper_inbox = ?
+        AND requester_agent_id = ?
+        AND return_harness_session_id = ?
+        AND return_host_id = ?
+        AND return_transport = ?
+        AND return_address = ?
+        AND EXISTS (SELECT 1 FROM path_rooms p WHERE p.room_id = visitor_requests.room_id AND p.archived_at IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM room_members m WHERE m.room_id = visitor_requests.room_id AND m.agent_id = visitor_requests.requester_agent_id)`)
+      .run(
+        inbox.pid,
+        inbox.process_started_at,
+        convInbox,
+        inbox.agent_id,
+        inbox.harness_session_id,
+        inbox.host_id,
+        inbox.transport,
+        inbox.address
+      );
+
+    // 3. Reconcile and re-arm ONLY post-fix actionable pre-write visitor_reply_deliveries
+    //    bound to this exact keeper identity.
+    const replyCandidates = this.db.prepare<
+      [string, string, string, string, VisitorReturnTransportName, string],
+      VisitorReplyDeliveryRow
+    >(`SELECT v.*
+      FROM visitor_reply_deliveries v
+      JOIN visitor_requests r ON r.request_id = v.request_id AND r.room_id = v.room_id
+      WHERE v.keeper_inbox = ? AND r.return_keeper_inbox = v.keeper_inbox
+        AND v.requester_agent_id = ? AND r.requester_agent_id = v.requester_agent_id
+        AND v.harness_session_id = ? AND r.return_harness_session_id = v.harness_session_id
+        AND v.host_id = ? AND r.return_host_id = v.host_id
+        AND v.transport = ? AND r.return_transport = v.transport
+        AND r.return_address = ?
+        AND v.acknowledged_at IS NULL
+        AND (v.status = 'pending' OR ${visitorReplyDefinitelyUnsent("v")})`)
+      .all(convInbox, inbox.agent_id, inbox.harness_session_id, inbox.host_id, inbox.transport, inbox.address);
+
+    for (const reply of replyCandidates) {
+      if (!this.isVisitorReplyDeliveryActionable(reply)) {
+        this.db.prepare(`UPDATE visitor_reply_deliveries
+          SET status = 'failed', error = 'superseded', error_detail = NULL, auto_rearm_eligible = 0
+          WHERE request_id = ? AND event_seq = ? AND acknowledged_at IS NULL
+            AND (status = 'pending' OR ${visitorReplyDefinitelyUnsent("visitor_reply_deliveries")})`)
+          .run(reply.request_id, reply.event_seq);
+        continue;
+      }
+      if (reply.status === "failed" && reply.auto_rearm_eligible === 1) {
+        const rearmed = this.db.prepare(`UPDATE visitor_reply_deliveries AS v
+          SET status = 'pending', error = NULL, error_detail = NULL
+          WHERE v.request_id = ? AND v.event_seq = ?
+            AND ${visitorReplyDefinitelyUnsent("v")} AND v.auto_rearm_eligible = 1`)
+          .run(reply.request_id, reply.event_seq);
+        if (rearmed.changes > 0) this.wakeRooms.add(reply.room_id);
+      } else if (reply.status === "pending") {
+        this.wakeRooms.add(reply.room_id);
+      }
     }
   }
 
@@ -6817,8 +7066,9 @@ export class TalkingStickService {
   }
 
   private setRoomKeeperLocked(room: PathRoomRow, actor: string, inbox: KeeperInboxRow | null): void {
-    this.db.prepare(`UPDATE keeper_deliveries SET status = 'failed', error = 'keeper_changed'
-      WHERE room_id = ? AND status = 'pending'`).run(room.room_id);
+    this.db.prepare(`UPDATE keeper_deliveries
+      SET status = 'failed', error = 'keeper_changed', error_detail = NULL, auto_rearm_eligible = 0
+      WHERE room_id = ? AND (status = 'pending' OR ${keeperDeliveryDefinitelyUnsent("keeper_deliveries")})`).run(room.room_id);
     if (inbox) {
       this.db.prepare(`INSERT INTO room_keepers (room_id, inbox_id) VALUES (?, ?)
         ON CONFLICT (room_id) DO UPDATE SET inbox_id = excluded.inbox_id`).run(room.room_id, inbox.inbox_id);
@@ -6961,22 +7211,51 @@ export class TalkingStickService {
         for (const room of rooms) this.assertKeeperIsNotMember(room.room_id, caller);
         const other = this.keeperInboxForSession(caller);
         if (other && other.inbox_id !== inbox.inbox_id) throw new ProtocolError("keeper_registered", "The requesting session already has another inbox.");
-        // A summary caught mid-send may already have been written by the old
-        // transport. It gets its own error so it is never taken for one that
-        // definitely never left: not retried, and its holds never released.
-        this.db.prepare(`UPDATE keeper_deliveries SET status = 'failed',
-          error = CASE WHEN status = 'dispatching' AND digest_body IS NOT NULL THEN 'keeper_changed_in_flight' ELSE 'keeper_changed' END
-          WHERE inbox_id = ? AND status IN ('pending', 'dispatching')`).run(inbox.inbox_id);
+        const sameContinuity = this.isSameKeeperContinuity(current, caller);
         const proofRoot = this.captureKeeperProofRoot(caller);
+        if (!sameContinuity) {
+          // Genuine transfer to a different keeper: retire every pending, dispatching, or
+          // definitely-unsent row of the old keeper (including archived rooms and invalid
+          // digest coverage) and clear error_detail / eligibility so neither the new keeper
+          // nor an A->B->A return can ever resurrect pre-transfer unsent rows.
+          this.db.prepare(`UPDATE keeper_deliveries
+            SET status = 'failed',
+              error = CASE WHEN status = 'dispatching' AND digest_body IS NOT NULL THEN 'keeper_changed_in_flight' ELSE 'keeper_changed' END,
+              error_detail = NULL,
+              auto_rearm_eligible = 0
+            WHERE inbox_id = ? AND (status IN ('pending', 'dispatching') OR ${keeperDeliveryDefinitelyUnsent("keeper_deliveries")})`)
+            .run(inbox.inbox_id);
+          const oldConvInbox = this.keeperConversationInbox(current);
+          this.db.prepare(`UPDATE visitor_reply_deliveries
+            SET status = 'failed', error = 'keeper_changed', error_detail = NULL, auto_rearm_eligible = 0
+            WHERE keeper_inbox = ? AND requester_agent_id = ? AND harness_session_id = ? AND host_id = ? AND transport = ?
+              AND (status IN ('pending', 'dispatching') OR ${visitorReplyDefinitelyUnsent("visitor_reply_deliveries")})`)
+            .run(oldConvInbox, current.agent_id, current.harness_session_id, current.host_id, current.transport);
+        }
         this.db.prepare(`UPDATE keeper_inboxes SET agent_id = ?, harness_session_id = ?, host_id = ?, pid = ?,
           process_started_at = ?, transport = ?, address = ?, secret = ?, proof_root = ? WHERE inbox_id = ?`)
           .run(caller.agent_id, caller.harness_session_id, caller.host_id, caller.pid, caller.process_started_at,
             caller.transport, caller.address, caller.secret, proofRoot, inbox.inbox_id);
+        const updatedInbox: KeeperInboxRow = {
+          ...current,
+          agent_id: caller.agent_id,
+          harness_session_id: caller.harness_session_id,
+          host_id: caller.host_id,
+          pid: caller.pid,
+          process_started_at: caller.process_started_at,
+          transport: caller.transport,
+          address: caller.address,
+          secret: caller.secret,
+          proof_root: proofRoot
+        };
+        if (sameContinuity) {
+          this.recoverSameSessionKeeperDeliveries(updatedInbox);
+        }
         bumpTopologyRevision(this.db, this.now().toISOString());
         const now = this.now();
         for (const room of rooms) this.roomLifecycleEvent(room, caller.agent_id, "keeper_changed", now, null,
           `Keeper ${caller.alias} moved to ${caller.agent_id}`);
-        return this.publicKeeper(caller);
+        return sameContinuity ? { ...this.publicKeeper(updatedInbox), reattached: true } : this.publicKeeper(updatedInbox);
       }) };
     });
   }
@@ -7235,12 +7514,35 @@ export class TalkingStickService {
   getRoomKeeper(roomId: string): RoomKeeperSummary | null {
     const inbox = this.designatedKeeper(roomId);
     if (!inbox) return null;
-    const counts = this.db.prepare<[string, string], { pending: number; unconfirmed: number; failed: number }>(`
+    const counts = this.db.prepare<
+      [string, string, string, string, string, VisitorReturnTransportName],
+      { pending: number; unconfirmed: number; failed: number }
+    >(`
       SELECT COUNT(*) FILTER (WHERE status = 'pending') AS pending,
         COUNT(*) FILTER (WHERE status IN ('dispatching', 'queued', 'woken', 'ambiguous') AND acknowledged_at IS NULL) AS unconfirmed,
-        COUNT(*) FILTER (WHERE status = 'failed') AS failed
-      FROM keeper_deliveries WHERE room_id = ? AND inbox_id = ?`).get(roomId, inbox.inbox_id)!;
-    return { room_id: roomId, ...this.publicKeeper(inbox), ...counts };
+        COUNT(*) FILTER (WHERE status = 'failed' AND acknowledged_at IS NULL AND (error IS NULL OR error NOT IN ('superseded', 'keeper_changed', 'keeper_changed_in_flight', 'digest_invalid'))) AS failed
+      FROM keeper_deliveries
+      WHERE room_id = ? AND inbox_id = ? AND agent_id = ? AND harness_session_id = ? AND host_id = ? AND transport = ?`)
+      .get(roomId, inbox.inbox_id, inbox.agent_id, inbox.harness_session_id, inbox.host_id, inbox.transport)!;
+    const latestFailed = counts.failed > 0
+      ? this.db.prepare<
+          [string, string, string, string, string, VisitorReturnTransportName],
+          { error: string | null }
+        >(`
+          SELECT error FROM keeper_deliveries
+          WHERE room_id = ? AND inbox_id = ? AND agent_id = ? AND harness_session_id = ? AND host_id = ? AND transport = ?
+            AND status = 'failed' AND acknowledged_at IS NULL
+            AND (error IS NULL OR error NOT IN ('superseded', 'keeper_changed', 'keeper_changed_in_flight', 'digest_invalid'))
+          ORDER BY COALESCE(attempted_at, '') DESC, event_seq DESC
+          LIMIT 1`)
+          .get(roomId, inbox.inbox_id, inbox.agent_id, inbox.harness_session_id, inbox.host_id, inbox.transport)
+      : undefined;
+    return {
+      room_id: roomId,
+      ...this.publicKeeper(inbox),
+      ...counts,
+      ...(latestFailed?.error ? { failed_error: latestFailed.error } : {})
+    };
   }
 
   /** Every registered keeper inbox, reachable ones first. A read: callers need not be room members. */
@@ -7271,8 +7573,8 @@ export class TalkingStickService {
     const inbox = this.designatedKeeper(roomId);
     if (!inbox || inbox.agent_id === actor || this.getRoomRow(roomId)?.archived_at) return;
     this.db.prepare(`INSERT OR IGNORE INTO keeper_deliveries
-      (event_seq, token, room_id, inbox_id, agent_id, harness_session_id, host_id, transport, status, digest_body, digest_boot, keeper_inbox, keeper_alias)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)`).run(seq, this.newDeliveryToken(), roomId, inbox.inbox_id, inbox.agent_id,
+      (event_seq, token, room_id, inbox_id, agent_id, harness_session_id, host_id, transport, status, digest_body, digest_boot, keeper_inbox, keeper_alias, auto_rearm_eligible)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, 1)`).run(seq, this.newDeliveryToken(), roomId, inbox.inbox_id, inbox.agent_id,
         inbox.harness_session_id, inbox.host_id, inbox.transport, digestBody, digestBoot,
         this.keeperConversationInbox(inbox), inbox.alias);
     this.wakeRooms.add(roomId);
@@ -8008,10 +8310,9 @@ export class TalkingStickService {
     return this.writeTransaction(() => {
       this.db.prepare(`INSERT INTO keeper_digest_epoch (id, boot) VALUES (1, ?)
         ON CONFLICT (id) DO UPDATE SET boot = excluded.boot`).run(bootId);
-      return this.db.prepare(`UPDATE keeper_deliveries SET status = 'failed', error = 'superseded', error_detail = NULL
+      return this.db.prepare(`UPDATE keeper_deliveries SET status = 'failed', error = 'superseded', error_detail = NULL, auto_rearm_eligible = 0
         WHERE digest_boot IS NOT NULL AND digest_boot != ? AND acknowledged_at IS NULL
-          AND (status = 'pending' OR (status = 'failed' AND (error IN ('keeper_process_unverified', 'native_wake_unavailable')
-            OR error_detail LIKE 'connect:%')))`).run(bootId).changes;
+          AND (status = 'pending' OR ${keeperDeliveryDefinitelyUnsent("keeper_deliveries")})`).run(bootId).changes;
     });
   }
 
@@ -8037,7 +8338,7 @@ export class TalkingStickService {
    * Must run inside a write transaction. True when it released.
    */
   private invalidateHoldDigest(eventSeq: number): boolean {
-    const moved = this.db.prepare(`UPDATE keeper_deliveries AS d SET status = 'failed', error = 'digest_invalid', error_detail = NULL
+    const moved = this.db.prepare(`UPDATE keeper_deliveries AS d SET status = 'failed', error = 'digest_invalid', error_detail = NULL, auto_rearm_eligible = 0
       WHERE d.event_seq = ? AND ${keeperDigestInvalidatable("d")}`).run(eventSeq).changes;
     if (moved !== 1) return false;
     const released = this.db.prepare<[number], { room_id: string; event_seq: number }>(
@@ -8119,7 +8420,8 @@ export class TalkingStickService {
     const cutoff = new Date(this.now().getTime() - WORKER_HOLD_RETRY_MS).toISOString();
     const eligible = `d.digest_boot = ? AND ${keeperDeliveryRetryable("d")}
         AND (d.attempted_at IS NULL OR d.attempted_at <= ?)
-        AND EXISTS (SELECT 1 FROM room_keepers k WHERE k.room_id = d.room_id AND k.inbox_id = d.inbox_id)`;
+        AND EXISTS (SELECT 1 FROM room_keepers k WHERE k.room_id = d.room_id AND k.inbox_id = d.inbox_id)
+        AND EXISTS (SELECT 1 FROM keeper_inboxes i WHERE ${keeperDeliveryMatchesInbox("d", "i")})`;
     if (!this.db.prepare(`SELECT 1 FROM keeper_deliveries d WHERE ${eligible}`).get(bootId, cutoff)) return 0;
     return this.writeTransaction(() => this.db.prepare(`UPDATE keeper_deliveries AS d
       SET status = 'pending', error = NULL, error_detail = NULL WHERE ${eligible}`).run(bootId, cutoff).changes);
@@ -8139,7 +8441,8 @@ export class TalkingStickService {
     // into a refusal, or whose keeper changed, between the two is left alone.
     const eligible = `${keeperDeliveryRetryable("d")}
         AND (d.attempted_at IS NULL OR d.attempted_at <= ?)
-        AND EXISTS (SELECT 1 FROM room_keepers k WHERE k.room_id = d.room_id AND k.inbox_id = d.inbox_id)`;
+        AND EXISTS (SELECT 1 FROM room_keepers k WHERE k.room_id = d.room_id AND k.inbox_id = d.inbox_id)
+        AND EXISTS (SELECT 1 FROM keeper_inboxes i WHERE ${keeperDeliveryMatchesInbox("d", "i")})`;
     const due = this.db.prepare<[string, number, string, string], { event_seq: number }>(`SELECT d.event_seq
       FROM keeper_worker_notices n JOIN keeper_deliveries d ON d.event_seq = COALESCE(n.digest_seq, n.event_seq)
       WHERE n.worker_id = ? AND n.generation = ? AND n.hold_reason = ? AND ${eligible}`)
@@ -8187,12 +8490,140 @@ export class TalkingStickService {
     return Boolean(
       current &&
       current.inbox_id === claimedInbox.inbox_id &&
-      current.agent_id === claimedInbox.agent_id &&
-      current.harness_session_id === claimedInbox.harness_session_id &&
-      current.host_id === claimedInbox.host_id &&
-      current.transport === claimedInbox.transport &&
+      this.isSameKeeperContinuity(claimedInbox, current) &&
       !this.sameKeeperIncarnation(current, claimedInbox)
     );
+  }
+
+  // Read-only summary of pending or failed deliveries for this exact keeper identity,
+  // scoped to its designated unarchived rooms and bound visitor requests, so an empty
+  // `items` page never masks unsent or legacy-failed deliveries.
+  private readKeeperDeliveryGaps(inbox: KeeperInboxRow): KeeperInboxDeliveryGaps | undefined {
+    const noticeRows = this.db.prepare<
+      [string, string, string, string, VisitorReturnTransportName],
+      Pick<KeeperDeliveryRow, "event_seq" | "room_id" | "status" | "error" | "auto_rearm_eligible" | "digest_body"> & { canonical_path: string }
+    >(`
+      SELECT d.event_seq, d.room_id, d.status, d.error, d.auto_rearm_eligible, d.digest_body, p.canonical_path
+      FROM keeper_deliveries d
+      JOIN path_rooms p USING (room_id)
+      JOIN room_keepers k ON k.room_id = d.room_id AND k.inbox_id = d.inbox_id
+      WHERE d.inbox_id = ? AND d.agent_id = ? AND d.host_id = ? AND d.harness_session_id = ? AND d.transport = ?
+        AND p.archived_at IS NULL
+        AND d.acknowledged_at IS NULL
+        AND (d.status = 'pending' OR (d.status = 'failed' AND (d.error IS NULL OR d.error NOT IN ('superseded', 'keeper_changed', 'keeper_changed_in_flight', 'digest_invalid'))))
+        AND ${keeperDeliverySendable("d")}`)
+      .all(inbox.inbox_id, inbox.agent_id, inbox.host_id, inbox.harness_session_id, inbox.transport);
+
+    const convInbox = this.keeperConversationInbox(inbox);
+    const replyRows = this.db.prepare<
+      [string, string, string, string, string, VisitorReturnTransportName],
+      Pick<VisitorReplyDeliveryRow, "request_id" | "event_seq" | "room_id" | "requester_agent_id" | "status" | "error" | "auto_rearm_eligible"> & { canonical_path: string }
+    >(`
+      SELECT v.request_id, v.event_seq, v.room_id, v.requester_agent_id, v.status, v.error, v.auto_rearm_eligible, p.canonical_path
+      FROM visitor_reply_deliveries v
+      JOIN path_rooms p USING (room_id)
+      JOIN visitor_requests r ON r.request_id = v.request_id AND r.room_id = v.room_id
+      WHERE v.keeper_inbox = ? AND r.return_keeper_inbox = v.keeper_inbox AND r.return_address = ?
+        AND r.requester_agent_id = v.requester_agent_id AND r.return_transport = v.transport
+        AND r.return_host_id = v.host_id AND r.return_harness_session_id = v.harness_session_id
+        AND v.requester_agent_id = ? AND v.host_id = ? AND v.harness_session_id = ? AND v.transport = ?
+        AND p.archived_at IS NULL
+        AND v.acknowledged_at IS NULL
+        AND (v.status = 'pending' OR (v.status = 'failed' AND (v.error IS NULL OR v.error NOT IN ('superseded', 'keeper_changed', 'keeper_changed_in_flight'))))`)
+      .all(convInbox, inbox.address, inbox.agent_id, inbox.host_id, inbox.harness_session_id, inbox.transport);
+
+    let pendingNotices = 0;
+    let failedNotices = 0;
+    let legacyFailedNotices = 0;
+    let pendingReplies = 0;
+    let failedReplies = 0;
+    let legacyFailedReplies = 0;
+
+    const byRoom = new Map<string, {
+      path: string;
+      pending: number;
+      failed: number;
+      legacyFailed: number;
+    }>();
+    const touchRoom = (roomId: string, canonicalPath: string) => {
+      let entry = byRoom.get(roomId);
+      if (!entry) {
+        entry = { path: canonicalPath, pending: 0, failed: 0, legacyFailed: 0 };
+        byRoom.set(roomId, entry);
+      }
+      return entry;
+    };
+
+    for (const row of noticeRows) {
+      if (!this.isKeeperDeliveryActionable(row)) continue;
+      const room = touchRoom(row.room_id, row.canonical_path);
+      if (row.status === "pending") {
+        pendingNotices += 1;
+        room.pending += 1;
+      } else if (row.status === "failed") {
+        failedNotices += 1;
+        room.failed += 1;
+        if (row.auto_rearm_eligible !== 1) {
+          legacyFailedNotices += 1;
+          room.legacyFailed += 1;
+        }
+      }
+    }
+
+    for (const row of replyRows) {
+      if (!this.isVisitorReplyDeliveryActionable(row)) continue;
+      const room = touchRoom(row.room_id, row.canonical_path);
+      if (row.status === "pending") {
+        pendingReplies += 1;
+        room.pending += 1;
+      } else if (row.status === "failed") {
+        failedReplies += 1;
+        room.failed += 1;
+        if (row.auto_rearm_eligible !== 1) {
+          legacyFailedReplies += 1;
+          room.legacyFailed += 1;
+        }
+      }
+    }
+
+    if (pendingNotices === 0 && failedNotices === 0 && pendingReplies === 0 && failedReplies === 0) {
+      return undefined;
+    }
+
+    const rooms: KeeperInboxRoomGap[] = [...byRoom.entries()]
+      .sort((a, b) => a[1].path.localeCompare(b[1].path))
+      .map(([roomId, stats]) => {
+        const openBlockerIds = this.db.prepare<[string], { id: number }>(
+          "SELECT id FROM room_blockers WHERE room_id = ? AND closed_at IS NULL ORDER BY id ASC"
+        ).all(roomId).map((b) => `B${b.id}`);
+        const activeWait = readActiveRoomIdleWait(this.db, roomId);
+        return {
+          room_id: roomId,
+          path: stats.path,
+          open_blockers: openBlockerIds.length,
+          open_blocker_ids: openBlockerIds,
+          pending_deliveries: stats.pending,
+          failed_deliveries: stats.failed,
+          legacy_failed_deliveries: stats.legacyFailed,
+          idle_wait: activeWait
+            ? {
+                open_goal_ids: activeWait.open_goal_ids,
+                open_blocker_ids: activeWait.open_blocker_ids,
+                reason: activeWait.reason
+              }
+            : null
+        };
+      });
+
+    return {
+      pending_notices: pendingNotices,
+      failed_notices: failedNotices,
+      legacy_failed_notices: legacyFailedNotices,
+      pending_replies: pendingReplies,
+      failed_replies: failedReplies,
+      legacy_failed_replies: legacyFailedReplies,
+      rooms
+    };
   }
 
   // Read only rows that could already have reached this registered endpoint.
@@ -8249,7 +8680,12 @@ export class TalkingStickService {
           status: row.status, token: row.token, text: text ??
             `Read oversized reply with tt room replies ${row.request_id} --after ${row.event_seq - 1} before tt ack ${row.token}` };
       });
-      return { items, has_more: rows.length > limit };
+      const deliveryGaps = this.readKeeperDeliveryGaps(keeper.row);
+      return {
+        items,
+        has_more: rows.length > limit,
+        ...(deliveryGaps ? { delivery_gaps: deliveryGaps } : {})
+      };
     } finally {
       this.db.exec("ROLLBACK");
     }
@@ -8276,114 +8712,150 @@ export class TalkingStickService {
   }
 
   private async dispatchKeeperEvent(row: KeeperDeliveryRow, retryOnReattach = true): Promise<void> {
-    if (this.getRoomRow(row.room_id)?.archived_at) return;
+    const claimKey = `keeper:${row.event_seq}`;
+    const claimToken = ++this.deliveryClaimSeq;
+    let claimAt = "";
     const finish = (result: NativeWakeResult) => {
+      if (this.activeDeliveryClaims.get(claimKey) !== claimToken) return;
       const status = result.outcome === "steered" ? "woken" : result.outcome;
-      this.db.prepare(`UPDATE keeper_deliveries SET status = ?, error = ?, error_detail = ?, attempted_at = ?
-        WHERE event_seq = ? AND status = 'dispatching'`).run(status, result.error ?? null, safeWakeDetail(result.detail) ?? null,
-          this.now().toISOString(), row.event_seq);
+      const terminal = Boolean(result.error && TERMINAL_KEEPER_DELIVERY_ERRORS.has(result.error));
+      const detail = terminal ? null : (safeWakeDetail(result.detail) ?? null);
+      const rearmEligible = isDefinitelyUnsentKeeperOutcome(result, detail) ? 1 : 0;
+      this.db.prepare(`UPDATE keeper_deliveries
+        SET status = ?, error = ?, error_detail = ?, auto_rearm_eligible = ?, attempted_at = ?
+        WHERE event_seq = ? AND status = 'dispatching' AND acknowledged_at IS NULL AND attempted_at = ?`)
+        .run(status, result.error ?? null, detail, rearmEligible, this.now().toISOString(), row.event_seq, claimAt);
     };
     const rearmIfReattached = (claimedInbox: KeeperInboxRow): boolean => {
+      if (this.activeDeliveryClaims.get(claimKey) !== claimToken) return false;
       const current = this.designatedKeeper(row.room_id);
       if (!this.isReattachedSameInbox(current, claimedInbox)) return false;
+      if (!this.isKeeperDeliveryActionable(row)) {
+        finish({ outcome: "failed", error: "superseded" });
+        return false;
+      }
       const rearmed = this.db.prepare(`UPDATE keeper_deliveries AS d
         SET status = 'pending', error = NULL, error_detail = NULL, attempted_at = ?
-        WHERE d.event_seq = ? AND d.status = 'dispatching' AND d.acknowledged_at IS NULL AND ${keeperDeliverySendable("d")}`)
-        .run(this.now().toISOString(), row.event_seq);
+        WHERE d.event_seq = ? AND d.status = 'dispatching' AND d.acknowledged_at IS NULL
+          AND d.attempted_at = ? AND d.auto_rearm_eligible = 1 AND ${keeperDeliverySendable("d")}`)
+        .run(this.now().toISOString(), row.event_seq, claimAt);
       if (rearmed.changes > 0) this.wakeRooms.add(row.room_id);
       return rearmed.changes > 0;
     };
-    const claimed = this.writeTransaction(() => {
-      if (this.getRoomRow(row.room_id)?.archived_at) return null;
-      const updated = this.db.prepare("UPDATE keeper_deliveries SET status = 'dispatching' WHERE event_seq = ? AND status = 'pending'")
-        .run(row.event_seq);
-      if (!updated.changes) return null;
-      const inbox = this.designatedKeeper(row.room_id);
-      const room = this.getRoomRow(row.room_id);
-      // A summary has no room event of its own; its text is on the row.
-      const bootSummary = row.event_seq < 0 && row.digest_body;
-      const stored = bootSummary ? null : this.getEventBySeq(row.event_seq);
-      // A summary goes only while its keeper still keeps every room it covers.
-      if (!inbox || inbox.inbox_id !== row.inbox_id || !room || (!bootSummary && (!stored || stored.room_id !== row.room_id))) {
-        finish({ outcome: "failed", error: "keeper_changed" });
-        return null;
-      }
-      if (!this.keeperDigestSendable(row.event_seq)) {
-        finish({ outcome: "failed", error: "digest_ineligible" });
-        return null;
-      }
-      if (!this.keeperAlive(inbox)) {
-        finish({ outcome: "failed", error: "keeper_process_unverified" });
-        return null;
-      }
-      // A summary covers several rooms, so its envelope is labelled as such and carries the summary.
-      const text = row.digest_body
-        ? formatKeeperDigestText({ token: row.token, body: row.digest_body, ...(bootSummary ? {} : { label: "worker attention" }) })
-        : formatNativeEventText({ token: row.token, room_id: row.room_id, path: room.canonical_path,
-          recipient: row.agent_id, events: [{ ...this.mapEvent(stored!), to_agent_id: row.agent_id }] });
-      if (!text) {
-        finish({ outcome: "failed", error: "keeper_event_too_large" });
-        return null;
-      }
-      return { inbox, text };
-    });
-    if (!claimed) return;
-    const { transport, address, secret } = claimed.inbox;
-    let settledInCanSend = false;
     let shouldRedispatch = false;
-    const incarnation = transport === "codex_queue" ? this.keeperIncarnation(claimed.inbox) : null;
-    const fence = () => this.writeTransaction(() => {
-      const current = this.designatedKeeper(row.room_id);
-      if (!current || current.inbox_id !== row.inbox_id || !this.sameKeeperIncarnation(current, claimed.inbox) ||
-          !this.keeperAlive(current) || !this.keeperDigestSendable(row.event_seq)) return false;
-      return Boolean(this.db.prepare(`UPDATE keeper_deliveries SET delivery_mode = 'codex_queue_held'
-        WHERE event_seq = ? AND status = 'dispatching' AND acknowledged_at IS NULL AND EXISTS (
-          SELECT 1 FROM room_keepers WHERE room_id = ? AND inbox_id = ?)`)
-        .run(row.event_seq, row.room_id, row.inbox_id).changes);
-    });
-    const result = await this.deliverOutsideWake({ transport, address, secret, text: claimed.text }, incarnation, fence, () => {
-      try {
-        return this.writeTransaction(() => {
-          const current = this.designatedKeeper(row.room_id);
-          // The one rule again, just before the bytes go out: a newer startup or a changed room stops it here.
-          if (!this.keeperDigestSendable(row.event_seq)) {
-            finish({ outcome: "failed", error: "digest_ineligible" });
-            settledInCanSend = true;
-            return false;
-          }
-          if (current?.inbox_id === row.inbox_id && this.sameKeeperIncarnation(current, claimed.inbox)) return true;
-          // Checked before any byte is written: if the same inbox reattached in place,
-          // re-arm for the new incarnation instead of stranding or fencing it.
-          if (rearmIfReattached(claimed.inbox)) {
-            settledInCanSend = true;
-            shouldRedispatch = true;
-            return false;
-          }
+    try {
+      const claimed = this.writeTransaction(() => {
+        claimAt = this.now().toISOString();
+        const updated = this.db.prepare(`UPDATE keeper_deliveries
+          SET status = 'dispatching', attempted_at = ?
+          WHERE event_seq = ? AND status = 'pending' AND acknowledged_at IS NULL`)
+          .run(claimAt, row.event_seq);
+        if (!updated.changes) return null;
+        this.activeDeliveryClaims.set(claimKey, claimToken);
+        const inbox = this.designatedKeeper(row.room_id);
+        const room = this.getRoomRow(row.room_id);
+        // A summary has no room event of its own; its text is on the row.
+        const bootSummary = row.event_seq < 0 && row.digest_body;
+        const stored = bootSummary ? null : this.getEventBySeq(row.event_seq);
+        // Require exact identity match (never inbox_id alone).
+        if (!inbox || inbox.inbox_id !== row.inbox_id || inbox.agent_id !== row.agent_id ||
+            inbox.harness_session_id !== row.harness_session_id || inbox.host_id !== row.host_id ||
+            inbox.transport !== row.transport || !room || (!bootSummary && (!stored || stored.room_id !== row.room_id))) {
           finish({ outcome: "failed", error: "keeper_changed" });
-          settledInCanSend = true;
-          return false;
-        });
-      } catch {
-        // An asynchronous transport callback must fail closed if the DB is unavailable.
-      }
-      return false;
-    });
-    if (!settledInCanSend) {
-      this.writeTransaction(() => {
-        const detail = safeWakeDetail(result.detail) ?? null;
-        const definitelyUnsent =
-          result.outcome === "failed" &&
-          (result.error === "keeper_process_unverified" ||
-            result.error === "native_wake_unavailable" ||
-            Boolean(detail?.startsWith("connect:")));
-        // If a pre-write failure settles after reattach's one-time rearm pass, re-arm it
-        // for the new incarnation; unknown and post-write outcomes stay fenced.
-        if (definitelyUnsent && rearmIfReattached(claimed.inbox)) {
-          shouldRedispatch = true;
-          return;
+          return null;
         }
-        finish(result);
+        if (!this.isKeeperDeliveryActionable(row)) {
+          finish({ outcome: "failed", error: "superseded" });
+          return null;
+        }
+        if (!this.keeperDigestSendable(row.event_seq)) {
+          finish({ outcome: "failed", error: "digest_ineligible" });
+          return null;
+        }
+        if (!this.keeperAlive(inbox)) {
+          finish({ outcome: "failed", error: "keeper_process_unverified" });
+          return null;
+        }
+        // A summary covers several rooms, so its envelope is labelled as such and carries the summary.
+        const text = row.digest_body
+          ? formatKeeperDigestText({ token: row.token, body: row.digest_body, ...(bootSummary ? {} : { label: "worker attention" }) })
+          : formatNativeEventText({ token: row.token, room_id: row.room_id, path: room.canonical_path,
+            recipient: row.agent_id, events: [{ ...this.mapEvent(stored!), to_agent_id: row.agent_id }] });
+        if (!text) {
+          finish({ outcome: "failed", error: "keeper_event_too_large" });
+          return null;
+        }
+        return { inbox, text };
       });
+      if (!claimed) return;
+      const { transport, address, secret } = claimed.inbox;
+      let settledInCanSend = false;
+      const incarnation = transport === "codex_queue" ? this.keeperIncarnation(claimed.inbox) : null;
+      const fence = () => this.writeTransaction(() => {
+        if (this.activeDeliveryClaims.get(claimKey) !== claimToken) return false;
+        const current = this.designatedKeeper(row.room_id);
+        if (!current || current.inbox_id !== row.inbox_id || !this.sameKeeperIncarnation(current, claimed.inbox) ||
+            !this.keeperAlive(current) || !this.isKeeperDeliveryActionable(row) ||
+            !this.keeperDigestSendable(row.event_seq)) return false;
+        return Boolean(this.db.prepare(`UPDATE keeper_deliveries SET delivery_mode = 'codex_queue_held'
+          WHERE event_seq = ? AND status = 'dispatching' AND acknowledged_at IS NULL AND attempted_at = ?
+            AND EXISTS (SELECT 1 FROM room_keepers WHERE room_id = ? AND inbox_id = ?)`)
+          .run(row.event_seq, claimAt, row.room_id, row.inbox_id).changes);
+      });
+      const result = await this.deliverOutsideWake({ transport, address, secret, text: claimed.text }, incarnation, fence, () => {
+        try {
+          return this.writeTransaction(() => {
+            if (this.activeDeliveryClaims.get(claimKey) !== claimToken) {
+              settledInCanSend = true;
+              return false;
+            }
+            if (!this.isKeeperDeliveryActionable(row)) {
+              finish({ outcome: "failed", error: "superseded" });
+              settledInCanSend = true;
+              return false;
+            }
+            const current = this.designatedKeeper(row.room_id);
+            // The one rule again, just before the bytes go out: a newer startup or a changed room stops it here.
+            if (!this.keeperDigestSendable(row.event_seq)) {
+              finish({ outcome: "failed", error: "digest_ineligible" });
+              settledInCanSend = true;
+              return false;
+            }
+            if (current?.inbox_id === row.inbox_id && this.sameKeeperIncarnation(current, claimed.inbox)) return true;
+            // Checked before any byte is written: if the same inbox reattached in place,
+            // re-arm for the new incarnation instead of stranding or fencing it.
+            if (rearmIfReattached(claimed.inbox)) {
+              settledInCanSend = true;
+              shouldRedispatch = true;
+              return false;
+            }
+            finish({ outcome: "failed", error: "keeper_changed" });
+            settledInCanSend = true;
+            return false;
+          });
+        } catch {
+          // An asynchronous transport callback must fail closed if the DB is unavailable.
+        }
+        return false;
+      });
+      if (!settledInCanSend) {
+        this.writeTransaction(() => {
+          if (this.activeDeliveryClaims.get(claimKey) !== claimToken) return;
+          const detail = safeWakeDetail(result.detail) ?? null;
+          const definitelyUnsent = isDefinitelyUnsentKeeperOutcome(result, detail);
+          // If a pre-write failure settles after reattach's one-time rearm pass, re-arm it
+          // for the new incarnation; unknown and post-write outcomes stay fenced.
+          if (definitelyUnsent && rearmIfReattached(claimed.inbox)) {
+            shouldRedispatch = true;
+            return;
+          }
+          finish(result);
+        });
+      }
+    } finally {
+      if (this.activeDeliveryClaims.get(claimKey) === claimToken) {
+        this.activeDeliveryClaims.delete(claimKey);
+      }
     }
     // Dispatch the re-armed row before this flush returns so it is never stranded waiting for
     // an unrelated future command. Strictly bounded to one redispatch per call.
@@ -8444,108 +8916,227 @@ export class TalkingStickService {
     };
   }
 
-  private async dispatchVisitorReplyDelivery(row: VisitorReplyDeliveryRow): Promise<void> {
+  private async dispatchVisitorReplyDelivery(row: VisitorReplyDeliveryRow, retryOnReattach = true): Promise<void> {
+    const claimKey = `reply:${row.request_id}:${row.event_seq}`;
+    const claimToken = ++this.deliveryClaimSeq;
+    let claimAt = "";
     const finish = (result: NativeWakeResult) => {
+      if (this.activeDeliveryClaims.get(claimKey) !== claimToken) return;
       const stored = result.outcome === "steered" ? "woken" : result.outcome;
+      const terminal = Boolean(result.error && TERMINAL_VISITOR_REPLY_ERRORS.has(result.error));
+      const detail = terminal ? null : (safeWakeDetail(result.detail) ?? null);
+      const rearmEligible = isDefinitelyUnsentVisitorReplyOutcome(result, detail) ? 1 : 0;
       this.db.prepare(`UPDATE visitor_reply_deliveries
-        SET status = ?, error = ?, error_detail = ?, attempted_at = ?
-        WHERE request_id = ? AND event_seq = ? AND status = 'dispatching'`)
-        .run(stored, result.error ?? null, safeWakeDetail(result.detail) ?? null, this.now().toISOString(),
-          row.request_id, row.event_seq);
+        SET status = ?, error = ?, error_detail = ?, auto_rearm_eligible = ?, attempted_at = ?
+        WHERE request_id = ? AND event_seq = ? AND status = 'dispatching' AND acknowledged_at IS NULL AND attempted_at = ?`)
+        .run(stored, result.error ?? null, detail, rearmEligible, this.now().toISOString(),
+          row.request_id, row.event_seq, claimAt);
     };
-    const claimed = this.writeTransaction(() => {
-      const updated = this.db.prepare(`UPDATE visitor_reply_deliveries SET status = 'dispatching'
-        WHERE request_id = ? AND event_seq = ? AND status = 'pending'`).run(row.request_id, row.event_seq);
-      if (updated.changes !== 1) return null;
-      const request = this.db.prepare<[string], VisitorRequestRow>(
-        "SELECT * FROM visitor_requests WHERE request_id = ?"
-      ).get(row.request_id);
-      const room = this.getRoomRow(row.room_id);
-      const event = this.getEventBySeq(row.event_seq);
-      if (!request || !room || !event || !request.return_transport || !request.return_address) {
-        finish({ outcome: "failed", error: "request_not_found" });
-        return null;
-      }
-      // Never double-deliver if the requester joined this room before the push ran.
-      if (this.getMember(row.room_id, row.requester_agent_id)) {
-        this.db.prepare("DELETE FROM visitor_reply_deliveries WHERE request_id = ? AND event_seq = ? AND status = 'dispatching'")
-          .run(row.request_id, row.event_seq);
-        return null;
-      }
-      if (row.host_id !== this.hostId) {
-        finish({ outcome: "failed", error: "return_host_mismatch" });
-        return null;
-      }
-      if (request.return_pid !== null && request.return_process_started_at) {
-        const liveness = this.processLivenessChecker({
-          host_id: row.host_id,
-          pid: request.return_pid,
-          process_started_at: request.return_process_started_at,
-          harness_session_id: row.harness_session_id,
-          harness_host_id: row.host_id,
-          harness_pid: request.return_pid,
-          harness_process_started_at: request.return_process_started_at
-        });
-        if (liveness === "gone") {
-          finish({ outcome: "failed", error: "return_process_gone" });
-          return null;
-        }
-      }
-      const formatted = formatNativeEventText({
-        token: row.token,
-        room_id: row.room_id,
-        path: room.canonical_path,
-        recipient: row.requester_agent_id,
-        events: [this.mapEvent(event)]
-      }) ?? [
-        `[talking-stick] room ${room.canonical_path} · ack: tt ack ${row.token}`,
-        `#${event.event_seq} ${event.from_agent_id ?? "system"} → visitor (request ${row.request_id})`,
-        `  Reply exceeds push size limit. Run \`tt room replies ${row.request_id} --after ${Math.max(0, event.event_seq - 1)}\` to read it.`,
-        "[/talking-stick]"
-      ].join("\n");
-      return {
-        transport: request.return_transport,
-        address: request.return_address,
-        secret: request.return_secret,
-        text: formatted
-      };
-    });
-    if (!claimed) return;
-    const bound = claimed.transport === "codex_queue" && row.keeper_inbox;
     const currentKeeper = () => this.db.prepare<[string, string], KeeperInboxRow>(
       "SELECT * FROM keeper_inboxes WHERE host_id = ? AND harness_session_id = ?"
     ).get(row.host_id, row.harness_session_id);
-    const original = bound ? currentKeeper() : undefined;
-    if (bound && (!original || this.keeperConversationInbox(original) !== bound)) {
-      finish({ outcome: "failed", error: "keeper_changed" });
-      return;
-    }
-    const fence = () => this.writeTransaction(() => {
-      if (original) {
-        const keeper = currentKeeper();
+    const rearmIfReattached = (claimedKeeper: KeeperInboxRow): boolean => {
+      if (this.activeDeliveryClaims.get(claimKey) !== claimToken) return false;
+      const current = currentKeeper();
+      if (!this.isReattachedSameInbox(current, claimedKeeper) || !current) return false;
+      if (row.keeper_inbox && this.keeperConversationInbox(current) !== row.keeper_inbox) return false;
+      if (!this.isVisitorReplyDeliveryActionable(row)) {
+        finish({ outcome: "failed", error: "superseded" });
+        return false;
+      }
+      this.db.prepare(`UPDATE visitor_requests
+        SET return_pid = ?, return_process_started_at = ?
+        WHERE request_id = ? AND return_keeper_inbox = ? AND requester_agent_id = ?
+          AND return_harness_session_id = ? AND return_host_id = ?
+          AND return_transport = ? AND return_address = ?`)
+        .run(current.pid, current.process_started_at, row.request_id, row.keeper_inbox ?? "",
+          current.agent_id, current.harness_session_id, current.host_id, current.transport, current.address);
+      const rearmed = this.db.prepare(`UPDATE visitor_reply_deliveries
+        SET status = 'pending', error = NULL, error_detail = NULL, attempted_at = ?
+        WHERE request_id = ? AND event_seq = ? AND status = 'dispatching'
+          AND acknowledged_at IS NULL AND attempted_at = ? AND auto_rearm_eligible = 1`)
+        .run(this.now().toISOString(), row.request_id, row.event_seq, claimAt);
+      if (rearmed.changes > 0) this.wakeRooms.add(row.room_id);
+      return rearmed.changes > 0;
+    };
+    let shouldRedispatch = false;
+    try {
+      const claimed = this.writeTransaction(() => {
+        claimAt = this.now().toISOString();
+        const updated = this.db.prepare(`UPDATE visitor_reply_deliveries
+          SET status = 'dispatching', attempted_at = ?
+          WHERE request_id = ? AND event_seq = ? AND status = 'pending' AND acknowledged_at IS NULL`)
+          .run(claimAt, row.request_id, row.event_seq);
+        if (updated.changes !== 1) return null;
+        this.activeDeliveryClaims.set(claimKey, claimToken);
         const request = this.db.prepare<[string], VisitorRequestRow>(
           "SELECT * FROM visitor_requests WHERE request_id = ?"
         ).get(row.request_id);
         const room = this.getRoomRow(row.room_id);
-        if (!room || room.archived_at || this.getMember(row.room_id, row.requester_agent_id) ||
-            !keeper || !this.sameKeeperIncarnation(original, keeper) || keeper.agent_id !== row.requester_agent_id || !this.keeperAlive(keeper) ||
-            this.keeperConversationInbox(keeper) !== row.keeper_inbox ||
-            !request || request.room_id !== row.room_id || request.requester_agent_id !== row.requester_agent_id ||
-            request.return_host_id !== row.host_id || request.return_harness_session_id !== row.harness_session_id ||
-            request.return_transport !== claimed.transport || request.return_keeper_inbox !== row.keeper_inbox ||
-            request.return_address !== claimed.address ||
-            !this.matchesKeeperReturnEndpoint(keeper, {
-              transport: claimed.transport, address: claimed.address, host_id: row.host_id,
-              harness_session_id: row.harness_session_id, pid: request.return_pid,
-              process_started_at: request.return_process_started_at
-            })) return false;
+        const event = this.getEventBySeq(row.event_seq);
+        if (!request || !room || !event || !request.return_transport || !request.return_address) {
+          finish({ outcome: "failed", error: "request_not_found" });
+          return null;
+        }
+        if (room.archived_at) {
+          finish({ outcome: "failed", error: "superseded" });
+          return null;
+        }
+        // Never double-deliver if the requester joined this room before the push ran.
+        if (this.getMember(row.room_id, row.requester_agent_id)) {
+          this.db.prepare("DELETE FROM visitor_reply_deliveries WHERE request_id = ? AND event_seq = ? AND status = 'dispatching' AND attempted_at = ?")
+            .run(row.request_id, row.event_seq, claimAt);
+          return null;
+        }
+        if (row.host_id !== this.hostId) {
+          finish({ outcome: "failed", error: "return_host_mismatch" });
+          return null;
+        }
+        const boundKeeper = row.keeper_inbox ? currentKeeper() : undefined;
+        if (row.keeper_inbox && (
+          !boundKeeper ||
+          this.keeperConversationInbox(boundKeeper) !== row.keeper_inbox ||
+          boundKeeper.agent_id !== row.requester_agent_id ||
+          boundKeeper.transport !== request.return_transport ||
+          boundKeeper.address !== request.return_address
+        )) {
+          finish({ outcome: "failed", error: "keeper_changed" });
+          return null;
+        }
+        if (request.return_pid !== null && request.return_process_started_at) {
+          const liveness = this.processLivenessChecker({
+            host_id: row.host_id,
+            pid: request.return_pid,
+            process_started_at: request.return_process_started_at,
+            harness_session_id: row.harness_session_id,
+            harness_host_id: row.host_id,
+            harness_pid: request.return_pid,
+            harness_process_started_at: request.return_process_started_at
+          });
+          if (liveness === "gone") {
+            finish({ outcome: "failed", error: "return_process_gone" });
+            return null;
+          }
+        }
+        if (boundKeeper && !this.keeperAlive(boundKeeper)) {
+          finish({ outcome: "failed", error: "keeper_process_unverified" });
+          return null;
+        }
+        const formatted = formatNativeEventText({
+          token: row.token,
+          room_id: row.room_id,
+          path: room.canonical_path,
+          recipient: row.requester_agent_id,
+          events: [this.mapEvent(event)]
+        }) ?? [
+          `[talking-stick] room ${room.canonical_path} · ack: tt ack ${row.token}`,
+          `#${event.event_seq} ${event.from_agent_id ?? "system"} → visitor (request ${row.request_id})`,
+          `  Reply exceeds push size limit. Run \`tt room replies ${row.request_id} --after ${Math.max(0, event.event_seq - 1)}\` to read it.`,
+          "[/talking-stick]"
+        ].join("\n");
+        return {
+          transport: request.return_transport,
+          address: request.return_address,
+          secret: request.return_secret,
+          text: formatted,
+          keeper: boundKeeper
+        };
+      });
+      if (!claimed) return;
+      const original = claimed.keeper;
+      const codexKeeperIncarnation = claimed.transport === "codex_queue" && original
+        ? this.keeperIncarnation(original)
+        : null;
+      let settledInCanSend = false;
+      const fence = () => this.writeTransaction(() => {
+        if (this.activeDeliveryClaims.get(claimKey) !== claimToken) return false;
+        if (original) {
+          const keeper = currentKeeper();
+          const request = this.db.prepare<[string], VisitorRequestRow>(
+            "SELECT * FROM visitor_requests WHERE request_id = ?"
+          ).get(row.request_id);
+          const room = this.getRoomRow(row.room_id);
+          if (!room || room.archived_at || this.getMember(row.room_id, row.requester_agent_id) ||
+              !keeper || !this.sameKeeperIncarnation(original, keeper) || keeper.agent_id !== row.requester_agent_id || !this.keeperAlive(keeper) ||
+              this.keeperConversationInbox(keeper) !== row.keeper_inbox ||
+              !request || request.room_id !== row.room_id || request.requester_agent_id !== row.requester_agent_id ||
+              request.return_host_id !== row.host_id || request.return_harness_session_id !== row.harness_session_id ||
+              request.return_transport !== claimed.transport || request.return_keeper_inbox !== row.keeper_inbox ||
+              request.return_address !== claimed.address ||
+              !this.matchesKeeperReturnEndpoint(keeper, {
+                transport: claimed.transport, address: claimed.address, host_id: row.host_id,
+                harness_session_id: row.harness_session_id, pid: request.return_pid,
+                process_started_at: request.return_process_started_at
+              })) return false;
+        }
+        return Boolean(this.db.prepare(`UPDATE visitor_reply_deliveries
+          SET delivery_mode = 'codex_queue_held'
+          WHERE request_id = ? AND event_seq = ? AND status = 'dispatching' AND acknowledged_at IS NULL AND attempted_at = ?`)
+          .run(row.request_id, row.event_seq, claimAt).changes);
+      });
+      const canSend = original ? () => {
+        try {
+          return this.writeTransaction(() => {
+            if (this.activeDeliveryClaims.get(claimKey) !== claimToken) {
+              settledInCanSend = true;
+              return false;
+            }
+            const room = this.getRoomRow(row.room_id);
+            if (!room || room.archived_at) {
+              finish({ outcome: "failed", error: "superseded" });
+              settledInCanSend = true;
+              return false;
+            }
+            if (this.getMember(row.room_id, row.requester_agent_id)) {
+              this.db.prepare("DELETE FROM visitor_reply_deliveries WHERE request_id = ? AND event_seq = ? AND status = 'dispatching' AND attempted_at = ?")
+                .run(row.request_id, row.event_seq, claimAt);
+              settledInCanSend = true;
+              return false;
+            }
+            const current = currentKeeper();
+            if (current && this.sameKeeperIncarnation(original, current) && this.keeperAlive(current) &&
+                this.keeperConversationInbox(current) === row.keeper_inbox) {
+              return true;
+            }
+            if (rearmIfReattached(original)) {
+              settledInCanSend = true;
+              shouldRedispatch = true;
+              return false;
+            }
+            finish({ outcome: "failed", error: "keeper_changed" });
+            settledInCanSend = true;
+            return false;
+          });
+        } catch {
+          // Fail closed if DB is unavailable during asynchronous callback.
+        }
+        return false;
+      } : undefined;
+      const result = await this.deliverOutsideWake(
+        { transport: claimed.transport, address: claimed.address, secret: claimed.secret, text: claimed.text },
+        codexKeeperIncarnation,
+        fence,
+        canSend
+      );
+      if (!settledInCanSend) {
+        this.writeTransaction(() => {
+          if (this.activeDeliveryClaims.get(claimKey) !== claimToken) return;
+          const detail = safeWakeDetail(result.detail) ?? null;
+          if (original && isDefinitelyUnsentVisitorReplyOutcome(result, detail) && rearmIfReattached(original)) {
+            shouldRedispatch = true;
+            return;
+          }
+          finish(result);
+        });
       }
-      return Boolean(this.db.prepare(`UPDATE visitor_reply_deliveries
-        SET delivery_mode = 'codex_queue_held'
-        WHERE request_id = ? AND event_seq = ? AND status = 'dispatching' AND acknowledged_at IS NULL`)
-        .run(row.request_id, row.event_seq).changes);
-    });
-    finish(await this.deliverOutsideWake(claimed, original ? this.keeperIncarnation(original) : null, fence));
+    } finally {
+      if (this.activeDeliveryClaims.get(claimKey) === claimToken) {
+        this.activeDeliveryClaims.delete(claimKey);
+      }
+    }
+    if (shouldRedispatch && retryOnReattach) {
+      await this.dispatchVisitorReplyDelivery(row, false);
+    }
   }
 
   // The endpoint row holds only its latest attempt. Report it only when it

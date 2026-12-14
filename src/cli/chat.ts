@@ -464,6 +464,17 @@ export async function runChatSession(
   const roomId = joined.room_id;
   let downProgress = runtime.commands.getRoomDown(roomId);
   let keeper = joined.keeper;
+  let keeperStatus = runtime.commands.getRoomKeeper(roomId);
+  const roomKeeperBadge = (): string | null => {
+    const current = keeperStatus ?? keeper;
+    if (!current) return null;
+    const failed = keeperStatus?.failed ?? 0;
+    const alerts = [
+      !current.reachable ? "unverified" : "",
+      failed > 0 ? `${failed} failed` : ""
+    ].filter(Boolean);
+    return alerts.length ? `${current.alias} · ${alerts.join(" · ")}` : current.alias;
+  };
   const countReconfirmation = () => {
     const pending = runtime.commands.getRoomReconfirmation(roomId);
     return pending.goals.length + pending.blockers.length;
@@ -1798,7 +1809,7 @@ export async function runChatSession(
   const topViewportInput = () => {
     const draft = editor?.draft ?? { line: "", cursor: 0 };
     return {
-      room_path: joined.canonical_path, room_keeper: keeper?.alias, room_strip: roomStrip, panel: rolesPanelLines(), attention: viewAttention(), release: releaseStatus, transcript, format: formatContext(),
+      room_path: joined.canonical_path, room_keeper: roomKeeperBadge(), room_strip: roomStrip, panel: rolesPanelLines(), attention: viewAttention(), release: releaseStatus, transcript, format: formatContext(),
       status: { members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(), interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter() },
       draft, draft_bytes: draftByteUsage(draft.line), hint: currentHint(), completions: editor?.completionVisible && unreadReview === null ? completionsFor(draft) : [],
       completion_index: editor?.completionIndex ?? 0, ...dimensions()
@@ -1888,7 +1899,7 @@ export async function runChatSession(
     const draft = editor?.draft ?? { line: "", cursor: 0 };
     const frame = resolveAttentionFrame(attention, pins => {
       const frame = renderInlinePanel({
-        room_path: joined.canonical_path, room_keeper: keeper?.alias, room_strip: roomStrip, panel: rolesPanelLines(), attention: pins, release: releaseStatus, transcript, format: formatContext(),
+        room_path: joined.canonical_path, room_keeper: roomKeeperBadge(), room_strip: roomStrip, panel: rolesPanelLines(), attention: pins, release: releaseStatus, transcript, format: formatContext(),
         status: { members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(),
           interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter() },
         draft, draft_bytes: draftByteUsage(draft.line), hint: currentHint(),
@@ -1949,7 +1960,7 @@ export async function runChatSession(
         syncMouse();
         const frame = renderChatScreen({
           room_path: joined.canonical_path,
-          room_keeper: keeper?.alias,
+          room_keeper: roomKeeperBadge(),
           room_strip: roomStrip, panel: rolesPanelLines(), attention: viewAttention(),
           release: releaseStatus,
           transcript,
@@ -2104,7 +2115,7 @@ export async function runChatSession(
       editor?.resize(dimensions().columns - 1);
       const draft = editor?.draft ?? { line: "", cursor: 0 };
       const panel = resolveAttentionFrame(attention, pins => {
-        const frame = renderInlinePanel({ room_path: joined.canonical_path, room_keeper: keeper?.alias, room_strip: roomStrip, panel: rolesPanelLines(), attention: pins, release: releaseStatus, transcript, format: formatContext(),
+        const frame = renderInlinePanel({ room_path: joined.canonical_path, room_keeper: roomKeeperBadge(), room_strip: roomStrip, panel: rolesPanelLines(), attention: pins, release: releaseStatus, transcript, format: formatContext(),
         status: { members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(),
           interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter() },
         draft, draft_bytes: draftByteUsage(draft.line), hint: currentHint(), completions: editor?.completionVisible && unreadReview === null ? completionsFor(draft) : [],
@@ -2145,6 +2156,7 @@ export async function runChatSession(
     });
     members = state.members;
     keeper = state.keeper;
+    keeperStatus = runtime.commands.getRoomKeeper(roomId);
     downProgress = runtime.commands.getRoomDown(roomId);
     lostMembers = state.lost_members ?? [];
     if ((state.room.owner ?? null) !== owner) {
@@ -2261,9 +2273,16 @@ export async function runChatSession(
       agentId
     );
 
-  const describeKeeper = () => keeper
-    ? `Keeper: ${sanitizeChatText(keeper.alias)} (${sanitizeChatText(keeper.agent_id)}, ${keeper.reachable ? "live" : "unverified"})`
-    : "No keeper designated.";
+  const describeKeeper = () => {
+    const current = keeperStatus ?? keeper;
+    if (!current) return "No keeper designated.";
+    const failed = keeperStatus?.failed ?? 0;
+    const failedPart = failed > 0
+      ? `, ${failed} failed${keeperStatus?.failed_error ? `: ${sanitizeChatText(keeperStatus.failed_error)}` : ""}`
+      : "";
+    const hint = !current.reachable || failed > 0 ? " · /keeper" : "";
+    return `Keeper: ${sanitizeChatText(current.alias)} (${sanitizeChatText(current.agent_id)}, ${current.reachable ? "live" : "unverified"}${failedPart})${hint}`;
+  };
 
   const describeRoom = () => {
     const others = members.filter((member) => member.agent_id !== selfId);

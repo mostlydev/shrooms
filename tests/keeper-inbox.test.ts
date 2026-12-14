@@ -66,6 +66,7 @@ test("captures only the explicit designation and sends every lifecycle event onc
   const goal = f.service.addGoal({ room_id: f.roomId, agent_id: ALPHA, brief: "Build", completion_criterion: "Tests pass" });
   const blocker = f.open("Can we use the clean builder?", goal.goal_id);
   expect(f.open(blocker.body, goal.goal_id)).toEqual(blocker);
+  await f.service.flushWakes();
   const withdraw = { room_id: f.roomId, agent_id: MEMBER, blocker_id: blocker.blocker_id, reason: "Builder available" };
   f.service.withdrawBlocker(withdraw);
   f.service.withdrawBlocker(withdraw);
@@ -720,7 +721,10 @@ test("compiled keeper inbox waits on an existing profile without flushing pendin
   expect(page.items).toHaveLength(1);
   expect(page.items[0].text).toContain("Read only fixture");
   service.addBlocker({ agent_id: MEMBER, room_id, body: "Must remain pending" });
-  expect(await run("inbox")).toEqual(page);
+  const afterPending = await run("inbox");
+  expect(afterPending.items).toEqual(page.items);
+  expect(afterPending.has_more).toBe(false);
+  expect(afterPending.delivery_gaps).toMatchObject({ pending_notices: 1, failed_notices: 0 });
   expect(service.getRoomKeeper(room_id)).toMatchObject({ unconfirmed: 1, pending: 1 });
   await expect(run("inbox", "--agent", MEMBER)).rejects.toThrow();
   await expect(run("inbox", "--timeout", "61")).rejects.toThrow();

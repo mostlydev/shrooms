@@ -14,7 +14,8 @@ import {
   type GetRoomHealthResult,
   type HiddenRowsSummary,
   type PathRoom,
-  type RoomEvent
+  type RoomEvent,
+  type RoomKeeperSummary
 } from "../index.js";
 import { checkGuardianLiveness, stopGuardian } from "./guardian.js";
 import {
@@ -312,8 +313,10 @@ export function handleHealthCommand(
     context_path: contextPath,
     include_all: hasOption(parsed, "all")
   });
-  const result = {
+  const keeper = runtime.commands.getRoomKeeper(health.room.room_id);
+  const result: HealthCliResult = {
     ...health,
+    ...(keeper ? { keeper } : {}),
     local: buildLocalHealth(
       identity.agent_id,
       contextPath,
@@ -336,6 +339,7 @@ export function handleHealthCommand(
 }
 
 type HealthCliResult = GetRoomHealthResult & {
+  keeper?: RoomKeeperSummary;
   local: LocalHealth;
   workspace: {
     git: GitAdvisory;
@@ -428,6 +432,16 @@ interface HealthSummaryResult {
     last_error_detail?: string;
     last_received_at?: string;
   }>;
+  keeper?: {
+    alias: string;
+    agent_id: string;
+    transport: RoomKeeperSummary["transport"];
+    reachable: boolean;
+    pending: number;
+    unconfirmed: number;
+    failed: number;
+    failed_error?: string | null;
+  };
   git: {
     dirty: boolean;
     summary: string;
@@ -529,6 +543,20 @@ function buildHealthSummary(
         ...(endpoint.last_error_detail ? { last_error_detail: endpoint.last_error_detail } : {}),
         ...(endpoint.last_received_at ? { last_received_at: endpoint.last_received_at } : {})
       })),
+    ...(result.keeper
+      ? {
+          keeper: {
+            alias: result.keeper.alias,
+            agent_id: result.keeper.agent_id,
+            transport: result.keeper.transport,
+            reachable: result.keeper.reachable,
+            pending: result.keeper.pending,
+            unconfirmed: result.keeper.unconfirmed,
+            failed: result.keeper.failed,
+            ...(result.keeper.failed_error ? { failed_error: result.keeper.failed_error } : {})
+          }
+        }
+      : {}),
     git: {
       dirty:
         result.workspace.git.status === "available" &&
@@ -587,6 +615,17 @@ function renderHealthSummaryText(summary: HealthSummaryResult): string {
         .join(", ")}`
     );
   }
+  if (summary.keeper && (!summary.keeper.reachable || summary.keeper.failed > 0)) {
+    const bits = [
+      summary.keeper.reachable ? "process live" : "process unverified",
+      summary.keeper.failed > 0
+        ? `${summary.keeper.failed} failed${summary.keeper.failed_error ? `: ${sanitizeChatText(summary.keeper.failed_error)}` : ""}`
+        : ""
+    ].filter(Boolean);
+    lines.push(
+      `Keeper:   ${sanitizeChatText(summary.keeper.alias)} (${bits.join(", ")}) · check /keeper or tt keeper show`
+    );
+  }
   lines.push(`Git:      ${summary.git.summary}`);
   lines.push(`Next:     ${summary.next_action}`);
   return lines.join("\n");
@@ -594,6 +633,15 @@ function renderHealthSummaryText(summary: HealthSummaryResult): string {
 
 function renderHealthText(result: HealthCliResult, callerAgentId: string): string {
   const lines: string[] = [`Room: ${result.room.canonical_path} (${result.room.state})`];
+  if (result.keeper && (!result.keeper.reachable || result.keeper.failed > 0)) {
+    const bits = [
+      result.keeper.reachable ? "process live" : "process unverified",
+      result.keeper.failed > 0
+        ? `${result.keeper.failed} failed${result.keeper.failed_error ? `: ${sanitizeChatText(result.keeper.failed_error)}` : ""}`
+        : ""
+    ].filter(Boolean);
+    lines.push(`  Keeper:   ${sanitizeChatText(result.keeper.alias)} (${bits.join(", ")})`);
+  }
 
   if (result.room.owner) {
     const lease = result.room.lease_expires_at

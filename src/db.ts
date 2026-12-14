@@ -1242,6 +1242,11 @@ const migrations: Migration[] = [
       escalated_event_seq INTEGER,
       updated_at TEXT NOT NULL
     );`
+  }, {
+    id: 66,
+    name: "keeper_delivery_rearm_eligibility",
+    up: `ALTER TABLE keeper_deliveries ADD COLUMN auto_rearm_eligible INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE visitor_reply_deliveries ADD COLUMN auto_rearm_eligible INTEGER NOT NULL DEFAULT 0;`
   }
 ];
 
