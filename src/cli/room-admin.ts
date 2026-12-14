@@ -139,25 +139,55 @@ export const KEEPER_USAGE = [
 function formatKeeper(inbox: RoomKeeperSummary | null): string {
   if (!inbox) return "No keeper designated.";
   const process = inbox.reachable ? "process live" : "process unverified";
-  const failedReason = inbox.failed > 0 && inbox.failed_error ? ` (${sanitizeChatText(inbox.failed_error)})` : "";
-  return `Keeper ${inbox.alias} (${sanitizeChatText(inbox.agent_id)}, ${process}, ${inbox.transport}) · ${inbox.pending} pending · ${inbox.unconfirmed} unconfirmed · ${inbox.failed} failed${failedReason}`;
+  const recoverable = inbox.recoverable_failed ?? 0;
+  const manual = inbox.manual_failed ?? 0;
+  const legacy = inbox.legacy_failed ?? 0;
+  const inFlight = inbox.in_flight_unknown ?? 0;
+  const breakdown = [
+    recoverable > 0 ? `${recoverable} recoverable` : "",
+    manual > 0 ? `${manual} manual review${legacy > 0 ? ` (${legacy} pre-upgrade)` : ""}` : "",
+    inFlight > 0 ? `${inFlight} in-flight` : ""
+  ].filter(Boolean);
+  const detailBits = [
+    ...breakdown,
+    (recoverable > 0 || manual > 0) && inbox.failed_error ? `latest: ${sanitizeChatText(inbox.failed_error)}` : ""
+  ].filter(Boolean);
+  const detail = detailBits.length ? ` (${detailBits.join("; ")})` : "";
+  const guidance = manual > 0 || inFlight > 0 ? " · check /goals or tt room brief / tt events" : "";
+  return `Keeper ${inbox.alias} (${sanitizeChatText(inbox.agent_id)}, ${process}, ${inbox.transport}) · ${inbox.pending} pending · ${inbox.unconfirmed} unconfirmed · ${inbox.failed} failed${detail}${guidance}`;
 }
 
 function formatKeeperDeliveryGaps(gaps: KeeperInboxDeliveryGaps): string[] {
   const parts = [
     gaps.pending_notices ? `${gaps.pending_notices} pending ${gaps.pending_notices === 1 ? "notice" : "notices"}` : "",
-    gaps.failed_notices ? `${gaps.failed_notices} failed ${gaps.failed_notices === 1 ? "notice" : "notices"}` : "",
+    gaps.recoverable_failed_notices ? `${gaps.recoverable_failed_notices} recoverable failed ${gaps.recoverable_failed_notices === 1 ? "notice" : "notices"}` : "",
+    gaps.manual_failed_notices ? `${gaps.manual_failed_notices} manual-only failed ${gaps.manual_failed_notices === 1 ? "notice" : "notices"}` : "",
+    gaps.in_flight_notices ? `${gaps.in_flight_notices} in-flight/unknown ${gaps.in_flight_notices === 1 ? "notice" : "notices"}` : "",
     gaps.pending_replies ? `${gaps.pending_replies} pending ${gaps.pending_replies === 1 ? "reply" : "replies"}` : "",
-    gaps.failed_replies ? `${gaps.failed_replies} failed ${gaps.failed_replies === 1 ? "reply" : "replies"}` : ""
+    gaps.recoverable_failed_replies ? `${gaps.recoverable_failed_replies} recoverable failed ${gaps.recoverable_failed_replies === 1 ? "reply" : "replies"}` : "",
+    gaps.manual_failed_replies ? `${gaps.manual_failed_replies} manual-only failed ${gaps.manual_failed_replies === 1 ? "reply" : "replies"}` : "",
+    gaps.in_flight_replies ? `${gaps.in_flight_replies} in-flight/unknown ${gaps.in_flight_replies === 1 ? "reply" : "replies"}` : ""
   ].filter(Boolean);
+  const manual = gaps.manual_failed_notices + gaps.manual_failed_replies;
   const legacy = gaps.legacy_failed_notices + gaps.legacy_failed_replies;
+  const inFlight = gaps.in_flight_notices + gaps.in_flight_replies;
+  const notes = [
+    manual > 0
+      ? `${manual} manual-only failed ${manual === 1 ? "item" : "items"}${legacy > 0 ? ` (${legacy} pre-upgrade)` : ""} will not auto-resend; inspect durable room state.`
+      : "",
+    inFlight > 0
+      ? `${inFlight} in-flight/unknown ${inFlight === 1 ? "item" : "items"} will not auto-resend; reconcile durable room state.`
+      : ""
+  ].filter(Boolean);
   const lines = [
-    `Delivery gaps remain (not all clear): ${parts.join(", ")}.${legacy > 0 ? ` ${legacy} pre-upgrade failed ${legacy === 1 ? "item" : "items"} will not auto-resend; inspect durable room state.` : ""}`
+    `Delivery gaps remain (not all clear): ${parts.join(", ")}.${notes.length ? ` ${notes.join(" ")}` : ""}`
   ];
   for (const room of gaps.rooms) {
     const roomBits = [
       room.pending_deliveries ? `${room.pending_deliveries} pending` : "",
-      room.failed_deliveries ? `${room.failed_deliveries} failed` : "",
+      room.recoverable_failed_deliveries ? `${room.recoverable_failed_deliveries} recoverable` : "",
+      room.manual_failed_deliveries ? `${room.manual_failed_deliveries} manual-only${room.legacy_failed_deliveries > 0 ? ` (${room.legacy_failed_deliveries} pre-upgrade)` : ""}` : "",
+      room.in_flight_deliveries ? `${room.in_flight_deliveries} in-flight` : "",
       room.open_blockers ? `open blockers: ${room.open_blocker_ids.join(", ")}` : "",
       room.idle_wait ? `idle wait (${room.idle_wait.open_blocker_ids.join(", ")})` : ""
     ].filter(Boolean);

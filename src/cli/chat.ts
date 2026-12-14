@@ -468,10 +468,14 @@ export async function runChatSession(
   const roomKeeperBadge = (): string | null => {
     const current = keeperStatus ?? keeper;
     if (!current) return null;
-    const failed = keeperStatus?.failed ?? 0;
+    const recoverable = keeperStatus?.recoverable_failed ?? 0;
+    const manual = keeperStatus?.manual_failed ?? 0;
+    const inFlight = keeperStatus?.in_flight_unknown ?? 0;
     const alerts = [
       !current.reachable ? "unverified" : "",
-      failed > 0 ? `${failed} failed` : ""
+      recoverable > 0 ? `${recoverable} recoverable` : "",
+      manual > 0 ? `${manual} manual` : "",
+      inFlight > 0 ? `${inFlight} in-flight` : ""
     ].filter(Boolean);
     return alerts.length ? `${current.alias} · ${alerts.join(" · ")}` : current.alias;
   };
@@ -2276,12 +2280,25 @@ export async function runChatSession(
   const describeKeeper = () => {
     const current = keeperStatus ?? keeper;
     if (!current) return "No keeper designated.";
-    const failed = keeperStatus?.failed ?? 0;
-    const failedPart = failed > 0
-      ? `, ${failed} failed${keeperStatus?.failed_error ? `: ${sanitizeChatText(keeperStatus.failed_error)}` : ""}`
-      : "";
-    const hint = !current.reachable || failed > 0 ? " · /keeper" : "";
-    return `Keeper: ${sanitizeChatText(current.alias)} (${sanitizeChatText(current.agent_id)}, ${current.reachable ? "live" : "unverified"}${failedPart})${hint}`;
+    const recoverable = keeperStatus?.recoverable_failed ?? 0;
+    const manual = keeperStatus?.manual_failed ?? 0;
+    const legacy = keeperStatus?.legacy_failed ?? 0;
+    const inFlight = keeperStatus?.in_flight_unknown ?? 0;
+    const bits = [
+      current.reachable ? "live" : "unverified",
+      recoverable > 0
+        ? `${recoverable} recoverable${keeperStatus?.failed_error ? `: ${sanitizeChatText(keeperStatus.failed_error)}` : ""}`
+        : "",
+      manual > 0
+        ? `${manual} manual review${legacy > 0 ? ` (${legacy} pre-upgrade)` : ""}`
+        : "",
+      inFlight > 0 ? `${inFlight} in-flight` : ""
+    ].filter(Boolean);
+    const nav = [
+      !current.reachable || recoverable > 0 || manual > 0 || inFlight > 0 ? "/keeper" : "",
+      manual > 0 || inFlight > 0 ? "/goals" : ""
+    ].filter(Boolean);
+    return `Keeper: ${sanitizeChatText(current.alias)} (${sanitizeChatText(current.agent_id)}, ${bits.join(", ")})${nav.length ? ` · ${nav.join(" · ")}` : ""}`;
   };
 
   const describeRoom = () => {

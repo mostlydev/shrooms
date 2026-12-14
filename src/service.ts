@@ -462,6 +462,37 @@ function isDefinitelyUnsentVisitorReplyOutcome(result: NativeWakeResult, detail:
   );
 }
 
+function isRecoverableKeeperFailureRow(row: {
+  status: string;
+  error?: string | null;
+  error_detail?: string | null;
+  auto_rearm_eligible?: number;
+}): boolean {
+  if (row.status !== "failed" || row.auto_rearm_eligible !== 1) return false;
+  if (row.error && TERMINAL_KEEPER_DELIVERY_ERRORS.has(row.error)) return false;
+  return (
+    row.error === "keeper_process_unverified" ||
+    row.error === "native_wake_unavailable" ||
+    Boolean(row.error_detail?.startsWith("connect:"))
+  );
+}
+
+function isRecoverableVisitorReplyFailureRow(row: {
+  status: string;
+  error?: string | null;
+  error_detail?: string | null;
+  auto_rearm_eligible?: number;
+}): boolean {
+  if (row.status !== "failed" || row.auto_rearm_eligible !== 1) return false;
+  if (row.error && TERMINAL_VISITOR_REPLY_ERRORS.has(row.error)) return false;
+  return (
+    row.error === "return_process_gone" ||
+    row.error === "keeper_process_unverified" ||
+    row.error === "native_wake_unavailable" ||
+    Boolean(row.error_detail?.startsWith("connect:"))
+  );
+}
+
 /** One held worker a post-boot summary may list; `body` is its own room line. */
 interface HeldDigestEntry { worker_id: string; generation: number; hold_reason: string; cwd: string; body: string }
 
@@ -475,11 +506,13 @@ interface KeeperDeliveryRow {
   host_id: string;
   transport: VisitorReturnTransportName;
   status: string;
+  delivery_mode?: string | null;
   error?: string | null;
   error_detail?: string | null;
   attempted_at?: string | null;
   acknowledged_at: string | null;
   auto_rearm_eligible?: number;
+  recovery_provenance?: string;
   /** A post-boot digest's text; it replaces the event's own body in the envelope. */
   digest_body?: string | null;
   digest_boot?: string | null;
@@ -504,6 +537,7 @@ interface VisitorReplyDeliveryRow {
   attempted_at: string | null;
   acknowledged_at: string | null;
   auto_rearm_eligible?: number;
+  recovery_provenance?: string;
   keeper_inbox?: string | null;
   keeper_alias?: string | null;
 }
@@ -5803,8 +5837,8 @@ export class TalkingStickService {
           : null;
         this.db.prepare(`INSERT OR IGNORE INTO visitor_reply_deliveries (
           request_id, event_seq, room_id, requester_agent_id, transport, token,
-          harness_session_id, host_id, status, created_at, keeper_inbox, keeper_alias, cross_group, auto_rearm_eligible
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, 1)`).run(
+          harness_session_id, host_id, status, created_at, keeper_inbox, keeper_alias, cross_group, auto_rearm_eligible, recovery_provenance
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, 1, 'tracked')`).run(
           request.request_id, sent.event_seq, request.room_id, request.requester_agent_id,
           request.return_transport, token, sessionId, hostId, timestamp,
           boundReturnKeeper?.inbox ?? null, boundReturnKeeper?.alias ?? null, replyCrossGroup
@@ -7038,10 +7072,10 @@ export class TalkingStickService {
 
   private roomKeeperDeliveryState(roomId: string): { pending: number; dispatching: number; pending_digest: string } {
     const pendingRows = this.db.prepare<[string], { event_seq: number; token: string }>(
-      `SELECT event_seq, token FROM keeper_deliveries WHERE room_id = ? AND status = 'pending' ORDER BY event_seq ASC`
+      `SELECT event_seq, token FROM keeper_deliveries WHERE room_id = ? AND status = 'pending' AND acknowledged_at IS NULL ORDER BY event_seq ASC`
     ).all(roomId);
     const dispatchingRow = this.db.prepare<[string], { count: number }>(
-      `SELECT COUNT(*) AS count FROM keeper_deliveries WHERE room_id = ? AND status = 'dispatching'`
+      `SELECT COUNT(*) AS count FROM keeper_deliveries WHERE room_id = ? AND status = 'dispatching' AND acknowledged_at IS NULL`
     ).get(roomId)!;
     const digest = createHash("sha256")
       .update(JSON.stringify(pendingRows.map(row => [row.event_seq, row.token])))
@@ -7068,7 +7102,7 @@ export class TalkingStickService {
   private setRoomKeeperLocked(room: PathRoomRow, actor: string, inbox: KeeperInboxRow | null): void {
     this.db.prepare(`UPDATE keeper_deliveries
       SET status = 'failed', error = 'keeper_changed', error_detail = NULL, auto_rearm_eligible = 0
-      WHERE room_id = ? AND (status = 'pending' OR ${keeperDeliveryDefinitelyUnsent("keeper_deliveries")})`).run(room.room_id);
+      WHERE room_id = ? AND acknowledged_at IS NULL AND (status = 'pending' OR ${keeperDeliveryDefinitelyUnsent("keeper_deliveries")})`).run(room.room_id);
     if (inbox) {
       this.db.prepare(`INSERT INTO room_keepers (room_id, inbox_id) VALUES (?, ?)
         ON CONFLICT (room_id) DO UPDATE SET inbox_id = excluded.inbox_id`).run(room.room_id, inbox.inbox_id);
@@ -7223,12 +7257,13 @@ export class TalkingStickService {
               error = CASE WHEN status = 'dispatching' AND digest_body IS NOT NULL THEN 'keeper_changed_in_flight' ELSE 'keeper_changed' END,
               error_detail = NULL,
               auto_rearm_eligible = 0
-            WHERE inbox_id = ? AND (status IN ('pending', 'dispatching') OR ${keeperDeliveryDefinitelyUnsent("keeper_deliveries")})`)
+            WHERE inbox_id = ? AND acknowledged_at IS NULL AND (status IN ('pending', 'dispatching') OR ${keeperDeliveryDefinitelyUnsent("keeper_deliveries")})`)
             .run(inbox.inbox_id);
           const oldConvInbox = this.keeperConversationInbox(current);
           this.db.prepare(`UPDATE visitor_reply_deliveries
             SET status = 'failed', error = 'keeper_changed', error_detail = NULL, auto_rearm_eligible = 0
             WHERE keeper_inbox = ? AND requester_agent_id = ? AND harness_session_id = ? AND host_id = ? AND transport = ?
+              AND acknowledged_at IS NULL
               AND (status IN ('pending', 'dispatching') OR ${visitorReplyDefinitelyUnsent("visitor_reply_deliveries")})`)
             .run(oldConvInbox, current.agent_id, current.harness_session_id, current.host_id, current.transport);
         }
@@ -7518,30 +7553,64 @@ export class TalkingStickService {
       [string, string, string, string, string, VisitorReturnTransportName],
       { pending: number; unconfirmed: number; failed: number }
     >(`
-      SELECT COUNT(*) FILTER (WHERE status = 'pending') AS pending,
+      SELECT COUNT(*) FILTER (WHERE status = 'pending' AND acknowledged_at IS NULL) AS pending,
         COUNT(*) FILTER (WHERE status IN ('dispatching', 'queued', 'woken', 'ambiguous') AND acknowledged_at IS NULL) AS unconfirmed,
         COUNT(*) FILTER (WHERE status = 'failed' AND acknowledged_at IS NULL AND (error IS NULL OR error NOT IN ('superseded', 'keeper_changed', 'keeper_changed_in_flight', 'digest_invalid'))) AS failed
       FROM keeper_deliveries
       WHERE room_id = ? AND inbox_id = ? AND agent_id = ? AND harness_session_id = ? AND host_id = ? AND transport = ?`)
       .get(roomId, inbox.inbox_id, inbox.agent_id, inbox.harness_session_id, inbox.host_id, inbox.transport)!;
-    const latestFailed = counts.failed > 0
-      ? this.db.prepare<
-          [string, string, string, string, string, VisitorReturnTransportName],
-          { error: string | null }
-        >(`
-          SELECT error FROM keeper_deliveries
-          WHERE room_id = ? AND inbox_id = ? AND agent_id = ? AND harness_session_id = ? AND host_id = ? AND transport = ?
-            AND status = 'failed' AND acknowledged_at IS NULL
-            AND (error IS NULL OR error NOT IN ('superseded', 'keeper_changed', 'keeper_changed_in_flight', 'digest_invalid'))
-          ORDER BY COALESCE(attempted_at, '') DESC, event_seq DESC
-          LIMIT 1`)
-          .get(roomId, inbox.inbox_id, inbox.agent_id, inbox.harness_session_id, inbox.host_id, inbox.transport)
-      : undefined;
+
+    const eligibleExpr = this.hasTableColumn("keeper_deliveries", "auto_rearm_eligible")
+      ? "d.auto_rearm_eligible"
+      : "0 AS auto_rearm_eligible";
+    const provenanceExpr = this.hasTableColumn("keeper_deliveries", "recovery_provenance")
+      ? "d.recovery_provenance"
+      : "'legacy' AS recovery_provenance";
+    const candidateRows = this.db.prepare<
+      [string, string, string, string, string, VisitorReturnTransportName],
+      Pick<KeeperDeliveryRow, "event_seq" | "room_id" | "status" | "delivery_mode" | "error" | "error_detail" | "auto_rearm_eligible" | "recovery_provenance" | "digest_body">
+    >(`
+      SELECT d.event_seq, d.room_id, d.status, d.delivery_mode, d.error, d.error_detail, ${eligibleExpr}, ${provenanceExpr}, d.digest_body
+      FROM keeper_deliveries d
+      WHERE d.room_id = ? AND d.inbox_id = ? AND d.agent_id = ? AND d.harness_session_id = ? AND d.host_id = ? AND d.transport = ?
+        AND d.acknowledged_at IS NULL
+        AND (
+          (d.status = 'failed' AND (d.error IS NULL OR d.error NOT IN ('superseded', 'keeper_changed', 'keeper_changed_in_flight', 'digest_invalid')))
+          OR (d.status = 'dispatching' AND (d.delivery_mode IS NULL OR d.delivery_mode != 'codex_queue_held'))
+        )
+        AND ${keeperDeliverySendable("d")}
+      ORDER BY COALESCE(d.attempted_at, '') DESC, d.event_seq DESC`)
+      .all(roomId, inbox.inbox_id, inbox.agent_id, inbox.harness_session_id, inbox.host_id, inbox.transport);
+
+    let recoverableFailed = 0;
+    let manualFailed = 0;
+    let legacyFailed = 0;
+    let inFlightUnknown = 0;
+    let latestActionableError: string | null = null;
+    for (const row of candidateRows) {
+      if (!this.isKeeperDeliveryActionable(row)) continue;
+      if (row.status === "dispatching") {
+        inFlightUnknown += 1;
+      } else if (row.status === "failed") {
+        if (latestActionableError === null && row.error) latestActionableError = row.error;
+        if (isRecoverableKeeperFailureRow(row)) {
+          recoverableFailed += 1;
+        } else {
+          manualFailed += 1;
+          if (row.recovery_provenance === "legacy") legacyFailed += 1;
+        }
+      }
+    }
+
     return {
       room_id: roomId,
       ...this.publicKeeper(inbox),
       ...counts,
-      ...(latestFailed?.error ? { failed_error: latestFailed.error } : {})
+      recoverable_failed: recoverableFailed,
+      manual_failed: manualFailed,
+      legacy_failed: legacyFailed,
+      in_flight_unknown: inFlightUnknown,
+      ...(latestActionableError ? { failed_error: latestActionableError } : {})
     };
   }
 
@@ -7573,8 +7642,8 @@ export class TalkingStickService {
     const inbox = this.designatedKeeper(roomId);
     if (!inbox || inbox.agent_id === actor || this.getRoomRow(roomId)?.archived_at) return;
     this.db.prepare(`INSERT OR IGNORE INTO keeper_deliveries
-      (event_seq, token, room_id, inbox_id, agent_id, harness_session_id, host_id, transport, status, digest_body, digest_boot, keeper_inbox, keeper_alias, auto_rearm_eligible)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, 1)`).run(seq, this.newDeliveryToken(), roomId, inbox.inbox_id, inbox.agent_id,
+      (event_seq, token, room_id, inbox_id, agent_id, harness_session_id, host_id, transport, status, digest_body, digest_boot, keeper_inbox, keeper_alias, auto_rearm_eligible, recovery_provenance)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, 1, 'tracked')`).run(seq, this.newDeliveryToken(), roomId, inbox.inbox_id, inbox.agent_id,
         inbox.harness_session_id, inbox.host_id, inbox.transport, digestBody, digestBoot,
         this.keeperConversationInbox(inbox), inbox.alias);
     this.wakeRooms.add(roomId);
@@ -8495,60 +8564,100 @@ export class TalkingStickService {
     );
   }
 
-  // Read-only summary of pending or failed deliveries for this exact keeper identity,
-  // scoped to its designated unarchived rooms and bound visitor requests, so an empty
-  // `items` page never masks unsent or legacy-failed deliveries.
+  private hasTableColumn(table: "keeper_deliveries" | "visitor_reply_deliveries" | "visitor_requests", column: string): boolean {
+    const rows = this.db.prepare<[], { name: string }>(`PRAGMA table_info(${table})`).all();
+    return rows.some((row) => row.name === column);
+  }
+
+  // Read-only summary of pending, failed, or unresolved in-flight deliveries for this exact
+  // keeper identity, scoped to its designated unarchived rooms and bound visitor requests,
+  // so an empty `items` page never masks unsent, legacy-failed, manual-only, or in-flight work.
+  // Probes schema read-only so pre-Migration-66 (and pre-63) read-only snapshots never throw or mutate.
   private readKeeperDeliveryGaps(inbox: KeeperInboxRow): KeeperInboxDeliveryGaps | undefined {
+    const noticeEligibleExpr = this.hasTableColumn("keeper_deliveries", "auto_rearm_eligible")
+      ? "d.auto_rearm_eligible"
+      : "0 AS auto_rearm_eligible";
+    const noticeProvenanceExpr = this.hasTableColumn("keeper_deliveries", "recovery_provenance")
+      ? "d.recovery_provenance"
+      : "'legacy' AS recovery_provenance";
     const noticeRows = this.db.prepare<
       [string, string, string, string, VisitorReturnTransportName],
-      Pick<KeeperDeliveryRow, "event_seq" | "room_id" | "status" | "error" | "auto_rearm_eligible" | "digest_body"> & { canonical_path: string }
+      Pick<KeeperDeliveryRow, "event_seq" | "room_id" | "status" | "delivery_mode" | "error" | "error_detail" | "auto_rearm_eligible" | "recovery_provenance" | "digest_body"> & { canonical_path: string }
     >(`
-      SELECT d.event_seq, d.room_id, d.status, d.error, d.auto_rearm_eligible, d.digest_body, p.canonical_path
+      SELECT d.event_seq, d.room_id, d.status, d.delivery_mode, d.error, d.error_detail, ${noticeEligibleExpr}, ${noticeProvenanceExpr}, d.digest_body, p.canonical_path
       FROM keeper_deliveries d
       JOIN path_rooms p USING (room_id)
       JOIN room_keepers k ON k.room_id = d.room_id AND k.inbox_id = d.inbox_id
       WHERE d.inbox_id = ? AND d.agent_id = ? AND d.host_id = ? AND d.harness_session_id = ? AND d.transport = ?
         AND p.archived_at IS NULL
         AND d.acknowledged_at IS NULL
-        AND (d.status = 'pending' OR (d.status = 'failed' AND (d.error IS NULL OR d.error NOT IN ('superseded', 'keeper_changed', 'keeper_changed_in_flight', 'digest_invalid'))))
+        AND (
+          d.status = 'pending'
+          OR (d.status = 'failed' AND (d.error IS NULL OR d.error NOT IN ('superseded', 'keeper_changed', 'keeper_changed_in_flight', 'digest_invalid')))
+          OR (d.status = 'dispatching' AND (d.delivery_mode IS NULL OR d.delivery_mode != 'codex_queue_held'))
+        )
         AND ${keeperDeliverySendable("d")}`)
       .all(inbox.inbox_id, inbox.agent_id, inbox.host_id, inbox.harness_session_id, inbox.transport);
 
     const convInbox = this.keeperConversationInbox(inbox);
-    const replyRows = this.db.prepare<
-      [string, string, string, string, string, VisitorReturnTransportName],
-      Pick<VisitorReplyDeliveryRow, "request_id" | "event_seq" | "room_id" | "requester_agent_id" | "status" | "error" | "auto_rearm_eligible"> & { canonical_path: string }
-    >(`
-      SELECT v.request_id, v.event_seq, v.room_id, v.requester_agent_id, v.status, v.error, v.auto_rearm_eligible, p.canonical_path
-      FROM visitor_reply_deliveries v
-      JOIN path_rooms p USING (room_id)
-      JOIN visitor_requests r ON r.request_id = v.request_id AND r.room_id = v.room_id
-      WHERE v.keeper_inbox = ? AND r.return_keeper_inbox = v.keeper_inbox AND r.return_address = ?
-        AND r.requester_agent_id = v.requester_agent_id AND r.return_transport = v.transport
-        AND r.return_host_id = v.host_id AND r.return_harness_session_id = v.harness_session_id
-        AND v.requester_agent_id = ? AND v.host_id = ? AND v.harness_session_id = ? AND v.transport = ?
-        AND p.archived_at IS NULL
-        AND v.acknowledged_at IS NULL
-        AND (v.status = 'pending' OR (v.status = 'failed' AND (v.error IS NULL OR v.error NOT IN ('superseded', 'keeper_changed', 'keeper_changed_in_flight'))))`)
-      .all(convInbox, inbox.address, inbox.agent_id, inbox.host_id, inbox.harness_session_id, inbox.transport);
+    const hasReplyKeeperInbox =
+      this.hasTableColumn("visitor_reply_deliveries", "keeper_inbox") &&
+      this.hasTableColumn("visitor_requests", "return_keeper_inbox");
+    const replyEligibleExpr = this.hasTableColumn("visitor_reply_deliveries", "auto_rearm_eligible")
+      ? "v.auto_rearm_eligible"
+      : "0 AS auto_rearm_eligible";
+    const replyProvenanceExpr = this.hasTableColumn("visitor_reply_deliveries", "recovery_provenance")
+      ? "v.recovery_provenance"
+      : "'legacy' AS recovery_provenance";
+    const replyRows = hasReplyKeeperInbox
+      ? this.db.prepare<
+          [string, string, string, string, string, VisitorReturnTransportName],
+          Pick<VisitorReplyDeliveryRow, "request_id" | "event_seq" | "room_id" | "requester_agent_id" | "status" | "delivery_mode" | "error" | "error_detail" | "auto_rearm_eligible" | "recovery_provenance"> & { canonical_path: string }
+        >(`
+          SELECT v.request_id, v.event_seq, v.room_id, v.requester_agent_id, v.status, v.delivery_mode, v.error, v.error_detail, ${replyEligibleExpr}, ${replyProvenanceExpr}, p.canonical_path
+          FROM visitor_reply_deliveries v
+          JOIN path_rooms p USING (room_id)
+          JOIN visitor_requests r ON r.request_id = v.request_id AND r.room_id = v.room_id
+          WHERE v.keeper_inbox = ? AND r.return_keeper_inbox = v.keeper_inbox AND r.return_address = ?
+            AND r.requester_agent_id = v.requester_agent_id AND r.return_transport = v.transport
+            AND r.return_host_id = v.host_id AND r.return_harness_session_id = v.harness_session_id
+            AND v.requester_agent_id = ? AND v.host_id = ? AND v.harness_session_id = ? AND v.transport = ?
+            AND p.archived_at IS NULL
+            AND v.acknowledged_at IS NULL
+            AND (
+              v.status = 'pending'
+              OR (v.status = 'failed' AND (v.error IS NULL OR v.error NOT IN ('superseded', 'keeper_changed', 'keeper_changed_in_flight')))
+              OR (v.status = 'dispatching' AND (v.delivery_mode IS NULL OR v.delivery_mode != 'codex_queue_held'))
+            )`)
+          .all(convInbox, inbox.address, inbox.agent_id, inbox.host_id, inbox.harness_session_id, inbox.transport)
+      : [];
 
     let pendingNotices = 0;
     let failedNotices = 0;
+    let recoverableFailedNotices = 0;
+    let manualFailedNotices = 0;
     let legacyFailedNotices = 0;
+    let inFlightNotices = 0;
     let pendingReplies = 0;
     let failedReplies = 0;
+    let recoverableFailedReplies = 0;
+    let manualFailedReplies = 0;
     let legacyFailedReplies = 0;
+    let inFlightReplies = 0;
 
     const byRoom = new Map<string, {
       path: string;
       pending: number;
       failed: number;
+      recoverableFailed: number;
+      manualFailed: number;
       legacyFailed: number;
+      inFlight: number;
     }>();
     const touchRoom = (roomId: string, canonicalPath: string) => {
       let entry = byRoom.get(roomId);
       if (!entry) {
-        entry = { path: canonicalPath, pending: 0, failed: 0, legacyFailed: 0 };
+        entry = { path: canonicalPath, pending: 0, failed: 0, recoverableFailed: 0, manualFailed: 0, legacyFailed: 0, inFlight: 0 };
         byRoom.set(roomId, entry);
       }
       return entry;
@@ -8560,12 +8669,22 @@ export class TalkingStickService {
       if (row.status === "pending") {
         pendingNotices += 1;
         room.pending += 1;
+      } else if (row.status === "dispatching") {
+        inFlightNotices += 1;
+        room.inFlight += 1;
       } else if (row.status === "failed") {
         failedNotices += 1;
         room.failed += 1;
-        if (row.auto_rearm_eligible !== 1) {
-          legacyFailedNotices += 1;
-          room.legacyFailed += 1;
+        if (isRecoverableKeeperFailureRow(row)) {
+          recoverableFailedNotices += 1;
+          room.recoverableFailed += 1;
+        } else {
+          manualFailedNotices += 1;
+          room.manualFailed += 1;
+          if (row.recovery_provenance === "legacy") {
+            legacyFailedNotices += 1;
+            room.legacyFailed += 1;
+          }
         }
       }
     }
@@ -8576,27 +8695,48 @@ export class TalkingStickService {
       if (row.status === "pending") {
         pendingReplies += 1;
         room.pending += 1;
+      } else if (row.status === "dispatching") {
+        inFlightReplies += 1;
+        room.inFlight += 1;
       } else if (row.status === "failed") {
         failedReplies += 1;
         room.failed += 1;
-        if (row.auto_rearm_eligible !== 1) {
-          legacyFailedReplies += 1;
-          room.legacyFailed += 1;
+        if (isRecoverableVisitorReplyFailureRow(row)) {
+          recoverableFailedReplies += 1;
+          room.recoverableFailed += 1;
+        } else {
+          manualFailedReplies += 1;
+          room.manualFailed += 1;
+          if (row.recovery_provenance === "legacy") {
+            legacyFailedReplies += 1;
+            room.legacyFailed += 1;
+          }
         }
       }
     }
 
-    if (pendingNotices === 0 && failedNotices === 0 && pendingReplies === 0 && failedReplies === 0) {
+    if (
+      pendingNotices === 0 && failedNotices === 0 && inFlightNotices === 0 &&
+      pendingReplies === 0 && failedReplies === 0 && inFlightReplies === 0
+    ) {
       return undefined;
     }
 
     const rooms: KeeperInboxRoomGap[] = [...byRoom.entries()]
       .sort((a, b) => a[1].path.localeCompare(b[1].path))
       .map(([roomId, stats]) => {
-        const openBlockerIds = this.db.prepare<[string], { id: number }>(
-          "SELECT id FROM room_blockers WHERE room_id = ? AND closed_at IS NULL ORDER BY id ASC"
-        ).all(roomId).map((b) => `B${b.id}`);
-        const activeWait = readActiveRoomIdleWait(this.db, roomId);
+        // Expose room decision IDs and active idle-wait context ONLY under exact current designation.
+        const designated = Boolean(
+          this.db.prepare<[string, string], { ok: number }>(
+            "SELECT 1 AS ok FROM room_keepers WHERE room_id = ? AND inbox_id = ?"
+          ).get(roomId, inbox.inbox_id)
+        );
+        const openBlockerIds = designated
+          ? this.db.prepare<[string], { id: number }>(
+              "SELECT id FROM room_blockers WHERE room_id = ? AND closed_at IS NULL ORDER BY id ASC"
+            ).all(roomId).map((b) => `B${b.id}`)
+          : [];
+        const activeWait = designated ? readActiveRoomIdleWait(this.db, roomId) : null;
         return {
           room_id: roomId,
           path: stats.path,
@@ -8604,7 +8744,10 @@ export class TalkingStickService {
           open_blocker_ids: openBlockerIds,
           pending_deliveries: stats.pending,
           failed_deliveries: stats.failed,
+          recoverable_failed_deliveries: stats.recoverableFailed,
+          manual_failed_deliveries: stats.manualFailed,
           legacy_failed_deliveries: stats.legacyFailed,
+          in_flight_deliveries: stats.inFlight,
           idle_wait: activeWait
             ? {
                 open_goal_ids: activeWait.open_goal_ids,
@@ -8618,10 +8761,16 @@ export class TalkingStickService {
     return {
       pending_notices: pendingNotices,
       failed_notices: failedNotices,
+      recoverable_failed_notices: recoverableFailedNotices,
+      manual_failed_notices: manualFailedNotices,
       legacy_failed_notices: legacyFailedNotices,
+      in_flight_notices: inFlightNotices,
       pending_replies: pendingReplies,
       failed_replies: failedReplies,
+      recoverable_failed_replies: recoverableFailedReplies,
+      manual_failed_replies: manualFailedReplies,
       legacy_failed_replies: legacyFailedReplies,
+      in_flight_replies: inFlightReplies,
       rooms
     };
   }

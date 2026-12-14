@@ -440,6 +440,10 @@ interface HealthSummaryResult {
     pending: number;
     unconfirmed: number;
     failed: number;
+    recoverable_failed: number;
+    manual_failed: number;
+    legacy_failed: number;
+    in_flight_unknown: number;
     failed_error?: string | null;
   };
   git: {
@@ -553,6 +557,10 @@ function buildHealthSummary(
             pending: result.keeper.pending,
             unconfirmed: result.keeper.unconfirmed,
             failed: result.keeper.failed,
+            recoverable_failed: result.keeper.recoverable_failed ?? 0,
+            manual_failed: result.keeper.manual_failed ?? 0,
+            legacy_failed: result.keeper.legacy_failed ?? 0,
+            in_flight_unknown: result.keeper.in_flight_unknown ?? 0,
             ...(result.keeper.failed_error ? { failed_error: result.keeper.failed_error } : {})
           }
         }
@@ -615,15 +623,30 @@ function renderHealthSummaryText(summary: HealthSummaryResult): string {
         .join(", ")}`
     );
   }
-  if (summary.keeper && (!summary.keeper.reachable || summary.keeper.failed > 0)) {
+  const keeperNeedsAttention = summary.keeper && (
+    !summary.keeper.reachable ||
+    summary.keeper.recoverable_failed > 0 ||
+    summary.keeper.manual_failed > 0 ||
+    summary.keeper.in_flight_unknown > 0
+  );
+  if (keeperNeedsAttention && summary.keeper) {
     const bits = [
       summary.keeper.reachable ? "process live" : "process unverified",
-      summary.keeper.failed > 0
-        ? `${summary.keeper.failed} failed${summary.keeper.failed_error ? `: ${sanitizeChatText(summary.keeper.failed_error)}` : ""}`
+      summary.keeper.recoverable_failed > 0
+        ? `${summary.keeper.recoverable_failed} recoverable${summary.keeper.failed_error ? `: ${sanitizeChatText(summary.keeper.failed_error)}` : ""}`
+        : "",
+      summary.keeper.manual_failed > 0
+        ? `${summary.keeper.manual_failed} manual review${summary.keeper.legacy_failed > 0 ? ` (${summary.keeper.legacy_failed} pre-upgrade)` : ""}`
+        : "",
+      summary.keeper.in_flight_unknown > 0
+        ? `${summary.keeper.in_flight_unknown} in-flight`
         : ""
     ].filter(Boolean);
+    const guide = summary.keeper.manual_failed > 0 || summary.keeper.in_flight_unknown > 0
+      ? "check /keeper, /goals, or tt room brief"
+      : "check /keeper or tt keeper show";
     lines.push(
-      `Keeper:   ${sanitizeChatText(summary.keeper.alias)} (${bits.join(", ")}) · check /keeper or tt keeper show`
+      `Keeper:   ${sanitizeChatText(summary.keeper.alias)} (${bits.join(", ")}) · ${guide}`
     );
   }
   lines.push(`Git:      ${summary.git.summary}`);
@@ -633,12 +656,26 @@ function renderHealthSummaryText(summary: HealthSummaryResult): string {
 
 function renderHealthText(result: HealthCliResult, callerAgentId: string): string {
   const lines: string[] = [`Room: ${result.room.canonical_path} (${result.room.state})`];
-  if (result.keeper && (!result.keeper.reachable || result.keeper.failed > 0)) {
+  const verboseKeeperAttention = result.keeper && (
+    !result.keeper.reachable ||
+    (result.keeper.recoverable_failed ?? 0) > 0 ||
+    (result.keeper.manual_failed ?? 0) > 0 ||
+    (result.keeper.in_flight_unknown ?? 0) > 0
+  );
+  if (verboseKeeperAttention && result.keeper) {
+    const recoverable = result.keeper.recoverable_failed ?? 0;
+    const manual = result.keeper.manual_failed ?? 0;
+    const legacy = result.keeper.legacy_failed ?? 0;
+    const inFlight = result.keeper.in_flight_unknown ?? 0;
     const bits = [
       result.keeper.reachable ? "process live" : "process unverified",
-      result.keeper.failed > 0
-        ? `${result.keeper.failed} failed${result.keeper.failed_error ? `: ${sanitizeChatText(result.keeper.failed_error)}` : ""}`
-        : ""
+      recoverable > 0
+        ? `${recoverable} recoverable${result.keeper.failed_error ? `: ${sanitizeChatText(result.keeper.failed_error)}` : ""}`
+        : "",
+      manual > 0
+        ? `${manual} manual review${legacy > 0 ? ` (${legacy} pre-upgrade)` : ""}`
+        : "",
+      inFlight > 0 ? `${inFlight} in-flight` : ""
     ].filter(Boolean);
     lines.push(`  Keeper:   ${sanitizeChatText(result.keeper.alias)} (${bits.join(", ")})`);
   }
