@@ -4617,6 +4617,13 @@ test("stage and focus signatures invalidate on individual member arc state trans
     ]
   });
   expect(queueBadge()).toBe("3");
+  const agy = { id: "agy:abc", harness: "antigravity", state: "working", hold: null, worker_id: "w-1", doing: null, since: null };
+  for (const count of [2, 1, 0]) {
+    await t.pushFrame("room", { ...snapshot.rooms[0]!, agents: [{ ...agy,
+      queued: { count, oldest_at: minutesAgo(5), idle_only: true } }] });
+    const badges = findAll([focus], hasClass("queued-badge"));
+    expect(badges.map(node => node.title)).toEqual(count ? [count + " waiting · oldest 5m · delivery on idle"] : []);
+  }
 });
 
 test("Story 23: Enter cannot start a room before saved defaults and current listing load, or while composing", async () => {

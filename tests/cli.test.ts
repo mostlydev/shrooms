@@ -27,6 +27,9 @@ vi.mock("../src/process-utils.js", async (importOriginal) => {
   };
 });
 
+import { createProcessEvidence } from "../src/server-process-evidence.js";
+import { deriveHarnessCliIdentity } from "../src/identity.js";
+import { turnDigest, verifyWorkerView } from "../src/worker-view.js";
 import { appendPaneHandoff } from "../src/server/pane-handoff.js";
 import { prepareServerRoot } from "../src/server/root.js";
 import { ServerStore, serverDatabasePath } from "../src/server/state.js";
@@ -2994,6 +2997,68 @@ describe("tt msg", () => {
       to_agent_id: "human:receiver",
       payload: { body: "direct" }
     });
+  });
+
+  test("a managed full events command signs complete pending bodies and leaves receipt writes to the observer", async () => {
+    const { project, dataDir } = setupIsolatedCli(tempDirs);
+    const endpoint = "test#w1@1";
+    const secret = "fixture-secret";
+    const evidence = createProcessEvidence({ stateDir: dataDir, workerId: "w1", generation: 1,
+      harness: "antigravity", endpoint, token: secret });
+    evidence.record({ pid: process.ppid, processStartedAt: "fixture" });
+    evidence.recordViewTurn("busy");
+    vi.stubEnv("TT_SERVER_PROCESS_FILE", evidence.file);
+    vi.stubEnv("TT_SERVER_ENDPOINT", endpoint);
+    vi.stubEnv("TT_SERVER_TOKEN", secret);
+    vi.stubEnv("ANTIGRAVITY_CONVERSATION_ID", "fixture");
+    try {
+      const agent = deriveHarnessCliIdentity()!.agent_id;
+      const room_id = seedCliRoomMembers(project, [
+        { agent_id: "human:sender", display_name: "sender" }, { agent_id: agent, display_name: "receiver" }
+      ]);
+      const service = new TalkingStickService();
+      try {
+        const seq = service.sendMessage({ room_id, agent_id: "human:sender", to_agent_id: agent, body: "line one\nline two" }).event_seq;
+        const frame = (await captureStdout(["events", project, "--read", "--after", "0", "--json"])).trimEnd();
+        expect(verifyWorkerView({ frame, after: 0 }, { endpoint, secret, turn: turnDigest("busy"), session: "harness:fixture" }))
+          .toMatchObject({ room_id, agent_id: agent, events: [{ event_seq: seq, payload: { body: "line one\nline two" } }] });
+        expect(service.pendingWorkerMessages(room_id, agent, 0).map(row => row.event_seq)).toEqual([seq]);
+      } finally { service.close(); }
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  test("an audit and a reply leave receipts alone, an explicit self receive consumes only returned messages", async () => {
+    const { project } = setupIsolatedCli(tempDirs);
+    const agent = "agy:receiver";
+    const room_id = seedCliRoomMembers(project, [
+      { agent_id: "human:sender", display_name: "sender" },
+      { agent_id: agent, display_name: "receiver" }
+    ]);
+    const service = new TalkingStickService();
+    try {
+      const send = (body: string) => service.sendMessage({
+        room_id, agent_id: "human:sender", to_agent_id: agent, body
+      }).event_seq;
+      const earlier = send("keep pending");
+      const next = send("check now");
+      const args = ["--agent", agent, "--path", project, "--after", String(earlier), "--target", "self", "--json"];
+      const receipts = () => service.db.prepare("SELECT event_seq, consumed_at, acknowledged_at FROM native_event_receipts WHERE room_id = ? AND agent_id = ? ORDER BY event_seq")
+        .all(room_id, agent);
+      expect(await captureStdout(["events", project, ...args])).toContain("check now");
+      const full = JSON.parse(await captureStdout(["events", project, "--agent", agent, "--read", "--after", String(earlier), "--json"]));
+      expect(full).toMatchObject({ audit_only: true, events: [{ event_seq: next, payload: { body: "check now" } }] });
+      service.sendMessage({ room_id, agent_id: agent, to_agent_id: "human:sender", body: "reply" });
+      expect(receipts()).toEqual([earlier, next].map(event_seq => ({ event_seq, consumed_at: null, acknowledged_at: null })));
+      expect(parseJsonLines(await captureStdout(["msg", "recv", ...args]))).toEqual([
+        expect.objectContaining({ event_seq: next })
+      ]);
+      expect(receipts()).toEqual([
+        { event_seq: earlier, consumed_at: null, acknowledged_at: null },
+        { event_seq: next, consumed_at: expect.any(String), acknowledged_at: null }
+      ]);
+    } finally {
+      service.close();
+    }
   });
 
   test("tt msg recv --wait exits after the next matching message", async () => {

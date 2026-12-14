@@ -126,6 +126,18 @@ posix("requires an account login and passes bypass only when chosen", async () =
     .toEqual(["acp", "--stdio", "--dangerously-skip-permissions"]);
 });
 
+posix("passes only completed direct read results to the receipt verifier and omits proofs from turn detail", async () => {
+  const f = fixture();
+  f.spec.state_dir = f.root;
+  f.spec.server_env = { TT_SERVER_ENDPOINT: "test", TT_SERVER_TOKEN: "scratch" };
+  const handle = await f.start();
+  await handle.submit({ input_id: "i-read", text: "read-pending", mode: "start_turn" });
+  await expect.poll(() => f.events.some(event => event.type === "turn_completed")).toBe(true);
+  const activity = f.events.filter(event => event.type === "activity");
+  expect(activity.filter(event => event.read).map(event => event.activity_id)).toEqual(["read"]);
+  expect(JSON.stringify(activity.map(event => event.detail))).not.toContain("private-test");
+});
+
 posix("selects turn detail without forwarding foreign frames", async () => {
   const f = fixture();
   const handle = await f.start();

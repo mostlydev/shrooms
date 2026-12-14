@@ -396,6 +396,7 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
     startupMaintenance: true,
     internal: false,
     usage: "tt events [path] [--all] [--after N] [--limit N] [--wait|--follow] [--event TYPE[,TYPE]] [--target self|any|agent]\n" +
+      "tt events --read --after N --json\n" +
       "tt events --all --follow --json [--after N] [--limit N] [--timeout DURATION]",
     description: "Show or follow room events for audit/debug and legacy receive loops.",
     handler: ({ runtime, parsed }) => handleEventsCommand(requireRuntime(runtime), parsed)

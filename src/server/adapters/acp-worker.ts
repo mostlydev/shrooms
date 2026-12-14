@@ -1,3 +1,4 @@
+import { ReadObserver } from "../../worker-view.js";
 import { createSystemProcessInspector } from "../../process-utils.js";
 import { StartProtocolError, type InputOutcome, type InterruptOutcome, type WorkerEvent, type WorkerHandle, type WorkerModelCatalog, type WorkerModelOption } from "../adapter.js";
 import { approvalDetail, approvalSummary } from "../approval-detail.js";
@@ -69,6 +70,7 @@ interface Turn {
   id: string;
   inputId: string;
   started: boolean;
+  reads: ReadObserver;
   seenTools: Set<string>;
   waiters: Array<(outcome: "success" | "error" | "interrupted") => void>;
 }
@@ -105,6 +107,7 @@ export class AcpWorkerHandle implements WorkerHandle {
 
   constructor(generation: number, private readonly native: {
     name: string;
+    recordViewTurn?: (turn: string) => void;
     resumeEchoesSession: boolean;
     journalPermissions: boolean;
     requestTimeoutMs?: number;
@@ -474,6 +477,8 @@ export class AcpWorkerHandle implements WorkerHandle {
       }
       this.started(turn);
       const id = typeof update.toolCallId === "string" ? update.toolCallId : undefined;
+      const read = id && (kind === "tool_call" || kind === "tool_call_update")
+        ? turn.reads.observe(update, !turn.seenTools.has(id)) : undefined;
       let activity: "text" | "thought" | "plan" | "tool_started" | "tool_output" | "tool_ended" | "session_update";
       if (kind === "agent_message_chunk") activity = "text";
       else if (kind === "agent_thought_chunk") activity = "thought";
@@ -503,7 +508,10 @@ export class AcpWorkerHandle implements WorkerHandle {
         detail = turnDetail(update.title,
           content ?? (activity === "tool_started" ? acpObject(update.rawInput).command : update.rawOutput));
       }
-      this.emit({ type: "activity", native_turn_id: turn.id, kind: activity, activity_id: id, detail });
+      if (read || /view_proof|"(nonce|mac)":/.test(detail?.text ?? "") || detail?.tool?.includes("view_proof")) {
+        detail = undefined;
+      }
+      this.emit({ type: "activity", native_turn_id: turn.id, kind: activity, activity_id: id, detail, ...(read ? { read } : {}) });
       return;
     }
     if (typeof message.id !== "number" && typeof message.id !== "string") {
@@ -570,8 +578,9 @@ export class AcpWorkerHandle implements WorkerHandle {
     ) {
       return Promise.resolve("rejected");
     }
-    const turn: Turn = { id: input.input_id, inputId: input.input_id, started: false, seenTools: new Set(), waiters: [] };
+    const turn: Turn = { id: input.input_id, inputId: input.input_id, started: false, seenTools: new Set(), reads: new ReadObserver(), waiters: [] };
     this.turn = turn;
+    try { this.native.recordViewTurn?.(turn.id); } catch { /* A stale binding cannot confirm a view. */ }
     return new Promise(resolve => {
       void this.rpc.request("session/prompt", { sessionId: this.session,
         prompt: [{ type: "text", text: input.text }] }, undefined,

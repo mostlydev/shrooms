@@ -258,6 +258,8 @@ JSON
 
 Use `tt assign <agent> --stdin` only when a named member has unique context, credentials, or an explicit review request. Otherwise release to fair ordering.
 
+For a managed Antigravity or Grok worker checking pending messages at a safe break during a long task, run `tt events --read --after 0 --json` directly as one command. Use the last returned sequence as the next cursor if `more` is true. Only a complete, verified tool result records a read. If no message fits, leave it for normal delivery. Audit views, replies, and piped or clipped output leave the queue alone. New deliveries wait for idle. Keep explicit envelope ACKs and decisions separate.
+
 Before acting on a plan a peer agreed to, reread the room with `tt events --after <proposal seq> --target any --json`. A restarted wait can miss an acknowledgement or an objection.
 
 A non-zero exit from `tt release`, `tt pass`, `tt assign`, or `tt take` means the command did not take effect (including exit 127 when `node` is missing from PATH). The turn did not change; re-verify with `tt state --json` before assuming you handed off.

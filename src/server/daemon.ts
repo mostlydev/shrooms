@@ -1,3 +1,4 @@
+import { turnDigest, verifyWorkerView } from "../worker-view.js";
 import fs from "node:fs";
 import { heldDeliveryReminder, heldDeliverySteerText, type HeldDelivery } from "../held-delivery.js";
 import path from "node:path";
@@ -6,7 +7,7 @@ import { writeFileAtomic } from "../atomic-write.js";
 import { AuthModeError, RemoteControlRefused, parseExitRpc, sanitizeRpcFailure, StartProtocolError, TransientStartError, WorkerExecutableError,
   type ApprovalRefusal, type Harness, type HarnessAdapter, type InputMode, type InputOutcome, type InterruptOutcome, type RemoteControlEntry, type SpawnedProcess, type TransientStartKind,
   type WorkerEvent, type WorkerHandle, type WorkerSpec } from "./adapter.js";
-import { parseWorkerModelCatalog, parseWorkerModelChange, type ControlRequestRow, type GenerationRow, type GenerationState, type HoldReason, type SharedHostCensus, type ServerStore, type SteerMode, type SteerOutcome, type WorkerModelChangeState, type WorkerRow } from "./state.js";
+import { parseWorkerModelCatalog, parseWorkerModelChange, WAITING_INPUT_FILTER, WAITING_JOURNAL, type ControlRequestRow, type GenerationRow, type GenerationState, type HoldReason, type SharedHostCensus, type ServerStore, type SteerMode, type SteerOutcome, type WorkerModelChangeState, type WorkerRow } from "./state.js";
 import { modelProviderPrefix, unsupportedModelVariant } from "./worker-model.js";
 import type { IntakeAnswer, IntakeMessage } from "./intake.js";
 import { ageMs, DEFAULT_QUEUE_NOTICE_MS, DEFAULT_TOOL_NOTICE_MS, longToolOverdue, queuedInputOverdue, type WorkerAttentionNotice } from "./worker-attention.js";
@@ -1129,6 +1130,21 @@ export class Server {
       }
       if (!busy && !this.queueEpisodes.has(workerId)) continue;
       const queue = this.store.waitingWorkerInputs(workerId, generation);
+      // Consult receipts only when a raw queue would actually generate a notice.
+      if (turn && queue.count && queue.count <= 128 && bridge.outstandingWork &&
+          queuedInputOverdue(queue.oldest_at, turn.lastProgressAt, this.queueNoticeMs, now)) {
+        const token = this.deliveryTokens.get(workerId);
+        if (token?.generation === generation) {
+          const rows = this.store.db.prepare<[string, number], { waiting: string }>(`SELECT
+            ${WAITING_JOURNAL} waiting
+            FROM inputs WHERE worker_id=? AND generation=? AND (${WAITING_INPUT_FILTER})`).get(workerId, generation);
+          const work = bridge.outstandingWork({ worker_id: workerId, generation, session_id: handle.sessionId(),
+            delivery_token_hash: hashToken(token.token), queued_inputs: queue.count, oldest_queued_at: queue.oldest_at,
+            waiting: rows?.waiting ?? null });
+          queue.count = work.outstanding_inputs;
+          queue.oldest_at = work.oldest_outstanding_at;
+        }
+      }
       const age = ageMs(queue.oldest_at, now);
       if (!queue.oldest_at) {
         this.queueEpisodes.delete(workerId);
@@ -2273,6 +2289,21 @@ export class Server {
         } else if (turn.nativeId !== event.native_turn_id) {
           break;
         }
+        if (event.read && event.kind === "tool_ended" && this.activeTurn.get(workerId) === event.native_turn_id) {
+          const token = this.deliveryTokens.get(workerId);
+          const session = handle.sessionId();
+          if (session && token?.generation === generation && !this.shuttingDown) {
+            try {
+              const context = { endpoint: token.address, secret: token.token,
+                session: "harness:" + session, turn: turnDigest(event.native_turn_id) };
+              const proof = verifyWorkerView(event.read, context);
+              // A crash after reservation can only leave the original queued.
+              if (proof && this.store.claimWorkerRead(workerId, generation, session, proof.nonceHash)) {
+                this.bridge?.acceptWorkerView?.(event.read, context);
+              }
+            } catch { /* Unproved reads leave the journal authoritative. */ }
+          }
+        }
         turn.activity(event.kind, event.activity_id, at, event.detail?.tool?.slice(0, 160), Boolean(event.detail?.text?.trim()));
         if (event.kind !== "session_update") this.logTurn(workerId, event.kind, at, event.detail);
         this.observeTurn(workerId, generation, at, turn);
@@ -2560,7 +2591,7 @@ export class Server {
         }
         return;
       }
-      const text = this.intakeText.get(input.input_id);
+      let text = this.intakeText.get(input.input_id);
       const spec = JSON.parse(worker.spec_json) as WorkerSpec;
       const state = this.reportedState.get(workerId) ?? "idle";
       // An idle worker starts a turn, and only a Codex turn known to be running
@@ -2575,11 +2606,11 @@ export class Server {
         return;
       }
       const fence = (transition: "writing" | "written" | "unsent") => this.bridge!.fence({ endpoint_address: token.address,
-        delivery_secret: token.token, batch_token: input.batch_token!, transition });
+        delivery_secret: token.token, batch_token: input.batch_token!, rebuild: spec.harness === "antigravity" || spec.harness === "grok", transition });
       // Fenced before any byte is written; a refused fence means nothing was.
       try {
         if (!text) throw new ServerError("The envelope's text is gone.");
-        fence("writing");
+        text = fence("writing")?.text ?? text;
       } catch (error) {
         const code = (error as { code?: string })?.code;
         this.store.updateInput(input.input_id, workerId, handle.generation, "rejected", this.at());

@@ -1,3 +1,5 @@
+import { verifyWorkerView, type ObservedRead, type ViewContext } from "./worker-view.js";
+import { managedEvents } from "./managed-work.js";
 import { MAX_MESSAGE_BODY_BYTES } from "./message-limits.js";
 import { RoomMoveStore, type RoomMove, type RoomMovePlan } from "./room-move.js";
 import { readHeldDeliveries, type HeldDelivery } from "./held-delivery.js";
@@ -1797,9 +1799,9 @@ export class TalkingStickService {
    */
   fenceManagedDelivery(input: {
     room_id: string; agent_id: AgentId; endpoint_address: string; delivery_secret: string;
-    batch_token: string; transition: "writing" | "written" | "unsent";
-  }): { status: "managed_writing" | "managed_written" | "unsent" } {
-    const result = this.writeTransaction((): { status: "managed_writing" | "managed_written" | "unsent" } | { stale: string } => {
+    batch_token: string; rebuild?: boolean; transition: "writing" | "written" | "unsent";
+  }): { text?: string; status: "managed_writing" | "managed_written" | "unsent" } {
+    const result = this.writeTransaction((): { text?: string; status: "managed_writing" | "managed_written" | "unsent" } | { stale: string } => {
       const endpoint = this.getNativeWakeEndpoint(input.room_id, input.agent_id, "server");
       if (!endpoint || endpoint.address !== input.endpoint_address || endpoint.secret !== input.delivery_secret) {
         throw new ProtocolError("invalid_input", "This is not the current server endpoint for that member.");
@@ -1817,22 +1819,30 @@ export class TalkingStickService {
         throw new ProtocolError("invalid_input", `That batch is ${batch.delivery_mode ?? "unfenced"}, not ${from ?? "unfenced"}.`);
       }
       // The envelope's text holds every event it was built with. If any is gone,
-      // already read, or held by another managed batch, writing it would repeat
-      // that event: the batch is released unwritten, so tt builds a new
-      // envelope from what remains unread. A denial notice is pre-consumed
+      // already read, or held by another managed batch, never write the cached
+      // envelope. Release it unless the ACP caller can take a rebuilt message
+      // in its original slot. A denial notice is pre-consumed
       // only to keep it out of the wake queue, not because the member read it.
       if (input.transition === "writing") {
         const batchSeqs = JSON.parse(batch.event_seqs_json) as number[];
         this.retireStaleIdleCheckReceipts(input.room_id, input.agent_id, this.now(), batchSeqs);
-        const stale = batchSeqs.some((seq) => !this.db.prepare(`SELECT 1
-          FROM native_event_receipts n JOIN room_events e ON e.room_id = n.room_id AND e.event_seq = n.event_seq
-          WHERE n.room_id = ? AND n.agent_id = ? AND n.event_seq = ?
-            AND (n.consumed_at IS NULL OR (e.event_type = 'worker_approval_denied' AND n.acknowledged_at IS NULL))
-            AND NOT EXISTS (SELECT 1 FROM native_delivery_batches mb, json_each(mb.event_seqs_json) mj
-              WHERE mb.room_id = n.room_id AND mb.agent_id = n.agent_id AND mj.value = n.event_seq AND mb.token != ?
-                AND mb.acknowledged_at IS NULL AND mb.delivery_mode IN ('codex_queue_held', 'managed_writing', 'managed_written'))`)
-          .get(input.room_id, input.agent_id, seq, input.batch_token));
-        if (stale) {
+        const states = managedEvents(this.db, input.room_id, input.agent_id, input.batch_token, batchSeqs);
+        const remaining = states.filter(row => row.pending).map(row => row.seq);
+        if (remaining.length !== batchSeqs.length) {
+          // Keep the original FIFO position and ACK token only for a provable
+          // read of ordinary messages. The daemon discards its cached text.
+          if (input.rebuild && remaining.length && states.every(row => row.ordinary)) {
+            const rows = remaining.map(seq => this.getEventBySeq(seq)!);
+            const text = rows.every(row => this.isEventInWakeRecipientScope(row, input.agent_id))
+              ? formatNativeEventText({ token: input.batch_token, room_id: input.room_id,
+                path: this.requireRoom(input.room_id).canonical_path, recipient: input.agent_id,
+                events: rows.map(row => this.mapEvent(row)) }) : null;
+            if (text) {
+              this.db.prepare("UPDATE native_delivery_batches SET event_seqs_json = ?, delivery_mode = 'managed_writing' WHERE token = ?")
+                .run(JSON.stringify(remaining), input.batch_token);
+              return { status: "managed_writing", text };
+            }
+          }
           this.releaseManagedBatchAndRearm(input.room_id, input.agent_id, input.batch_token, endpoint);
           return { stale: "That batch repeats an event that was read or is already being delivered; it was released unwritten." };
         }
@@ -1951,8 +1961,8 @@ export class TalkingStickService {
   }
 
   /** fenceManagedDelivery for a server that knows only the batch token, not the room or member. */
-  fenceManagedBatch(input: { endpoint_address: string; delivery_secret: string; batch_token: string;
-    transition: "writing" | "written" | "unsent" }): { status: "managed_writing" | "managed_written" | "unsent" } {
+  fenceManagedBatch(input: { endpoint_address: string; delivery_secret: string; batch_token: string; rebuild?: boolean;
+    transition: "writing" | "written" | "unsent" }): { text?: string; status: "managed_writing" | "managed_written" | "unsent" } {
     const batch = this.db.prepare<[string], { room_id: string; agent_id: string }>(
       "SELECT room_id, agent_id FROM native_delivery_batches WHERE token = ?").get(input.batch_token);
     if (!batch) throw new ProtocolError("invalid_input", "That batch is not an open delivery.");
@@ -3464,6 +3474,47 @@ export class TalkingStickService {
         ...(input.after_event_seq === undefined ? [] : [input.after_event_seq]), limit)
       .reverse()
       .map((row) => this.mapEvent(row));
+  }
+
+  // The CLI may display these rows, but never writes a receipt here.
+  pendingWorkerMessages(room: string, agent: AgentId, after: number): RoomEvent[] {
+    return this.db.prepare<[string, string, number], RoomEventRow>(`SELECT e.*
+      FROM native_event_receipts n JOIN room_events e USING(room_id,event_seq)
+      WHERE n.room_id=? AND n.agent_id=? AND n.event_seq>? AND n.consumed_at IS NULL
+        AND n.acknowledged_at IS NULL AND e.event_type='message_sent'
+        AND NOT EXISTS (SELECT 1 FROM native_delivery_batches b, json_each(b.event_seqs_json) j
+          WHERE b.room_id=n.room_id AND b.agent_id=n.agent_id AND b.acknowledged_at IS NULL
+            AND b.delivery_mode IS NOT NULL AND j.value=n.event_seq)
+      ORDER BY n.event_seq LIMIT 17`).all(room, agent, after)
+      .filter(row => this.isEventInWakeRecipientScope(row, agent)).map(row => this.mapEvent(row));
+  }
+
+  acceptWorkerView(read: ObservedRead, ctx: ViewContext): boolean {
+    const view = verifyWorkerView(read, ctx);
+    if (!view) return false;
+    const { room_id: room, agent_id: agent, events } = view;
+    return this.writeTransaction(() => {
+      const current = this.getRoomRow(room);
+      if (!current || current.archived_at || current.state === "closed") return false;
+      const endpoint = this.getNativeWakeEndpoint(room, agent, "server");
+      const member = this.getMember(room, agent);
+      if (!endpoint || endpoint.address !== ctx.endpoint || endpoint.secret !== ctx.secret ||
+          endpoint.harness_session_id !== ctx.session || endpoint.host_id !== this.hostId ||
+          member?.harness_session_id !== ctx.session || member.harness_host_id !== this.hostId ||
+          !["grok", "antigravity"].includes(member.harness_name ?? "")) return false;
+      // Recheck after the server claims the nonce. A competing write or
+      // another read wins without consuming any other row from this result.
+      const seqs = events.map(event => event.event_seq);
+      if (!seqs.every((seq, i) => Number.isSafeInteger(seq) && seq > (seqs[i - 1] ?? view.after))) return false;
+      if (!managedEvents(this.db, room, agent, "", seqs).every(row => row.ordinary && row.pending)) return false;
+      for (const event of events) {
+        const row = this.getEventBySeq(event.event_seq);
+        if (!row || row.room_id !== room || !this.isEventInWakeRecipientScope(row, agent) ||
+            JSON.stringify(this.mapEvent(row)) !== JSON.stringify(event)) return false;
+      }
+      this.recordDelivered(room, agent, events);
+      return true;
+    });
   }
 
   getRoomEventsView(input: GetRoomEventsInput): GetRoomEventsViewResult {

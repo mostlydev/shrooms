@@ -12,8 +12,8 @@ export function createProcessEvidence(input: { stateDir: string; workerId: strin
   fs.chmodSync(dir, 0o700);
   const file = path.join(dir, `process-${input.generation}.json`);
   let recorded: { pid: number; processStartedAt: string } | null = null;
-  const write = (process: { pid: number; processStartedAt: string }, session?: string | null) => {
-    writeFileAtomic(file, JSON.stringify({ harness: input.harness, pid: process.pid,
+  const write = (process: { pid: number; processStartedAt: string }, session?: string | null, view_turn?: string) => {
+    writeFileAtomic(file, JSON.stringify({ view_turn, harness: input.harness, pid: process.pid,
       process_started_at: process.processStartedAt, endpoint: input.endpoint,
       token_hash: createHash("sha256").update(input.token).digest("hex"),
       ...(session === undefined ? {} : { session_id: session }) }), 0o600);
@@ -32,6 +32,10 @@ export function createProcessEvidence(input: { stateDir: string; workerId: strin
     bindSession(session: string): void {
       if (!recorded) throw new Error("The worker process is not recorded yet.");
       write(recorded, session);
+    },
+    // ACP processes use unbound evidence. Never bind or switch a session here.
+    recordViewTurn(turn: string): void {
+      if (recorded) write(recorded, undefined, createHash("sha256").update(turn).digest("hex"));
     },
     clear(): void {
       // Cleanup must not turn a child exit into an uncaught daemon failure.

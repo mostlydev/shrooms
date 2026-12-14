@@ -66,6 +66,7 @@ export class GrokAdapter implements HarnessAdapter {
       generation, harness: "grok", endpoint, token }) : null;
     if (evidence) env.TT_SERVER_PROCESS_FILE = evidence.file;
     const handle = new AcpWorkerHandle(generation, {
+      recordViewTurn: turn => { if (evidence) evidence.recordViewTurn(turn); },
       name: "Grok", resumeEchoesSession: false, journalPermissions: false,
       requestTimeoutMs: this.options.requestTimeoutMs,
       modelProtocol: "grok"

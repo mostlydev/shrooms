@@ -523,7 +523,8 @@ function describeStatus(store: ServerStore, dataDir: string) {
   let workers: Array<Omit<ServerWorkerStatus, "generation_process_started_at" | "created_at">>;
   try {
     workers = withHeldDeliveries(withDownRoomRecovery(withRoomStaleness(readServerWorkers(store.db), rooms.roomOpen), rooms.downRoom), rooms.heldDeliveries())
-      .map(({ generation_process_started_at: _startedAt, bootstrap_hold_at: _heldAt, created_at: _createdAt, ...worker }) => worker);
+      .map(({ generation_process_started_at: _startedAt, bootstrap_hold_at: _heldAt, created_at: _createdAt,
+        outstanding_inputs: _outstanding, oldest_outstanding_at: _oldest, queue_unknown: _unknown, ...worker }) => worker);
   } finally {
     rooms.close();
   }

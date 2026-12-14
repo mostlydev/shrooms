@@ -181,6 +181,16 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
         }
         break;
       }
+      if (message.params.prompt[0].text === "read-pending") {
+        const report = update => send({ method: "session/update", params: { sessionId, update } });
+        const command = "tt events --read --after 0 --json";
+        const rawOutput = '{"view_proof":{"nonce":"private-test"}}';
+        report({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: rawOutput } });
+        for (const [toolCallId, cmd] of [["audit", command + " | cat"], ["read", command]]) {
+          report({ sessionUpdate: "tool_call", toolCallId, status: "pending", rawInput: { command: cmd } });
+          report({ sessionUpdate: "tool_call_update", toolCallId, status: "completed", rawOutput });
+        }
+      }
       if (message.params.prompt[0].text === "activity") {
         const update = (value, room = sessionId) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: room, update: value } });
         update({ sessionUpdate: "agent_thought_chunk", content: "private-foreign" }, "foreign");

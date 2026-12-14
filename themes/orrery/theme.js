@@ -1809,7 +1809,8 @@
 
   function queuedText(queued) {
     var age = ago(queued.oldest_at);
-    return queued.count + " waiting" + (age ? " · oldest " + age : "");
+    return queued.count + " waiting" + (age ? " · oldest " + age : "") +
+      (queued.unknown ? " · receipt state unknown" : "") + (queued.idle_only ? " · delivery on idle" : "");
   }
 
   function roomsList() { return Array.from(data.rooms.values()); }
@@ -8927,7 +8928,7 @@
       left.appendChild(el("span", "row-state is-" + state, memberOrbStateText(agent, state) +
         (activity ? " · " + activity : "")));
       var queued = queuedOf(agent);
-      if (queued) left.appendChild(el("span", "row-state", "· " + queued.count + " waiting"));
+      if (queued) left.appendChild(el("span", "row-state", "· " + queuedText(queued)));
       row.appendChild(left);
       var note = holder && holder.id === agent.id && state !== "stick" ? "holds the stick" : memberLine(agent);
       row.appendChild(el("span", "row-note", note));

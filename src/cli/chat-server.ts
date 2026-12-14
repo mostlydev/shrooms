@@ -70,6 +70,7 @@ export interface HeadlessWorker {
   unrestricted?: boolean;
   busy_since: string | null;
   turn?: WorkerTurnStatus;
+  queue_unknown?: boolean;
   queued_inputs: number;
   waiting_steers?: number;
   oldest_queued_at?: string | null;
@@ -415,9 +416,10 @@ export function routeHeadlessWorkers(snapshot: ServerSnapshot, lookups: Headless
       busy_since: busy && worker.generation?.ended_at === null
         ? worker.generation.turn?.started_at ?? worker.generation.last_model_activity_at : null,
       ...(busy && worker.generation?.turn ? { turn: worker.generation.turn } : {}),
-      queued_inputs: worker.queued_inputs,
+      queued_inputs: worker.outstanding_inputs ?? worker.queued_inputs,
+      queue_unknown: worker.queue_unknown,
       waiting_steers: worker.waiting_steers,
-      oldest_queued_at: worker.oldest_queued_at ?? null,
+      oldest_queued_at: worker.outstanding_inputs === undefined ? worker.oldest_queued_at ?? null : worker.oldest_outstanding_at ?? null,
       ...(busy && worker.long_tool_at ? { long_tool_at: worker.long_tool_at } : {}),
       ...(busy && worker.overdue_queue_at ? { overdue_queue_at: worker.overdue_queue_at } : {}),
       ...(worker.held_delivery ? { held_delivery: worker.held_delivery } : {}),
@@ -517,6 +519,8 @@ export function headlessWhoLines(
       worker.unrestricted ? "unrestricted" : "",
       worker.start_error ?? "",
       waitingLabel(worker.queued_inputs, worker.oldest_queued_at, now),
+      worker.queued_inputs && worker.queue_unknown ? "receipt state unknown" : null,
+      worker.queued_inputs && ["antigravity", "grok"].includes(worker.harness) ? "delivery on idle" : null,
       worker.waiting_steers ? `${worker.waiting_steers} steer waiting` : "",
       worker.held_delivery ? `${heldDeliveryLabel(worker.held_delivery)} (${heldDeliveryRemedy(worker.worker_id, worker.held_delivery.token)})` : "",
       worker.denied_requests ? `${worker.denied_requests} denied (tt server approvals)` : "",

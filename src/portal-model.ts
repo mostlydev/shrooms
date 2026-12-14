@@ -105,7 +105,7 @@ interface PortalAgent {
   worker_id: string | null;
   doing: string | null;
   since: string | null;
-  queued?: { count: number; oldest_at: string | null };
+  queued?: { unknown?: boolean; idle_only?: boolean; count: number; oldest_at: string | null };
 }
 
 interface PortalNeed {
@@ -198,7 +198,8 @@ function agentView(member: RoomMember, owner: string | null, worker: RoutedWorke
     doing: state === "held" ? worker?.state ?? null :
       state === "working" || state === "stick" ? activity ?? (work ? worker?.state ?? null : null) : null,
     since: state === "working" ? worker?.busy_since ?? null : null,
-    ...(worker ? { queued: { count: worker.queued_inputs, oldest_at: worker.oldest_queued_at ?? null } } : {})
+    ...(worker ? { queued: { ...(worker.queue_unknown ? { unknown: true } : {}),
+      ...(["antigravity", "grok"].includes(worker.harness) ? { idle_only: true } : {}), count: worker.queued_inputs, oldest_at: worker.oldest_queued_at ?? null } } : {})
   };
 }
 
