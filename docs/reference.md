@@ -1466,6 +1466,17 @@ before display.
 
 ### Role assignments and harness defaults
 
+**Visual Designer** (`visual-designer`) covers visual hierarchy, layout,
+typography, color, iconography, and accessible responsive states. It is optional
+and has no default assignment. It adds no required stage or write authority.
+
+In `/roles`, select the session row and toggle **Visual Designer** with Space
+to keep the other roles. The CLI replaces the whole list. For example,
+`tt roles set codex:abc123 reviewer,visual-designer` assigns both roles to
+that session in this room. Include any custom roles you want to keep.
+Use `tt roles show` to check the assignment and `tt instructions show` to
+read the effective definition.
+
 `/roles` opens a fixed-size keyboard grid. In **This room**, a row tagged
 `room` applies to that harness in the current room and survives relaunch.
 Session rows are shown for each existing override or when multiple sessions use

@@ -190,3 +190,17 @@ test("an explicitly edited session stays reachable when optional sessions are hi
   const reset = press(staged, "reset").state;
   expect(rolesEditorDraft(reset).changes).toEqual([]);
 });
+
+test("Visual Designer toggles by slug alongside custom roles on one session", () => {
+  const state = editor();
+  const col = state.columns.indexOf("visual-designer");
+  expect(col).toBeGreaterThanOrEqual(0);
+  const selected = { ...state, row: 2, col };
+  const lines = renderRolesEditor(selected, { color: false } as never, 23, 80);
+  expect(lines[1]).toContain("Visual Designer");
+  expect(lines.join("\n")).toContain("visual hierarchy");
+  expect(press(selected, "space", "enter").action).toEqual({ kind: "apply", changes: [
+    { subject: "agent:codex:b", roles: ["implementer", "lint-czar", "visual-designer"] }
+  ] });
+  expect(press(selected, "space", "space", "enter").action).toEqual({ kind: "apply", changes: [] });
+});

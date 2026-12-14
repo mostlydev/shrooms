@@ -4776,6 +4776,32 @@ describe("tt roles", () => {
     expect(JSON.parse(fs.readFileSync(path.join(dataDir, "roles.json"), "utf8"))).toEqual({});
     for (const dir of registry) fs.rmSync(dir, { recursive: true, force: true });
   });
+  test("Visual Designer keeps its CLI key, custom peers and project definition in instructions", async () => {
+    const registry: string[] = [];
+    const { project } = setupIsolatedCli(registry);
+    try {
+      process.env.TT_HARNESS_AGENT_ID = "codex:design";
+      await captureStdout(["join", project, "--json"]);
+      delete process.env.TT_HARNESS_AGENT_ID;
+      const room = ["--in", "root", "--path", project];
+      const show = async () => JSON.parse(await captureStdout(["roles", ...room, "--json"]));
+      expect((await show()).palette["visual-designer"]).toContain("visual hierarchy");
+      await captureStdout(["roles", "set", "codex:design", "visual-designer,custom-art", ...room, "--json"]);
+      process.env.TT_HARNESS_AGENT_ID = "codex:design";
+      expect((await show()).agents).toContainEqual(expect.objectContaining({
+        agent_id: "codex:design", roles: ["visual-designer", "custom-art"]
+      }));
+      expect(await captureStdout(["roles", ...room, "--text"])).toContain("Visual Designer");
+      const instructions = async () => JSON.parse(await captureStdout(["instructions", "show", project, "--harness", "codex", "--json"])).text;
+      expect(await instructions()).toContain("Visual Designer");
+      fs.mkdirSync(path.join(project, ".talking-stick"), { recursive: true });
+      fs.writeFileSync(path.join(project, ".talking-stick", "instructions.md"), "## Roles\n\n### visual-designer\nReview navigation.\n");
+      expect((await show()).palette["visual-designer"]).toBe("Review navigation.");
+      expect(await instructions()).toContain("Review navigation.");
+    } finally {
+      for (const dir of registry) fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
   test("lists inactive exact overrides but not room assignments as stale", async () => {
     const registry: string[] = [];
     const { project } = setupIsolatedCli(registry);

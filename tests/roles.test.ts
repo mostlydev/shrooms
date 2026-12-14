@@ -170,3 +170,14 @@ test("role notices compare with the state inside the write transaction", () => {
     assignments: [{ subject: "agent:codex:b", roles: ["reviewer"] }]
   });
 });
+
+test("Visual Designer is optional and leaves every bundled assignment unchanged", () => {
+  expect(BUNDLED_ROLE_DEFAULTS).toEqual({
+    claude: ["architect"], codex: ["implementer"], grok: ["implementer", "reviewer"]
+  });
+  const input = { self: "codex:a", agents: ["codex:a"], assignments: [], userDefaults: {}, version: 1 };
+  expect(renderRoleBlock(input)).not.toContain("Visual Designer");
+  const block = renderRoleBlock({ ...input, assignments: [{ subject: "agent:codex:a", roles: ["visual-designer"] }] });
+  expect(block).toContain("only the stick grants write authority");
+  expect(block).toContain("visual hierarchy, layout, typography, color, iconography, and accessible responsive states");
+});
