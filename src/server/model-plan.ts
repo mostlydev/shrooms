@@ -1,3 +1,4 @@
+import { capabilitiesFor, catalogId } from "./adapters/catalog.js";
 import { createHash } from "node:crypto";
 import { ProtocolError } from "../errors.js";
 import type { Harness, WorkerSpec } from "./adapter.js";
@@ -11,6 +12,7 @@ export interface ModelEdit {
   effort?: string | null;
   except?: string[];
   retry?: string;
+  expected?: { worker_id: string; fence: string; room_id?: string; keeper_inbox?: string };
 }
 export interface ModelMembership {
   id: string;
@@ -18,6 +20,7 @@ export interface ModelMembership {
   session: string | null;
   room: string;
   keeper: boolean;
+  inbox?: string;
   blocked?: string;
 }
 export interface ModelEnvironment {
@@ -51,42 +54,45 @@ export function modelDigest(value: unknown): string {
 }
 export function roomBinding(env: ModelEnvironment, spec: WorkerSpec, session: string): string {
   return modelDigest([env.blocked(spec.cwd), env.members.filter(m => m.harness === spec.harness && m.session === session)
-    .map(m => [m.id, m.room, m.keeper, m.blocked]).sort()]);
+    .map(m => [m.id, m.room, m.keeper, m.blocked, m.inbox]).sort()]);
 }
 function invalid(message: string): never {
   throw new ProtocolError("invalid_input", message);
 }
 
-function resolve(target: Target, edit: ModelEdit): string | null {
+function resolve(target: Target, edit: ModelEdit, caps: ReturnType<typeof capabilitiesFor>): string | null {
   const s = target.snapshot!;
   const observed = s.thread_source === "observed" ? s.thread : null;
   const model = edit.model === undefined ? observed : edit.model ?? s.default_model;
   if (!model) return edit.model === null ? "No verified default model" : "Current model unknown";
   let choice = s.choices.find(c => c.id === model);
-  const agy = target.harness === "antigravity";
-  if (agy && edit.effort !== undefined) {
+  const compound = caps.effort === "compound";
+  if (edit.model === null && !s.catalog?.reset_model) return "Model reset unsupported";
+  if (compound && edit.effort !== undefined) {
     const base = choice?.base_model ?? model;
     if (edit.effort === null) return "No verified effort reset";
     if (edit.model !== undefined && choice?.effort && choice.effort !== edit.effort) return "Conflicting compound model";
     choice = s.choices.find(c => c.base_model === base && c.effort === edit.effort);
   }
   // Claude can advertise a concrete default under an alias.
-  const reset = target.harness === "claude" && edit.model === null;
+  const reset = caps.reset === "native" && edit.model === null;
   if (!choice && !reset) return "Model or effort combination absent from live catalog";
   if (choice?.applies_live === false) return "Requires a provider change outside the live session";
   if (unsupportedModelVariant(choice?.variant)) return "Unsupported variant";
   const pin = s.configured_effort;
   const effort = edit.effort === null ? choice?.default_effort : edit.effort;
   if (edit.effort !== undefined) {
-    if (!effort || !choice?.efforts?.includes(effort) || (!agy && target.harness !== "codex")) {
+    if (!effort || !choice?.efforts?.includes(effort) || !choice.settings?.some(setting =>
+      setting.id === "effort" && setting.writable && setting.values.some(value => value.id === effort)) ||
+      (edit.effort === null && !s.catalog?.reset_effort)) {
       return "Effort or reset unsupported for this model";
     }
     if (edit.model === undefined && s.configured && s.configured !== observed) return "Model pin differs from observed session";
     target.target_effort = effort;
-  } else if (pin && (agy ? choice?.effort !== pin : !choice?.efforts?.includes(pin))) {
+  } else if (pin && (compound ? choice?.effort !== pin : !choice?.efforts?.includes(pin))) {
     return "Incompatible effort pin. Specify both axes";
   }
-  if (agy && choice?.effort && edit.effort === undefined && s.thread_effort && choice.effort !== s.thread_effort) {
+  if (compound && choice?.effort && edit.effort === undefined && s.thread_effort && choice.effort !== s.thread_effort) {
     return "Compound ID changes effort. Specify both axes";
   }
   target.target_model = reset ? null : choice!.id;
@@ -105,10 +111,12 @@ function prepare(store: ServerStore, env: ModelEnvironment, scope: ModelScope, e
   const intents: Intent[] = [];
   const bindings: unknown[] = [];
   if (("worker" in scope) === ("harness" in scope)) invalid("Select exactly one scope.");
+  if (Object.keys(edit).some(key => !["model", "effort", "except", "retry", "expected"].includes(key))) {
+    invalid("Unsupported model setting.");
+  }
   const changing = edit.model !== undefined || edit.effort !== undefined;
   for (const value of [edit.model, edit.effort]) {
-    if (value != null && (typeof value !== "string" || !value || value.trim() !== value || value.length > 256 ||
-      /[\x00-\x1f\x7f]/.test(value))) invalid("Invalid model or effort.");
+    if (value != null && !catalogId(value)) invalid("Invalid model or effort.");
   }
   const retry = edit.retry ? receipt(store, edit.retry) : null;
   if (edit.retry && !retry) invalid("Unknown prior confirmation.");
@@ -128,6 +136,11 @@ function prepare(store: ServerStore, env: ModelEnvironment, scope: ModelScope, e
     const catalog = parseWorkerModelCatalog(row.model_catalog_json);
     const snapshot = buildWorkerModelSnapshot({ ...row, harness: spec.harness, configured_model: spec.model ?? null,
       configured_effort: spec.effort ?? null, model_change: change, model_catalog: catalog, generation: gen });
+    if (edit.expected && (!("worker" in scope) || edit.expected.worker_id !== worker || edit.expected.fence !== snapshot.fence ||
+        (edit.expected.room_id && !rooms.includes(edit.expected.room_id)) ||
+        (edit.expected.keeper_inbox && !members.some(m => m.keeper && m.inbox === edit.expected!.keeper_inbox)))) {
+      invalid("Displayed worker or membership changed. Preview again.");
+    }
     const t: Target = { worker, session, harness: spec.harness, keeper: Boolean(spec.keeper), generation: gen?.generation ?? null,
       rooms: rooms.length ? rooms : [spec.cwd], snapshot, reason: null, timing: null,
       state: row.desired !== "running" ? row.desired : gen?.state ?? "unknown" };
@@ -148,11 +161,12 @@ function prepare(store: ServerStore, env: ModelEnvironment, scope: ModelScope, e
       : workers.some(w => w.row !== row && w.spec.harness === spec.harness && w.gen?.session_id === session && !w.gen.ended_at)
         ? "Ambiguous session ownership"
       : change && ["queued", "applying"].includes(change.status) ? "Pending model change"
-      : !env.available ? "Requires a running server with model plan support"
+      : !env.available ? "Requires a running server with catalog v1. Upgrade or activate the Shrooms worker server"
       : !snapshot.supported ? snapshot.unsupported_reason ?? "Unsupported harness"
+      : catalog?.refresh_status && catalog.refresh_status !== "fresh" ? "Catalog refresh required"
       : !catalog || !digest || !catalog.models.length ? "No live catalog"
       : members.find(m => m.blocked)?.blocked ?? env.blocked(spec.cwd);
-    t.reason = reason ?? (changing ? resolve(t, edit) : null);
+    t.reason = reason ?? (changing ? resolve(t, edit, capabilitiesFor(spec.harness, catalog)) : null);
     if (t.reason || !changing || !gen || !session || !catalog || !digest) continue;
     const model = t.target_model ?? null;
     if (catalog.allowed_providers && !catalog.allowed_providers.includes(modelProviderPrefix(model) ?? "")) {
@@ -163,7 +177,7 @@ function prepare(store: ServerStore, env: ModelEnvironment, scope: ModelScope, e
       t.reason = "Unsupported default variant";
       continue;
     }
-    t.timing = spec.harness === "codex" ? "next_turn" : "when_idle";
+    t.timing = snapshot.catalog!.timing;
     intents.push({ worker, change: {
       mode: "next_turn", status: "queued", requested_model: edit.model === undefined ? model : edit.model,
       target_model: model, previous_model: spec.model ?? null,
@@ -191,7 +205,7 @@ function prepare(store: ServerStore, env: ModelEnvironment, scope: ModelScope, e
   }
   targets.push(...external.values());
   targets.sort((a, b) => a.worker.localeCompare(b.worker));
-  const confirmation = intents.length ? modelDigest([scope, edit.model, edit.model !== undefined, edit.effort,
+  const confirmation = intents.length ? modelDigest([scope, edit.expected, edit.model, edit.model !== undefined, edit.effort,
     edit.effort !== undefined, edit.retry, bindings, targets.map(({snapshot, ...t}) => t)]) : null;
   return { plan: { scope, edit, targets, confirmation }, intents };
 }
@@ -224,7 +238,7 @@ export function applyModels(store: ServerStore, environment: () => ModelEnvironm
   return store.transaction(() => {
     const prior = receipt(store, id);
     if (prior && (modelDigest(prior.scope) !== modelDigest(scope) || prior.edit.model !== edit.model ||
-        prior.edit.effort !== edit.effort || prior.edit.retry !== edit.retry ||
+        modelDigest(prior.edit.expected ?? null) !== modelDigest(edit.expected ?? null) || prior.edit.effort !== edit.effort || prior.edit.retry !== edit.retry ||
         modelDigest(prior.edit.except ?? []) !== modelDigest(edit.except ?? []))) invalid("Confirmation belongs to a different request.");
     if (!prior) {
       const { plan, intents } = prepare(store, environment(), scope, edit);

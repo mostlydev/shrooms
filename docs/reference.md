@@ -1863,7 +1863,11 @@ the panel stays open. Outside an interactive terminal, `/rooms` lists active hos
 
 Use `tt server models WORKER` or `tt server models --harness HARNESS` to inspect
 current sessions. See [previewing model and effort changes](server.md#preview-and-change-models-or-effort)
-for scoped confirmation, resets, exceptions and retries.
+for scoped confirmation, resets, exceptions and retries. In chat, use
+`/model WORKER --model ID` or `/model --harness HARNESS --effort ID` for the
+same preview. Tab completes choices from the running sessions. Repeat the
+command with `--confirm ID` to apply. Use `/model WORKER --refresh-catalog`
+to reload where the harness supports it and `/model --result ID` to check progress.
 
 The server is a preview. Use `tt server status`, `approvals` (recent permission
 requests), and `logs` to inspect managed workers. Joined workers appear in rooms like other agents.

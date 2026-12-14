@@ -43,7 +43,7 @@ try {
     if (worker_id === "try-held") store.hold(worker_id, "protocol_error", at);
   }
   fs.writeFileSync(paths.lock, JSON.stringify({ pid, process_started_at: started, socket_path: null,
-    capabilities: ["model_plans"] }), { flag: "wx", mode: 0o600 });
+    capabilities: ["model_plans", "model_catalog_v1"] }), { flag: "wx", mode: 0o600 });
 } finally { service.close(); store.close(); }
 JS
 cli=(node "$TRY_CLONE/dist/cli.js" server models)

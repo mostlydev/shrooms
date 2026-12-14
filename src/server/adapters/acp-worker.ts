@@ -1,3 +1,5 @@
+import { acpModels, capabilitiesFor, catalogId, catalogLabel, matchAcpModel } from "./catalog.js";
+import type { ModelSetting } from "../adapter.js";
 import { ReadObserver } from "../../worker-view.js";
 import { createSystemProcessInspector } from "../../process-utils.js";
 import { StartProtocolError, type InputOutcome, type InterruptOutcome, type WorkerEvent, type WorkerHandle, type WorkerModelCatalog, type WorkerModelOption } from "../adapter.js";
@@ -17,30 +19,31 @@ export interface AcpStartupModelSpec {
 interface ParsedConfigValues {
   modelValue: string | null;
   thoughtLevelValue: string | null;
-  modelOptions: string[];
-  thoughtOptions: string[];
+  settings: ModelSetting[];
 }
 
 function parseAcpConfigOptions(raw: unknown): ParsedConfigValues {
-  const out: ParsedConfigValues = { modelValue: null, thoughtLevelValue: null, modelOptions: [], thoughtOptions: [] };
+  const out: ParsedConfigValues = { modelValue: null, thoughtLevelValue: null, settings: [] };
   if (!Array.isArray(raw)) return out;
   for (const item of raw) {
     const opt = acpObject(item);
     const id = typeof opt.id === "string" ? opt.id : "";
-    const current = typeof opt.currentValue === "string" && opt.currentValue.trim() ? opt.currentValue.trim() : null;
-    const values = Array.isArray(opt.options)
-      ? opt.options
-        .map((entry) => acpObject(entry).value)
-        .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
-        .map((value) => value.trim())
-      : [];
-    if (id === "model") {
-      out.modelValue = current;
-      out.modelOptions = values;
-    } else if (id === "thought_level") {
-      out.thoughtLevelValue = current;
-      out.thoughtOptions = values;
+    if (!catalogId(id)) continue;
+    const current = catalogId(opt.currentValue) ? opt.currentValue : null;
+    if (id === "model") out.modelValue = current;
+    if (id === "thought_level") out.thoughtLevelValue = current;
+    // A value-only event is evidence for a write, not a replacement list of options.
+    if (!Array.isArray(opt.options) && !opt.type) continue;
+    const values: ModelSetting["values"] = [];
+    for (const item of Array.isArray(opt.options) ? opt.options : []) {
+      const option = acpObject(item);
+      if (!catalogId(option.value) || values.some(v => v.id === option.value)) continue;
+      values.push({ id: option.value, label: catalogLabel(option.name, option.value),
+        description: catalogLabel(option.description, "") });
     }
+    out.settings.push({ id, label: catalogLabel(opt.name, id), current_id: current,
+      kind: opt.type === "select" ? "choice" : "unknown", writable: false, values,
+      default_id: catalogId(opt.defaultValue) && values.some(v => v.id === opt.defaultValue) ? opt.defaultValue : null });
   }
   return out;
 }
@@ -51,15 +54,15 @@ function parseAcpAvailableModels(raw: unknown): WorkerModelOption[] {
   const options: WorkerModelOption[] = [];
   for (const item of raw) {
     const obj = acpObject(item);
-    const id = typeof obj.modelId === "string" ? obj.modelId.trim() : "";
-    if (!id || seen.has(id)) continue;
+    const id = obj.modelId;
+    if (!catalogId(id) || seen.has(id)) continue;
     seen.add(id);
     const name = typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : id;
     const description = typeof obj.description === "string" && obj.description.trim() ? obj.description.trim() : undefined;
     options.push({
       id,
-      label: name,
-      ...(description ? { description } : {}),
+      label: catalogLabel(name, id),
+      ...(description ? { description: catalogLabel(description, "") } : {}),
       resolved_model: id
     });
   }
@@ -97,8 +100,8 @@ export class AcpWorkerHandle implements WorkerHandle {
   /** Live catalog discovered during initialize / session open. */
   private catalog: WorkerModelCatalog | null = null;
   /** Known Antigravity config option values for compound model + thought_level proof. */
-  private agyModelValues = new Set<string>();
-  private agyThoughtValues = new Set<string>();
+  private readonly configSettings = new Map<string, ModelSetting>();
+  private wireModels: WorkerModelOption[] = [];
   /** Post-write session-scoped config_option_update waiter armed ONLY during an active set_model call. */
   private activeModelWaiter: {
     updates: ParsedConfigValues[];
@@ -154,8 +157,7 @@ export class AcpWorkerHandle implements WorkerHandle {
 
   private recordConfigOptions(raw: unknown): ParsedConfigValues {
     const parsed = parseAcpConfigOptions(raw);
-    if (parsed.modelOptions.length) this.agyModelValues = new Set(parsed.modelOptions);
-    if (parsed.thoughtOptions.length) this.agyThoughtValues = new Set(parsed.thoughtOptions);
+    for (const setting of parsed.settings) this.configSettings.set(setting.id, setting);
     if (this.native.modelProtocol === "antigravity" && parsed.thoughtLevelValue) {
       this.emit({ type: "model", thread_effort: parsed.thoughtLevelValue });
     }
@@ -163,20 +165,23 @@ export class AcpWorkerHandle implements WorkerHandle {
   }
 
   private resolveAntigravityExpectation(modelId: string): { baseModel: string; thoughtLevel: string | null } | null {
-    if (this.agyModelValues.has(modelId)) {
-      return { baseModel: modelId, thoughtLevel: null };
-    }
-    const thoughts = [...this.agyThoughtValues].sort((a, b) => b.length - a.length);
-    for (const thought of thoughts) {
-      const suffix = `-${thought}`;
-      if (modelId.endsWith(suffix)) {
-        const base = modelId.slice(0, -suffix.length);
-        if (this.agyModelValues.has(base)) {
-          return { baseModel: base, thoughtLevel: thought };
-        }
-      }
-    }
-    return null;
+    return matchAcpModel(modelId, new Set(this.configSettings.get("model")?.values.map(v => v.id)),
+      new Set(this.configSettings.get("thought_level")?.values.map(v => v.id)));
+  }
+
+  private publishCatalog(candidate: string | null): WorkerModelCatalog {
+    const protocol = this.native.modelProtocol!;
+    const available = protocol === "antigravity" ? acpModels(this.wireModels, this.configSettings) : this.wireModels;
+    const verified = available.some(m => m.id === candidate && m.applies_live !== false) ? candidate : null;
+    this.catalog = {
+      capabilities: capabilitiesFor(protocol),
+      settings: [...this.configSettings.values()],
+      models: available.map(m => verified === m.id ? { ...m, is_default: true } : m),
+      default_model: verified, ...(verified ? { default_pinned: true } : {}),
+      fetched_at: new Date().toISOString()
+    };
+    this.emit({ type: "model", catalog: this.catalog });
+    return this.catalog;
   }
 
   private async executeSetModel(modelId: string, timeoutMs: number): Promise<void> {
@@ -321,31 +326,9 @@ export class AcpWorkerHandle implements WorkerHandle {
     } else if (!resume) {
       candidateDefault = observedCurrent;
     }
-    const verifiedDefault = candidateDefault && available.some((entry) => entry.id === candidateDefault)
-      ? candidateDefault
-      : null;
-    if (this.native.modelProtocol === "antigravity") {
-      for (const option of available) {
-        const pair = this.resolveAntigravityExpectation(option.id);
-        if (pair?.thoughtLevel) {
-          option.base_model = pair.baseModel;
-          option.effort = pair.thoughtLevel;
-        }
-      }
-      for (const option of available) {
-        if (option.base_model) option.efforts = available.filter(m => m.base_model === option.base_model).map(m => m.effort!);
-      }
-    }
-    const catalog: WorkerModelCatalog = {
-      models: available.map((entry) => (verifiedDefault === entry.id ? { ...entry, is_default: true } : entry)),
-      default_model: verifiedDefault,
-      ...(verifiedDefault ? { default_pinned: true } : {}),
-      fetched_at: new Date().toISOString()
-    };
-    this.catalog = catalog;
-    // Always publish the current generation's catalog (even when empty) so restarts
-    // never inherit stale choices from an earlier generation.
-    this.emit({ type: "model", catalog });
+    this.wireModels = available;
+    const catalog = this.publishCatalog(candidateDefault);
+    const verifiedDefault = catalog.default_model;
 
     // Startup model enforcement:
     // 1. Explicit startup override (restart_same_session / restart_fresh explicit / stopped next_start)
@@ -478,6 +461,11 @@ export class AcpWorkerHandle implements WorkerHandle {
       const kind = update.sessionUpdate;
       if (params.sessionId === this.session && kind === "config_option_update" && Array.isArray(update.configOptions)) {
         const parsed = this.recordConfigOptions(update.configOptions);
+        if (this.catalog && !this.quarantined && (parsed.settings.length || Array.isArray(acpObject(update.models).availableModels))) {
+          const models = acpObject(update.models);
+          if (Array.isArray(models.availableModels)) this.wireModels = parseAcpAvailableModels(models.availableModels);
+          this.publishCatalog(this.configSettings.get("model")?.default_id ?? this.catalog.default_model);
+        }
         if (!this.quarantined && this.activeModelWaiter) {
           this.activeModelWaiter.updates.push(parsed);
           this.activeModelWaiter.notify?.();

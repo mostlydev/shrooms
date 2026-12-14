@@ -1,3 +1,4 @@
+import { capabilitiesFor } from "./adapters/catalog.js";
 import { turnDigest, verifyWorkerView } from "../worker-view.js";
 import fs from "node:fs";
 import { heldDeliveryReminder, heldDeliverySteerText, type HeldDelivery } from "../held-delivery.js";
@@ -237,6 +238,7 @@ export class Server {
   private readonly roomIdleGraceMs: number;
   private readonly queueEpisodes = new Map<string, { generation: number; key: string }>();
   private readonly activeTurn = new Map<string, string>();
+  private readonly catalogLoading = new WeakSet<WorkerHandle>();
   private readonly catalogRetry = new WeakMap<WorkerHandle, number>();
   /** Workers whose last probe could not be read get no input until it reads alive. */
   private readonly probeUnknown = new Set<string>();
@@ -1656,15 +1658,19 @@ export class Server {
       if (liveness === "alive") {
         if (reported === "idle" && handle.refreshModelCatalog && worker.model_catalog_json &&
             !this.activeTurn.has(worker.worker_id) && !this.modelSwitching.has(worker.worker_id)) {
-          const fetched = parseWorkerModelCatalog(worker.model_catalog_json)?.fetched_at;
-          const due = this.catalogRetry.get(handle) ?? Date.parse(fetched ?? "") + 15 * 60_000;
-          if (this.now().getTime() >= due) {
+          const current = parseWorkerModelCatalog(worker.model_catalog_json);
+          const due = this.catalogRetry.get(handle) ?? Date.parse(current?.fetched_at ?? "") + 15 * 60_000;
+          if (current && !this.catalogLoading.has(handle) &&
+              (current.refresh_status === "pending" || this.now().getTime() >= due)) {
+            this.catalogLoading.add(handle);
             this.catalogRetry.set(handle, this.now().getTime() + 15 * 60_000);
             void handle.refreshModelCatalog().catch(() => {
-              if (this.handles.get(worker.worker_id) === handle) {
-                this.store.updateWorkerModelCatalog(worker.worker_id, { models: [], default_model: null, fetched_at: this.at() });
+              if (this.handles.get(worker.worker_id) === handle &&
+                  this.store.worker(worker.worker_id)?.model_catalog_json === worker.model_catalog_json) {
+                this.store.updateWorkerModelCatalog(worker.worker_id, { ...current, refresh_status: "failed",
+                  refresh_error: "Reload failed. Showing last known catalog." });
               }
-            });
+            }).finally(() => this.catalogLoading.delete(handle));
           }
         }
         this.recoverMembership(worker, handle);
@@ -2941,11 +2947,12 @@ export class Server {
   private confirmedSpec(row: WorkerRow, change: WorkerModelChangeState): WorkerSpec | undefined {
     if (!change.plan) return undefined;
     const spec = JSON.parse(row.spec_json) as WorkerSpec;
-    if (!change.plan.model_omitted || spec.harness === "antigravity") {
+    const effort = capabilitiesFor(spec.harness, parseWorkerModelCatalog(row.model_catalog_json)).effort;
+    if (!change.plan.model_omitted || effort === "compound") {
       if (change.requested_model === null) delete spec.model;
       else spec.model = change.target_model!;
     }
-    if (spec.harness === "codex" && change.requested_effort !== undefined) {
+    if (effort === "turn" && change.requested_effort !== undefined) {
       if (change.requested_effort === null) delete spec.effort;
       else spec.effort = change.requested_effort;
     }
@@ -2985,7 +2992,7 @@ export class Server {
     if (claimed.requested_model === null) {
       const freshDefault = liveCatalog?.default_model ?? null;
       const specHarness = (JSON.parse(claimedWorker?.spec_json ?? "{}") as Partial<WorkerSpec>).harness;
-      const isAcp = specHarness === "grok" || specHarness === "antigravity";
+      const isAcp = specHarness && capabilitiesFor(specHarness, liveCatalog).reset === "pinned";
       if (!freshDefault) {
         driftError = "Cannot reset to default: the worker's live model catalog no longer verifies a default model.";
       } else if (expectedConcrete && freshDefault !== expectedConcrete) {
@@ -3272,7 +3279,7 @@ export class Server {
       return;
     }
     const spec = JSON.parse(worker.spec_json) as WorkerSpec;
-    if (spec.harness !== "grok" && spec.harness !== "antigravity") return;
+    if (capabilitiesFor(spec.harness, parseWorkerModelCatalog(worker.model_catalog_json)).reset !== "pinned") return;
     this.store.updateWorkerModelChange(workerId, {
       ...change, status: "applied", error: null, updated_at: at, applied_generation: generation,
       applying_phase: null, applied_evidence: "config_cleared"
@@ -3435,6 +3442,7 @@ export const SERVER_CONTROL_CAPABILITIES = [
   "worker_model_opencode",
   "worker_model_grok",
   "worker_model_antigravity",
+  "model_catalog_v1",
   "model_plans"
 ] as const;
 export type ServerControlCapability = (typeof SERVER_CONTROL_CAPABILITIES)[number];

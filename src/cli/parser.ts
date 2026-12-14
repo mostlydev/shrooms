@@ -6,6 +6,7 @@ export interface ParsedCommand {
 
 const BOOLEAN_FLAGS = new Set([
   "all",
+  "refresh-catalog",
   "reset-model",
   "reset-effort",
   "archived",
@@ -112,6 +113,11 @@ function consumeLongOption(
   const token = argv[index];
   if (commandName === "up" && token.startsWith("--save=")) {
     options.set("save", token.slice("--save=".length));
+    return index;
+  }
+  if (commandName === "server" && action === "models" && /^--(model|effort)=/.test(token)) {
+    const split = token.indexOf("=");
+    options.set(token.slice(2, split), token.slice(split + 1));
     return index;
   }
   if (token.startsWith("--set=")) {

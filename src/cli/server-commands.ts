@@ -71,6 +71,7 @@ export const SERVER_USAGE = [
   "tt server pause|resume|stop|remove <worker>",
   "tt server restart <worker> [--fresh]",
   "tt server models <worker>|--harness H [--model M | --reset-model] [--effort E | --reset-effort] [--except IDs] [--retry ID] [--confirm ID]",
+  "tt server models <worker> --refresh-catalog",
   "tt server models --result ID",
   "tt server model <worker> [<model> | --default | --cancel] [--mode next-turn|restart|fresh] [--yes] [--json]",
   "tt server interrupt <worker> [--reason TEXT] [--or-restart]",
@@ -102,7 +103,7 @@ const ALLOWED_OPTIONS: Record<string, ReadonlySet<string>> = {
   stop: new Set(["json", "text"]),
   remove: new Set(["json", "text"]),
   restart: new Set(["json", "text", "fresh"]),
-  models: new Set(["json", "text", "model", "effort", "reset-model", "reset-effort", "harness", "confirm", "result", "except", "retry"]),
+  models: new Set(["refresh-catalog", "json", "text", "model", "effort", "reset-model", "reset-effort", "harness", "confirm", "result", "except", "retry"]),
   model: new Set(["json", "text", "default", "cancel", "mode", "yes", "fence"]),
   interrupt: new Set(["json", "text", "reason", "or-restart"]),
   steer: new Set(["json", "text", "stdin", "interrupt", "timeout", "status", "wait"]),
@@ -1227,8 +1228,8 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
       return;
     }
     if (action === "models") {
-      const report = modelsCommand(parsed, store, () => modelEnvironment(dataDir,
-        readLiveServerCapabilities(serverPaths(root.dir).lock, options.liveness ?? systemProcessLiveness()).includes("model_plans")),
+      const caps = readLiveServerCapabilities(serverPaths(root.dir).lock, options.liveness ?? systemProcessLiveness());
+      const report = modelsCommand(parsed, store, () => modelEnvironment(dataDir, caps.includes("model_catalog_v1")),
         actor, isOperatorShellIdentity(deriveCliIdentity(parsed)));
       printResult(parsed, report, () => formatModels(report));
       return;
@@ -1353,6 +1354,11 @@ export function formatWorkerModelLines(workerId: string, model: WorkerModelSnaps
   if (!model.supported) {
     lines.push(`  switching: unsupported — ${model.unsupported_reason ?? "not supported"}`);
   } else if (model.choices.length > 0) {
+    if (model.catalog) {
+      lines.push("  catalog " + model.catalog.refresh_status + " · " + model.catalog.refresh_mode +
+        " · " + model.catalog.fetched_at + (model.catalog.refresh_error ? " · " + model.catalog.refresh_error : ""));
+      lines.push("  observed effort " + (model.thread_effort ?? "unknown") + " · pin " + (model.configured_effort ?? "none"));
+    }
     lines.push(`  models: ${model.choices.map((m) => m.id + (m.is_default ? " (default)" : "")).join(", ")}`);
   } else {
     lines.push("  models: live catalog not yet fetched from harness");

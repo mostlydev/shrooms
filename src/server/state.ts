@@ -65,6 +65,11 @@ export function parseWorkerModelCatalog(raw: string | null | undefined): WorkerM
     if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.models)) return null;
     return {
       models: parsed.models,
+      capabilities: parsed.capabilities,
+      settings: parsed.settings,
+      refresh_status: parsed.refresh_status,
+      refresh_error: parsed.refresh_error,
+      account_binding: parsed.account_binding,
       default_model: typeof parsed.default_model === "string" ? parsed.default_model : null,
       ...(parsed.default_pinned === true ? { default_pinned: true } : {}),
       ...(typeof parsed.default_variant === "string" ? { default_variant: parsed.default_variant } : {}),

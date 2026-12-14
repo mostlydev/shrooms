@@ -362,6 +362,30 @@ workers, switch providers outside the current policy or create sessions.
 A replacement generation invalidates a queued plan. The single-worker
 `tt server model` command retains its separate explicit restart confirmations.
 
+### Reload model choices
+
+Run `tt server models WORKER --refresh-catalog` from the operator terminal
+or `/model WORKER --refresh-catalog` in chat. A pending reload waits for idle
+and never sends a prompt. Inspect again for the fetch time, status and
+last error. A failed same-account refresh keeps the last good list visible
+and blocks new plans. Missing pins stay configured until explicitly changed.
+Unknown settings are read-only. A changed account, label, order, mapping
+or default invalidates old confirmations. A new fetch timestamp alone does
+not invalidate a plan.
+
+The worker server must advertise `model_catalog_v1`. If it does not, activate
+an updated Shrooms server. Reloading a harness catalog does not upgrade
+Shrooms. When the adapter reports `restart_same_session`, discovery requires
+a separately confirmed restart of that worker with the same conversation.
+Reload never initiates a restart or a fresh conversation.
+
+Chat accepts the same scope, edit, exception, confirmation and result options
+as `tt server models`. For example, type `/model --harness codex --effort `
+and press Tab. Choosing a value stages its ID. Enter previews which sessions
+support it. Repeat with `--confirm ID` after inspecting the preview. Use
+`/model --result ID` to inspect the request. An option can appear on just
+one account, so check the exceptions before confirming.
+
 Catalogs come from each running harness on start and resume. Codex also
 refreshes its model list after 15 minutes when idle. Its effort choices and
 default come from the model list. Antigravity only supports effort when the

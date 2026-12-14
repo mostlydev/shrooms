@@ -7,8 +7,11 @@ import { hasHeadlessAccessAcknowledgment, HEADLESS_ACCESS_NOTICE } from "../head
 import { formatPortalRoomStart, parseChatRoomStartArgs, startPortalRoom } from "../portal/room-start.js";
 import { bringWorkerRoomUp } from "../server/down-room-recovery.js";
 import { formatWorkerModelChangeResult, formatWorkerModelLines } from "./server-commands.js";
+import { modelEnvironment } from "../server/model-members.js";
+import { parseCommand } from "./parser.js";
+import { modelsCommand, formatModels, createModelPicker } from "./models.js";
 import { ServerStore, serverDatabasePath } from "../server/state.js";
-import { readServerOwnerLock } from "../server/daemon.js";
+import { readLiveServerCapabilities, readServerOwnerLock } from "../server/daemon.js";
 import { systemProcessLiveness } from "../server/run.js";
 import { inspectServerState } from "../server/root.js";
 import { ARCHIVED_ROOM_WORKER_REASON } from "../server/worker-control.js";
@@ -1802,7 +1805,8 @@ export async function runChatSession(
     focused_event: visitedUnread?.event_seq,
     tracks_delivery: (event: RoomEvent) => terminal && (deliveryStates.get(event.event_seq)?.size ?? 0) > 0
   });
-  const completionsFor = (draft: { line: string; cursor: number }) => getChatCompletions(draft,
+  const modelCompletions = createModelPicker();
+  const completionsFor = (draft: { line: string; cursor: number }) => modelCompletions(draft, headless.workers) ?? getChatCompletions(draft,
     members.filter((member) => member.agent_id !== selfId && member.process_liveness !== "gone")
       .flatMap((member) => [nameOf(member.agent_id), member.agent_id]),
     members.filter((member) => member.agent_id !== selfId && member.session_kind !== HUMAN_CHAT_SESSION_KIND)
@@ -3171,6 +3175,23 @@ export async function runChatSession(
         const tokens = args.trim() ? args.trim().split(/\s+/) : [];
         refreshHeadless(true);
         const here = headlessInRoom(joined);
+        if (tokens.some(t => /^--(?:model|effort|harness|reset-model|reset-effort|refresh-catalog|except|retry|confirm|result)(?:=|$)/.test(t))) {
+          const dataDir = resolveDataDir();
+          const state = inspectServerState(dataDir);
+          if (state.kind !== "ready") { print("! Worker state unavailable."); return; }
+          const store = new ServerStore(serverDatabasePath(state.root.dir));
+          try {
+            const parsed = parseCommand(["server", "models", ...tokens]);
+            const caps = readLiveServerCapabilities(serverPaths(state.root.dir).lock, systemProcessLiveness());
+            const report = modelsCommand(parsed, store, () => modelEnvironment(dataDir, caps.includes("model_catalog_v1")), selfId, isOperator);
+            for (const line of formatModels(report).split("\n")) print(sanitizeChatText(line));
+            refreshHeadless(true);
+          } catch (error) {
+            print("! " + sanitizeChatText(error instanceof Error ? error.message : String(error)));
+          } finally { store.close(); }
+          redraw();
+          return;
+        }
         if (tokens.length === 0) {
           if (here.length === 0) {
             print("No managed headless workers in this room.");
