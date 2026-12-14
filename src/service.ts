@@ -5361,8 +5361,63 @@ export class TalkingStickService {
     const now = this.now();
     this.db.prepare("UPDATE path_rooms SET archived_at = NULL, updated_at = ? WHERE room_id = ?")
       .run(now.toISOString(), room.room_id);
+    this.reconcileRestoredRoomKeepers(room.room_id);
     this.roomLifecycleEvent(room, actor, "room_restored", now);
     this.wakeRooms.add(room.room_id);
+  }
+
+  /**
+   * Reconciles this restored room's still-bound keeper notices and visitor requests
+   * against currently verified live keepers (both the room's designated keeper and
+   * any distinct visitor keeper with a bound request in this room), without touching
+   * any other room or widening legacy/transfer/ambiguity fences.
+   */
+  private reconcileRestoredRoomKeepers(roomId: string): void {
+    const seen = new Set<string>();
+    const candidates: KeeperInboxRow[] = [];
+    const addCandidate = (inbox: KeeperInboxRow | undefined) => {
+      if (!inbox || seen.has(inbox.inbox_id)) return;
+      seen.add(inbox.inbox_id);
+      candidates.push(inbox);
+    };
+    addCandidate(this.designatedKeeper(roomId));
+    const boundRequests = this.db.prepare<
+      [string],
+      {
+        return_keeper_inbox: string;
+        requester_agent_id: string;
+        return_harness_session_id: string;
+        return_host_id: string;
+        return_transport: VisitorReturnTransportName;
+        return_address: string;
+      }
+    >(`SELECT DISTINCT return_keeper_inbox, requester_agent_id, return_harness_session_id,
+        return_host_id, return_transport, return_address
+      FROM visitor_requests
+      WHERE room_id = ?
+        AND return_keeper_inbox IS NOT NULL
+        AND return_harness_session_id IS NOT NULL
+        AND return_host_id IS NOT NULL
+        AND return_transport IS NOT NULL
+        AND return_address IS NOT NULL`).all(roomId);
+    for (const req of boundRequests) {
+      const inbox = this.db.prepare<[string, string], KeeperInboxRow>(
+        "SELECT * FROM keeper_inboxes WHERE host_id = ? AND harness_session_id = ?"
+      ).get(req.return_host_id, req.return_harness_session_id);
+      if (
+        inbox &&
+        this.keeperConversationInbox(inbox) === req.return_keeper_inbox &&
+        inbox.agent_id === req.requester_agent_id &&
+        inbox.transport === req.return_transport &&
+        inbox.address === req.return_address
+      ) {
+        addCandidate(inbox);
+      }
+    }
+    for (const inbox of candidates) {
+      if (!this.keeperAlive(inbox)) continue;
+      this.recoverSameSessionKeeperDeliveries(inbox, roomId);
+    }
   }
 
   activateRoom(roomId: string, actor: string, processMetadata?: ProcessMetadata, expectedDownAttempt?: string): void {
@@ -6748,17 +6803,22 @@ export class TalkingStickService {
    * write transaction. Never replays dispatching, queued, woken, ambiguous, acknowledged,
    * post-write, cross-keeper, or legacy pre-fix (auto_rearm_eligible = 0) rows.
    */
-  private recoverSameSessionKeeperDeliveries(inbox: KeeperInboxRow): void {
+  private recoverSameSessionKeeperDeliveries(inbox: KeeperInboxRow, scopeRoomId?: string): void {
     // 1. Reconcile keeper_deliveries belonging to this exact keeper identity.
-    const noticeCandidates = this.db.prepare<
-      [string, string, string, string, VisitorReturnTransportName],
-      KeeperDeliveryRow
-    >(`SELECT d.*
+    const noticeCandidates = this.db.prepare<unknown[], KeeperDeliveryRow>(`SELECT d.*
       FROM keeper_deliveries d
       WHERE d.inbox_id = ? AND d.agent_id = ? AND d.harness_session_id = ? AND d.host_id = ? AND d.transport = ?
+        ${scopeRoomId !== undefined ? "AND d.room_id = ?" : ""}
         AND d.acknowledged_at IS NULL
         AND (d.status = 'pending' OR ${keeperDeliveryDefinitelyUnsent("d")})`)
-      .all(inbox.inbox_id, inbox.agent_id, inbox.harness_session_id, inbox.host_id, inbox.transport);
+      .all(
+        inbox.inbox_id,
+        inbox.agent_id,
+        inbox.harness_session_id,
+        inbox.host_id,
+        inbox.transport,
+        ...(scopeRoomId !== undefined ? [scopeRoomId] : [])
+      );
 
     for (const row of noticeCandidates) {
       if (this.getRoomRow(row.room_id)?.archived_at) continue;
@@ -6801,6 +6861,7 @@ export class TalkingStickService {
         AND return_host_id = ?
         AND return_transport = ?
         AND return_address = ?
+        ${scopeRoomId !== undefined ? "AND room_id = ?" : ""}
         AND EXISTS (SELECT 1 FROM path_rooms p WHERE p.room_id = visitor_requests.room_id AND p.archived_at IS NULL)
         AND NOT EXISTS (SELECT 1 FROM room_members m WHERE m.room_id = visitor_requests.room_id AND m.agent_id = visitor_requests.requester_agent_id)`)
       .run(
@@ -6811,15 +6872,13 @@ export class TalkingStickService {
         inbox.harness_session_id,
         inbox.host_id,
         inbox.transport,
-        inbox.address
+        inbox.address,
+        ...(scopeRoomId !== undefined ? [scopeRoomId] : [])
       );
 
     // 3. Reconcile and re-arm ONLY post-fix actionable pre-write visitor_reply_deliveries
     //    bound to this exact keeper identity.
-    const replyCandidates = this.db.prepare<
-      [string, string, string, string, VisitorReturnTransportName, string],
-      VisitorReplyDeliveryRow
-    >(`SELECT v.*
+    const replyCandidates = this.db.prepare<unknown[], VisitorReplyDeliveryRow>(`SELECT v.*
       FROM visitor_reply_deliveries v
       JOIN visitor_requests r ON r.request_id = v.request_id AND r.room_id = v.room_id
       WHERE v.keeper_inbox = ? AND r.return_keeper_inbox = v.keeper_inbox
@@ -6828,9 +6887,18 @@ export class TalkingStickService {
         AND v.host_id = ? AND r.return_host_id = v.host_id
         AND v.transport = ? AND r.return_transport = v.transport
         AND r.return_address = ?
+        ${scopeRoomId !== undefined ? "AND v.room_id = ?" : ""}
         AND v.acknowledged_at IS NULL
         AND (v.status = 'pending' OR ${visitorReplyDefinitelyUnsent("v")})`)
-      .all(convInbox, inbox.agent_id, inbox.harness_session_id, inbox.host_id, inbox.transport, inbox.address);
+      .all(
+        convInbox,
+        inbox.agent_id,
+        inbox.harness_session_id,
+        inbox.host_id,
+        inbox.transport,
+        inbox.address,
+        ...(scopeRoomId !== undefined ? [scopeRoomId] : [])
+      );
 
     for (const reply of replyCandidates) {
       if (this.getRoomRow(reply.room_id)?.archived_at) continue;

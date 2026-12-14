@@ -1180,4 +1180,133 @@ describe("G49 keeper host-PID recovery, identity fencing, reconciliation, and vi
     expect(h.requests).toHaveLength(1);
     expect(h.requests[0]!.text).toContain("Post-fix recoverable decision");
   });
+
+  test("archive + PID change + restore reconciles bound requests (designated and distinct visitor keeper) without re-registration, skips unrelated rooms, and blocks different-keeper transfer", async () => {
+    const h = makeHarness();
+    const start1 = "Mon Dec 14 01:00:00 2026";
+    const start2 = "Mon Dec 14 02:00:00 2026";
+    const start3 = "Mon Dec 14 03:00:00 2026";
+    const workspace3 = path.join(h.root, "room-transfer-archive");
+    fs.mkdirSync(workspace3, { recursive: true });
+    const room3Id = h.service.joinPath({ agent_id: MEMBER, context_path: workspace3 }).room_id;
+
+    // Register Keeper A (designated for room1 & room2) and distinct visitor Keeper B (not designated for room1).
+    h.live.add(h.pidKey(9301, start1));
+    h.live.add(h.pidKey(9302, start1));
+    const epA1 = h.endpointFor(THREAD_A, 9301, start1);
+    const epB1 = h.endpointFor(THREAD_B, 9302, start1);
+    h.service.registerKeeper({ alias: "arch-a", agent_id: KEEPER_A, endpoint: epA1 });
+    h.service.registerKeeper({ alias: "arch-b", agent_id: KEEPER_B, endpoint: epB1 });
+    h.service.setRoomKeeper({ room_id: h.roomId, agent_id: OPERATOR, alias: "arch-a" });
+    h.service.setRoomKeeper({ room_id: h.room2Id, agent_id: OPERATOR, alias: "arch-a" });
+
+    // Both A (designated) and B (distinct visitor keeper) ask room1; A also asks unrelated room2.
+    const askA = await h.service.askRoom({
+      ...h.callerFor(KEEPER_A, THREAD_A, 9301, start1),
+      room_id: h.roomId,
+      to: [MEMBER],
+      body: "Designated ask before archive",
+      return_address: epA1
+    });
+    const askB = await h.service.askRoom({
+      ...h.callerFor(KEEPER_B, THREAD_B, 9302, start1),
+      room_id: h.roomId,
+      to: [MEMBER],
+      body: "Visitor keeper ask before archive",
+      return_address: epB1
+    });
+    const askOtherRoom = await h.service.askRoom({
+      ...h.callerFor(KEEPER_A, THREAD_A, 9301, start1),
+      room_id: h.room2Id,
+      to: [MEMBER],
+      body: "Ask in unrelated room2",
+      return_address: epA1
+    });
+
+    // Queue pending replies without flushing, add goals to retain rooms, leave, and archive room1 & room2.
+    h.service.replyToRequest({ agent_id: MEMBER, request_id: askA.request_id, body: "Pending reply to A" });
+    h.service.replyToRequest({ agent_id: MEMBER, request_id: askB.request_id, body: "Pending reply to B" });
+    h.service.addGoal({ room_id: h.roomId, agent_id: MEMBER, brief: "Retain room1", completion_criterion: "Done" });
+    h.service.addGoal({ room_id: h.room2Id, agent_id: MEMBER, brief: "Retain room2", completion_criterion: "Done" });
+    h.service.leaveRoom({ room_id: h.roomId, agent_id: MEMBER });
+    h.service.leaveRoom({ room_id: h.room2Id, agent_id: MEMBER });
+    h.service.setRoomArchived({ room_id: h.roomId, archived: true, agent_id: OPERATOR });
+    h.service.setRoomArchived({ room_id: h.room2Id, archived: true, agent_id: OPERATOR });
+
+    // Both old PIDs die; both A and B complete approved same-thread host PID moves while rooms are archived.
+    h.live.delete(h.pidKey(9301, start1));
+    h.live.delete(h.pidKey(9302, start1));
+    h.live.add(h.pidKey(9401, start2));
+    h.live.add(h.pidKey(9402, start2));
+    h.service.prepareKeeperTakeover({ alias: "arch-a", agent_id: KEEPER_A, endpoint: h.endpointFor(THREAD_A, 9401, start2) }).commit();
+    h.service.prepareKeeperTakeover({ alias: "arch-b", agent_id: KEEPER_B, endpoint: h.endpointFor(THREAD_B, 9402, start2) }).commit();
+
+    // While archived: flush stays muted (pending, zero sends) and return_pid stays untouched at old PIDs.
+    await h.service.flushWakes();
+    expect(h.requests).toHaveLength(0);
+    expect(h.service.db.prepare<[string], { return_pid: number }>("SELECT return_pid FROM visitor_requests WHERE request_id = ?").get(askA.request_id)!.return_pid).toBe(9301);
+    expect(h.service.db.prepare<[string], { return_pid: number }>("SELECT return_pid FROM visitor_requests WHERE request_id = ?").get(askB.request_id)!.return_pid).toBe(9302);
+    expect(h.service.db.prepare<[string], { return_pid: number }>("SELECT return_pid FROM visitor_requests WHERE request_id = ?").get(askOtherRoom.request_id)!.return_pid).toBe(9301);
+    expect(h.service.db.prepare<[], { status: string }>("SELECT status FROM visitor_reply_deliveries ORDER BY event_seq").all().map((r) => r.status)).toEqual(["pending", "pending"]);
+
+    // Restore ONLY room1 (no fresh registration!) -> room1 requests refresh; unrelated room2 stays untouched.
+    h.service.setRoomArchived({ room_id: h.roomId, archived: false, agent_id: OPERATOR });
+    expect(h.service.db.prepare<[string], { return_pid: number }>("SELECT return_pid FROM visitor_requests WHERE request_id = ?").get(askA.request_id)!.return_pid).toBe(9401);
+    expect(h.service.db.prepare<[string], { return_pid: number }>("SELECT return_pid FROM visitor_requests WHERE request_id = ?").get(askB.request_id)!.return_pid).toBe(9402);
+    expect(h.service.db.prepare<[string], { return_pid: number }>("SELECT return_pid FROM visitor_requests WHERE request_id = ?").get(askOtherRoom.request_id)!.return_pid).toBe(9301);
+
+    // Flush delivers both pending replies ONCE (queued, never return_process_gone).
+    await h.service.flushWakes();
+    expect(h.requests).toHaveLength(2);
+    expect(h.service.db.prepare<[], { status: string; error: string | null }>("SELECT status, error FROM visitor_reply_deliveries ORDER BY event_seq").all()).toEqual([
+      { status: "queued", error: null },
+      { status: "queued", error: null }
+    ]);
+
+    // A later reply to A's same ask after restore also delivers cleanly with the refreshed PID.
+    h.service.joinPath({ agent_id: MEMBER, context_path: h.workspace });
+    const laterReply = await h.service.replyToRequestAndWake({
+      agent_id: MEMBER,
+      request_id: askA.request_id,
+      body: "Future reply after restore"
+    });
+    expect(laterReply.return_delivery).toMatchObject({ status: "queued" });
+    expect(h.requests).toHaveLength(3);
+
+    // Negative control: genuinely different keeper takeover while room3 is archived must NOT refresh or deliver on restore.
+    const THREAD_C = "019c0000-0000-7000-8000-0000000000cc";
+    const THREAD_D = "019c0000-0000-7000-8000-0000000000dd";
+    h.live.add(h.pidKey(9501, start1));
+    const epC1 = h.endpointFor(THREAD_C, 9501, start1);
+    h.service.registerKeeper({ alias: "arch-transfer", agent_id: "codex:keeper-c", endpoint: epC1 });
+    h.service.setRoomKeeper({ room_id: room3Id, agent_id: OPERATOR, alias: "arch-transfer" });
+    const askC = await h.service.askRoom({
+      ...h.callerFor("codex:keeper-c", THREAD_C, 9501, start1),
+      room_id: room3Id,
+      to: [MEMBER],
+      body: "Ask by C before archive",
+      return_address: epC1
+    });
+    h.service.replyToRequest({ agent_id: MEMBER, request_id: askC.request_id, body: "Secret reply for C" });
+    h.service.addGoal({ room_id: room3Id, agent_id: MEMBER, brief: "Retain room3", completion_criterion: "Done" });
+    h.service.leaveRoom({ room_id: room3Id, agent_id: MEMBER });
+    h.service.setRoomArchived({ room_id: room3Id, archived: true, agent_id: OPERATOR });
+
+    h.live.delete(h.pidKey(9501, start1));
+    h.live.add(h.pidKey(9502, start3));
+    h.service.prepareKeeperTakeover({
+      alias: "arch-transfer",
+      agent_id: "codex:keeper-d",
+      endpoint: h.endpointFor(THREAD_D, 9502, start3)
+    }).commit();
+
+    const callsBeforeRestore = h.requests.length;
+    h.service.setRoomArchived({ room_id: room3Id, archived: false, agent_id: OPERATOR });
+    await h.service.flushWakes();
+    expect(h.requests).toHaveLength(callsBeforeRestore);
+    expect(h.service.db.prepare<[string], { return_pid: number }>("SELECT return_pid FROM visitor_requests WHERE request_id = ?").get(askC.request_id)!.return_pid).toBe(9501);
+    expect(h.service.db.prepare<[string], { status: string; error: string | null }>(
+      "SELECT status, error FROM visitor_reply_deliveries WHERE request_id = ?"
+    ).get(askC.request_id)).toEqual({ status: "failed", error: "keeper_changed" });
+  });
 });
