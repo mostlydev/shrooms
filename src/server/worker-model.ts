@@ -76,14 +76,18 @@ const HARNESS_LABELS: Record<Harness, string> = {
 /** Deterministic digest of live catalog alias/default/provider/live-eligibility bindings so drift invalidates stale fences. */
 export function catalogBindingDigest(catalog: WorkerModelCatalog | null | undefined): string | null {
   if (!catalog) return null;
+  // Current values can echo a write. Only the descriptor belongs to the catalog.
+  // Observed model and effort are fenced separately by the plan.
+  const descriptors = (settings?: ModelSetting[]) =>
+    settings?.map(({ current_id: _current, ...descriptor }) => descriptor);
   const payload = JSON.stringify([
-    catalog.account_binding, catalog.capabilities, catalog.settings,
+    catalog.account_binding, catalog.capabilities, descriptors(catalog.settings),
     catalog.default_model ?? null,
     Boolean(catalog.default_pinned),
     catalog.default_variant ?? null,
     catalog.allowed_providers ? [...catalog.allowed_providers].sort() : null,
     catalog.models.map((entry) => [
-      entry.id, entry.label, entry.description, entry.settings, entry.is_default,
+      entry.id, entry.label, entry.description, descriptors(entry.settings), entry.is_default,
       entry.resolved_model ?? null,
       entry.variant ?? null,
       entry.applies_live ?? true,
