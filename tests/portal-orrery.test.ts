@@ -8203,18 +8203,35 @@ test("G51 camera, wheel, pinch: off-center wheel cursor anchoring (incl. clamped
   const projectedClampedMid = orrery.projectWorldPoint(worldUnderMid.x, worldUnderMid.y, camClampedPinch, width, height);
   expect(Math.hypot(projectedClampedMid.x - midClamp.x, projectedClampedMid.y - midClamp.y)).toBeLessThanOrEqual(1);
 
-  // 3. A 3rd pointer joining during pinch and removing finger 1 must NOT cause a camera jump when pointers 2 & 3 move.
+  // 3. A 3rd pointer joining during pinch and removing finger 1 must NOT cause a camera jump when pointers 2 & 3 move,
+  //    and the surviving pair must still actively zoom (away from max clamp) with its moving midpoint anchored within <= 1 CSS px.
   firePtr("pointerdown", { pointerId: 12, pointerType: "touch", clientX: 980, clientY: 620 });
   firePtr("pointerup", { pointerId: 10, pointerType: "touch", clientX: p1Clamp.x, clientY: p1Clamp.y });
   const camBeforeThirdMove = orrery.getMotionState().cam;
-  // Tiny 2px move on pointer 11 while pointer 12 stays at (980, 620).
-  firePtr("pointermove", { pointerId: 11, pointerType: "touch", clientX: p2Clamp.x - 2, clientY: p2Clamp.y });
+  // Tiny 2px move on pointer 11 while pointer 12 stays at (980, 620) must not jump.
+  const p11Tiny = { x: p2Clamp.x - 2, y: p2Clamp.y };
+  const p12Pos = { x: 980, y: 620 };
+  firePtr("pointermove", { pointerId: 11, pointerType: "touch", clientX: p11Tiny.x, clientY: p11Tiny.y });
   const camAfterThirdMove = orrery.getMotionState().cam;
   expect(Math.abs(camAfterThirdMove.scale - camBeforeThirdMove.scale)).toBeLessThan(0.05);
   expect(Math.abs(camAfterThirdMove.x - camBeforeThirdMove.x)).toBeLessThan(15);
   expect(Math.abs(camAfterThirdMove.y - camBeforeThirdMove.y)).toBeLessThan(15);
-  firePtr("pointerup", { pointerId: 11, pointerType: "touch", clientX: p2Clamp.x - 2, clientY: p2Clamp.y });
-  firePtr("pointerup", { pointerId: 12, pointerType: "touch", clientX: 980, clientY: 620 });
+  // Now pinch pointer 11 meaningfully toward pointer 12 (away from max clamp) and verify scale ratio + midpoint anchor (<= 1 CSS px).
+  const distBeforeSurviving = Math.hypot(p11Tiny.x - p12Pos.x, p11Tiny.y - p12Pos.y);
+  const midBeforeSurviving = { x: (p11Tiny.x + p12Pos.x) / 2, y: (p11Tiny.y + p12Pos.y) / 2 };
+  const worldUnderSurvivingMid = screenToWorldLocal(midBeforeSurviving.x, midBeforeSurviving.y, camAfterThirdMove);
+  const p11Inward = { x: 1040, y: 560 };
+  const distAfterSurviving = Math.hypot(p11Inward.x - p12Pos.x, p11Inward.y - p12Pos.y);
+  const midAfterSurviving = { x: (p11Inward.x + p12Pos.x) / 2, y: (p11Inward.y + p12Pos.y) / 2 };
+  firePtr("pointermove", { pointerId: 11, pointerType: "touch", clientX: p11Inward.x, clientY: p11Inward.y });
+  const camAfterSurviving = orrery.getMotionState().cam;
+  const expectedSurvivingScale = camAfterThirdMove.scale * (distAfterSurviving / distBeforeSurviving);
+  expect(camAfterSurviving.scale).toBeLessThan(camAfterThirdMove.scale);
+  expect(Math.abs(camAfterSurviving.scale - expectedSurvivingScale)).toBeLessThan(0.02);
+  const projectedSurvivingMid = orrery.projectWorldPoint(worldUnderSurvivingMid.x, worldUnderSurvivingMid.y, camAfterSurviving, width, height);
+  expect(Math.hypot(projectedSurvivingMid.x - midAfterSurviving.x, projectedSurvivingMid.y - midAfterSurviving.y)).toBeLessThanOrEqual(1);
+  firePtr("pointerup", { pointerId: 11, pointerType: "touch", clientX: p11Inward.x, clientY: p11Inward.y });
+  firePtr("pointerup", { pointerId: 12, pointerType: "touch", clientX: p12Pos.x, clientY: p12Pos.y });
 });
 
 test("G51 camera, wheel, pinch: Place-mode pinch, pointercancel, and lostpointercapture restore exact pre-gesture retry snapshot once, block provisional Confirm/Enter, and survive trailing moves/clicks", async () => {
@@ -8440,7 +8457,7 @@ test("G51 camera, wheel, pinch: pinch-end immediate persistence, visibilitychang
     }
   });
 
-  // 1. Unmoved 2-finger tap (both on fresh world and while temporary keeper framing is open) does NOT write camera preference.
+  // 1. Unmoved 2-finger tap (including zero-delta pointermove on both fresh world and temporarily framed map) does NOT write camera preference.
   const t1 = await loadTheme({ snapshot: makeWorldSnap() as unknown as ReturnType<typeof fixtureSnapshot>, width: 1200 });
   const stage1 = t1.dom.byId.get("stage")!;
   const firePtr1 = (type: string, ev: Record<string, unknown>) => {
@@ -8448,12 +8465,16 @@ test("G51 camera, wheel, pinch: pinch-end immediate persistence, visibilitychang
   };
   firePtr1("pointerdown", { pointerId: 1, pointerType: "touch", clientX: 400, clientY: 360 });
   firePtr1("pointerdown", { pointerId: 2, pointerType: "touch", clientX: 600, clientY: 360 });
+  firePtr1("pointermove", { pointerId: 1, pointerType: "touch", clientX: 400, clientY: 360 });
+  firePtr1("pointermove", { pointerId: 2, pointerType: "touch", clientX: 600, clientY: 360 });
   firePtr1("pointerup", { pointerId: 2, pointerType: "touch", clientX: 600, clientY: 360 });
   firePtr1("pointerup", { pointerId: 1, pointerType: "touch", clientX: 400, clientY: 360 });
   expect(t1.storage.get("rooms.portal.pref.orrery.cam.g51persist1")).toBeUndefined();
   await t1.click(t1.byKey("orbit:keeper-one")!);
   firePtr1("pointerdown", { pointerId: 21, pointerType: "touch", clientX: 400, clientY: 360 });
   firePtr1("pointerdown", { pointerId: 22, pointerType: "touch", clientX: 600, clientY: 360 });
+  firePtr1("pointermove", { pointerId: 21, pointerType: "touch", clientX: 400, clientY: 360 });
+  firePtr1("pointermove", { pointerId: 22, pointerType: "touch", clientX: 600, clientY: 360 });
   firePtr1("pointerup", { pointerId: 22, pointerType: "touch", clientX: 600, clientY: 360 });
   firePtr1("pointerup", { pointerId: 21, pointerType: "touch", clientX: 400, clientY: 360 });
   expect(t1.storage.get("rooms.portal.pref.orrery.cam.g51persist1")).toBeUndefined();
