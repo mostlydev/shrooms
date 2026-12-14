@@ -9095,7 +9095,7 @@ export class TalkingStickService {
   private isRoomMutedForOverdueBlockerCheck(room: PathRoomRow): boolean {
     if (room.state === "closed" || Boolean(room.archived_at)) return true;
     if (this.roomDown.phase(room.room_id)) return true;
-    if (this.roomMoves.source(room.room_id) || this.roomMoves.destination(room.room_id)) return true;
+    if (this.roomMoves.source(room.room_id) || this.roomMoves.retainRoom(room.room_id)) return true;
     return false;
   }
 

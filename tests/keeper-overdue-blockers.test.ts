@@ -20,6 +20,7 @@ import { Server } from "../src/server/daemon.js";
 import { ServerStore } from "../src/server/state.js";
 import type { Runtime } from "../src/cli/runtime.js";
 import { DEFAULT_KEEPER_BLOCKER_CHECK_MS } from "../src/keeper-overdue-blockers.js";
+import { ROOM_DECLARATION_FILE } from "../src/path-resolution.js";
 
 const HOST = "overdue-test-host";
 const OPERATOR = "human:operator";
@@ -1206,5 +1207,233 @@ describe("G49 overdue blocker checks and explicit waiting-for-operator deferrals
       "SELECT inbox_id, reason FROM keeper_blocker_waits WHERE wait_id = ?"
     ).get(noKeeperWait.wait_id);
     expect(preserved).toEqual({ inbox_id: null, reason: "NO_KEEPER_OPERATOR_WAIT" });
+  });
+
+  test("mutes overdue blocker sweeps on an unfinished move destination and delivers once on original deadline after finishRoomMove while skipping resolved or wait-superseded blockers", async () => {
+    const h = makeHarness({ startIso: "2026-12-14T12:00:00.000Z" });
+    const pid = 45001;
+    const started = "2026-12-14T11:55:00Z";
+    h.registerAndDesignate(h.service, "keeper-a", KEEPER_A, THREAD_A, pid, started, [h.roomId]);
+
+    // Begin a real room move and open its destination (unfinished: completed_at IS NULL).
+    const destDirRaw = path.join(h.root, "moved-destination");
+    fs.mkdirSync(destDirRaw, { recursive: true });
+    const destDir = fs.realpathSync(destDirRaw);
+    h.service.beginRoomMove({ room_id: h.roomId, actor: OPERATOR, destination: destDir, plan: { panes: [], workers: [] } });
+    const { attempt_id } = h.service.startRoomDown({ room_id: h.roomId, agent_id: OPERATOR, timeout_ms: 0 });
+    h.service.prepareRoomDownStops(h.roomId, OPERATOR, attempt_id, []);
+    h.service.claimRoomDownStop(h.roomId, OPERATOR, attempt_id, MEMBER, "stop");
+    h.service.recordRoomDownStop(h.roomId, OPERATOR, attempt_id, MEMBER, "stop", "manual", "External");
+    expect(h.service.finishRoomDown(h.roomId, OPERATOR, attempt_id).phase).toBe("down");
+    const snapshot = h.service.moveSnapshot(h.roomId, OPERATOR);
+    fs.mkdirSync(path.dirname(path.join(destDir, ROOM_DECLARATION_FILE)), { recursive: true });
+    fs.copyFileSync(path.join(h.workspace, ROOM_DECLARATION_FILE), path.join(destDir, ROOM_DECLARATION_FILE));
+    const move = h.service.openMoveDestination(h.roomId, OPERATOR, snapshot);
+    const destRoomId = move.destination_room_id!;
+    expect(destRoomId).toBeTruthy();
+
+    // Join a member in the unfinished destination and add 3 tracked blockers at T0.
+    const joinedDest = h.service.joinPath({ agent_id: MEMBER, context_path: destDir });
+    expect(joinedDest.room_id).toBe(destRoomId);
+    const t0Ms = h.now().getTime();
+    const expectedDueIso = new Date(t0Ms + DEFAULT_KEEPER_BLOCKER_CHECK_MS).toISOString();
+    const bOpen = h.service.addBlocker({ room_id: destRoomId, agent_id: MEMBER, body: "Still open after move?" });
+    const bResolved = h.service.addBlocker({ room_id: destRoomId, agent_id: MEMBER, body: "Resolved during move?" });
+    const bWaited = h.service.addBlocker({ room_id: destRoomId, agent_id: MEMBER, body: "Explicitly waited during move?" });
+    await h.service.flushWakes(destRoomId);
+    const waitRec = h.service.recordKeeperBlockerWait({
+      room_id: destRoomId,
+      blocker_id: bWaited.blocker_id,
+      agent_id: OPERATOR,
+      is_operator: true,
+      asked_operator: true,
+      until: "40m",
+      reason: "Operator reviewing after move"
+    });
+    const requestsBefore = h.requests.length;
+
+    // Advance past T0 + 15m while the move is still unfinished: destination MUST be muted with 0 writes and 0 check rows.
+    h.advanceMs(20 * 60_000);
+    const mutedSweep = await h.service.sweepOverdueKeeperBlockers({ now: h.now() });
+    expect(mutedSweep.skipped_muted).toBeGreaterThanOrEqual(1); // unfinished destination muted
+    expect(mutedSweep.reserved_checks).toBe(0);
+    expect(mutedSweep.delivered_batches).toBe(0);
+    expect(h.requests).toHaveLength(requestsBefore);
+    expect(h.service.db.prepare<[string], { n: number }>(
+      "SELECT COUNT(*) AS n FROM keeper_blocker_checks WHERE room_id = ?"
+    ).get(destRoomId)!.n).toBe(0);
+
+    // Resolve bResolved before completion, advance to T0 + 25m, and complete the move.
+    h.service.sendMessage({ room_id: destRoomId, agent_id: OPERATOR, body: "Resolved in flight", resolves: bResolved.blocker_id });
+    h.advanceMs(5 * 60_000); // T0 + 25m
+    h.service.finishRoomMove(h.roomId, OPERATOR);
+
+    // Next sweep delivers exactly ONE initial_overdue check (for bOpen only) on the original created_at + 15m deadline.
+    const postSweep = await h.service.sweepOverdueKeeperBlockers({ now: h.now() });
+    expect(postSweep.reserved_checks).toBe(1);
+    expect(postSweep.delivered_batches).toBe(1);
+    expect(h.requests).toHaveLength(requestsBefore + 1);
+    const openCheckRow = h.service.db.prepare<[string, number], { check_kind: string; due_at: string; status: string }>(
+      "SELECT check_kind, due_at, status FROM keeper_blocker_checks WHERE room_id = ? AND blocker_id = ?"
+    ).get(destRoomId, Number(bOpen.blocker_id.slice(1)))!;
+    expect(openCheckRow).toEqual({
+      check_kind: "initial_overdue",
+      due_at: expectedDueIso,
+      status: "queued"
+    });
+    const deliveredText = h.requests.at(-1)!.text;
+    expect(deliveredText).toContain(bOpen.blocker_id);
+    expect(deliveredText).toContain("25m");
+    expect(deliveredText).not.toContain(bResolved.blocker_id);
+    expect(deliveredText).not.toContain(bWaited.blocker_id);
+
+    // Repeated sweep sends zero duplicates.
+    const dupSweep = await h.service.sweepOverdueKeeperBlockers({ now: h.now() });
+    expect(dupSweep.reserved_checks).toBe(0);
+    expect(h.requests).toHaveLength(requestsBefore + 1);
+
+    // Advance to T0 + 40m (wait review_at): delivers strictly ONE wait_expired check for bWaited's wait_id, still zero for bResolved.
+    h.advanceMs(15 * 60_000);
+    const waitSweep = await h.service.sweepOverdueKeeperBlockers({ now: h.now() });
+    expect(waitSweep.reserved_checks).toBe(1);
+    expect(waitSweep.delivered_batches).toBe(1);
+    expect(h.requests).toHaveLength(requestsBefore + 2);
+    const waitCheckRow = h.service.db.prepare<[string, number], { check_kind: string; wait_id: number; due_at: string; status: string }>(
+      "SELECT check_kind, wait_id, due_at, status FROM keeper_blocker_checks WHERE room_id = ? AND blocker_id = ?"
+    ).get(destRoomId, Number(bWaited.blocker_id.slice(1)))!;
+    expect(waitCheckRow).toEqual({
+      check_kind: "wait_expired",
+      wait_id: waitRec.wait_id,
+      due_at: waitRec.review_at,
+      status: "queued"
+    });
+    expect(h.service.db.prepare<[string, number], { n: number }>(
+      "SELECT COUNT(*) AS n FROM keeper_blocker_checks WHERE room_id = ? AND blocker_id = ?"
+    ).get(destRoomId, Number(bResolved.blocker_id.slice(1)))!.n).toBe(0);
+  });
+
+  test.each(["can_send", "on_queue"] as const)(
+    "pre-dispatch gate unwinds overdue check pre-write with zero transport writes when room becomes an unfinished move destination before %s, then delivers once on original deadline after finishRoomMove",
+    async (gate) => {
+      const h = makeHarness({ startIso: "2026-12-14T12:00:00.000Z" });
+      const pid = 45101;
+      const started = "2026-12-14T11:55:00Z";
+      h.registerAndDesignate(h.service, "keeper-a", KEEPER_A, THREAD_A, pid, started, [h.room2Id]);
+
+      const t0Ms = h.now().getTime();
+      const expectedDueIso = new Date(t0Ms + DEFAULT_KEEPER_BLOCKER_CHECK_MS).toISOString();
+      const blocker = h.service.addBlocker({ room_id: h.room2Id, agent_id: MEMBER, body: `Move race at ${gate}?` });
+      await h.service.flushWakes(h.room2Id);
+      const requestsBefore = h.requests.length;
+
+      // Advance to T0 + 20m: sweep reserves the check, then room2 becomes an unfinished move destination right before gate check.
+      h.advanceMs(20 * 60_000);
+      const destCanonicalPath = h.service.db.prepare<[string], { canonical_path: string }>(
+        "SELECT canonical_path FROM path_rooms WHERE room_id = ?"
+      ).get(h.room2Id)!.canonical_path;
+      let moveInjected = false;
+      const injectUnfinishedMove = () => {
+        if (moveInjected) return;
+        moveInjected = true;
+        h.service.db.prepare(`
+          INSERT INTO room_moves (source_room_id, destination_path, destination_room_id, snapshot_id, plan_json, started_at, completed_at)
+          VALUES (?, ?, ?, NULL, ?, ?, NULL)
+        `).run(h.roomId, destCanonicalPath, h.room2Id, JSON.stringify({ panes: [], workers: [] }), h.now().toISOString());
+      };
+
+      h.setDeliver(async (req) => {
+        if (gate === "can_send") {
+          injectUnfinishedMove();
+          if (req.can_send && !req.can_send()) return { outcome: "failed", error: "not_admitted" };
+        } else {
+          if (req.can_send && !req.can_send()) return { outcome: "failed", error: "not_admitted" };
+          injectUnfinishedMove();
+          if (req.on_queue && !req.on_queue()) return { outcome: "failed", error: "not_admitted" };
+        }
+        h.requests.push(req);
+        return { outcome: "queued" };
+      });
+
+      const raced = await h.service.sweepOverdueKeeperBlockers({ now: h.now() });
+      expect(raced.delivered_batches).toBe(0);
+      expect(raced.failed_batches).toBe(0);
+      expect(h.requests).toHaveLength(requestsBefore);
+      // Fresh claim must be unwound cleanly pre-write (0 rows left in keeper_blocker_checks).
+      expect(h.service.db.prepare<[string], { n: number }>(
+        "SELECT COUNT(*) AS n FROM keeper_blocker_checks WHERE room_id = ?"
+      ).get(h.room2Id)!.n).toBe(0);
+
+      // Complete the move via real finishRoomMove, advance to T0 + 25m, and verify one check on original deadline.
+      h.service.finishRoomMove(h.roomId, OPERATOR);
+      h.advanceMs(5 * 60_000);
+      h.setDeliver(undefined);
+      const post = await h.service.sweepOverdueKeeperBlockers({ now: h.now() });
+      expect(post.reserved_checks).toBe(1);
+      expect(post.delivered_batches).toBe(1);
+      expect(h.requests).toHaveLength(requestsBefore + 1);
+      const deliveredRow = h.service.db.prepare<[string, number], { check_kind: string; due_at: string; status: string }>(
+        "SELECT check_kind, due_at, status FROM keeper_blocker_checks WHERE room_id = ? AND blocker_id = ?"
+      ).get(h.room2Id, Number(blocker.blocker_id.slice(1)))!;
+      expect(deliveredRow).toEqual({
+        check_kind: "initial_overdue",
+        due_at: expectedDueIso,
+        status: "queued"
+      });
+      expect(h.requests.at(-1)!.text).toContain("25m");
+    }
+  );
+
+  test("preserves completed-source mute independently via roomMoves.source() even when roomDown phase is absent and room is open and unarchived", async () => {
+    const h = makeHarness({ startIso: "2026-12-14T12:00:00.000Z" });
+    const pid = 45201;
+    const started = "2026-12-14T11:55:00Z";
+    h.registerAndDesignate(h.service, "keeper-a", KEEPER_A, THREAD_A, pid, started, [h.roomId]);
+
+    // Add a tracked blocker on the source room before completing a real move.
+    h.service.addBlocker({ room_id: h.roomId, agent_id: MEMBER, body: "Completed source blocker?" });
+    await h.service.flushWakes(h.roomId);
+
+    const destDirRaw = path.join(h.root, "completed-source-dest");
+    fs.mkdirSync(destDirRaw, { recursive: true });
+    const destDir = fs.realpathSync(destDirRaw);
+    h.service.beginRoomMove({ room_id: h.roomId, actor: OPERATOR, destination: destDir, plan: { panes: [], workers: [] } });
+    const { attempt_id } = h.service.startRoomDown({ room_id: h.roomId, agent_id: OPERATOR, timeout_ms: 0 });
+    h.service.prepareRoomDownStops(h.roomId, OPERATOR, attempt_id, []);
+    h.service.claimRoomDownStop(h.roomId, OPERATOR, attempt_id, MEMBER, "stop");
+    h.service.recordRoomDownStop(h.roomId, OPERATOR, attempt_id, MEMBER, "stop", "manual", "External");
+    expect(h.service.finishRoomDown(h.roomId, OPERATOR, attempt_id).phase).toBe("down");
+    const snapshot = h.service.moveSnapshot(h.roomId, OPERATOR);
+    fs.mkdirSync(path.dirname(path.join(destDir, ROOM_DECLARATION_FILE)), { recursive: true });
+    fs.copyFileSync(path.join(h.workspace, ROOM_DECLARATION_FILE), path.join(destDir, ROOM_DECLARATION_FILE));
+    h.service.openMoveDestination(h.roomId, OPERATOR, snapshot);
+    h.service.finishRoomMove(h.roomId, OPERATOR);
+
+    // Clear the room_down record on source so roomMoves.source() is the SOLE reason the completed source is muted.
+    h.service.db.prepare("DELETE FROM room_down_attempts WHERE room_id = ?").run(h.roomId);
+    const sourceRoom = h.service.db.prepare<[string], { state: string; archived_at: string | null }>(
+      "SELECT state, archived_at FROM path_rooms WHERE room_id = ?"
+    ).get(h.roomId)!;
+    const sourceMove = h.service.db.prepare<[string], { completed_at: string | null }>(
+      "SELECT completed_at FROM room_moves WHERE source_room_id = ?"
+    ).get(h.roomId)!;
+    const downRows = h.service.db.prepare<[string], { n: number }>(
+      "SELECT COUNT(*) AS n FROM room_down_attempts WHERE room_id = ?"
+    ).get(h.roomId)!.n;
+    expect(sourceRoom.state).toBe("idle");
+    expect(sourceRoom.state).not.toBe("closed");
+    expect(sourceRoom.archived_at).toBeNull();
+    expect(downRows).toBe(0);
+    expect(sourceMove.completed_at).not.toBeNull();
+
+    const requestsBefore = h.requests.length;
+    h.advanceMs(20 * 60_000);
+    const sweep = await h.service.sweepOverdueKeeperBlockers({ now: h.now() });
+    expect(sweep.skipped_muted).toBeGreaterThanOrEqual(1);
+    expect(sweep.reserved_checks).toBe(0);
+    expect(sweep.delivered_batches).toBe(0);
+    expect(h.requests).toHaveLength(requestsBefore);
+    expect(h.service.db.prepare<[string], { n: number }>(
+      "SELECT COUNT(*) AS n FROM keeper_blocker_checks WHERE room_id = ?"
+    ).get(h.roomId)!.n).toBe(0);
   });
 });
