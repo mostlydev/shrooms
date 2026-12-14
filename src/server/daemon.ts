@@ -1143,6 +1143,31 @@ export class Server {
   }
 
   /**
+   * Dedicated server-side sweep for overdue open blockers and expired explicit
+   * keeper waits. Independent of room_idle_watch: never emits room events,
+   * never auto-wakes pre-upgrade blockers, never steers or starts sessions.
+   */
+  async checkOverdueKeeperBlockers(options?: { now?: Date; check_interval_ms?: number }) {
+    const bridge = this.bridge;
+    if (this.shuttingDown || !bridge?.checkOverdueKeeperBlockers) {
+      return {
+        checked_rooms: 0,
+        reserved_checks: 0,
+        dispatched_batches: 0,
+        delivered_batches: 0,
+        failed_batches: 0,
+        ambiguous_batches: 0,
+        skipped_muted: 0,
+        skipped_legacy: 0
+      };
+    }
+    return bridge.checkOverdueKeeperBlockers({
+      now: options?.now ?? this.now(),
+      ...(options?.check_interval_ms !== undefined ? { check_interval_ms: options.check_interval_ms } : {})
+    });
+  }
+
+  /**
    * G53: Periodic server-side sweep for open rooms with open goals that have
    * been continuously idle room-wide (default 15 minutes). Evaluates actual
    * worker/turn/input/ownership activity, wakes one verified current liaison

@@ -332,6 +332,27 @@ export class TalkingStickCommands {
     return this.service.listBlockers(input);
   }
 
+  listOverdueBlockers(
+    identity: DerivedIdentity | undefined,
+    input: Omit<Parameters<TalkingStickService["listOverdueBlockers"]>[0], "viewer"> = {}
+  ) {
+    return this.service.listOverdueBlockers({
+      ...input,
+      ...(identity ? { viewer: { agent_id: identity.agent_id, process_metadata: identity.process_metadata } } : {})
+    });
+  }
+
+  recordKeeperBlockerWait(
+    identity: DerivedIdentity,
+    input: Omit<Parameters<TalkingStickService["recordKeeperBlockerWait"]>[0], "agent_id" | "process_metadata">
+  ) {
+    return this.service.recordKeeperBlockerWait({
+      ...input,
+      agent_id: identity.agent_id,
+      process_metadata: identity.process_metadata
+    });
+  }
+
   getBlockerCounts() {
     return this.service.getBlockerCounts();
   }

@@ -123,6 +123,15 @@ interface PortalNeed {
   remedy?: "room.delete";
   /** Held-delivery entries only: the unacknowledged room, token and CLI remedy that clears it. */
   held_delivery?: { room_id: string; token: string; command: string };
+  /** Overdue blocker attention metadata (age and delivery/wait state; never carries private wait reasons). */
+  overdue_blocker?: {
+    age_ms: number;
+    age_label: string;
+    state: string;
+    state_label: string;
+    review_at?: string | null;
+    check_status: string;
+  };
 }
 
 /** Explicitly read-only: no schema migration, profile setup, presence or wake dispatch. */
@@ -153,7 +162,17 @@ function blockerView(blocker: RoomBlocker) {
   return {
     id: blocker.blocker_id, title: firstLine(blocker.body), body: blocker.body,
     author_id: blocker.author_agent_id, created_at: blocker.created_at, goal_id: blocker.goal_id ?? null,
-    needs_reconfirm: blocker.needs_reconfirm === true
+    needs_reconfirm: blocker.needs_reconfirm === true,
+    ...(blocker.overdue ? {
+      overdue: {
+        age_ms: blocker.overdue.age_ms,
+        age_label: blocker.overdue.age_label,
+        state: blocker.overdue.state,
+        state_label: blocker.overdue.state_label,
+        review_at: blocker.overdue.explicit_wait?.review_at ?? null,
+        check_status: blocker.overdue.check_status
+      }
+    } : {})
   };
 }
 
@@ -258,7 +277,7 @@ function inviteMenu(read: GetRoomStateResult, move: string | undefined, server: 
   }) }];
 }
 
-function buildRoomData(service: TalkingStickService, server: ServerSnapshot, availability: InviteAvailability) {
+function buildRoomData(service: TalkingStickService, server: ServerSnapshot, availability: InviteAvailability, now: Date) {
   const roster = service.listRooms({ read_only: true }).rooms.map(room => ({
     ...service.getRoomState({ room_id: room.room_id, read_only: true }),
     move: room.move
@@ -328,7 +347,7 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
     const workersUnavailable = server.kind !== "none" && server.kind !== "ready";
     const name = roomShortName(room);
     const goals = service.listGoals({ room_id: room.room_id, all: true }).map(goalView);
-    const blockers = service.listBlockers({ room_id: room.room_id }).map(blockerView);
+    const blockers = service.listBlockers({ room_id: room.room_id, now }).map(blockerView);
     // One step closes the whole room: its workers are stopped and its other members removed, then it is archived or deleted.
     // An archived room keeps its workers' stopped records to start again after Restore; a deleted one removes them.
     // A keeper belongs to no room, so closing one never stops it.
@@ -411,9 +430,13 @@ function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[], now: Date, arc
   for (const room of rooms) {
     if (room.state === "down") continue;
     for (const blocker of room.blockers) {
+      const overdueSummary = blocker.overdue
+        ? `${blocker.title} · open ${blocker.overdue.age_label} (${blocker.overdue.state_label})`
+        : blocker.title;
       blockers.push({
         id: `blocker:${room.id}:${blocker.id}`, kind: "blocker", room_id: room.id, subject_id: blocker.id,
-        summary: blocker.title, actions: ["blocker.answer"], informational: false
+        summary: overdueSummary, actions: ["blocker.answer"], informational: false,
+        ...(blocker.overdue ? { overdue_blocker: blocker.overdue } : {})
       });
       if (blocker.needs_reconfirm) reconfirm.push({
         id: `reconfirm:blocker:${room.id}:${blocker.id}`, kind: "reconfirm", room_id: room.id, subject_id: blocker.id,
@@ -537,7 +560,7 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
   availability: InviteAvailability = new Map(), serverKeepers: readonly ServerKeeper[] = []) {
   const serverRun = new Map(serverKeepers.map(keeper => [keeper.alias, keeper]));
   const serverUp = server.kind === "ready" && server.daemon === "running";
-  const { rooms, routed } = service ? buildRoomData(service, server, availability) : {
+  const { rooms, routed } = service ? buildRoomData(service, server, availability, now) : {
     rooms: [],
     routed: routeHeadlessWorkers(server, {
       membersForSession: () => [],

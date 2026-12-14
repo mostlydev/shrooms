@@ -71,7 +71,8 @@ export function renderBlockersMenu(panel: BlockersPanel, height: number, width: 
     panel.rows.slice(start, start + capacity).forEach((row, index) => {
       const selected = start + index === panel.selected;
       const body = sanitizeChatText(row.body).replace(/\s+/g, " ");
-      const label = `${selected ? "›" : " "} ${reconfirmLabel(row.blocker_id, row.needs_reconfirm)}  ${body}`;
+      const overdueBadge = row.overdue ? ` [${row.overdue.age_label} · ${row.overdue.state_label}]` : "";
+      const label = `${selected ? "›" : " "} ${reconfirmLabel(row.blocker_id, row.needs_reconfirm)}${overdueBadge}  ${body}`;
       menu.push(selected ? paintStyle(context.color,
         `1;${themeStyle("selection", context.color_mode, true)};${themeStyle("selectionText", context.color_mode)}`, label) : label);
     });
@@ -83,8 +84,11 @@ export function renderBlockersMenu(panel: BlockersPanel, height: number, width: 
       sanitizeChatText(context.name_of?.(blocker.author_agent_id) ?? blocker.author_agent_id));
     const raised = formatChatTime(blocker.created_at, context.now);
     const range = page.total > page.pageSize ? ` · ${page.start + 1}–${page.end}/${page.total}` : "";
+    const overdueMeta = blocker.overdue
+      ? ` · open ${blocker.overdue.age_label} (${blocker.overdue.state_label}${blocker.overdue.explicit_wait?.reason ? ` — ${sanitizeChatText(blocker.overdue.explicit_wait.reason)}` : ""})`
+      : "";
     if (preview) menu.push("");
-    menu.push(`${id} · ${author} · ${raised}${range}`, ...page.lines);
+    menu.push(`${id} · ${author} · ${raised}${overdueMeta}${range}`, ...page.lines);
     menu.push(dim(context, panel.reading ? (blocker.needs_reconfirm ? "c confirm · r resolve · Esc back" : "↑↓ scroll · r resolve · Esc back")
       : page.total > page.pageSize ? "PgUp/PgDn scroll · Esc close" : "Esc close"));
   }
@@ -101,7 +105,7 @@ export const CHAT_COMMANDS: ChatCommandInfo[] = [
   { name: "quit", usage: "/quit", description: "leave the chat" },
   { name: "members", usage: "/members", description: "invite a harness or choose a member (right-click status with --fullscreen --mouse)" },
   { name: "invite", usage: "/invite [harness] [--model <model>] [--headless|--pane] [--restricted]", description: "invite one harness to this room (optionally with a configured model); starts headless outside Herdr or tmux" },
-  { name: "blockers", usage: "/blockers [show ID | add <question> | confirm ID… | confirm all | withdraw ID <reason>]", description: "read and manage room blockers" },
+  { name: "blockers", usage: "/blockers [show ID | add <question> | confirm ID… | confirm all | wait ID <duration|ISO> <reason> | withdraw ID <reason>]", description: "read and manage room blockers" },
   { name: "resolve", usage: "/resolve ID <answer>", description: "post a room message and close a blocker" },
   { name: "who", usage: "/who [actions]", description: "members and who has the stick; actions manages a member or worker" },
   { name: "worker", usage: "/worker interrupt|steer <worker>", description: "interrupt or steer a headless worker in this room" },

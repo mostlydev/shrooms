@@ -7,6 +7,7 @@ export interface ParsedCommand {
 const BOOLEAN_FLAGS = new Set([
   "all",
   "archived",
+  "asked-operator",
   "choose",
   "cancel",
   "copy",

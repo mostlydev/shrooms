@@ -1249,6 +1249,58 @@ const migrations: Migration[] = [
       ALTER TABLE keeper_deliveries ADD COLUMN recovery_provenance TEXT NOT NULL DEFAULT 'legacy';
       ALTER TABLE visitor_reply_deliveries ADD COLUMN auto_rearm_eligible INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE visitor_reply_deliveries ADD COLUMN recovery_provenance TEXT NOT NULL DEFAULT 'legacy';`
+  }, {
+    id: 67,
+    name: "keeper_overdue_blocker_checks",
+    up: `ALTER TABLE room_blockers ADD COLUMN overdue_check_provenance TEXT NOT NULL DEFAULT 'legacy';
+      ALTER TABLE room_keepers ADD COLUMN designation_epoch TEXT NOT NULL DEFAULT 'legacy';
+      CREATE TABLE keeper_blocker_waits (
+        wait_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        room_id TEXT NOT NULL REFERENCES path_rooms(room_id) ON DELETE CASCADE,
+        blocker_id INTEGER NOT NULL,
+        inbox_id TEXT,
+        agent_id TEXT,
+        harness_session_id TEXT,
+        host_id TEXT,
+        transport TEXT,
+        designation_epoch TEXT,
+        reason TEXT NOT NULL,
+        review_at TEXT NOT NULL,
+        asked_operator INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        created_by_agent_id TEXT NOT NULL,
+        superseded_at TEXT,
+        retired_reason TEXT
+      );
+      CREATE INDEX keeper_blocker_waits_open ON keeper_blocker_waits (room_id, blocker_id, superseded_at);
+      CREATE TABLE keeper_blocker_checks (
+        check_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        room_id TEXT NOT NULL REFERENCES path_rooms(room_id) ON DELETE CASCADE,
+        blocker_id INTEGER NOT NULL,
+        designation_epoch TEXT NOT NULL,
+        check_kind TEXT NOT NULL CHECK (check_kind IN ('initial_overdue', 'wait_expired')),
+        wait_id INTEGER NOT NULL DEFAULT 0,
+        token TEXT NOT NULL,
+        inbox_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        harness_session_id TEXT NOT NULL,
+        host_id TEXT NOT NULL,
+        transport TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('dispatching', 'queued', 'woken', 'ambiguous', 'failed', 'retired')),
+        delivery_mode TEXT,
+        error TEXT,
+        error_detail TEXT,
+        due_at TEXT NOT NULL,
+        claimed_at TEXT NOT NULL,
+        attempted_at TEXT,
+        acknowledged_at TEXT,
+        retired_at TEXT,
+        retired_reason TEXT,
+        UNIQUE (room_id, blocker_id, designation_epoch, check_kind, wait_id)
+      );
+      CREATE INDEX keeper_blocker_checks_token ON keeper_blocker_checks (token);
+      CREATE INDEX keeper_blocker_checks_inbox ON keeper_blocker_checks (inbox_id, status, acknowledged_at);
+      CREATE INDEX keeper_blocker_checks_room ON keeper_blocker_checks (room_id, blocker_id, status);`
   }
 ];
 

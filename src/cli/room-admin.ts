@@ -18,7 +18,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { ROOM_DECLARATION_FILE, insideNestedRepository, isWithinOrSame, readDeclaration, resolveContextPath } from "../path-resolution.js";
 import { HUMAN_CHAT_SESSION_KIND } from "../types.js";
-import type { KeeperInboxDeliveryGaps, LostMember, PathRoom, RoomActivity, RoomBlocker, RoomBlockerEvent, RoomGoal, RoomGoalEvent, RoomMember, RoomKeeperSummary, SetGoalWithRollup } from "../types.js";
+import type { KeeperInboxDeliveryGaps, LostMember, OverdueBlockerSummary, PathRoom, RoomActivity, RoomBlocker, RoomBlockerEvent, RoomGoal, RoomGoalEvent, RoomMember, RoomKeeperSummary, SetGoalWithRollup } from "../types.js";
+import { formatOverdueBlockerSummaryLine } from "../keeper-overdue-blockers.js";
 import { isSetGoalId } from "../room-sets.js";
 import { setGoalRollupLabel } from "./set-status.js";
 import { describeLossCause, describeLossCauseShort, isDormant } from "../lost-member.js";
@@ -143,18 +144,31 @@ function formatKeeper(inbox: RoomKeeperSummary | null): string {
   const manual = inbox.manual_failed ?? 0;
   const legacy = inbox.legacy_failed ?? 0;
   const inFlight = inbox.in_flight_unknown ?? 0;
+  const overdue = inbox.overdue_blockers ?? 0;
   const breakdown = [
     recoverable > 0 ? `${recoverable} recoverable` : "",
     manual > 0 ? `${manual} manual review${legacy > 0 ? ` (${legacy} pre-upgrade)` : ""}` : "",
-    inFlight > 0 ? `${inFlight} in-flight` : ""
+    inFlight > 0 ? `${inFlight} in-flight` : "",
+    overdue > 0 ? `${overdue} overdue ${overdue === 1 ? "blocker" : "blockers"}` : ""
   ].filter(Boolean);
   const detailBits = [
     ...breakdown,
     (recoverable > 0 || manual > 0) && inbox.failed_error ? `latest: ${sanitizeChatText(inbox.failed_error)}` : ""
   ].filter(Boolean);
   const detail = detailBits.length ? ` (${detailBits.join("; ")})` : "";
-  const guidance = manual > 0 || inFlight > 0 ? " · check /goals or tt room brief / tt events" : "";
+  const guidance = manual > 0 || inFlight > 0 || overdue > 0 ? " · check /blockers, /goals, or tt room brief / tt events" : "";
   return `Keeper ${inbox.alias} (${sanitizeChatText(inbox.agent_id)}, ${process}, ${inbox.transport}) · ${inbox.pending} pending · ${inbox.unconfirmed} unconfirmed · ${inbox.failed} failed${detail}${guidance}`;
+}
+
+function formatKeeperOverdueBlockers(items: OverdueBlockerSummary[]): string[] {
+  const lines = [
+    `Overdue open blockers remain (not all clear): ${items.length} ${items.length === 1 ? "decision" : "decisions"}.`
+  ];
+  for (const item of items) {
+    lines.push(`  ${sanitizeChatText(formatOverdueBlockerSummaryLine(item, true))}`);
+  }
+  lines.push("Resolve, withdraw, or record an explicit wait (`tt blocker wait B<N> --until <duration> --asked-operator \"<reason>\" --in <room>`) only after asking the operator.");
+  return lines;
 }
 
 function formatKeeperDeliveryGaps(gaps: KeeperInboxDeliveryGaps): string[] {
@@ -222,6 +236,9 @@ export async function handleKeeperCommand(
           }
           if (page.delivery_gaps) {
             lines.push(...formatKeeperDeliveryGaps(page.delivery_gaps));
+          }
+          if (page.overdue_blockers?.length) {
+            lines.push(...formatKeeperOverdueBlockers(page.overdue_blockers));
           }
           return lines.length ? lines.join("\n") : "No unacknowledged keeper deliveries.";
         });
@@ -659,7 +676,14 @@ function formatBlocker(blocker: RoomBlocker): string {
   let status = "open";
   if (blocker.resolution_event_seq !== null) status = `resolved in #${blocker.resolution_event_seq}`;
   else if (blocker.closed_at) status = "withdrawn";
-  return `${reconfirmLabel(blocker.blocker_id, blocker.needs_reconfirm)}${blocker.goal_id ? ` → ${blocker.goal_id}` : ""} (${status})  ${sanitizeChatText(blocker.body)}`;
+  else if (blocker.overdue) {
+    const reason = blocker.overdue.explicit_wait?.reason
+      ? ` — ${sanitizeChatText(blocker.overdue.explicit_wait.reason)}`
+      : "";
+    status = `open ${blocker.overdue.age_label} · ${blocker.overdue.state_label}${reason}`;
+  }
+  const next = blocker.closed_at === null && blocker.overdue ? `  [next: ${blocker.overdue.next_action}]` : "";
+  return `${reconfirmLabel(blocker.blocker_id, blocker.needs_reconfirm)}${blocker.goal_id ? ` → ${blocker.goal_id}` : ""} (${status})  ${sanitizeChatText(blocker.body)}${next}`;
 }
 
 export async function handleLiaisonCommand(runtime: Runtime, parsed: ParsedCommand): Promise<void> {
@@ -679,7 +703,7 @@ export async function handleLiaisonCommand(runtime: Runtime, parsed: ParsedComma
   throw new Error("Usage: tt liaison set <agent> | clear [--in ROOM]");
 }
 
-export const BLOCKER_USAGE = "tt blocker add <facts and question> [--goal G<N>] | list [--all] | confirm <B<N>...|all> | withdraw <id> <reason> [--in ROOM] [--stdin]";
+export const BLOCKER_USAGE = "tt blocker add <facts and question> [--goal G<N>] | list [--all] | confirm <B<N>...|all> | wait <id> --until <duration|ISO> [--asked-operator] <reason> | withdraw <id> <reason> [--in ROOM] [--stdin]";
 
 export function formatReconfirmed(ids: string[]): string {
   return ids.length ? `Reconfirmed ${compactOpenItems(ids)}.` : "No listed items need reconfirmation.";
@@ -688,14 +712,33 @@ export function formatReconfirmed(ids: string[]): string {
 export async function handleBlockerCommand(runtime: Runtime, parsed: ParsedCommand): Promise<void> {
   const [action, ...rest] = parsed.positionals;
   const room = briefTarget(runtime, parsed, undefined);
+  const identity = deriveCliIdentity(parsed);
   if (action === "list") {
-    const blockers = runtime.commands.listBlockers({ room_id: room.room_id, all: hasOption(parsed, "all") });
+    const blockers = runtime.commands.listBlockers({
+      room_id: room.room_id,
+      all: hasOption(parsed, "all"),
+      viewer: { agent_id: identity.agent_id, process_metadata: identity.process_metadata }
+    });
     printResult(parsed, { room_id: room.room_id, blockers }, () => blockers.length
       ? blockers.map(formatBlocker).join("\n")
       : "No blockers.");
     return;
   }
-  const identity = deriveCliIdentity(parsed);
+  if (action === "wait" && rest[0]) {
+    const until = getStringOption(parsed, "until");
+    if (!until) throw new Error("Specify a finite future review time with --until (e.g. 30m, 2h, 1d, or an ISO-8601 timestamp).");
+    const reason = await readRoomText(parsed, rest.slice(1));
+    const record = runtime.commands.recordKeeperBlockerWait(identity, {
+      room_id: room.room_id,
+      blocker_id: rest[0],
+      until,
+      reason,
+      asked_operator: hasOption(parsed, "asked-operator") || identity.agent_id.startsWith("human:")
+    });
+    printResult(parsed, record, () =>
+      `Recorded explicit wait #${record.wait_id} on ${record.blocker_id} until ${record.review_at}. Blocker remains open.`);
+    return;
+  }
   if (action === "confirm") {
     if (!rest.length) throw new Error("Use tt blocker confirm B1 [B2 ...] or tt blocker confirm all [--in ROOM].");
     const confirmed = runtime.commands.confirmBlockers(identity, { room_id: room.room_id, blocker_ids: rest });
@@ -1010,6 +1053,7 @@ function memberPresence(member: { live: boolean; process_liveness: string }): st
 // in full, open notes, and recent conversation. Reads only, like list --all.
 function briefRoom(runtime: Runtime, parsed: ParsedCommand, target: string | undefined): void {
   const room = briefTarget(runtime, parsed, target);
+  const viewerIdentity = deriveCliIdentity(parsed);
   const limit = Math.min(parseOptionalInteger(parsed, "limit") ?? BRIEF_DEFAULT_MESSAGES, BRIEF_MAX_MESSAGES);
   const before = parseOptionalInteger(parsed, "before");
   const state = runtime.commands.getRoomState({ room_id: room.room_id });
@@ -1108,7 +1152,10 @@ function briefRoom(runtime: Runtime, parsed: ParsedCommand, target: string | und
       completion_criterion: clip(goal.completion_criterion, BRIEF_BODY_CHARS).text })),
     more_goals: goals.length > BRIEF_GOALS,
     idle_wait: idleWait,
-    blockers: runtime.commands.listBlockers({ room_id: room.room_id }),
+    blockers: runtime.commands.listBlockers({
+      room_id: room.room_id,
+      viewer: { agent_id: viewerIdentity.agent_id, process_metadata: viewerIdentity.process_metadata }
+    }),
     recent,
     older: hasOlder ? `tt room brief ${room.room_id} --before ${oldest} --limit ${limit} --json` : null,
     cursor_event_seq: cursor,
@@ -1154,7 +1201,12 @@ function formatBrief(brief: {
     `  ${goal.goal_id}${goal.set_goal_id ? ` → ${goal.set_goal_id}` : ""} · opened ${formatRelativeTime(goal.created_at)} · ${sanitizeChatText(excerpt(goal.brief))}`));
   if (brief.more_goals) lines.push(`  More goals in tt goal list --in ${brief.room_id}`);
   if (brief.blockers.length) lines.push("", "Open blockers",
-    ...brief.blockers.map(blocker => `  ${blocker.blocker_id}${blocker.goal_id ? ` → ${blocker.goal_id}` : ""} (${sanitizeChatText(blocker.author_agent_id)})  ${sanitizeChatText(blocker.body).replace(/\s+/g, " ")}`));
+    ...brief.blockers.map(blocker => {
+      const overdueTag = blocker.overdue
+        ? ` · open ${blocker.overdue.age_label} · ${blocker.overdue.state_label}${blocker.overdue.explicit_wait?.reason ? ` — ${sanitizeChatText(blocker.overdue.explicit_wait.reason)}` : ""} · next: ${blocker.overdue.next_action}`
+        : "";
+      return `  ${blocker.blocker_id}${blocker.goal_id ? ` → ${blocker.goal_id}` : ""} (${sanitizeChatText(blocker.author_agent_id)})${overdueTag}  ${sanitizeChatText(blocker.body).replace(/\s+/g, " ")}`;
+    }));
   if (brief.idle_wait) {
     lines.push(
       "",

@@ -223,6 +223,11 @@ export async function runServer(options: RunServerOptions): Promise<void> {
         } catch {
           log("idle room progress check failed");
         }
+        try {
+          await server.checkOverdueKeeperBlockers();
+        } catch {
+          log("overdue blocker check failed");
+        }
       }
       if (intakeHealthy && !stopping) {
         try {
