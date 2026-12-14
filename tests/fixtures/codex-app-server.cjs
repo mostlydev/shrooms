@@ -109,9 +109,9 @@ input.on("line", line => {
     const finishStart = () => {
       turn = `turn-${++counter}`;
       const id = turn;
-      if (m.params.effort && text !== "ignore-effort") {
+      if (m.params.effort && text !== "ignore-effort" && text !== "defer-without-effort") {
         activeModel = m.params.model || activeModel;
-        notify("thread/settings/updated", { threadSettings: { model: activeModel, effort: m.params.effort } });
+        notify("thread/settings/updated", { threadSettings: { model: activeModel, effort: text === "wrong-effort" ? "low" : m.params.effort } });
       } else if (text === "conflict-turn-wins" && m.params.model) {
         activeModel = process.env.FIXTURE_CONFLICT_MODEL || "gpt-6.3-astra";
         notify("thread/settings/updated", { threadSettings: { model: activeModel } });
@@ -200,7 +200,7 @@ input.on("line", line => {
       setTimeout(finishStart, 25);
       return;
     }
-    if (text === "defer-start" && process.env.FIXTURE_START_GATE) {
+    if ((text === "defer-start" || text === "defer-without-effort") && process.env.FIXTURE_START_GATE) {
       const gate = setInterval(() => {
         if (!fs.existsSync(process.env.FIXTURE_START_GATE)) return;
         clearInterval(gate);

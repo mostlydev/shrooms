@@ -2709,27 +2709,7 @@ test("model plans expose CLI inspection and fail closed without daemon capabilit
 });
 
 test("model plans use Codex advertised effort on the next turn only and require fresh confirmation", async () => {
-  const { dataDir, roomDir, serverRoot, store } = makeRoot();
-  const at = new Date().toISOString();
-  const models = SAMPLE_MODELS.map(m => ({ ...m, supportedReasoningEfforts: [
-    { reasoningEffort: "high" }, { reasoningEffort: "low" }
-  ], defaultReasoningEffort: "low" }));
-  store.addWorker(codexSpec("probe", roomDir, {
-    env: [{ name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify(models) }]
-  }), OPERATOR, at);
-  const daemon = new Server({ store, adapters: { codex: new CodexAdapter({ command: process.execPath, argsPrefix: [FIXTURE] }) },
-    dataDir, stateDir: serverRoot.dir, processLiveness: systemProcessLiveness() });
-  cleanups.push(() => daemon.shutdown());
-  daemon.reconcileStartup();
-  await daemon.tick();
-  await waitFor(() => readServerWorkers(store.db)[0]?.model.choices.length === 3);
-  const scope = { worker: "probe" };
-  const queue = (edit: Parameters<typeof applyModels>[3]) => {
-    const id = previewModels(store, planEnv, scope, edit).confirmation!;
-    expect(id).toBeTruthy();
-    applyModels(store, () => planEnv, scope, edit, id, OPERATOR, at);
-    return id;
-  };
+  const { store, daemon, queue, at } = await codexPlanProbe();
   const id = queue({ effort: "high" });
   expect(readServerWorkers(store.db)[0]?.model.configured_effort).toBeNull();
   await daemon.submit("probe", "fast", "start_turn", "operator");
@@ -2838,4 +2818,158 @@ test("model plans apply an advertised compound Antigravity effort on the current
   const writes = readTraceJsonl(trace).filter(row => row.method === "session/set_model");
   expect(writes).toHaveLength(1);
   expect(writes[0]?.params).toMatchObject({ sessionId: "plan-session", modelId: "gemini-4-neon-low" });
+});
+
+test("model plans reject ambiguous ownership even for a single worker", () => {
+  const { store, env } = planFleet();
+  store.updateGeneration("busy", 1, { session_id: "saved-idle" });
+  expect(previewModels(store, env, { worker: "idle" }, { model: "two" })).toMatchObject({
+    confirmation: null, targets: [{ reason: "Ambiguous session ownership" }]
+  });
+});
+
+function queuedPlan() {
+  const { store, env, at } = planFleet();
+  const scope = { worker: "idle" };
+  const edit = { model: "two" };
+  const id = previewModels(store, env, scope, edit).confirmation!;
+  applyModels(store, () => env, scope, edit, id, OPERATOR, at);
+  const fence = () => previewModels(store, env, scope).targets[0]!.snapshot!.fence!;
+  return { store, env, scope, id, at, fence };
+}
+
+test("a pending plan blocks a new preview and legacy replacement even with a fresh fence", () => {
+  const { store, env, scope, id, at, fence } = queuedPlan();
+  expect(previewModels(store, env, scope, { effort: "fast" })).toMatchObject({
+    confirmation: null, targets: [{ reason: "Pending model change" }]
+  });
+  expect(() => requestWorkerModelChange(store, { worker_id: scope.worker, mode: "next_turn",
+    model: "one", actor: OPERATOR, at, request_id: "replace", fence: fence() })).toThrow(/Cancel the confirmed change/);
+  expect(modelResults(store, id).results).toEqual([{ worker: "idle", status: "queued", error: null }]);
+});
+
+test("cancelling a queued plan preserves a newer saved pin", () => {
+  const { store, scope, at, fence } = queuedPlan();
+  store.db.exec("UPDATE workers SET spec_json=json_set(spec_json,'$.model','one') WHERE worker_id='idle'");
+  const before = store.worker("idle")!.spec_json;
+  const cancelled = requestWorkerModelChange(store, { worker_id: scope.worker, mode: "cancel_queued",
+    model: null, actor: OPERATOR, at, request_id: "cancel", fence: fence() });
+  expect(cancelled.configured_model).toBe("one");
+  expect(store.db.prepare("SELECT json_extract(detail,'$.reverted_to') AS pin FROM audit WHERE action='worker_model_cancelled'").get())
+    .toMatchObject({ pin: "one" });
+  expect(store.worker("idle")).toMatchObject({ spec_json: before, model_change_json: null });
+});
+
+test("model plan retry excludes otherwise eligible workers outside the failed set", () => {
+  const { store, env, at } = planFleet();
+  const scope = { harness: "codex" } as const;
+  const edit = { model: "two", except: ["except"] };
+  const id = previewModels(store, env, scope, edit).confirmation!;
+  applyModels(store, () => env, scope, edit, id, OPERATOR, at);
+  store.db.exec("UPDATE workers SET model_change_json=json_set(model_change_json,'$.status','failed') WHERE worker_id='busy'");
+  // Even if the original exception is omitted, the retry cannot expand its scope.
+  const retry = { model: "two", retry: id };
+  const preview = previewModels(store, env, scope, retry);
+  expect(preview.targets.find(t => t.worker === "except")?.reason).toBe("Outside outstanding failures");
+  expect(applyModels(store, () => env, scope, retry, preview.confirmation!, OPERATOR, at).results.map(r => r.worker)).toEqual(["busy"]);
+  expect(store.worker("except")?.model_revision).toBe(0);
+});
+
+async function codexPlanProbe(effort?: string) {
+  const { dataDir, roomDir, serverRoot, store } = makeRoot();
+  const trace = path.join(roomDir, "probe.jsonl");
+  const gate = path.join(roomDir, "complete");
+  const at = new Date().toISOString();
+  const models = SAMPLE_MODELS.map(m => ({ ...m, supportedReasoningEfforts: [
+    { reasoningEffort: "high" }, { reasoningEffort: "low" }
+  ], defaultReasoningEffort: "low" }));
+  store.addWorker(codexSpec("probe", roomDir, { effort, env: [
+    { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify(models) },
+    { name: "FIXTURE_TRACE", from: "literal", value: trace },
+    { name: "FIXTURE_START_GATE", from: "literal", value: gate }
+  ] }), OPERATOR, at);
+  const server = () => new Server({ store, adapters: { codex: new CodexAdapter({ command: process.execPath, argsPrefix: [FIXTURE] }) },
+    dataDir, stateDir: serverRoot.dir, processLiveness: systemProcessLiveness() });
+  let daemon = server();
+  cleanups.push(() => daemon.shutdown());
+  daemon.reconcileStartup();
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db)[0]?.model.choices.length === 3);
+  const scope = { worker: "probe" };
+  const queue = (edit: Parameters<typeof applyModels>[3], env = planEnv) => {
+    const id = previewModels(store, env, scope, edit).confirmation!;
+    expect(id).toBeTruthy();
+    applyModels(store, () => env, scope, edit, id, OPERATOR, at);
+    return id;
+  };
+  const restart = async () => {
+    await daemon.shutdown();
+    daemon = server();
+    daemon.reconcileStartup();
+    await daemon.tick();
+    await daemon.tick();
+  };
+  return { store, daemon, queue, restart, gate, trace, at };
+}
+
+test("Codex sends the confirmed effort on resume and the original pin on start", async () => {
+  const { store, daemon, queue, trace, restart } = await codexPlanProbe("low");
+  const session = store.latestGeneration("probe")!.session_id;
+  const id = queue({ effort: "high" });
+  await daemon.submit("probe", "fast", "start_turn", "operator");
+  await waitFor(() => modelResults(store, id).results[0]?.status === "applied");
+  await restart();
+  const calls = readTraceJsonl(trace);
+  expect(calls.filter(c => c.method === "thread/start")).toMatchObject([
+    { params: { config: { model_reasoning_effort: "low" } } }
+  ]);
+  expect(calls.filter(c => c.method === "thread/resume")).toMatchObject([
+    { params: { threadId: session, config: { model_reasoning_effort: "high" } } }
+  ]);
+  expect(calls.filter(c => c.method === "turn/start")).toHaveLength(1);
+});
+
+test.each(["spec", "rooms", "effort"])("model plan dispatch drift %s keeps ordinary input free of overrides", async drift => {
+  const { store, daemon, queue, trace } = await codexPlanProbe();
+  const session = store.latestGeneration("probe")!.session_id;
+  // A room present at confirmation is absent when the daemon reads its own room inventory.
+  const id = queue({ model: SAMPLE_MODELS[1]!.model, effort: "high" }, drift === "rooms"
+    ? { ...planEnv, members: [{ room: "removed", session, harness: "codex", keeper: false, id: "member" }] } : planEnv);
+  if (drift === "spec") store.db.exec("UPDATE workers SET spec_json=json_set(spec_json,'$.model','new-pin')");
+  if (drift === "effort") store.updateGeneration("probe", 1, { thread_effort: "low" });
+  const before = store.worker("probe")!.spec_json;
+  await daemon.submit("probe", "fast", "start_turn", "operator");
+  expect(modelResults(store, id).results[0]).toMatchObject({ status: "failed", error: expect.stringContaining("expired") });
+  expect(store.worker("probe")!.spec_json).toBe(before);
+  const turns = readTraceJsonl(trace).filter(c => c.method === "turn/start");
+  expect(turns).toHaveLength(1);
+  expect(turns[0]!.params).not.toHaveProperty("effort");
+  expect(turns[0]!.params).not.toHaveProperty("model");
+});
+
+test("Codex turn proof for a matching model without effort preserves a concurrent pin", async () => {
+  const { store, daemon, queue, trace, gate } = await codexPlanProbe();
+  const model = SAMPLE_MODELS[1]!.model;
+  const id = queue({ model, effort: "high" });
+  const pending = daemon.submit("probe", "defer-without-effort", "start_turn", "operator");
+  await waitFor(() => readTraceJsonl(trace).some(c => c.method === "turn/start"));
+  store.db.exec("UPDATE workers SET spec_json=json_set(spec_json,'$.model','concurrent-pin')");
+  fs.writeFileSync(gate, "resume");
+  await pending;
+  const result = () => modelResults(store, id).results[0]!;
+  await waitFor(() => ["failed", "applied"].includes(result().status));
+  expect(store.latestGeneration("probe")!.thread_model).toBe(model);
+  expect(result()).toMatchObject({ status: "failed", error: expect.stringContaining("requested effort") });
+  expect(readServerWorkers(store.db)[0]!.model).toMatchObject({ configured: "concurrent-pin", configured_effort: null });
+});
+
+test("Codex rejects contradictory effort in turn proof even when the model matches", async () => {
+  const { store, daemon, queue } = await codexPlanProbe();
+  const id = queue({ model: SAMPLE_MODELS[1]!.model, effort: "high" });
+  await daemon.submit("probe", "wrong-effort", "start_turn", "operator");
+  const result = () => modelResults(store, id).results[0]!;
+  await waitFor(() => ["failed", "applied"].includes(result().status));
+  expect(result()).toMatchObject({ status: "failed", error: expect.stringContaining("requested effort") });
+  expect(readServerWorkers(store.db)[0]!.model).toMatchObject({ configured: null, configured_effort: null,
+    thread: SAMPLE_MODELS[1]!.model, thread_effort: "low" });
 });

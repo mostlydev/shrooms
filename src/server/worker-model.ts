@@ -440,15 +440,18 @@ export function requestWorkerModelChange(
         if (busy) throw new ProtocolError("worker_busy", busy);
       }
       const revertedSpec: WorkerSpec = { ...spec };
-      if (existingChange.previous_model) revertedSpec.model = existingChange.previous_model;
-      else delete revertedSpec.model;
+      // A confirmed plan has not written its pin yet. Only legacy requests need a rollback.
+      if (!existingChange.plan) {
+        if (existingChange.previous_model) revertedSpec.model = existingChange.previous_model;
+        else delete revertedSpec.model;
+      }
       const nextRevision = worker.model_revision + 1;
       store.db.prepare("UPDATE workers SET spec_json = ?, model_change_json = NULL, model_revision = ? WHERE worker_id = ?")
-        .run(JSON.stringify(revertedSpec), nextRevision, worker.worker_id);
+        .run(existingChange.plan ? worker.spec_json : JSON.stringify(revertedSpec), nextRevision, worker.worker_id);
       store.audit(input.at, input.actor, "worker_model_cancelled", worker.worker_id, {
         request_id: input.request_id,
         cancelled_request_id: existingChange.request_id,
-        reverted_to: existingChange.previous_model
+        reverted_to: revertedSpec.model ?? null
       });
       return {
         worker_id: worker.worker_id,
