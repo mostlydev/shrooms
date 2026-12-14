@@ -29,6 +29,9 @@ export interface WorkerModelModeOption {
 }
 
 export interface WorkerModelSnapshot {
+  configured_effort?: string | null;
+  thread_effort?: string | null;
+  default_effort?: string | null;
   worker_id: string | null;
   configured: string | null;
   thread: string | null;
@@ -68,7 +71,8 @@ export function catalogBindingDigest(catalog: WorkerModelCatalog | null | undefi
       entry.id,
       entry.resolved_model ?? null,
       entry.variant ?? null,
-      entry.applies_live ?? true
+      entry.applies_live ?? true,
+      entry.base_model, entry.effort, entry.default_effort, entry.efforts
     ])
   ]);
   return createHash("sha256").update(payload).digest("hex").slice(0, 16);
@@ -180,6 +184,7 @@ export function unsupportedModelVariant(variant: string | null | undefined): str
 }
 
 export interface WorkerModelSnapshotInput {
+  configured_effort?: string | null;
   worker_id: string;
   harness: Harness;
   created_at: string;
@@ -196,6 +201,7 @@ export interface WorkerModelSnapshotInput {
     state: GenerationState;
     session_id: string | null;
     ended_at: string | null;
+    thread_effort?: string | null;
     thread_model: string | null;
     thread_model_source: "observed" | "configured" | "unknown" | null;
     last_turn_model: string | null;
@@ -230,6 +236,11 @@ export function buildWorkerModelSnapshot(input: WorkerModelSnapshotInput): Worke
   const last_turn = liveGen?.last_turn_model ?? null;
   const last_turn_source = last_turn ? (liveGen?.last_turn_model_source ?? "observed") : null;
   const catalog = input.model_catalog;
+  const effort = input.harness === "codex" || input.harness === "antigravity" ? {
+    configured_effort: input.configured_effort ?? catalog?.models.find(m => m.id === input.configured_model)?.effort ?? null,
+    thread_effort: liveGen?.thread_effort ?? null,
+    default_effort: catalog?.models.find(m => m.id === thread)?.default_effort ?? null
+  } : {};
   const fence = workerModelFingerprint({
     worker_id: input.worker_id,
     created_at: input.created_at,
@@ -245,6 +256,7 @@ export function buildWorkerModelSnapshot(input: WorkerModelSnapshotInput): Worke
     return {
       worker_id: input.worker_id,
       configured: input.configured_model,
+      ...effort,
       thread,
       thread_source,
       last_turn,
@@ -324,6 +336,7 @@ export function buildWorkerModelSnapshot(input: WorkerModelSnapshotInput): Worke
   return {
     worker_id: input.worker_id,
     configured: input.configured_model,
+    ...effort,
     thread,
     thread_source,
     last_turn,
@@ -427,15 +440,18 @@ export function requestWorkerModelChange(
         if (busy) throw new ProtocolError("worker_busy", busy);
       }
       const revertedSpec: WorkerSpec = { ...spec };
-      if (existingChange.previous_model) revertedSpec.model = existingChange.previous_model;
-      else delete revertedSpec.model;
+      // A confirmed plan has not written its pin yet. Only legacy requests need a rollback.
+      if (!existingChange.plan) {
+        if (existingChange.previous_model) revertedSpec.model = existingChange.previous_model;
+        else delete revertedSpec.model;
+      }
       const nextRevision = worker.model_revision + 1;
       store.db.prepare("UPDATE workers SET spec_json = ?, model_change_json = NULL, model_revision = ? WHERE worker_id = ?")
-        .run(JSON.stringify(revertedSpec), nextRevision, worker.worker_id);
+        .run(existingChange.plan ? worker.spec_json : JSON.stringify(revertedSpec), nextRevision, worker.worker_id);
       store.audit(input.at, input.actor, "worker_model_cancelled", worker.worker_id, {
         request_id: input.request_id,
         cancelled_request_id: existingChange.request_id,
-        reverted_to: existingChange.previous_model
+        reverted_to: revertedSpec.model ?? null
       });
       return {
         worker_id: worker.worker_id,
@@ -460,6 +476,9 @@ export function requestWorkerModelChange(
       };
     }
 
+    if (existingChange?.plan && existingChange.status === "queued") {
+      throw new ProtocolError("worker_busy", "Cancel the confirmed change before replacing it.");
+    }
     if (worker.restart_next) {
       throw new ProtocolError("target_active", "Worker is already restarting.");
     }
@@ -586,6 +605,9 @@ export function requestWorkerModelChange(
       }
     }
 
+    if (spec.effort && !catalog?.models.find(m => m.id === targetModel)?.efforts?.includes(spec.effort)) {
+      throw new ProtocolError("invalid_input", "The target does not verify the pinned effort. Preview both axes with tt server models.");
+    }
     // Preserve the original baseline when replacing an unapplied queued or failed change
     // so A -> B -> C -> cancel always restores A rather than unobserved B.
     const previousModel = existingChange && (existingChange.status === "queued" || existingChange.status === "failed")

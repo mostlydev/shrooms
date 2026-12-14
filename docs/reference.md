@@ -1861,6 +1861,10 @@ the panel stays open. Outside an interactive terminal, `/rooms` lists active hos
 
 ## Managed headless workers (preview)
 
+Use `tt server models WORKER` or `tt server models --harness HARNESS` to inspect
+current sessions. See [previewing model and effort changes](server.md#preview-and-change-models-or-effort)
+for scoped confirmation, resets, exceptions and retries.
+
 The server is a preview. Use `tt server status`, `approvals` (recent permission
 requests), and `logs` to inspect managed workers. Joined workers appear in rooms like other agents.
 `tt chat` shows worker states and holds: `/who` lists the room's workers with the command

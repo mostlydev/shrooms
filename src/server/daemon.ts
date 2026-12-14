@@ -8,7 +8,9 @@ import { AuthModeError, RemoteControlRefused, parseExitRpc, sanitizeRpcFailure, 
   type ApprovalRefusal, type Harness, type HarnessAdapter, type InputMode, type InputOutcome, type InterruptOutcome, type RemoteControlEntry, type SpawnedProcess, type TransientStartKind,
   type WorkerEvent, type WorkerHandle, type WorkerSpec } from "./adapter.js";
 import { parseWorkerModelCatalog, parseWorkerModelChange, WAITING_INPUT_FILTER, WAITING_JOURNAL, type ControlRequestRow, type GenerationRow, type GenerationState, type HoldReason, type SharedHostCensus, type ServerStore, type SteerMode, type SteerOutcome, type WorkerModelChangeState, type WorkerRow } from "./state.js";
-import { modelProviderPrefix, unsupportedModelVariant } from "./worker-model.js";
+import { modelEnvironment } from "./model-members.js";
+import { modelDigest, roomBinding } from "./model-plan.js";
+import { catalogBindingDigest, modelProviderPrefix, unsupportedModelVariant } from "./worker-model.js";
 import type { IntakeAnswer, IntakeMessage } from "./intake.js";
 import { ageMs, DEFAULT_QUEUE_NOTICE_MS, DEFAULT_TOOL_NOTICE_MS, longToolOverdue, queuedInputOverdue, type WorkerAttentionNotice } from "./worker-attention.js";
 import {
@@ -235,6 +237,7 @@ export class Server {
   private readonly roomIdleGraceMs: number;
   private readonly queueEpisodes = new Map<string, { generation: number; key: string }>();
   private readonly activeTurn = new Map<string, string>();
+  private readonly catalogRetry = new WeakMap<WorkerHandle, number>();
   /** Workers whose last probe could not be read get no input until it reads alive. */
   private readonly probeUnknown = new Set<string>();
   private shuttingDown = false;
@@ -259,12 +262,14 @@ export class Server {
   private turnModelEvidence = new Map<string, {
     generation: number;
     turnId: string | null;
+    threadEffort: string | null;
     threadModel: string | null;
     lastTurnModel: string | null;
     lastTurnSource: "observed" | "rerouted" | null;
     earlyCompletions: Map<string, {
       outcome: "success" | "error" | "interrupted";
       at: string;
+      threadEffort: string | null;
       threadModel: string | null;
       lastTurnModel: string | null;
       lastTurnSource: "observed" | "rerouted" | null;
@@ -1649,6 +1654,19 @@ export class Server {
       else this.probeUnknown.delete(worker.worker_id);
       if (liveness === "alive") void this.syncKeeperRemoteTitle(worker.worker_id, handle).catch(() => undefined);
       if (liveness === "alive") {
+        if (reported === "idle" && handle.refreshModelCatalog && worker.model_catalog_json &&
+            !this.activeTurn.has(worker.worker_id) && !this.modelSwitching.has(worker.worker_id)) {
+          const fetched = parseWorkerModelCatalog(worker.model_catalog_json)?.fetched_at;
+          const due = this.catalogRetry.get(handle) ?? Date.parse(fetched ?? "") + 15 * 60_000;
+          if (this.now().getTime() >= due) {
+            this.catalogRetry.set(handle, this.now().getTime() + 15 * 60_000);
+            void handle.refreshModelCatalog().catch(() => {
+              if (this.handles.get(worker.worker_id) === handle) {
+                this.store.updateWorkerModelCatalog(worker.worker_id, { models: [], default_model: null, fetched_at: this.at() });
+              }
+            });
+          }
+        }
         this.recoverMembership(worker, handle);
         this.retractOperatorDeparture(worker, handle);
         if (this.requestMembershipStop(worker, handle) || this.requestJoinTimeout(worker, handle)) {
@@ -1848,7 +1866,9 @@ export class Server {
     this.starting.add(worker.worker_id);
     let spawned: SpawnedProcess | null = null;
     let handle: WorkerHandle;
-    const claimedStartupModel = this.store.claimQueuedNextTurnModel(worker.worker_id, generation, "startup", this.at());
+    const claimedStartupModel = this.claimModel(worker.worker_id, generation, "startup", null);
+    // A new generation must publish its own catalog, including on discovery failure.
+    this.store.db.prepare("UPDATE workers SET model_catalog_json = NULL WHERE worker_id = ?").run(worker.worker_id);
     const pendingModelChange = claimedStartupModel ?? parseWorkerModelChange(this.store.worker(worker.worker_id)?.model_change_json);
     const isStartupModelChange = Boolean(
       pendingModelChange &&
@@ -2256,7 +2276,8 @@ export class Server {
         this.store.updateGeneration(workerId, generation, { session_id: event.session_id });
         break;
       case "model": {
-        const fields: Partial<Pick<GenerationRow, "thread_model" | "thread_model_source" | "last_turn_model" | "last_turn_model_source">> = {};
+        const fields: Partial<Pick<GenerationRow, "thread_effort" | "thread_model" | "thread_model_source" | "last_turn_model" | "last_turn_model_source">> = {};
+        if (event.thread_effort !== undefined) fields.thread_effort = event.thread_effort;
         if (event.thread_model !== undefined) {
           fields.thread_model = event.thread_model;
           fields.thread_model_source = event.thread_model_source ?? (event.thread_model ? "observed" : "unknown");
@@ -2269,6 +2290,7 @@ export class Server {
         if (event.catalog) this.store.updateWorkerModelCatalog(workerId, event.catalog);
         const turnEv = this.turnModelEvidence.get(workerId);
         if (turnEv && turnEv.generation === generation) {
+          if (event.thread_effort !== undefined) turnEv.threadEffort = event.thread_effort;
           if (event.thread_model !== undefined) turnEv.threadModel = event.thread_model;
           if (event.last_turn_model !== undefined) {
             turnEv.lastTurnModel = event.last_turn_model;
@@ -2885,6 +2907,51 @@ export class Server {
       return { status: "failed" };
     }
   }
+  /** A plan is scoped to one live incarnation. It never follows a worker to its next startup. */
+  private claimModel(id: string, generation: number, phase: "startup" | "turn" | "control", session: string | null) {
+    return this.store.transaction(() => {
+      const row = this.store.worker(id);
+      const change = parseWorkerModelChange(row?.model_change_json);
+      if (!row || change?.status !== "queued") return null;
+      const plan = change.plan;
+      if (plan) {
+        const gen = this.store.latestGeneration(id);
+        let roomsMatch = false;
+        try {
+          const env = this.dataDir ? modelEnvironment(this.dataDir, true) : { members: [], available: true, blocked: () => null };
+          roomsMatch = roomBinding(env, JSON.parse(row.spec_json) as WorkerSpec, plan.session) === plan.rooms_hash;
+        } catch { /* No authority to dispatch when membership is unavailable. */ }
+        if (!roomsMatch || phase === "startup" || plan.generation !== generation || plan.session !== session ||
+            !gen || gen.ended_at || gen.generation !== generation || gen.session_id !== session ||
+            row.desired !== "running" || row.hold_reason || row.restart_next || row.fresh_next ||
+            row.desired_version !== plan.desired_version || row.model_revision !== change.revision ||
+            modelDigest(row.spec_json) !== plan.spec_hash || gen.thread_model !== plan.observed ||
+            (gen.thread_effort ?? null) !== plan.effort ||
+            catalogBindingDigest(parseWorkerModelCatalog(row.model_catalog_json)) !== plan.catalog) {
+          this.store.updateWorkerModelChange(id, { ...change, status: "failed", updated_at: this.at(),
+            error: "Model plan expired before dispatch. Preview again." });
+          return null;
+        }
+      }
+      return this.store.claimQueuedNextTurnModel(id, generation, phase, this.at());
+    });
+  }
+
+  /** Commit configuration only after evidence. Pending plans cannot leak into another startup. */
+  private confirmedSpec(row: WorkerRow, change: WorkerModelChangeState): WorkerSpec | undefined {
+    if (!change.plan) return undefined;
+    const spec = JSON.parse(row.spec_json) as WorkerSpec;
+    if (!change.plan.model_omitted || spec.harness === "antigravity") {
+      if (change.requested_model === null) delete spec.model;
+      else spec.model = change.target_model!;
+    }
+    if (spec.harness === "codex" && change.requested_effort !== undefined) {
+      if (change.requested_effort === null) delete spec.effort;
+      else spec.effort = change.requested_effort;
+    }
+    return spec;
+  }
+
   private async applyLiveModelChange(workerId: string, handle: WorkerHandle): Promise<void> {
     if (!handle.setModel) return;
     if (
@@ -2901,7 +2968,8 @@ export class Server {
     const preChange = parseWorkerModelChange(preWorker.model_change_json);
     if (!preChange || preChange.mode !== "next_turn" || preChange.status !== "queued") return;
 
-    const claimed = this.store.claimQueuedNextTurnModel(workerId, handle.generation, "control", this.at());
+    if (preChange.plan && this.modelSwitching.size >= 3) return;
+    const claimed = this.claimModel(workerId, handle.generation, "control", handle.sessionId());
     if (!claimed) return;
 
     const expectedGen = handle.generation;
@@ -3032,7 +3100,7 @@ export class Server {
         this.store.updateWorkerModelChange(workerId, {
           ...current, status: "applied", error: null, updated_at: at, applied_generation: expectedGen,
           applying_phase: null, applied_evidence: "thread_settings"
-        });
+        }, this.confirmedSpec(worker, current));
         this.store.audit(at, "server", "worker_model_applied", workerId, {
           request_id: current.request_id, generation: expectedGen, model: result.model,
           mode: current.mode, evidence: "thread_settings"
@@ -3066,17 +3134,18 @@ export class Server {
   private prepareNextTurnModel(workerId: string, handle: WorkerHandle): WorkerModelChangeState | null {
     // Handles with live setModel apply via applyLiveModelChange, not per-turn turn/start params.
     if (handle.setModel) return null;
-    const claimed = this.store.claimQueuedNextTurnModel(workerId, handle.generation, "turn", this.at());
+    const claimed = this.claimModel(workerId, handle.generation, "turn", handle.sessionId());
     if (claimed) {
       this.turnModelEvidence.set(workerId, {
         generation: handle.generation,
         turnId: null,
+        threadEffort: null,
         threadModel: null,
         lastTurnModel: null,
         lastTurnSource: null,
         earlyCompletions: new Map()
       });
-      handle.setNextTurnModel?.(claimed.target_model);
+      handle.setNextTurnModel?.(claimed.plan?.model_omitted ? null : claimed.target_model, claimed.target_effort);
     } else {
       this.turnModelEvidence.delete(workerId);
       handle.setNextTurnModel?.(null);
@@ -3099,6 +3168,7 @@ export class Server {
         early.outcome,
         early.at,
         {
+          threadEffort: early.threadEffort,
           threadModel: early.threadModel,
           lastTurnModel: early.lastTurnModel,
           lastTurnSource: early.lastTurnSource
@@ -3122,6 +3192,7 @@ export class Server {
       ev.earlyCompletions.set(nativeTurnId, {
         outcome,
         at,
+        threadEffort: ev.threadEffort,
         threadModel: ev.threadModel,
         lastTurnModel: ev.lastTurnModel,
         lastTurnSource: ev.lastTurnSource
@@ -3130,6 +3201,7 @@ export class Server {
     }
     if (ev.turnId !== nativeTurnId) return;
     this.settleModelChangeOnTurnCompleted(workerId, generation, nativeTurnId, outcome, at, {
+      threadEffort: ev.threadEffort,
       threadModel: ev.threadModel,
       lastTurnModel: ev.lastTurnModel,
       lastTurnSource: ev.lastTurnSource
@@ -3177,6 +3249,8 @@ export class Server {
 
   private revertedSpecForChange(worker: WorkerRow, change: WorkerModelChangeState): WorkerSpec {
     const spec = JSON.parse(worker.spec_json) as WorkerSpec;
+    // A plan never mutates spec before confirmation. Do not roll back concurrent unrelated edits.
+    if (change.plan) return spec;
     if (change.previous_model) spec.model = change.previous_model;
     else delete spec.model;
     return spec;
@@ -3249,6 +3323,7 @@ export class Server {
     outcome: "success" | "error" | "interrupted",
     at: string,
     evidence: {
+      threadEffort: string | null;
       threadModel: string | null;
       lastTurnModel: string | null;
       lastTurnSource: "observed" | "rerouted" | null;
@@ -3282,6 +3357,10 @@ export class Server {
       fail(`Turn ended with ${outcome} before model switch to ${change.target_model} was confirmed.`, evidence.lastTurnModel ?? evidence.threadModel ?? null);
       return;
     }
+    if (change.target_effort && evidence.threadEffort !== change.target_effort) {
+      fail("Harness did not confirm the requested effort on this turn.", evidence.threadModel);
+      return;
+    }
     // Fail on conflicting evidence in EITHER direction: an observed or rerouted
     // turn model that disagrees with target must never be trumped by thread settings,
     // and conflicting thread settings must never be trumped by turn evidence.
@@ -3299,7 +3378,7 @@ export class Server {
       this.store.updateWorkerModelChange(workerId, {
         ...change, status: "applied", error: null, updated_at: at, applied_generation: generation,
         applying_phase: null, applying_turn_id: nativeTurnId, applied_evidence: appliedEvidence
-      });
+      }, this.confirmedSpec(worker, change));
       this.store.audit(at, "server", "worker_model_applied", workerId, {
         request_id: change.request_id, generation, native_turn_id: nativeTurnId,
         model: change.target_model, mode: change.mode, evidence: appliedEvidence
@@ -3355,7 +3434,8 @@ export const SERVER_CONTROL_CAPABILITIES = [
   "worker_model_claude",
   "worker_model_opencode",
   "worker_model_grok",
-  "worker_model_antigravity"
+  "worker_model_antigravity",
+  "model_plans"
 ] as const;
 export type ServerControlCapability = (typeof SERVER_CONTROL_CAPABILITIES)[number];
 

@@ -156,6 +156,9 @@ export class AcpWorkerHandle implements WorkerHandle {
     const parsed = parseAcpConfigOptions(raw);
     if (parsed.modelOptions.length) this.agyModelValues = new Set(parsed.modelOptions);
     if (parsed.thoughtOptions.length) this.agyThoughtValues = new Set(parsed.thoughtOptions);
+    if (this.native.modelProtocol === "antigravity" && parsed.thoughtLevelValue) {
+      this.emit({ type: "model", thread_effort: parsed.thoughtLevelValue });
+    }
     return parsed;
   }
 
@@ -321,6 +324,18 @@ export class AcpWorkerHandle implements WorkerHandle {
     const verifiedDefault = candidateDefault && available.some((entry) => entry.id === candidateDefault)
       ? candidateDefault
       : null;
+    if (this.native.modelProtocol === "antigravity") {
+      for (const option of available) {
+        const pair = this.resolveAntigravityExpectation(option.id);
+        if (pair?.thoughtLevel) {
+          option.base_model = pair.baseModel;
+          option.effort = pair.thoughtLevel;
+        }
+      }
+      for (const option of available) {
+        if (option.base_model) option.efforts = available.filter(m => m.base_model === option.base_model).map(m => m.effort!);
+      }
+    }
     const catalog: WorkerModelCatalog = {
       models: available.map((entry) => (verifiedDefault === entry.id ? { ...entry, is_default: true } : entry)),
       default_model: verifiedDefault,

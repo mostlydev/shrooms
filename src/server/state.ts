@@ -11,6 +11,13 @@ export type ModelChangeMode = "next_turn" | "restart_same_session" | "restart_fr
 export type ModelChangeStatus = "queued" | "applying" | "applied" | "failed";
 
 export interface WorkerModelChangeState {
+  requested_effort?: string | null;
+  target_effort?: string;
+  plan?: {
+    generation: number; session: string; desired_version: number; catalog: string;
+    spec_hash: string; rooms_hash: string; observed: string | null; effort: string | null;
+    model_omitted: boolean;
+  };
   request_id: string;
   revision: number;
   mode: ModelChangeMode;
@@ -163,6 +170,7 @@ export interface GenerationRow {
   queue_notice_ms: number | null;
   delivery_token_hash: string | null;
   /** Harness-reported model on the thread/session (never inferred as executed turn telemetry). */
+  thread_effort?: string | null;
   thread_model: string | null;
   thread_model_source: "observed" | "configured" | "unknown" | null;
   /** Harness-observed model of the last executed turn in this generation. */
@@ -452,6 +460,9 @@ const MIGRATIONS: Array<{ id: number; up: string }> = [{
     PRIMARY KEY (worker_id, generation, nonce_hash),
     FOREIGN KEY (worker_id, generation) REFERENCES generations(worker_id, generation) ON DELETE CASCADE
   );`
+}, {
+  id: 17,
+  up: `ALTER TABLE generations ADD COLUMN thread_effort TEXT;`
 }];
 
 export function serverDatabasePath(dataDir: string): string {
@@ -841,7 +852,7 @@ export class ServerStore {
     return (this.latestGeneration(workerId)?.generation ?? 0) + 1;
   }
 
-  recordGeneration(row: Omit<GenerationRow, "ended_at" | "exit_json" | "last_model_activity_at" | "last_progress_at" | "turn_started_at" | "turn_phase" | "tool_started_at" | "tool_notice_ms" | "queue_notice_ms" | "delivery_token_hash" | "thread_model" | "thread_model_source" | "last_turn_model" | "last_turn_model_source">
+  recordGeneration(row: Omit<GenerationRow, "ended_at" | "exit_json" | "last_model_activity_at" | "last_progress_at" | "turn_started_at" | "turn_phase" | "tool_started_at" | "tool_notice_ms" | "queue_notice_ms" | "delivery_token_hash" | "thread_effort" | "thread_model" | "thread_model_source" | "last_turn_model" | "last_turn_model_source">
     & { delivery_token_hash?: string | null }): void {
     this.db.prepare(`INSERT INTO generations (worker_id, generation, pid, process_started_at, pgid, session_id, state, started_at,
       delivery_token_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(row.worker_id, row.generation, row.pid, row.process_started_at,
@@ -849,7 +860,7 @@ export class ServerStore {
   }
 
   updateGeneration(workerId: string, generation: number, fields: Partial<Pick<GenerationRow,
-    "session_id" | "state" | "last_model_activity_at" | "last_progress_at" | "turn_started_at" | "turn_phase" | "tool_started_at" | "tool_notice_ms" | "queue_notice_ms" | "pid" | "process_started_at" | "pgid" | "thread_model" | "thread_model_source" | "last_turn_model" | "last_turn_model_source">>): void {
+    "session_id" | "state" | "last_model_activity_at" | "last_progress_at" | "turn_started_at" | "turn_phase" | "tool_started_at" | "tool_notice_ms" | "queue_notice_ms" | "pid" | "process_started_at" | "pgid" | "thread_effort" | "thread_model" | "thread_model_source" | "last_turn_model" | "last_turn_model_source">>): void {
     const entries = Object.entries(fields);
     if (!entries.length) return;
     this.db.prepare(`UPDATE generations SET ${entries.map(([key]) => `${key} = ?`).join(", ")}

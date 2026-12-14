@@ -326,6 +326,51 @@ from the control row when settled. The authorized room gets a
 `worker_steered` event with the outcome and a bounded excerpt that wakes
 nobody. Steer receipts are not visitor replies and do not use `tt room replies`.
 
+## Preview and change models or effort
+
+Use a worker ID from `tt server status` for one current session. Use a harness
+name to include its managed sessions across rooms, including managed keepers.
+These examples inspect a worker and preview a group change.
+
+```sh
+tt server models writer
+tt server models --harness codex --effort high --except reviewer
+```
+
+Choose values from the target's own catalog. Supply `--model ID`, `--effort LEVEL`,
+or both. Omitted axes keep their settings. Use `--reset-model` or
+`--reset-effort` for a verified default. A reset can send a concrete default to
+the current session while clearing the saved pin. Unknown defaults and
+incompatible effort pins are explicit exceptions. Use comma-separated worker
+IDs with `--except`. Add `--json` for observed, configured, pending and verified
+values, individual choices, timing, exceptions and the confirmation ID.
+
+Review the exact worker and session IDs, rooms and replaced pins. From an
+operator shell, repeat the preview command with `--confirm ID` to queue the
+eligible set once. Changed targets or capabilities require a new preview.
+Inspect progress with `tt server models --result ID`. To retry failed targets,
+repeat the original preview with `--retry ID` and confirm the new preview.
+Already applied, queued, applying and superseded requests are excluded.
+Use `tt server model WORKER --cancel` for an idle worker's queued change.
+
+The daemon must advertise model plan support. Busy workers keep their active
+turn. Claude, Grok, Antigravity and OpenCode use their existing idle model
+controls. Codex sends changes on the next new turn and requires harness
+evidence before marking a change applied. No prompt is sent to force that
+turn. Stopped, held and external sessions are skipped. Plans never restart
+workers, switch providers outside the current policy or create sessions.
+A replacement generation invalidates a queued plan. The single-worker
+`tt server model` command retains its separate explicit restart confirmations.
+
+Catalogs come from each running harness on start and resume. Codex also
+refreshes its model list after 15 minutes when idle. Its effort choices and
+default come from the model list. Antigravity only supports effort when the
+live model IDs and configuration options prove a matching combination.
+Its independent effort reset is unavailable. Claude, Grok and OpenCode
+currently support model changes only. An empty effort list means the
+adapter cannot verify a separate effort control. A new harness release
+becomes visible when the running adapter publishes a refreshed catalog.
+
 ## Upgrade workers from 0.33
 
 For a worker with a Keychain environment reference or model API credentials, record its options.
