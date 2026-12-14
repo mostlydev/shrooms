@@ -105,9 +105,16 @@ async function handleMsgSendCommand(
   printResult(parsed, result, () => {
     const target = recipients.length > 1 ? recipients.join(", ") : (recipients[0] ?? "room");
     const hint = hasOption(parsed, "interrupt") ? " interrupt" : "";
+    const deliveryDetail = result.delivery_error
+      ? [result.delivery_error, result.delivery_error_detail].filter(Boolean).join(" ")
+      : result.delivery_state === "woken"
+        ? `turn started${result.delivery_turn_id ? ` ${result.delivery_turn_id}` : ""}; awaiting ack`
+        : result.delivery_state === "steered"
+          ? `steering accepted${result.delivery_turn_id ? ` ${result.delivery_turn_id}` : ""}; awaiting ack`
+          : "";
     const delivery = result.delivery_status
       ? ` Delivery to ${result.delivery_target ?? target}: ${result.delivery_status}${
-          result.delivery_error ? ` (${[result.delivery_error, result.delivery_error_detail].filter(Boolean).join(" ")})` : ""
+          deliveryDetail ? ` (${deliveryDetail})` : ""
         }.`
       : "";
     if (result.resolves) return `${result.deduplicated ? "Already resolved" : "Resolved"} ${result.resolves} in message #${result.event_seq}.${delivery}${result.warning ? `\n${result.warning}` : ""}`;

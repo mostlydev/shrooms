@@ -51,7 +51,7 @@ describe.skipIf(process.platform === "win32")("Codex queue wake routing", () => 
     const result = await deliverCodexQueue({ transport: "codex_queue", address: thread, secret: null,
       text: "one stored envelope", start_queued: true }, { env: f.env, timeout_ms: 2_000,
       ...(route === "explicit socket" ? { codex_socket: f.socket } : {}) });
-    expect(result).toEqual({ outcome: "woken" });
+    expect(result).toEqual({ outcome: "woken", turn_id: "started-existing-item" });
     const expected = ["queue", ...(route === "explicit socket" ? ["--remote", `unix://${f.socket}`] : []),
       "--thread", thread, "--message", "one stored envelope"];
     expect(f.argv()).toEqual([expected]);
@@ -132,5 +132,97 @@ describe.skipIf(process.platform === "win32")("Codex queue wake routing", () => 
     expect(f.argv()).toHaveLength(3);
     expect(f.argv()[2]).toEqual(["queue", "--thread", thread, "--message", expectedHint]);
     expect(f.requests.some(r => ["thread/resume", "turn/steer", "thread/queue/delete", "thread/queue/update"].includes(r.method))).toBe(false);
+  });
+
+  test("two back-to-back room envelopes correlate strictly to their own auto-drained turns and never re-queue", async () => {
+    const root = fs.mkdtempSync("/tmp/tt-cqr-corr-");
+    const home = path.join(root, "home"), bin = path.join(root, "bin"), capture = path.join(root, "argv.jsonl");
+    const socket = codexControlSocket({ CODEX_HOME: home });
+    fs.mkdirSync(path.dirname(socket), { recursive: true }); fs.mkdirSync(bin);
+    let queueCalls = 0;
+    const queuedIds = ["00000000-0000-0000-0000-000000000011", "00000000-0000-0000-0000-000000000012"];
+    const envA = "[talking-stick] ack: tt ack tokA\n#10 human:op → you\n  first";
+    const envB = "[talking-stick] ack: tt ack tokB\n#11 human:op → you\n  second";
+    const turns: Array<{ id: string; status: string; itemsView: string; items: unknown[] }> = [
+      { id: "turn-0", status: "completed", itemsView: "full", items: [] }
+    ];
+    fs.writeFileSync(
+      path.join(bin, "codex"),
+      `#!${process.execPath}
+const fs = require("node:fs");
+const idx = fs.existsSync(process.env.CAPTURE) ? fs.readFileSync(process.env.CAPTURE, "utf8").trim().split("\\n").filter(Boolean).length : 0;
+fs.appendFileSync(process.env.CAPTURE, JSON.stringify(process.argv.slice(2)) + "\\n");
+const ids = ${JSON.stringify(queuedIds)};
+console.log("Queued message " + ids[idx] + " for thread ${thread}.");
+`,
+      { mode: 0o700 }
+    );
+    const server = http.createServer();
+    const ws = new WebSocketServer({ server });
+    ws.on("connection", (client) => client.on("message", (raw) => {
+      const r = JSON.parse(raw.toString()) as { id?: number; method: string; params: Record<string, unknown> };
+      if (r.id === undefined) return;
+      if (r.method === "initialize") { client.send(JSON.stringify({ id: r.id, result: {} })); return; }
+      if (r.method === "thread/read") {
+        client.send(JSON.stringify({ id: r.id, result: { thread: { id: thread, status: { type: "active" } } } }));
+        return;
+      }
+      if (r.method === "thread/queue/list") {
+        // Live Codex consumer auto-drained each submission immediately.
+        client.send(JSON.stringify({ id: r.id, result: { data: [] } }));
+        return;
+      }
+      if (r.method === "thread/turns/list") {
+        client.send(JSON.stringify({ id: r.id, result: { data: turns, nextCursor: null } }));
+        return;
+      }
+      client.send(JSON.stringify({ id: r.id, result: {} }));
+    }));
+    cleanup.push(async () => {
+      for (const client of ws.clients) client.terminate();
+      await new Promise<void>((resolve) => ws.close(() => resolve()));
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+    await new Promise<void>((resolve) => server.listen(socket, resolve));
+
+    const env = { PATH: bin, CODEX_HOME: home, CAPTURE: capture };
+    const onQueue = () => {
+      queueCalls += 1;
+      // Simulate live TUI auto-draining envelope A into turn-A, while envelope B's turn carries envA (wrong text!).
+      if (queueCalls === 1) {
+        turns.unshift({ id: "turn-A", status: "inProgress", itemsView: "full", items: [{ type: "userMessage", content: [{ type: "text", text: envA }] }] });
+      } else {
+        turns.unshift({ id: "turn-wrong", status: "inProgress", itemsView: "full", items: [{ type: "userMessage", content: [{ type: "text", text: envA }] }] });
+      }
+      return true;
+    };
+
+    const resA = await deliverCodexQueue({
+      transport: "codex_queue",
+      address: thread,
+      secret: null,
+      text: envA,
+      start_queued: true,
+      on_queue: onQueue,
+      queue_correlation: { token: "tokA", expected_text: envA }
+    }, { env, timeout_ms: 600 });
+    expect(resA).toEqual({ outcome: "woken", turn_id: "turn-A" });
+
+    // Second send: new turn carries envA instead of envB -> MUST stay unconfirmed, NEVER re-queue!
+    const resB = await deliverCodexQueue({
+      transport: "codex_queue",
+      address: thread,
+      secret: null,
+      text: envB,
+      start_queued: true,
+      on_queue: onQueue,
+      queue_correlation: { token: "tokB", expected_text: envB }
+    }, { env, timeout_ms: 400 });
+    expect(resB).toEqual({ outcome: "queued", error: "codex_turn_start_unconfirmed" });
+
+    // Exactly one codex queue invocation per envelope — never double-submitted.
+    const invocations = fs.readFileSync(capture, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    expect(invocations).toHaveLength(2);
   });
 });

@@ -4196,10 +4196,109 @@ test("chat distinguishes a rejected Codex queue call from an unconfirmed wake", 
   expect(describeChatDelivery({ ...target, status: "endpoint", state: "queued" })).toBe("queued");
   expect(describeChatDelivery({ ...target, status: "endpoint", state: "queued", error: "codex_turn_start_unconfirmed" }))
     .toBe("saved in Codex queue; turn unconfirmed");
+  expect(describeChatDelivery({ ...target, status: "endpoint", state: "woken", turn_id: "turn-123" }))
+    .toBe("turn started");
   expect(describeChatDelivery({ ...target, status: "pending", error: "codex_turn_start_unconfirmed" }))
     .toBe("not acknowledged yet");
   expect(describeChatDelivery({ ...target, status: "endpoint", state: "ambiguous", error: "codex_queue_unconfirmed" }))
     .toBe("Codex queue acceptance unconfirmed");
+});
+
+test("chat tracks Codex turn started and queued-unconfirmed separately from acknowledged delivered receipt", async () => {
+  const tokens: string[] = [];
+  let wakeOutcome: { outcome: "woken"; turn_id: string } | { outcome: "queued"; error: string } = {
+    outcome: "woken",
+    turn_id: "turn-chat-1"
+  };
+  const { root, service } = setupService({
+    hostId: "chat-host",
+    processLivenessChecker: () => "alive",
+    receiverLivenessChecker: () => "gone",
+    nativeWakeTransport: {
+      deliver(request) {
+        request.on_queue?.();
+        const tok = request.text.match(/ack: tt ack (\S+)/)?.[1];
+        if (tok) tokens.push(tok);
+        return wakeOutcome;
+      }
+    }
+  });
+  const joined = service.joinPath({
+    agent_id: "codex:bb",
+    context_path: root,
+    process_metadata: {
+      host_id: "chat-host",
+      pid: 4100,
+      process_started_at: "t0",
+      harness_name: "codex",
+      harness_session_id: "thread-chat",
+      harness_host_id: "chat-host",
+      harness_pid: 4100,
+      harness_process_started_at: "t0",
+      session_kind: "harness_cli",
+      display_name: "codex"
+    }
+  });
+  service.registerNativeWakeEndpoint({
+    room_id: joined.room_id,
+    agent_id: "codex:bb",
+    transport: "codex_queue",
+    address: "thread-chat",
+    secret: null,
+    harness_session_id: "thread-chat",
+    host_id: "chat-host"
+  });
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let out = "";
+  output.on("data", (chunk) => { out += chunk.toString(); });
+  const session = runChatSession({
+    runtime: { commands: new TalkingStickCommands(service), close() {} },
+    identity: createChatIdentity(),
+    context_path: root,
+    input,
+    output,
+    terminal: false,
+    inline: false,
+    color: false,
+    history: 0,
+    show_turn_events: false,
+    poll_ms: 5
+  });
+  try {
+    await until(() => out.includes("In the room: codex"));
+    // 1. Confirmed turn start shows "turn started", NEVER "delivered", until explicit ACK.
+    input.write("@codex check build\n");
+    await until(() => out.includes("codex: turn started"));
+    expect(out).not.toContain("codex: delivered");
+    expect(tokens).toHaveLength(1);
+    service.acknowledgeNativeDelivery({
+      agent_id: "codex:bb",
+      token: tokens[0]!,
+      harness_session_id: "thread-chat",
+      host_id: "chat-host"
+    });
+    await until(() => out.includes("codex: delivered"));
+
+    // 2. Unconfirmed turn start shows "saved in Codex queue; turn unconfirmed", then "delivered" after ACK.
+    out = "";
+    wakeOutcome = { outcome: "queued", error: "codex_turn_start_unconfirmed" };
+    input.write("@codex second check\n");
+    await until(() => out.includes("codex: saved in Codex queue; turn unconfirmed"));
+    expect(out).not.toContain("codex: delivered");
+    expect(tokens).toHaveLength(2);
+    service.acknowledgeNativeDelivery({
+      agent_id: "codex:bb",
+      token: tokens[1]!,
+      harness_session_id: "thread-chat",
+      host_id: "chat-host"
+    });
+    await until(() => out.includes("codex: delivered"));
+  } finally {
+    input.write("/quit\n");
+    await session;
+  }
 });
 
 describe("/keeper list and the /keeper set picker", () => {
