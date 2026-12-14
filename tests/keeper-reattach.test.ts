@@ -1633,10 +1633,12 @@ describe("Keeper in-place reattach on restart", () => {
     //   2. late can_send() check after reattach (definitely unsent -> must be re-armed & delivered once)
     //   3. late ambiguous write:EPIPE (post-write -> must stay fenced, never replayed)
     //   4. late woken / steered (sent -> must stay fenced, never replayed)
-    const b1 = service.addBlocker({ room_id: roomId, agent_id: MEMBER, body: "Late connect failure" });
-    const b2 = service.addBlocker({ room_id: roomId, agent_id: MEMBER, body: "Late can_send refusal" });
-    service.withdrawBlocker({ room_id: roomId, agent_id: MEMBER, blocker_id: b1.blocker_id, reason: "Late ambiguous write" });
-    service.withdrawBlocker({ room_id: roomId, agent_id: MEMBER, blocker_id: b2.blocker_id, reason: "Late woken outcome" });
+    service.addBlocker({ room_id: roomId, agent_id: MEMBER, body: "Late connect failure" });
+    service.addBlocker({ room_id: roomId, agent_id: MEMBER, body: "Late can_send refusal" });
+    const g1 = service.addGoal({ room_id: roomId, agent_id: MEMBER, brief: "Goal one", completion_criterion: "Done 1" });
+    const g2 = service.addGoal({ room_id: roomId, agent_id: MEMBER, brief: "Goal two", completion_criterion: "Done 2" });
+    service.closeGoal({ room_id: roomId, agent_id: MEMBER, goal_id: g1.goal_id, status: "done", evidence: "Late ambiguous write" });
+    service.closeGoal({ room_id: roomId, agent_id: MEMBER, goal_id: g2.goal_id, status: "done", evidence: "Late woken outcome" });
 
     const firstFlush = service.flushWakes();
     expect(inFlight).toHaveLength(4);
@@ -1900,10 +1902,13 @@ describe("Keeper inbox anchored to the desktop app above its session process", (
   test("the move re-arms notices that definitely never left, and nothing else", () => {
     const f = desktopFixture();
     const bodies = ["never sent", "never connected", "ambiguous", "queued", "acked"];
-    // A room holds at most three open blockers; opening and withdrawing gives two notices each.
+    // Keep blockers open so P3 actionability reconciliation treats all 5 notices as live.
     for (const body of bodies.slice(0, 3)) {
-      const blocker = f.service.addBlocker({ room_id: f.roomId, agent_id: MEMBER, body });
-      if (body !== "ambiguous") f.service.withdrawBlocker({ room_id: f.roomId, agent_id: MEMBER, blocker_id: blocker.blocker_id, reason: "done" });
+      f.service.addBlocker({ room_id: f.roomId, agent_id: MEMBER, body });
+    }
+    for (const body of bodies.slice(3)) {
+      const goal = f.service.addGoal({ room_id: f.roomId, agent_id: MEMBER, brief: body, completion_criterion: `Done ${body}` });
+      f.service.closeGoal({ room_id: f.roomId, agent_id: MEMBER, goal_id: goal.goal_id, status: "done", evidence: body });
     }
     const seqs = f.service.db.prepare<[], { event_seq: number }>(
       "SELECT event_seq FROM keeper_deliveries ORDER BY event_seq"

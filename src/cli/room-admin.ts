@@ -18,7 +18,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { ROOM_DECLARATION_FILE, insideNestedRepository, isWithinOrSame, readDeclaration, resolveContextPath } from "../path-resolution.js";
 import { HUMAN_CHAT_SESSION_KIND } from "../types.js";
-import type { LostMember, PathRoom, RoomActivity, RoomBlocker, RoomBlockerEvent, RoomGoal, RoomGoalEvent, RoomMember, RoomKeeperSummary, SetGoalWithRollup } from "../types.js";
+import type { KeeperInboxDeliveryGaps, LostMember, PathRoom, RoomActivity, RoomBlocker, RoomBlockerEvent, RoomGoal, RoomGoalEvent, RoomMember, RoomKeeperSummary, SetGoalWithRollup } from "../types.js";
 import { isSetGoalId } from "../room-sets.js";
 import { setGoalRollupLabel } from "./set-status.js";
 import { describeLossCause, describeLossCauseShort, isDormant } from "../lost-member.js";
@@ -139,7 +139,62 @@ export const KEEPER_USAGE = [
 function formatKeeper(inbox: RoomKeeperSummary | null): string {
   if (!inbox) return "No keeper designated.";
   const process = inbox.reachable ? "process live" : "process unverified";
-  return `Keeper ${inbox.alias} (${sanitizeChatText(inbox.agent_id)}, ${process}, ${inbox.transport}) · ${inbox.pending} pending · ${inbox.unconfirmed} unconfirmed · ${inbox.failed} failed`;
+  const recoverable = inbox.recoverable_failed ?? 0;
+  const manual = inbox.manual_failed ?? 0;
+  const legacy = inbox.legacy_failed ?? 0;
+  const inFlight = inbox.in_flight_unknown ?? 0;
+  const breakdown = [
+    recoverable > 0 ? `${recoverable} recoverable` : "",
+    manual > 0 ? `${manual} manual review${legacy > 0 ? ` (${legacy} pre-upgrade)` : ""}` : "",
+    inFlight > 0 ? `${inFlight} in-flight` : ""
+  ].filter(Boolean);
+  const detailBits = [
+    ...breakdown,
+    (recoverable > 0 || manual > 0) && inbox.failed_error ? `latest: ${sanitizeChatText(inbox.failed_error)}` : ""
+  ].filter(Boolean);
+  const detail = detailBits.length ? ` (${detailBits.join("; ")})` : "";
+  const guidance = manual > 0 || inFlight > 0 ? " · check /goals or tt room brief / tt events" : "";
+  return `Keeper ${inbox.alias} (${sanitizeChatText(inbox.agent_id)}, ${process}, ${inbox.transport}) · ${inbox.pending} pending · ${inbox.unconfirmed} unconfirmed · ${inbox.failed} failed${detail}${guidance}`;
+}
+
+function formatKeeperDeliveryGaps(gaps: KeeperInboxDeliveryGaps): string[] {
+  const parts = [
+    gaps.pending_notices ? `${gaps.pending_notices} pending ${gaps.pending_notices === 1 ? "notice" : "notices"}` : "",
+    gaps.recoverable_failed_notices ? `${gaps.recoverable_failed_notices} recoverable failed ${gaps.recoverable_failed_notices === 1 ? "notice" : "notices"}` : "",
+    gaps.manual_failed_notices ? `${gaps.manual_failed_notices} manual-only failed ${gaps.manual_failed_notices === 1 ? "notice" : "notices"}` : "",
+    gaps.in_flight_notices ? `${gaps.in_flight_notices} in-flight/unknown ${gaps.in_flight_notices === 1 ? "notice" : "notices"}` : "",
+    gaps.pending_replies ? `${gaps.pending_replies} pending ${gaps.pending_replies === 1 ? "reply" : "replies"}` : "",
+    gaps.recoverable_failed_replies ? `${gaps.recoverable_failed_replies} recoverable failed ${gaps.recoverable_failed_replies === 1 ? "reply" : "replies"}` : "",
+    gaps.manual_failed_replies ? `${gaps.manual_failed_replies} manual-only failed ${gaps.manual_failed_replies === 1 ? "reply" : "replies"}` : "",
+    gaps.in_flight_replies ? `${gaps.in_flight_replies} in-flight/unknown ${gaps.in_flight_replies === 1 ? "reply" : "replies"}` : ""
+  ].filter(Boolean);
+  const manual = gaps.manual_failed_notices + gaps.manual_failed_replies;
+  const legacy = gaps.legacy_failed_notices + gaps.legacy_failed_replies;
+  const inFlight = gaps.in_flight_notices + gaps.in_flight_replies;
+  const notes = [
+    manual > 0
+      ? `${manual} manual-only failed ${manual === 1 ? "item" : "items"}${legacy > 0 ? ` (${legacy} pre-upgrade)` : ""} will not auto-resend; inspect durable room state.`
+      : "",
+    inFlight > 0
+      ? `${inFlight} in-flight/unknown ${inFlight === 1 ? "item" : "items"} will not auto-resend; reconcile durable room state.`
+      : ""
+  ].filter(Boolean);
+  const lines = [
+    `Delivery gaps remain (not all clear): ${parts.join(", ")}.${notes.length ? ` ${notes.join(" ")}` : ""}`
+  ];
+  for (const room of gaps.rooms) {
+    const roomBits = [
+      room.pending_deliveries ? `${room.pending_deliveries} pending` : "",
+      room.recoverable_failed_deliveries ? `${room.recoverable_failed_deliveries} recoverable` : "",
+      room.manual_failed_deliveries ? `${room.manual_failed_deliveries} manual-only${room.legacy_failed_deliveries > 0 ? ` (${room.legacy_failed_deliveries} pre-upgrade)` : ""}` : "",
+      room.in_flight_deliveries ? `${room.in_flight_deliveries} in-flight` : "",
+      room.open_blockers ? `open blockers: ${room.open_blocker_ids.join(", ")}` : "",
+      room.idle_wait ? `idle wait (${room.idle_wait.open_blocker_ids.join(", ")})` : ""
+    ].filter(Boolean);
+    lines.push(`  ${sanitizeChatText(room.path)} (${room.room_id}): ${roomBits.join(" · ")}`);
+  }
+  lines.push("Check `tt keeper list --json`, `tt room brief <room> --json`, or `tt room replies <request-id> --json`.");
+  return lines;
 }
 
 export async function handleKeeperCommand(
@@ -159,10 +214,17 @@ export async function handleKeeperCommand(
       const page = runtime.commands.keeperInboxCatchUp(identity, limit);
       const left = deadline - Date.now();
       if (page.items.length || left <= 0) {
-        printResult(parsed, page, () => page.items.length ? [
-          ...page.items.map(item => sanitizeChatText(item.text)),
-          ...(page.has_more ? ["More deliveries remain. Read again after acknowledging these."] : [])
-        ].join("\n") : "No unacknowledged keeper deliveries.");
+        printResult(parsed, page, () => {
+          const lines: string[] = [];
+          if (page.items.length) {
+            lines.push(...page.items.map(item => sanitizeChatText(item.text)));
+            if (page.has_more) lines.push("More deliveries remain. Read again after acknowledging these.");
+          }
+          if (page.delivery_gaps) {
+            lines.push(...formatKeeperDeliveryGaps(page.delivery_gaps));
+          }
+          return lines.length ? lines.join("\n") : "No unacknowledged keeper deliveries.";
+        });
         return;
       }
       await new Promise(resolve => setTimeout(resolve, Math.min(left, 500)));
@@ -204,9 +266,7 @@ export async function handleKeeperCommand(
     if (hasOption(parsed, "set")) throw new Error("Register the inbox on its own. Use keeper set <alias> --set <set> to designate it for a saved set.");
     try {
       const inbox = runtime.commands.registerKeeper(identity, alias, { allow_reattach: !hasOption(parsed, "agent") });
-      if (inbox.reattached) {
-        await runtime.commands.flushWakes(undefined, inbox.agent_id).catch(() => { /* pending wakes stay durable */ });
-      }
+      await runtime.commands.flushWakes(undefined, inbox.agent_id).catch(() => { /* pending wakes stay durable */ });
       printResult(parsed, inbox, () => inbox.reattached
         ? `Reattached keeper inbox ${inbox.alias} via ${inbox.transport}.`
         : `Registered keeper inbox ${inbox.alias} via ${inbox.transport}.`);
@@ -221,6 +281,9 @@ export async function handleKeeperCommand(
         `From the new session run tt keeper register ${normalized}.`,
         ...(commands.length ? [`From the operator shell restore the rooms with ${commands.join(" and ")}.`] : [])].join(" ");
       const result = await fulfillKeeperApproval(takeover, fallback, prompt);
+      if (result.keeper_approval === "approved") {
+        await runtime.commands.flushWakes(undefined, identity.agent_id).catch(() => { /* pending wakes stay durable */ });
+      }
       printResult(parsed, { ...result, alias: normalized }, () => result.keeper_message);
     }
     return;

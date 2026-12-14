@@ -14,7 +14,8 @@ import {
   type GetRoomHealthResult,
   type HiddenRowsSummary,
   type PathRoom,
-  type RoomEvent
+  type RoomEvent,
+  type RoomKeeperSummary
 } from "../index.js";
 import { checkGuardianLiveness, stopGuardian } from "./guardian.js";
 import {
@@ -312,8 +313,10 @@ export function handleHealthCommand(
     context_path: contextPath,
     include_all: hasOption(parsed, "all")
   });
-  const result = {
+  const keeper = runtime.commands.getRoomKeeper(health.room.room_id);
+  const result: HealthCliResult = {
     ...health,
+    ...(keeper ? { keeper } : {}),
     local: buildLocalHealth(
       identity.agent_id,
       contextPath,
@@ -336,6 +339,7 @@ export function handleHealthCommand(
 }
 
 type HealthCliResult = GetRoomHealthResult & {
+  keeper?: RoomKeeperSummary;
   local: LocalHealth;
   workspace: {
     git: GitAdvisory;
@@ -428,6 +432,20 @@ interface HealthSummaryResult {
     last_error_detail?: string;
     last_received_at?: string;
   }>;
+  keeper?: {
+    alias: string;
+    agent_id: string;
+    transport: RoomKeeperSummary["transport"];
+    reachable: boolean;
+    pending: number;
+    unconfirmed: number;
+    failed: number;
+    recoverable_failed: number;
+    manual_failed: number;
+    legacy_failed: number;
+    in_flight_unknown: number;
+    failed_error?: string | null;
+  };
   git: {
     dirty: boolean;
     summary: string;
@@ -529,6 +547,24 @@ function buildHealthSummary(
         ...(endpoint.last_error_detail ? { last_error_detail: endpoint.last_error_detail } : {}),
         ...(endpoint.last_received_at ? { last_received_at: endpoint.last_received_at } : {})
       })),
+    ...(result.keeper
+      ? {
+          keeper: {
+            alias: result.keeper.alias,
+            agent_id: result.keeper.agent_id,
+            transport: result.keeper.transport,
+            reachable: result.keeper.reachable,
+            pending: result.keeper.pending,
+            unconfirmed: result.keeper.unconfirmed,
+            failed: result.keeper.failed,
+            recoverable_failed: result.keeper.recoverable_failed ?? 0,
+            manual_failed: result.keeper.manual_failed ?? 0,
+            legacy_failed: result.keeper.legacy_failed ?? 0,
+            in_flight_unknown: result.keeper.in_flight_unknown ?? 0,
+            ...(result.keeper.failed_error ? { failed_error: result.keeper.failed_error } : {})
+          }
+        }
+      : {}),
     git: {
       dirty:
         result.workspace.git.status === "available" &&
@@ -593,6 +629,33 @@ function renderHealthSummaryText(summary: HealthSummaryResult): string {
         .join(", ")}`
     );
   }
+  const keeperNeedsAttention = summary.keeper && (
+    !summary.keeper.reachable ||
+    summary.keeper.recoverable_failed > 0 ||
+    summary.keeper.manual_failed > 0 ||
+    summary.keeper.in_flight_unknown > 0
+  );
+  if (keeperNeedsAttention && summary.keeper) {
+    const bits = [
+      summary.keeper.reachable ? "process live" : "process unverified",
+      summary.keeper.recoverable_failed > 0 ? `${summary.keeper.recoverable_failed} recoverable` : "",
+      summary.keeper.manual_failed > 0
+        ? `${summary.keeper.manual_failed} manual review${summary.keeper.legacy_failed > 0 ? ` (${summary.keeper.legacy_failed} pre-upgrade)` : ""}`
+        : "",
+      summary.keeper.in_flight_unknown > 0
+        ? `${summary.keeper.in_flight_unknown} in-flight`
+        : "",
+      (summary.keeper.recoverable_failed > 0 || summary.keeper.manual_failed > 0) && summary.keeper.failed_error
+        ? `latest: ${sanitizeChatText(summary.keeper.failed_error)}`
+        : ""
+    ].filter(Boolean);
+    const guide = summary.keeper.manual_failed > 0 || summary.keeper.in_flight_unknown > 0
+      ? "check /keeper, /goals, or tt room brief"
+      : "check /keeper or tt keeper show";
+    lines.push(
+      `Keeper:   ${sanitizeChatText(summary.keeper.alias)} (${bits.join(", ")}) · ${guide}`
+    );
+  }
   lines.push(`Git:      ${summary.git.summary}`);
   lines.push(`Next:     ${summary.next_action}`);
   return lines.join("\n");
@@ -600,6 +663,30 @@ function renderHealthSummaryText(summary: HealthSummaryResult): string {
 
 function renderHealthText(result: HealthCliResult, callerAgentId: string): string {
   const lines: string[] = [`Room: ${result.room.canonical_path} (${result.room.state})`];
+  const verboseKeeperAttention = result.keeper && (
+    !result.keeper.reachable ||
+    (result.keeper.recoverable_failed ?? 0) > 0 ||
+    (result.keeper.manual_failed ?? 0) > 0 ||
+    (result.keeper.in_flight_unknown ?? 0) > 0
+  );
+  if (verboseKeeperAttention && result.keeper) {
+    const recoverable = result.keeper.recoverable_failed ?? 0;
+    const manual = result.keeper.manual_failed ?? 0;
+    const legacy = result.keeper.legacy_failed ?? 0;
+    const inFlight = result.keeper.in_flight_unknown ?? 0;
+    const bits = [
+      result.keeper.reachable ? "process live" : "process unverified",
+      recoverable > 0 ? `${recoverable} recoverable` : "",
+      manual > 0
+        ? `${manual} manual review${legacy > 0 ? ` (${legacy} pre-upgrade)` : ""}`
+        : "",
+      inFlight > 0 ? `${inFlight} in-flight` : "",
+      (recoverable > 0 || manual > 0) && result.keeper.failed_error
+        ? `latest: ${sanitizeChatText(result.keeper.failed_error)}`
+        : ""
+    ].filter(Boolean);
+    lines.push(`  Keeper:   ${sanitizeChatText(result.keeper.alias)} (${bits.join(", ")})`);
+  }
 
   if (result.room.owner) {
     const lease = result.room.lease_expires_at

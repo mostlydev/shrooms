@@ -874,6 +874,50 @@ export interface RoomKeeperSummary extends KeeperInboxSummary {
   pending: number;
   unconfirmed: number;
   failed: number;
+  /** Currently actionable, sendable failures eligible for automatic same-session recovery. */
+  recoverable_failed?: number;
+  /** Currently actionable, sendable failures requiring manual review (will not auto-resend). */
+  manual_failed?: number;
+  /** Provably pre-upgrade (legacy) subset of `manual_failed`. */
+  legacy_failed?: number;
+  /** Currently actionable unacknowledged dispatching rows outside readable held items. */
+  in_flight_unknown?: number;
+  /** Most recent unacknowledged actionable failure code on the current keeper incarnation, if any. */
+  failed_error?: string | null;
+}
+
+export interface KeeperInboxRoomGap {
+  room_id: string;
+  path: string;
+  open_blockers: number;
+  open_blocker_ids: string[];
+  pending_deliveries: number;
+  failed_deliveries: number;
+  recoverable_failed_deliveries: number;
+  manual_failed_deliveries: number;
+  legacy_failed_deliveries: number;
+  in_flight_deliveries: number;
+  idle_wait: {
+    open_goal_ids: string[];
+    open_blocker_ids: string[];
+    reason: string;
+  } | null;
+}
+
+export interface KeeperInboxDeliveryGaps {
+  pending_notices: number;
+  failed_notices: number;
+  recoverable_failed_notices: number;
+  manual_failed_notices: number;
+  legacy_failed_notices: number;
+  in_flight_notices: number;
+  pending_replies: number;
+  failed_replies: number;
+  recoverable_failed_replies: number;
+  manual_failed_replies: number;
+  legacy_failed_replies: number;
+  in_flight_replies: number;
+  rooms: KeeperInboxRoomGap[];
 }
 
 /** Versioned fence pinning a room's keeper, revision, and pending delivery set before a move. */

@@ -464,6 +464,21 @@ export async function runChatSession(
   const roomId = joined.room_id;
   let downProgress = runtime.commands.getRoomDown(roomId);
   let keeper = joined.keeper;
+  let keeperStatus = runtime.commands.getRoomKeeper(roomId);
+  const roomKeeperBadge = (): string | null => {
+    const current = keeperStatus ?? keeper;
+    if (!current) return null;
+    const recoverable = keeperStatus?.recoverable_failed ?? 0;
+    const manual = keeperStatus?.manual_failed ?? 0;
+    const inFlight = keeperStatus?.in_flight_unknown ?? 0;
+    const alerts = [
+      !current.reachable ? "unverified" : "",
+      recoverable > 0 ? `${recoverable} recoverable` : "",
+      manual > 0 ? `${manual} manual` : "",
+      inFlight > 0 ? `${inFlight} in-flight` : ""
+    ].filter(Boolean);
+    return alerts.length ? `${current.alias} · ${alerts.join(" · ")}` : current.alias;
+  };
   const countReconfirmation = () => {
     const pending = runtime.commands.getRoomReconfirmation(roomId);
     return pending.goals.length + pending.blockers.length;
@@ -1798,7 +1813,7 @@ export async function runChatSession(
   const topViewportInput = () => {
     const draft = editor?.draft ?? { line: "", cursor: 0 };
     return {
-      room_path: joined.canonical_path, room_keeper: keeper?.alias, room_strip: roomStrip, panel: rolesPanelLines(), attention: viewAttention(), release: releaseStatus, transcript, format: formatContext(),
+      room_path: joined.canonical_path, room_keeper: roomKeeperBadge(), room_strip: roomStrip, panel: rolesPanelLines(), attention: viewAttention(), release: releaseStatus, transcript, format: formatContext(),
       status: { members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(), interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter() },
       draft, draft_bytes: draftByteUsage(draft.line), hint: currentHint(), completions: editor?.completionVisible && unreadReview === null ? completionsFor(draft) : [],
       completion_index: editor?.completionIndex ?? 0, ...dimensions()
@@ -1888,7 +1903,7 @@ export async function runChatSession(
     const draft = editor?.draft ?? { line: "", cursor: 0 };
     const frame = resolveAttentionFrame(attention, pins => {
       const frame = renderInlinePanel({
-        room_path: joined.canonical_path, room_keeper: keeper?.alias, room_strip: roomStrip, panel: rolesPanelLines(), attention: pins, release: releaseStatus, transcript, format: formatContext(),
+        room_path: joined.canonical_path, room_keeper: roomKeeperBadge(), room_strip: roomStrip, panel: rolesPanelLines(), attention: pins, release: releaseStatus, transcript, format: formatContext(),
         status: { members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(),
           interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter() },
         draft, draft_bytes: draftByteUsage(draft.line), hint: currentHint(),
@@ -1949,7 +1964,7 @@ export async function runChatSession(
         syncMouse();
         const frame = renderChatScreen({
           room_path: joined.canonical_path,
-          room_keeper: keeper?.alias,
+          room_keeper: roomKeeperBadge(),
           room_strip: roomStrip, panel: rolesPanelLines(), attention: viewAttention(),
           release: releaseStatus,
           transcript,
@@ -2104,7 +2119,7 @@ export async function runChatSession(
       editor?.resize(dimensions().columns - 1);
       const draft = editor?.draft ?? { line: "", cursor: 0 };
       const panel = resolveAttentionFrame(attention, pins => {
-        const frame = renderInlinePanel({ room_path: joined.canonical_path, room_keeper: keeper?.alias, room_strip: roomStrip, panel: rolesPanelLines(), attention: pins, release: releaseStatus, transcript, format: formatContext(),
+        const frame = renderInlinePanel({ room_path: joined.canonical_path, room_keeper: roomKeeperBadge(), room_strip: roomStrip, panel: rolesPanelLines(), attention: pins, release: releaseStatus, transcript, format: formatContext(),
         status: { members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(),
           interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter() },
         draft, draft_bytes: draftByteUsage(draft.line), hint: currentHint(), completions: editor?.completionVisible && unreadReview === null ? completionsFor(draft) : [],
@@ -2145,6 +2160,7 @@ export async function runChatSession(
     });
     members = state.members;
     keeper = state.keeper;
+    keeperStatus = runtime.commands.getRoomKeeper(roomId);
     downProgress = runtime.commands.getRoomDown(roomId);
     lostMembers = state.lost_members ?? [];
     if ((state.room.owner ?? null) !== owner) {
@@ -2261,9 +2277,30 @@ export async function runChatSession(
       agentId
     );
 
-  const describeKeeper = () => keeper
-    ? `Keeper: ${sanitizeChatText(keeper.alias)} (${sanitizeChatText(keeper.agent_id)}, ${keeper.reachable ? "live" : "unverified"})`
-    : "No keeper designated.";
+  const describeKeeper = () => {
+    const current = keeperStatus ?? keeper;
+    if (!current) return "No keeper designated.";
+    const recoverable = keeperStatus?.recoverable_failed ?? 0;
+    const manual = keeperStatus?.manual_failed ?? 0;
+    const legacy = keeperStatus?.legacy_failed ?? 0;
+    const inFlight = keeperStatus?.in_flight_unknown ?? 0;
+    const bits = [
+      current.reachable ? "live" : "unverified",
+      recoverable > 0 ? `${recoverable} recoverable` : "",
+      manual > 0
+        ? `${manual} manual review${legacy > 0 ? ` (${legacy} pre-upgrade)` : ""}`
+        : "",
+      inFlight > 0 ? `${inFlight} in-flight` : "",
+      (recoverable > 0 || manual > 0) && keeperStatus?.failed_error
+        ? `latest: ${sanitizeChatText(keeperStatus.failed_error)}`
+        : ""
+    ].filter(Boolean);
+    const nav = [
+      !current.reachable || recoverable > 0 || manual > 0 || inFlight > 0 ? "/keeper" : "",
+      manual > 0 || inFlight > 0 ? "/goals" : ""
+    ].filter(Boolean);
+    return `Keeper: ${sanitizeChatText(current.alias)} (${sanitizeChatText(current.agent_id)}, ${bits.join(", ")})${nav.length ? ` · ${nav.join(" · ")}` : ""}`;
+  };
 
   const describeRoom = () => {
     const others = members.filter((member) => member.agent_id !== selfId);

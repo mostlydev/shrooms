@@ -4856,6 +4856,26 @@ describe("/keeper list and the /keeper set picker", () => {
     }
   });
 
+  test("tt chat persistently surfaces unreachable, recoverable, and manual-review keeper state while excluding stale resolved rows at read time", async () => {
+    const { root, service, roomId } = keeperRoom();
+    service.setRoomKeeper({ room_id: roomId, agent_id: "human:op", alias: "beta" });
+    service.addBlocker({ room_id: roomId, agent_id: "codex:aa", body: "Needs unreachable keeper" });
+    const resolved = service.addBlocker({ room_id: roomId, agent_id: "codex:aa", body: "Resolved stale blocker" });
+    await service.flushWakes();
+    // Resolve the second blocker WITHOUT re-registering: read-time attention must exclude it immediately.
+    service.sendMessage({ room_id: roomId, agent_id: "human:op", resolves: resolved.blocker_id, body: "Resolved" });
+    const { input, state, session } = startChat(service, root, 120, 24);
+    try {
+      await until(() => state.out.includes("[beta · unverified · 1 recoverable]"));
+      input.write("/keeper\r");
+      await until(() => state.out.includes("latest: keeper_process_unverified"));
+      expect(state.out).toContain("Keeper: beta (codex:beta, unverified, 1 recoverable, latest: keeper_process_unverified) · /keeper");
+    } finally {
+      input.write("/quit\r");
+      await session;
+    }
+  });
+
   test.each([[100, true], [40, true], [100, false], [40, false]])(
     "the picker keeps a blank row above it at %i columns (inline=%s)", async (columns, inline) => {
       const { root, service } = keeperRoom();
