@@ -2934,16 +2934,89 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
 body.is-focused.map-open .stage,
 body.map-open .stage { display: block; opacity: 1; transform: none; filter: none; pointer-events: auto; }
 body.map-open .focus-layer { display: none; }
-@keyframes focus-zoom-in {
-  from { opacity: 0; transform: scale(0.32); }
-  to { opacity: 1; transform: scale(1); }
+/* G50 spatial continuity: suppress competing stage shrink/blur/fade transitions in world mode; canvas + single flight disk own motion. */
+body.has-world .stage {
+  transition: none;
 }
-.focus-layer.is-entering {
-  transform-origin: var(--focus-origin-x, 50%) var(--focus-origin-y, 50%);
-  animation: focus-zoom-in 210ms cubic-bezier(0.2, 0.85, 0.25, 1) both;
+body.has-world.is-focused:not(.map-open) .stage {
+  opacity: 0;
+  transform: none;
+  filter: none;
+  transition: none;
+  pointer-events: none;
 }
-@media (prefers-reduced-motion: reduce) {
-  .focus-layer.is-entering { animation: none; }
+body.has-world.is-focus-transitioning .stage {
+  display: block;
+  transform: none;
+  filter: none;
+  transition: none;
+  pointer-events: none;
+}
+body.has-world .room-orb.is-in-flight {
+  opacity: 0 !important;
+  pointer-events: none;
+}
+body.has-world .focus-backdrop {
+  background: radial-gradient(circle at var(--focus-cx, 50%) var(--focus-cy, 50%), rgba(8, 15, 25, 0.06) 0%, rgba(4, 8, 15, var(--focus-backdrop-alpha, 0.24)) 78%);
+}
+body.has-world .focus-core {
+  border: 1.5px solid color-mix(in srgb, var(--region-tone, var(--accent)) 42%, rgba(226, 239, 250, 0.16));
+}
+body.is-focus-transitioning .focus-core {
+  opacity: 0;
+  pointer-events: none;
+}
+body.is-focus-transitioning .focus-ring,
+body.is-focus-transitioning .focus-spokes {
+  opacity: var(--focus-reveal, 0);
+}
+body.is-focus-transitioning .focus-layer .member-orb,
+body.is-focus-transitioning .focus-layer .invite-orb {
+  opacity: var(--focus-reveal, 0);
+  pointer-events: none;
+}
+body.is-focus-exiting .sheet {
+  pointer-events: none;
+}
+.focus-flight-disk {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: calc(var(--focus-z) + 2);
+  pointer-events: none;
+  border-radius: 50%;
+  background: color-mix(in srgb, #0c1726 calc(var(--flight-core-mix, 0) * 100%), #080f19);
+  border: 1.5px solid color-mix(in srgb, var(--flight-tone, var(--accent)) 46%, rgba(226, 239, 250, 0.16));
+  box-sizing: border-box;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  will-change: transform, width, height;
+}
+.focus-flight-disk[hidden] { display: none; }
+.focus-flight-disk .flight-cap-face,
+.focus-flight-disk .flight-core-face {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  pointer-events: none;
+}
+.focus-flight-disk .flight-cap-face {
+  opacity: var(--flight-cap-op, 1);
+}
+.focus-flight-disk .flight-cap-face .region-cap-ring {
+  width: 100%;
+  height: 100%;
+  background: transparent;
+}
+.focus-flight-disk .flight-core-face {
+  opacity: var(--flight-core-op, 0);
+  gap: 1px;
+  padding: 8px;
 }
 .room-find {
   font-size: 12px;
