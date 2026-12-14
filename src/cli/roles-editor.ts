@@ -1,4 +1,4 @@
-import { BUNDLED_ROLE_DEFAULTS, ROLE_PALETTE, canonicalRoleDefaults, canonicalRoleSubject, effectiveRoles, harnessOf, type RoleSubject, type RoomRoleAssignment } from "../roles.js";
+import { BUNDLED_ROLE_DEFAULTS, ROLE_PALETTE, canonicalRoleDefaults, canonicalRoleSubject, effectiveRoles, harnessOf, roleLabel, type RoleSubject, type RoomRoleAssignment } from "../roles.js";
 import type { RoleDefinition } from "../role-definitions.js";
 import type { RoleDraft } from "./role-draft.js";
 import type { ChatModalKey } from "./chat-input.js";
@@ -283,7 +283,7 @@ export function renderRolesEditor(state: RolesEditorState, context: ChatFormatCo
   const first = Math.max(0, Math.min(state.col - count + 1, state.columns.length - count));
   const columns = state.columns.slice(first, first + count);
   set(1, fit(first ? "‹ Agents / roles" : state.tab === "room" ? "Agents / roles" : "Harness / roles", nameWidth) + columns.map((name, i) =>
-    fit(paint(`${roleStyle(first + i, context.color_mode)}${first + i === state.col ? ";1;4" : ""}`, name), colWidth)).join("") + (first + count < state.columns.length ? "›" : ""));
+    fit(paint(`${roleStyle(first + i, context.color_mode)}${first + i === state.col ? ";1;4" : ""}`, roleLabel(name)), colWidth)).join("") + (first + count < state.columns.length ? "›" : ""));
   const gridRows = height - 12;
   const top = Math.max(0, Math.min(state.row - gridRows + 1, rows.length - gridRows));
   rows.slice(top, top + gridRows).forEach((row, i) => {
@@ -308,7 +308,7 @@ export function renderRolesEditor(state: RolesEditorState, context: ChatFormatCo
   const defs = state.tab === "room" ? state.definitions : state.globalDefinitions;
   const definition = defs.find(d => d.name === role);
   const defTop = height - 10;
-  set(defTop, paint("1", clean(role ?? "No roles")) + paint("2", definition ? ` · ${definition.source}` : ""));
+  set(defTop, paint("1", clean(role ? roleLabel(role) : "No roles")) + paint("2", definition ? ` · ${definition.source}` : ""));
   const body = definition?.text || "No definition. In This room, e adds a project definition.";
   body.split("\n").flatMap(line => wrapStyledLine(highlight(line), width)).slice(0, 2)
     .forEach((line, i) => set(defTop + 1 + i, line));

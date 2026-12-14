@@ -10,8 +10,14 @@ export const ROLE_PALETTE: Record<string, string> = {
   implementer: "precise implementation",
   reviewer: "independent review and cross-checks",
   tester: "tests and verification",
-  scribe: "notes, docs, and handoff summaries"
+  scribe: "notes, docs, and handoff summaries",
+  "visual-designer": "visual hierarchy, layout, typography, color, iconography, and accessible responsive states"
 };
+
+/** Keep assignment keys stable even when the human-facing label uses spaces. */
+export function roleLabel(role: string): string {
+  return role === "visual-designer" ? "Visual Designer" : role;
+}
 
 // Bundled defaults per harness, matching the long-standing instruction text.
 export const BUNDLED_ROLE_DEFAULTS: Record<string, string[]> = {
@@ -156,7 +162,10 @@ export function renderRoleBlock(input: {
   /** Role definitions from the instructions; the palette fills any gap. */
   definitions?: ReadonlyMap<string, string>;
 }): string {
-  const describe = (roles: string[]) => roles.length === 0 ? "no assigned role" : roles.map((role) => `${role} (${describeRole(role, input.definitions)})`).join("; ");
+  const describe = (roles: string[]) => roles.length === 0 ? "no assigned role" : roles.map((role) => {
+    const label = roleLabel(role);
+    return `${label === role ? role : label + " [" + role + "]"} (${describeRole(role, input.definitions)})`;
+  }).join("; ");
   const lines = [`Roles in this room (version ${input.version}). Roles describe responsibility only; only the stick grants write authority.`];
   if (input.self) {
     lines.push(`- You (${input.self}): ${describe(effectiveRoles(input.self, input.assignments, input.userDefaults).roles)}`);
