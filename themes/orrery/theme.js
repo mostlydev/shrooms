@@ -8171,6 +8171,143 @@
     };
   }
 
+  var modelPopoverState = {
+    scope: null,
+    workerId: null,
+    headEl: null,
+    titleEl: null,
+    subEl: null,
+    closeBtn: null,
+    statusEl: null,
+    statusTextEl: null,
+    cancelQueuedEntry: null,
+    listEl: null,
+    choiceEntries: new Map(),
+    emptyEl: null,
+    confirmEntry: null,
+    noteEl: null,
+    errorEl: null
+  };
+
+  function clearModelPopoverState() {
+    modelPopoverState.scope = null;
+    modelPopoverState.workerId = null;
+    modelPopoverState.choiceEntries.forEach(function (entry) { entry.active = false; });
+    modelPopoverState.choiceEntries.clear();
+    if (modelPopoverState.confirmEntry) {
+      modelPopoverState.confirmEntry.active = false;
+      modelPopoverState.confirmEntry = null;
+    }
+    if (modelPopoverState.cancelQueuedEntry) {
+      modelPopoverState.cancelQueuedEntry.active = false;
+      modelPopoverState.cancelQueuedEntry = null;
+    }
+    modelPopoverState.headEl = null;
+    modelPopoverState.titleEl = null;
+    modelPopoverState.subEl = null;
+    modelPopoverState.closeBtn = null;
+    modelPopoverState.statusEl = null;
+    modelPopoverState.statusTextEl = null;
+    modelPopoverState.listEl = null;
+    modelPopoverState.emptyEl = null;
+    modelPopoverState.noteEl = null;
+    modelPopoverState.errorEl = null;
+    if (modelPopoverEl) modelPopoverEl.textContent = "";
+  }
+
+  function modelPopoverScopeOf(target) {
+    if (!target) return null;
+    if (target.roomId) return "room:" + target.roomId + "|w:" + target.workerId;
+    return "keeper:" + target.alias + "|" + str(target.inbox) + "|w:" + target.workerId;
+  }
+
+  function modelPopoverChoiceKey(workerId, choiceValue) {
+    return "model-pop:" + workerId + ":choice:" + choiceValue;
+  }
+
+  function modelPopoverFirstFocusKey(workerId) {
+    var firstEntry = modelPopoverState.choiceEntries.values().next().value;
+    if (firstEntry && firstEntry.key && keyed.has(firstEntry.key)) return firstEntry.key;
+    var closeKey = "model-pop:" + workerId + ":close";
+    return keyed.has(closeKey) ? closeKey : null;
+  }
+
+  function isMountedModelPopoverControl(expectedScope, entry, node) {
+    if (!ui.modelPopover || !modelPopoverEl || modelPopoverEl.hidden) return false;
+    if (!entry || !entry.active || !node || node.isConnected === false) return false;
+    return modelPopoverState.scope === expectedScope;
+  }
+
+  function modelTimingKindOf(model) {
+    var nextTurnModeObj = list(model && model.modes).find(function (m) { return m.mode === "next_turn"; }) || null;
+    return (nextTurnModeObj && typeof nextTurnModeObj.applies === "string" && nextTurnModeObj.applies)
+      ? nextTurnModeObj.applies
+      : nextTurnModeObj && nextTurnModeObj.label === "Now" ? "now"
+      : nextTurnModeObj && nextTurnModeObj.label === "Next start" ? "next_start" : "next_turn";
+  }
+
+  function modelChoiceAppliesLive(model, selectedVal) {
+    var choices = list(model && model.choices);
+    var currentDefault = model && model.default_model ? str(model.default_model) : null;
+    if (selectedVal === MODEL_DEFAULT_VALUE) {
+      if (!currentDefault) return true;
+      var defEntry = choices.find(function (c) { return c.id === currentDefault; }) || null;
+      return defEntry ? defEntry.applies_live !== false : true;
+    }
+    var picked = choices.find(function (c) { return c.id === selectedVal; }) || null;
+    return picked ? picked.applies_live !== false : true;
+  }
+
+  function modelChoiceVariant(model, selectedVal) {
+    if (selectedVal === MODEL_DEFAULT_VALUE) return null;
+    var picked = list(model && model.choices).find(function (c) { return c.id === selectedVal; }) || null;
+    return picked && typeof picked.variant === "string" ? picked.variant : null;
+  }
+
+  function modelEffectiveModes(model, selectedVal) {
+    var rawModes = list(model && model.modes);
+    var timingKind = modelTimingKindOf(model);
+    if (modelChoiceAppliesLive(model, selectedVal) || timingKind === "next_start") return rawModes;
+    return rawModes.map(function (m) {
+      if (m.mode !== "next_turn") return m;
+      return Object.assign({}, m, { enabled: false, reason: "Requires restart under this worker's current provider policy." });
+    });
+  }
+
+  function modelChoiceExists(model, selectedVal) {
+    if (!model) return false;
+    if (selectedVal === MODEL_DEFAULT_VALUE) return Boolean(model.default_model);
+    return list(model.choices).some(function (c) { return str(c.id) === selectedVal; });
+  }
+
+  function selectSingleCurrentChoiceValue(model) {
+    if (!model) return null;
+    var observedCurrent = (model.thread && model.thread_source === "observed")
+      ? str(model.thread)
+      : (model.last_turn ? str(model.last_turn) : "");
+    if (!observedCurrent) return null;
+    var choices = list(model.choices);
+    var currentDefault = model.default_model ? str(model.default_model) : null;
+    if (!model.configured && currentDefault) {
+      var defEntry = choices.find(function (c) { return c.id === currentDefault; }) || null;
+      var defResolved = defEntry ? str(defEntry.resolved_model || defEntry.id) : currentDefault;
+      if (observedCurrent === currentDefault || observedCurrent === defResolved) {
+        return MODEL_DEFAULT_VALUE;
+      }
+    }
+    if (model.configured) {
+      var cfgEntry = choices.find(function (c) {
+        return c.id === model.configured && (c.id === observedCurrent || c.resolved_model === observedCurrent);
+      }) || null;
+      if (cfgEntry) return str(cfgEntry.id);
+    }
+    var exactEntry = choices.find(function (c) { return c.id === observedCurrent; }) || null;
+    if (exactEntry) return str(exactEntry.id);
+    var aliasEntry = choices.find(function (c) { return c.resolved_model === observedCurrent; }) || null;
+    if (aliasEntry) return str(aliasEntry.id);
+    return null;
+  }
+
   function closeModelPopover(restoreFocus) {
     var prev = ui.modelPopover;
     ui.modelPopover = null;
@@ -8178,10 +8315,8 @@
       var prevBtn = keyed.get(prev.openerKey);
       if (prevBtn) setNodeAttrIfChanged(prevBtn, "aria-expanded", "false");
     }
-    if (modelPopoverEl) {
-      modelPopoverEl.hidden = true;
-      modelPopoverEl.textContent = "";
-    }
+    clearModelPopoverState();
+    if (modelPopoverEl) modelPopoverEl.hidden = true;
     if (restoreFocus && prev && prev.openerKey) {
       focusKey(prev.openerKey);
     }
@@ -8198,10 +8333,16 @@
       if (oldBtn) setNodeAttrIfChanged(oldBtn, "aria-expanded", "false");
     }
     closeManagement();
+    var initialInbox = "";
+    if (!opts.roomId && opts.alias) {
+      var initKeeper = data.keepers.get(opts.alias) || null;
+      initialInbox = initKeeper ? str(initKeeper.inbox) : "";
+    }
     ui.modelPopover = {
       workerId: opts.workerId,
       roomId: opts.roomId || null,
       alias: opts.alias || null,
+      inbox: initialInbox,
       openerKey: opts.openerKey || null
     };
     if (opts.openerKey) {
@@ -8209,8 +8350,8 @@
       if (nextBtn) setNodeAttrIfChanged(nextBtn, "aria-expanded", "true");
     }
     renderModelPopover();
-    var firstKey = keyed.has("model-pop:choice:0") ? "model-pop:choice:0" : "model-pop:close";
-    focusKey(firstKey);
+    var firstKey = modelPopoverFirstFocusKey(opts.workerId);
+    if (firstKey) focusKey(firstKey);
   }
 
   function resolveModelPopoverTarget() {
@@ -8226,6 +8367,7 @@
         workerId: pop.workerId,
         roomId: room.id,
         alias: null,
+        inbox: "",
         label: Portal.memberLabel(agent, room),
         model: agent.model || null
       };
@@ -8234,10 +8376,12 @@
       if (ui.roomId || ui.keeperAlias !== pop.alias) return null;
       var keeper = data.keepers.get(pop.alias) || null;
       if (!keeper || workerIdOfKeeper(keeper) !== pop.workerId) return null;
+      if (pop.inbox && str(keeper.inbox) !== pop.inbox) return null;
       return {
         workerId: pop.workerId,
         roomId: null,
         alias: pop.alias,
+        inbox: str(keeper.inbox),
         label: pop.alias,
         model: keeper.model || null
       };
@@ -8267,12 +8411,17 @@
 
   function renderModelPopover() {
     if (!modelPopoverEl) return;
-    modelPopoverEl.textContent = "";
     var target = resolveModelPopoverTarget();
     if (!target) {
-      ui.modelPopover = null;
-      modelPopoverEl.hidden = true;
+      closeModelPopover(false);
       return;
+    }
+    var nextScope = modelPopoverScopeOf(target);
+    var savedScroll = modelPopoverState.scope === nextScope ? (modelPopoverEl.scrollTop || 0) : 0;
+    if (modelPopoverState.scope !== nextScope) {
+      clearModelPopoverState();
+      modelPopoverState.scope = nextScope;
+      modelPopoverState.workerId = target.workerId;
     }
     var model = target.model;
     var workerId = target.workerId;
@@ -8280,38 +8429,68 @@
     var summary = compactModelSummary(model, target.label);
     var stateKey = "worker:" + workerId;
     var state = modelViewState(stateKey, model, workerId);
-    modelPopoverEl.setAttribute("aria-label", "Model choices for " + target.label);
+    setNodeAttrIfChanged(modelPopoverEl, "aria-label", "Model choices for " + target.label);
     modelPopoverEl.hidden = false;
 
-    var head = el("div", "model-pop-head");
-    var meta = el("div", "model-pop-meta");
-    meta.appendChild(el("span", "model-pop-title", target.label));
-    meta.appendChild(el("span", "model-pop-sub", summary.text));
-    head.appendChild(meta);
-    var closeBtn = el("button", "icon-btn detail-close-btn");
-    closeBtn.type = "button";
-    closeBtn.setAttribute("aria-label", "Close model choices");
-    closeBtn.appendChild(svgCloseIcon());
-    keep(closeBtn, "model-pop:close");
-    closeBtn.addEventListener("click", function (event) {
-      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
-      closeModelPopover(true);
-    });
-    head.appendChild(closeBtn);
-    modelPopoverEl.appendChild(head);
+    var desiredChildren = [];
+    if (!modelPopoverState.headEl) {
+      var head = el("div", "model-pop-head");
+      var meta = el("div", "model-pop-meta");
+      var titleEl = el("span", "model-pop-title", target.label);
+      var subEl = el("span", "model-pop-sub", summary.text);
+      meta.appendChild(titleEl);
+      meta.appendChild(subEl);
+      head.appendChild(meta);
+      var closeBtn = el("button", "icon-btn detail-close-btn");
+      closeBtn.type = "button";
+      closeBtn.setAttribute("aria-label", "Close model choices");
+      closeBtn.appendChild(svgCloseIcon());
+      var closeScope = nextScope;
+      closeBtn.addEventListener("click", function (event) {
+        if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+        if (modelPopoverState.scope !== closeScope || !ui.modelPopover) return;
+        closeModelPopover(true);
+      });
+      head.appendChild(closeBtn);
+      modelPopoverState.headEl = head;
+      modelPopoverState.titleEl = titleEl;
+      modelPopoverState.subEl = subEl;
+      modelPopoverState.closeBtn = closeBtn;
+    }
+    setNodeTextIfChanged(modelPopoverState.titleEl, target.label);
+    setNodeTextIfChanged(modelPopoverState.subEl, summary.text);
+    keep(modelPopoverState.closeBtn, "model-pop:" + workerId + ":close");
+    desiredChildren.push(modelPopoverState.headEl);
+
+    function showEmptyMessage(msg) {
+      modelPopoverState.choiceEntries.forEach(function (entry) { entry.active = false; });
+      modelPopoverState.choiceEntries.clear();
+      if (modelPopoverState.confirmEntry) {
+        modelPopoverState.confirmEntry.active = false;
+        modelPopoverState.confirmEntry = null;
+      }
+      if (!modelPopoverState.emptyEl) {
+        modelPopoverState.emptyEl = el("p", "detail-line model-muted", msg);
+      } else {
+        setNodeTextIfChanged(modelPopoverState.emptyEl, msg);
+      }
+      desiredChildren.push(modelPopoverState.emptyEl);
+      reconcileChildren(modelPopoverEl, desiredChildren);
+      modelPopoverEl.scrollTop = savedScroll;
+      positionModelPopover();
+    }
 
     if (!model) {
-      modelPopoverEl.appendChild(el("p", "detail-line model-muted", "Model: unknown"));
-      positionModelPopover();
+      if (modelPopoverState.cancelQueuedEntry) {
+        modelPopoverState.cancelQueuedEntry.active = false;
+        modelPopoverState.cancelQueuedEntry = null;
+      }
+      showEmptyMessage("Model: unknown");
       return;
     }
 
     var change = model.change || null;
-    var nextTurnModeObj = list(model.modes).find(function (m) { return m.mode === "next_turn"; }) || null;
-    var nextTurnTimingKind = (nextTurnModeObj && typeof nextTurnModeObj.applies === "string" && nextTurnModeObj.applies)
-      ? nextTurnModeObj.applies
-      : nextTurnModeObj && nextTurnModeObj.label === "Now" ? "now"
-      : nextTurnModeObj && nextTurnModeObj.label === "Next start" ? "next_start" : "next_turn";
+    var nextTurnTimingKind = modelTimingKindOf(model);
 
     if (change) {
       var targetLabel = change.requested_model ? str(change.requested_model) : "default";
@@ -8320,181 +8499,352 @@
         : change.status === "applying" ? "Applying: " + targetLabel
         : change.status === "applied" ? "Applied: " + targetLabel
         : "Failed: " + (str(change.error) || "could not switch to " + targetLabel);
-      var statusRow = el("div", "model-status is-" + str(change.status));
-      statusRow.appendChild(el("span", "model-status-text", statusText));
-      if (change.status === "queued" && change.mode === "next_turn" && model.supported && model.fence && actionAvailable("worker.set_model")) {
-        var cancelQueuedBtn = el("button", "pill-btn model-inline-btn", "Cancel");
-        cancelQueuedBtn.type = "button";
-        cancelQueuedBtn.disabled = state.pending;
-        keep(cancelQueuedBtn, "model-pop:cancel-queued");
-        cancelQueuedBtn.addEventListener("click", function () {
-          submitModelChange(state, "model-pop", workerId, roomId, model.fence, null, "cancel_queued", false);
-        });
-        statusRow.appendChild(cancelQueuedBtn);
+      var statusCls = "model-status is-" + str(change.status);
+      if (!modelPopoverState.statusEl) {
+        modelPopoverState.statusEl = el("div", statusCls);
+        modelPopoverState.statusTextEl = el("span", "model-status-text", statusText);
       }
-      modelPopoverEl.appendChild(statusRow);
+      if (modelPopoverState.statusEl.className !== statusCls) modelPopoverState.statusEl.className = statusCls;
+      setNodeTextIfChanged(modelPopoverState.statusTextEl, statusText);
+      var statusChildren = [modelPopoverState.statusTextEl];
+      var canCancelQueued = Boolean(change.status === "queued" && change.mode === "next_turn" &&
+        model.supported && model.fence && actionAvailable("worker.set_model"));
+      if (canCancelQueued) {
+        var cancelEntry = modelPopoverState.cancelQueuedEntry;
+        if (!cancelEntry) {
+          var cancelQueuedBtn = el("button", "pill-btn model-inline-btn", "Cancel");
+          cancelQueuedBtn.type = "button";
+          cancelEntry = { node: cancelQueuedBtn, active: true, ctx: { scope: nextScope, renderedFence: str(model.fence) } };
+          cancelQueuedBtn.addEventListener("click", function (event) {
+            if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+            if (!isMountedModelPopoverControl(cancelEntry.ctx.scope, cancelEntry, cancelQueuedBtn)) return;
+            var live = resolveModelPopoverTarget();
+            var liveModel = live && live.model;
+            var liveChange = liveModel && liveModel.change;
+            if (!live || modelPopoverScopeOf(live) !== cancelEntry.ctx.scope || !liveModel || !liveModel.supported ||
+                !liveModel.fence || str(liveModel.fence) !== cancelEntry.ctx.renderedFence ||
+                !liveChange || liveChange.status !== "queued" || liveChange.mode !== "next_turn" ||
+                !actionAvailable("worker.set_model")) {
+              renderModelPopover();
+              return;
+            }
+            var liveState = modelViewState("worker:" + live.workerId, liveModel, live.workerId);
+            if (liveState.pending) return;
+            submitModelChange(liveState, "model-pop:" + live.workerId, live.workerId, live.roomId, str(liveModel.fence), null, "cancel_queued", false);
+          });
+          modelPopoverState.cancelQueuedEntry = cancelEntry;
+        }
+        cancelEntry.active = true;
+        cancelEntry.ctx.renderedFence = str(model.fence);
+        cancelEntry.node.disabled = state.pending;
+        keep(cancelEntry.node, "model-pop:" + workerId + ":cancel-queued");
+        statusChildren.push(cancelEntry.node);
+      } else if (modelPopoverState.cancelQueuedEntry) {
+        modelPopoverState.cancelQueuedEntry.active = false;
+        modelPopoverState.cancelQueuedEntry = null;
+      }
+      reconcileChildren(modelPopoverState.statusEl, statusChildren);
+      desiredChildren.push(modelPopoverState.statusEl);
+    } else if (modelPopoverState.cancelQueuedEntry) {
+      modelPopoverState.cancelQueuedEntry.active = false;
+      modelPopoverState.cancelQueuedEntry = null;
     }
 
     if (!model.supported) {
-      modelPopoverEl.appendChild(el("p", "detail-line model-muted", str(model.unsupported_reason) || "Model switching is not supported for this session."));
-      positionModelPopover();
+      showEmptyMessage(str(model.unsupported_reason) || "Model switching is not supported for this session.");
       return;
     }
     if (!model.fence || !actionAvailable("worker.set_model")) {
-      modelPopoverEl.appendChild(el("p", "detail-line model-muted", "Model changes are currently read-only."));
-      positionModelPopover();
+      showEmptyMessage("Model changes are currently read-only.");
       return;
     }
 
     var choices = list(model.choices);
-    var rawModes = list(model.modes);
     var currentFence = str(model.fence);
     var currentDefault = model.default_model ? str(model.default_model) : null;
-    var observedCurrent = (model.thread && model.thread_source === "observed") ? str(model.thread) : "";
-    function choiceAppliesLive(selectedVal) {
-      if (selectedVal === MODEL_DEFAULT_VALUE) {
-        if (!currentDefault) return true;
-        var defEntry = choices.find(function (c) { return c.id === currentDefault; }) || null;
-        return defEntry ? defEntry.applies_live !== false : true;
-      }
-      var picked = choices.find(function (c) { return c.id === selectedVal; }) || null;
-      return picked ? picked.applies_live !== false : true;
-    }
-    function choiceVariant(selectedVal) {
-      if (selectedVal === MODEL_DEFAULT_VALUE) return null;
-      var picked = choices.find(function (c) { return c.id === selectedVal; }) || null;
-      return picked && typeof picked.variant === "string" ? picked.variant : null;
-    }
-    function effectiveModesFor(selectedVal) {
-      var liveAllowed = choiceAppliesLive(selectedVal);
-      if (liveAllowed || nextTurnTimingKind === "next_start") return rawModes;
-      return rawModes.map(function (m) {
-        if (m.mode !== "next_turn") return m;
-        return Object.assign({}, m, { enabled: false, reason: "Requires restart under this worker's current provider policy." });
-      });
-    }
 
-    // Invalidate stale confirmation or selection on fence/worker drift.
     if (state.targetWorkerId && state.targetWorkerId !== workerId) {
       state.targetWorkerId = workerId;
       invalidateModelSelection(state, "Worker changed — review and select again.");
     } else {
       state.targetWorkerId = workerId;
     }
-    if (state.confirmation && (state.confirmation.workerId !== workerId || state.confirmation.fence !== currentFence)) {
-      invalidateModelSelection(state, "Worker state changed — review and select again before confirming.");
+    if (state.confirmation) {
+      var conf = state.confirmation;
+      var confModes = modelEffectiveModes(model, conf.selectedModel);
+      var confModeObj = confModes.find(function (m) { return m.mode === conf.mode; }) || null;
+      var confValid =
+        conf.workerId === workerId &&
+        conf.fence === currentFence &&
+        modelChoiceExists(model, conf.selectedModel) &&
+        conf.resolvedModel === resolvedModelForChoice(model, conf.selectedModel) &&
+        conf.appliesLive === modelChoiceAppliesLive(model, conf.selectedModel) &&
+        conf.variant === modelChoiceVariant(model, conf.selectedModel) &&
+        Boolean(confModeObj && confModeObj.enabled && confModeObj.requires_confirmation) &&
+        (conf.selectedModel !== MODEL_DEFAULT_VALUE || conf.defaultModel === currentDefault);
+      if (!confValid) {
+        invalidateModelSelection(state, "Worker state or model options changed — review and select again before confirming.");
+      }
     }
 
+    var currentChoiceValue = selectSingleCurrentChoiceValue(model);
     var options = [];
     if (currentDefault) {
       options.push({
         value: MODEL_DEFAULT_VALUE,
         label: "Default (" + currentDefault + ")",
-        isCurrent: Boolean(!model.configured && observedCurrent && observedCurrent === currentDefault)
+        isCurrent: currentChoiceValue === MODEL_DEFAULT_VALUE
       });
     }
     choices.forEach(function (choice) {
-      var isCur = Boolean(observedCurrent && (choice.id === observedCurrent || choice.resolved_model === observedCurrent));
+      var cid = str(choice.id);
       options.push({
-        value: str(choice.id),
+        value: cid,
         label: str(choice.label || choice.id),
-        isCurrent: isCur
+        isCurrent: currentChoiceValue === cid
       });
     });
 
-    var listEl = el("div", "model-pop-list");
-    listEl.setAttribute("role", "menu");
-    options.forEach(function (opt, idx) {
-      var btn = el("button", "model-pop-choice" + (opt.isCurrent ? " is-current" : ""));
-      btn.type = "button";
-      btn.disabled = state.pending;
-      btn.setAttribute("role", "menuitemradio");
-      btn.setAttribute("aria-checked", opt.isCurrent ? "true" : "false");
-      btn.appendChild(el("span", "model-pop-choice-label", opt.label));
-      if (opt.isCurrent) btn.appendChild(el("span", "model-pop-choice-tag", "✓"));
-      keep(btn, "model-pop:choice:" + idx);
-      btn.addEventListener("click", function (event) {
-        if (event && typeof event.stopPropagation === "function") event.stopPropagation();
-        if (state.pending) return;
-        var resolved = resolvedModelForChoice(model, opt.value);
-        var optModes = effectiveModesFor(opt.value);
-        var directMode = optModes.find(function (m) { return m.mode === "next_turn" && m.enabled && !m.requires_confirmation; }) || null;
-        var fallbackMode = optModes.find(function (m) { return m.enabled; }) || null;
-        state.selectedModel = opt.value;
-        state.userTouchedModel = true;
-        state.selectedWorkerId = workerId;
-        state.selectedFence = currentFence;
-        state.selectedDefaultModel = currentDefault;
-        state.selectedResolvedModel = resolved;
-        state.error = "";
-        state.note = "";
-        if (directMode) {
-          state.mode = directMode.mode;
-          state.confirmation = null;
-          var modelArg = opt.value === MODEL_DEFAULT_VALUE ? null : opt.value;
-          submitModelChange(state, "model-pop", workerId, roomId, currentFence, modelArg, directMode.mode, false, nextTurnTimingKind);
-          return;
-        }
-        if (fallbackMode) {
-          state.mode = fallbackMode.mode;
-          state.userTouchedMode = true;
-          state.confirmation = {
-            workerId: workerId,
-            fence: currentFence,
-            selectedModel: opt.value,
-            mode: fallbackMode.mode,
-            resolvedModel: resolved,
-            appliesLive: choiceAppliesLive(opt.value),
-            variant: choiceVariant(opt.value),
-            defaultModel: currentDefault
-          };
-          renderModelPopover();
-          focusKey("model-pop:confirm");
-        } else {
-          state.error = "No switch mode is currently available for that model.";
-          renderModelPopover();
-        }
-      });
-      listEl.appendChild(btn);
-    });
     if (!options.length) {
-      modelPopoverEl.appendChild(el("p", "detail-line model-muted", "Waiting for live model list…"));
-    } else {
-      modelPopoverEl.appendChild(listEl);
+      showEmptyMessage("Waiting for live model list…");
+      return;
     }
+
+    if (!modelPopoverState.listEl) {
+      modelPopoverState.listEl = el("div", "model-pop-list");
+      modelPopoverState.listEl.setAttribute("role", "menu");
+    }
+    var activeValues = new Set();
+    var desiredChoiceNodes = [];
+    options.forEach(function (opt) {
+      activeValues.add(opt.value);
+      var key = modelPopoverChoiceKey(workerId, opt.value);
+      var entry = modelPopoverState.choiceEntries.get(opt.value);
+      if (!entry) {
+        var btn = el("button", "model-pop-choice");
+        btn.type = "button";
+        btn.setAttribute("role", "menuitemradio");
+        var labelSpan = el("span", "model-pop-choice-label", opt.label);
+        var tagSpan = el("span", "model-pop-choice-tag", "✓");
+        btn.appendChild(labelSpan);
+        entry = {
+          node: btn,
+          labelEl: labelSpan,
+          tagEl: tagSpan,
+          key: key,
+          active: true,
+          ctx: {
+            scope: nextScope,
+            choiceValue: opt.value,
+            renderedFence: currentFence,
+            renderedResolved: resolvedModelForChoice(model, opt.value),
+            renderedAppliesLive: modelChoiceAppliesLive(model, opt.value),
+            renderedVariant: modelChoiceVariant(model, opt.value),
+            renderedDefault: currentDefault
+          }
+        };
+        btn.addEventListener("pointerdown", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+        });
+        btn.addEventListener("click", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+          if (!isMountedModelPopoverControl(entry.ctx.scope, entry, btn)) return;
+          var live = resolveModelPopoverTarget();
+          var liveModel = live && live.model;
+          if (!live || modelPopoverScopeOf(live) !== entry.ctx.scope || !liveModel || !liveModel.supported ||
+              !liveModel.fence || !actionAvailable("worker.set_model")) {
+            renderModelPopover();
+            return;
+          }
+          var liveState = modelViewState("worker:" + live.workerId, liveModel, live.workerId);
+          if (liveState.pending) return;
+          var liveFence = str(liveModel.fence);
+          var liveDefault = liveModel.default_model ? str(liveModel.default_model) : null;
+          var val = entry.ctx.choiceValue;
+          var liveResolved = resolvedModelForChoice(liveModel, val);
+          var liveAppliesLive = modelChoiceAppliesLive(liveModel, val);
+          var liveVariant = modelChoiceVariant(liveModel, val);
+          // Pre-paint drift guard: if fence, catalog binding, default, or choice changed before click, invalidate with zero POSTs.
+          if (liveFence !== entry.ctx.renderedFence ||
+              !modelChoiceExists(liveModel, val) ||
+              liveResolved !== entry.ctx.renderedResolved ||
+              liveAppliesLive !== entry.ctx.renderedAppliesLive ||
+              liveVariant !== entry.ctx.renderedVariant ||
+              (val === MODEL_DEFAULT_VALUE && liveDefault !== entry.ctx.renderedDefault)) {
+            invalidateModelSelection(liveState, "Worker state or model options changed — review and select again.");
+            renderModelPopover();
+            return;
+          }
+          var liveModes = modelEffectiveModes(liveModel, val);
+          var liveTiming = modelTimingKindOf(liveModel);
+          var directMode = liveModes.find(function (m) { return m.mode === "next_turn" && m.enabled && !m.requires_confirmation; }) || null;
+          var fallbackMode = liveModes.find(function (m) { return m.enabled; }) || null;
+          liveState.selectedModel = val;
+          liveState.userTouchedModel = true;
+          liveState.selectedWorkerId = live.workerId;
+          liveState.selectedFence = liveFence;
+          liveState.selectedDefaultModel = liveDefault;
+          liveState.selectedResolvedModel = liveResolved;
+          liveState.error = "";
+          liveState.note = "";
+          if (directMode) {
+            liveState.mode = directMode.mode;
+            liveState.confirmation = null;
+            var modelArg = val === MODEL_DEFAULT_VALUE ? null : val;
+            submitModelChange(liveState, "model-pop:" + live.workerId, live.workerId, live.roomId, liveFence, modelArg, directMode.mode, false, liveTiming);
+            return;
+          }
+          if (fallbackMode) {
+            liveState.mode = fallbackMode.mode;
+            liveState.userTouchedMode = true;
+            liveState.confirmation = {
+              workerId: live.workerId,
+              fence: liveFence,
+              selectedModel: val,
+              mode: fallbackMode.mode,
+              resolvedModel: liveResolved,
+              appliesLive: liveAppliesLive,
+              variant: liveVariant,
+              defaultModel: liveDefault
+            };
+            renderModelPopover();
+            focusKey("model-pop:" + live.workerId + ":confirm");
+          } else {
+            liveState.error = "No switch mode is currently available for that model.";
+            renderModelPopover();
+          }
+        });
+        modelPopoverState.choiceEntries.set(opt.value, entry);
+      }
+      entry.active = true;
+      entry.key = key;
+      entry.ctx.renderedFence = currentFence;
+      entry.ctx.renderedResolved = resolvedModelForChoice(model, opt.value);
+      entry.ctx.renderedAppliesLive = modelChoiceAppliesLive(model, opt.value);
+      entry.ctx.renderedVariant = modelChoiceVariant(model, opt.value);
+      entry.ctx.renderedDefault = currentDefault;
+      var cls = "model-pop-choice" + (opt.isCurrent ? " is-current" : "");
+      if (entry.node.className !== cls) entry.node.className = cls;
+      entry.node.disabled = state.pending;
+      setNodeAttrIfChanged(entry.node, "aria-checked", opt.isCurrent ? "true" : "false");
+      setNodeTextIfChanged(entry.labelEl, opt.label);
+      reconcileChildren(entry.node, opt.isCurrent ? [entry.labelEl, entry.tagEl] : [entry.labelEl]);
+      keep(entry.node, key);
+      desiredChoiceNodes.push(entry.node);
+    });
+    Array.from(modelPopoverState.choiceEntries.keys()).forEach(function (k) {
+      if (!activeValues.has(k)) {
+        var staleEntry = modelPopoverState.choiceEntries.get(k);
+        if (staleEntry) staleEntry.active = false;
+        modelPopoverState.choiceEntries.delete(k);
+      }
+    });
+    reconcileChildren(modelPopoverState.listEl, desiredChoiceNodes);
+    desiredChildren.push(modelPopoverState.listEl);
 
     if (state.confirmation && state.confirmation.workerId === workerId) {
-      var confirmModes = effectiveModesFor(state.confirmation.selectedModel);
+      var confirmModes = modelEffectiveModes(model, state.confirmation.selectedModel);
       var confirmModeObj = confirmModes.find(function (m) { return m.mode === state.confirmation.mode; }) || null;
-      var confirmBox = el("div", "model-pop-confirm");
-      confirmBox.appendChild(el("p", "detail-line", (confirmModeObj && confirmModeObj.warning) || "This change requires restarting the worker."));
-      var actions = el("div", "model-pop-actions");
-      var confirmBtn = el("button", "pill-btn", confirmModeObj && confirmModeObj.mode === "restart_fresh" ? "Confirm new session" : "Confirm restart");
-      confirmBtn.type = "button";
-      confirmBtn.disabled = state.pending;
-      keep(confirmBtn, "model-pop:confirm");
-      confirmBtn.addEventListener("click", function () {
-        var c = state.confirmation;
-        if (!c || state.pending) return;
-        var modelArg = c.selectedModel === MODEL_DEFAULT_VALUE ? null : c.selectedModel;
-        submitModelChange(state, "model-pop", workerId, roomId, currentFence, modelArg, c.mode, true, nextTurnTimingKind);
-      });
-      var cancelBtn = el("button", "pill-btn", "Cancel");
-      cancelBtn.type = "button";
-      keep(cancelBtn, "model-pop:cancel-confirm");
-      cancelBtn.addEventListener("click", function () {
-        state.confirmation = null;
-        renderModelPopover();
-        focusKey("model-pop:choice:0");
-      });
-      actions.appendChild(confirmBtn);
-      actions.appendChild(cancelBtn);
-      confirmBox.appendChild(actions);
-      modelPopoverEl.appendChild(confirmBox);
+      var warnText = (confirmModeObj && confirmModeObj.warning) || "This change requires restarting the worker.";
+      var confirmLabel = confirmModeObj && confirmModeObj.mode === "restart_fresh" ? "Confirm new session" : "Confirm restart";
+      var confirmEntry = modelPopoverState.confirmEntry;
+      if (!confirmEntry) {
+        var confirmBox = el("div", "model-pop-confirm");
+        var warnEl = el("p", "detail-line", warnText);
+        var actions = el("div", "model-pop-actions");
+        var confirmBtn = el("button", "pill-btn", confirmLabel);
+        confirmBtn.type = "button";
+        var cancelBtn = el("button", "pill-btn", "Cancel");
+        cancelBtn.type = "button";
+        actions.appendChild(confirmBtn);
+        actions.appendChild(cancelBtn);
+        confirmBox.appendChild(warnEl);
+        confirmBox.appendChild(actions);
+        confirmEntry = {
+          node: confirmBox,
+          warnEl: warnEl,
+          confirmBtn: confirmBtn,
+          cancelBtn: cancelBtn,
+          active: true,
+          ctx: { scope: nextScope, renderedFence: currentFence }
+        };
+        confirmBtn.addEventListener("pointerdown", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+        });
+        confirmBtn.addEventListener("click", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+          if (!isMountedModelPopoverControl(confirmEntry.ctx.scope, confirmEntry, confirmBtn)) return;
+          var live = resolveModelPopoverTarget();
+          var liveModel = live && live.model;
+          if (!live || modelPopoverScopeOf(live) !== confirmEntry.ctx.scope || !liveModel || !liveModel.supported ||
+              !liveModel.fence || !actionAvailable("worker.set_model")) {
+            renderModelPopover();
+            return;
+          }
+          var liveState = modelViewState("worker:" + live.workerId, liveModel, live.workerId);
+          var c = liveState.confirmation;
+          if (!c || liveState.pending) return;
+          var liveFence = str(liveModel.fence);
+          var liveDefault = liveModel.default_model ? str(liveModel.default_model) : null;
+          var liveModes = modelEffectiveModes(liveModel, c.selectedModel);
+          var liveModeObj = liveModes.find(function (m) { return m.mode === c.mode; }) || null;
+          var stillValid =
+            c.workerId === live.workerId &&
+            c.fence === liveFence &&
+            confirmEntry.ctx.renderedFence === liveFence &&
+            modelChoiceExists(liveModel, c.selectedModel) &&
+            c.resolvedModel === resolvedModelForChoice(liveModel, c.selectedModel) &&
+            c.appliesLive === modelChoiceAppliesLive(liveModel, c.selectedModel) &&
+            c.variant === modelChoiceVariant(liveModel, c.selectedModel) &&
+            Boolean(liveModeObj && liveModeObj.enabled && liveModeObj.requires_confirmation) &&
+            (c.selectedModel !== MODEL_DEFAULT_VALUE || c.defaultModel === liveDefault);
+          if (!stillValid) {
+            invalidateModelSelection(liveState, "Worker state or model options changed — review and select again before confirming.");
+            renderModelPopover();
+            return;
+          }
+          var modelArg = c.selectedModel === MODEL_DEFAULT_VALUE ? null : c.selectedModel;
+          submitModelChange(liveState, "model-pop:" + live.workerId, live.workerId, live.roomId, liveFence, modelArg, c.mode, true, modelTimingKindOf(liveModel));
+        });
+        cancelBtn.addEventListener("click", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+          if (!isMountedModelPopoverControl(confirmEntry.ctx.scope, confirmEntry, cancelBtn)) return;
+          var live = resolveModelPopoverTarget();
+          if (!live) { closeModelPopover(false); return; }
+          var liveState = modelViewState("worker:" + live.workerId, live.model, live.workerId);
+          liveState.confirmation = null;
+          renderModelPopover();
+          var fk = modelPopoverFirstFocusKey(live.workerId);
+          if (fk) focusKey(fk);
+        });
+        modelPopoverState.confirmEntry = confirmEntry;
+      }
+      confirmEntry.active = true;
+      confirmEntry.ctx.renderedFence = currentFence;
+      setNodeTextIfChanged(confirmEntry.warnEl, warnText);
+      setNodeTextIfChanged(confirmEntry.confirmBtn, confirmLabel);
+      confirmEntry.confirmBtn.disabled = state.pending;
+      keep(confirmEntry.confirmBtn, "model-pop:" + workerId + ":confirm");
+      keep(confirmEntry.cancelBtn, "model-pop:" + workerId + ":cancel-confirm");
+      desiredChildren.push(confirmEntry.node);
+    } else if (modelPopoverState.confirmEntry) {
+      modelPopoverState.confirmEntry.active = false;
+      modelPopoverState.confirmEntry = null;
     }
 
-    if (state.note) modelPopoverEl.appendChild(el("p", "detail-line model-muted", state.note));
-    if (state.error) modelPopoverEl.appendChild(el("p", "reason", state.error));
+    if (state.note) {
+      if (!modelPopoverState.noteEl) modelPopoverState.noteEl = el("p", "detail-line model-muted", state.note);
+      else setNodeTextIfChanged(modelPopoverState.noteEl, state.note);
+      desiredChildren.push(modelPopoverState.noteEl);
+    }
+    if (state.error) {
+      if (!modelPopoverState.errorEl) modelPopoverState.errorEl = el("p", "reason", state.error);
+      else setNodeTextIfChanged(modelPopoverState.errorEl, state.error);
+      desiredChildren.push(modelPopoverState.errorEl);
+    }
+
+    reconcileChildren(modelPopoverEl, desiredChildren);
+    modelPopoverEl.scrollTop = savedScroll;
     positionModelPopover();
   }
 
@@ -8986,8 +9336,10 @@
         state.error = str(answer && answer.message) || "Could not update model.";
       }
       render();
-      if (key === "model-pop") {
-        focusKey(keyed.has("model-pop:choice:0") ? "model-pop:choice:0" : "model-pop:close");
+      if (key.indexOf("model-pop:") === 0) {
+        var popWorkerId = key.slice("model-pop:".length);
+        var fk = modelPopoverFirstFocusKey(popWorkerId);
+        if (fk) focusKey(fk);
       } else {
         focusKey(key + ":apply");
       }

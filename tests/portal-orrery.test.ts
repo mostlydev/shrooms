@@ -9599,13 +9599,13 @@ test("G54.1 inline worker-keyed model popover from Focus, Members, and keeper he
   const restartChoice = findAll([pop], hasClass("model-pop-choice")).find(c => c.textContent.includes("Restart Only"))!;
   await t.click(restartChoice);
   expect(calls).toHaveLength(0);
-  expect(t.byKey("model-pop:confirm")).toBeDefined();
+  expect(t.byKey("model-pop:w-codex-2:confirm")).toBeDefined();
   // Live fence drift invalidates confirmation with zero dispatch.
   await t.pushFrame("room", {
     ...room,
     agents: room.agents.map(a => a.worker_id === "w-codex-2" ? { ...a, model: makeModel("w-codex-2", "claude-opus-4-6", { fence: "fence-w-codex-2-v2", thread_effort: "low" }) } : a)
   });
-  expect(t.byKey("model-pop:confirm")).toBeUndefined();
+  expect(t.byKey("model-pop:w-codex-2:confirm")).toBeUndefined();
   expect(calls).toHaveLength(0);
 
   // Direct safe pick submits existing worker.set_model (no effort write!).
@@ -9703,4 +9703,195 @@ test("G54.1 inline worker-keyed model popover from Focus, Members, and keeper he
     expect(left).toBeLessThanOrEqual(vp.w - 8);
     expect(top).toBeLessThanOrEqual(vp.h - 8);
   }
+});
+
+test("G54.1 #570 popover preserves mounted options/scroll across frames, re-resolves live scope on click/confirm, and checks at most one radio row", async () => {
+  const base = fixtureSnapshot();
+  const now = Date.now();
+  const makeModel = (workerId: string, thread: string | null, extra: Record<string, unknown> = {}) => ({
+    worker_id: workerId,
+    configured: extra.configured !== undefined ? extra.configured : thread,
+    thread,
+    thread_source: extra.thread_source !== undefined ? extra.thread_source : (thread ? "observed" : "unknown"),
+    last_turn: extra.last_turn !== undefined ? extra.last_turn : thread,
+    last_turn_source: extra.last_turn_source !== undefined ? extra.last_turn_source : (thread ? "observed" : null),
+    default_model: extra.default_model !== undefined ? extra.default_model : "gpt-5.4",
+    choices: extra.choices ?? [
+      { id: "gpt-5.4", label: "GPT-5.4", applies_live: true },
+      { id: "claude-opus-4-6", label: "Claude Opus 4.6", applies_live: true },
+      { id: "restart-only-model", label: "Restart Only", applies_live: false }
+    ],
+    catalog_fetched_at: new Date(now).toISOString(),
+    supported: true,
+    unsupported_reason: null,
+    modes: [
+      { mode: "next_turn", applies: "next_turn", label: "Next turn", timing: "next turn", continuity: "same session", enabled: true, reason: null, requires_confirmation: false, warning: null },
+      { mode: "restart_same_session", applies: "restart_same_session", label: "Restart", timing: "restart", continuity: "same session", enabled: true, reason: null, requires_confirmation: true, warning: "Restarts this worker." }
+    ],
+    change: null,
+    fence: extra.fence ?? `fence-${workerId}-1`,
+    revision: extra.revision ?? 1
+  });
+
+  const room = {
+    ...base.rooms[0]!,
+    id: "room-pop",
+    name: "pop-room",
+    keeper: "keeper-one",
+    agents: [
+      {
+        id: "codex:1111aaaa", harness: "codex", display_name: "codex",
+        state: "idle", hold: null, worker_id: "w-default",
+        doing: null, since: null,
+        // Unpinned observed default whose model is also in catalog: ONLY Default row may be checked!
+        model: makeModel("w-default", "gpt-5.4", { configured: null, default_model: "gpt-5.4" })
+      },
+      {
+        id: "claude:2222bbbb", harness: "claude", display_name: "claude",
+        state: "idle", hold: null, worker_id: "w-alias",
+        doing: null, since: null,
+        // Alias choice resolving to observed model alongside full ID: ONLY ONE row may be checked!
+        model: makeModel("w-alias", "claude-opus-4-6", {
+          configured: "opus",
+          default_model: "sonnet",
+          choices: [
+            { id: "opus", label: "Opus", resolved_model: "claude-opus-4-6", applies_live: true },
+            { id: "claude-opus-4-6", label: "Claude Opus 4.6", resolved_model: "claude-opus-4-6", applies_live: true },
+            { id: "sonnet", label: "Sonnet", resolved_model: "claude-sonnet-4-6", applies_live: true },
+            { id: "restart-only-model", label: "Restart Only", applies_live: false }
+          ]
+        })
+      },
+      {
+        id: "grok:3333cccc", harness: "grok", display_name: "grok",
+        state: "idle", hold: null, worker_id: "w-unknown",
+        doing: null, since: null,
+        // Unknown observed model: ZERO rows may be checked!
+        model: makeModel("w-unknown", null, { configured: null, last_turn: null, last_turn_source: null, thread_source: "unknown" })
+      }
+    ],
+    counts: { agents: 3, working: 0, held: 0, stale: 0, folder_missing: 0, lost: 0, open_goals: 0, open_blockers: 0 }
+  };
+  const keeperOne = {
+    ...base.keepers[0]!,
+    alias: "keeper-one",
+    inbox: "inbox-k1",
+    model: makeModel("w-keeper-1", "gpt-5.4", { configured: "gpt-5.4" })
+  };
+  const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const t = await loadTheme({
+    width: 1360,
+    snapshot: { ...base, needs: [], rooms: [room], keepers: [keeperOne] } as unknown as ReturnType<typeof fixtureSnapshot>,
+    actions: () => [{ name: "worker.set_model", confirm: false }],
+    act: (name, args) => { calls.push({ name: String(name), args: args as Record<string, unknown> }); return { ok: true, result: {} }; }
+  });
+
+  await t.click(t.byKey("room:room-pop")!);
+  const pop = findAll(t.roots(), hasClass("model-popover"))[0]!;
+  const checkedRows = () => findAll([pop], hasClass("model-pop-choice")).filter(c => c.attributes.get("aria-checked") === "true");
+
+  // 1. Single checked radio row: unpinned observed default checks ONLY Default (not catalog GPT-5.4 too).
+  await t.click(t.byKey("focus-model:worker:w-default")!);
+  expect(checkedRows()).toHaveLength(1);
+  expect(checkedRows()[0]!.textContent).toContain("Default (gpt-5.4)");
+
+  // 2. Mounted options, scrollTop, and worker+choiceId focus survive unrelated frames & catalog reorder; pointerdown->frame->click submits once!
+  const opusNode = t.byKey("model-pop:w-default:choice:claude-opus-4-6")!;
+  const gptNode = t.byKey("model-pop:w-default:choice:gpt-5.4")!;
+  const listEl = findAll([pop], hasClass("model-pop-list"))[0]!;
+  pop.scrollTop = 42;
+  opusNode.focus();
+  const origListAppend = listEl.appendChild.bind(listEl);
+  let listAppends = 0;
+  listEl.appendChild = ((ch: Parameters<typeof origListAppend>[0]) => { listAppends += 1; return origListAppend(ch); }) as typeof listEl.appendChild;
+  for (let i = 0; i < 3; i += 1) {
+    await t.pushFrame("room", { ...room, last_activity_at: new Date(now + (i + 1) * 1000).toISOString() });
+  }
+  expect(listAppends).toBe(0);
+  expect(t.byKey("model-pop:w-default:choice:claude-opus-4-6")).toBe(opusNode);
+  expect(pop.scrollTop).toBe(42);
+  expect(t.dom.document.activeElement).toBe(opusNode);
+
+  // Catalog reorder keeps focus on the SAME choice ID and same DOM node.
+  const reorderedRoom = {
+    ...room,
+    agents: room.agents.map(a => a.worker_id === "w-default"
+      ? { ...a, model: makeModel("w-default", "gpt-5.4", { configured: null, default_model: "gpt-5.4", choices: (a.model.choices as unknown[]).slice().reverse() }) }
+      : a)
+  };
+  await t.pushFrame("room", reorderedRoom);
+  expect(t.byKey("model-pop:w-default:choice:claude-opus-4-6")).toBe(opusNode);
+  expect(t.dom.document.activeElement).toBe(opusNode);
+
+  // pointerdown -> unrelated frame -> pointerup -> click submits ONCE on the still-mounted node.
+  for (const fn of gptNode.listeners.pointerdown ?? []) fn({ pointerId: 7, stopPropagation() {} });
+  for (const fn of t.dom.documentListeners.pointerdown ?? []) fn({ target: gptNode, pointerId: 7 });
+  await t.pushFrame("room", { ...reorderedRoom, last_activity_at: new Date(now + 9000).toISOString() });
+  for (const fn of t.dom.documentListeners.pointerup ?? []) fn({ target: gptNode, pointerId: 7 });
+  expect(t.byKey("model-pop:w-default:choice:gpt-5.4")).toBe(gptNode);
+  await t.click(gptNode);
+  expect(calls).toHaveLength(1);
+  expect(calls[0]!.args.worker_id).toBe("w-default");
+  expect(calls[0]!.args.model).toBe("gpt-5.4");
+
+  // 3. Single checked radio row for alias & zero checked rows for unknown.
+  await t.click(t.byKey("focus-model:worker:w-alias")!);
+  expect(checkedRows()).toHaveLength(1);
+  expect(checkedRows()[0]!.textContent).toContain("Opus");
+
+  // Save detached choice + detached confirm from w-alias (while w-alias remains eligible in room!), then switch to w-unknown!
+  const staleAliasChoice = t.byKey("model-pop:w-alias:choice:sonnet")!;
+  await t.click(t.byKey("model-pop:w-alias:choice:restart-only-model")!);
+  const staleAliasConfirm = t.byKey("model-pop:w-alias:confirm")!;
+  expect(staleAliasConfirm).toBeDefined();
+  expect(calls).toHaveLength(1);
+
+  await t.click(t.byKey("focus-model:worker:w-unknown")!);
+  expect(checkedRows()).toHaveLength(0);
+  // Invoking detached choice and detached confirm from w-alias sends ZERO POSTs!
+  await t.click(staleAliasChoice);
+  await t.click(staleAliasConfirm);
+  expect(calls).toHaveLength(1);
+
+  // Close popover: invoking detached choice from w-unknown also sends ZERO POSTs!
+  const staleUnknownChoice = t.byKey("model-pop:w-unknown:choice:gpt-5.4")!;
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
+  await sleep(10);
+  expect(pop.hidden).toBe(true);
+  await t.click(staleUnknownChoice);
+  expect(calls).toHaveLength(1);
+
+  // 4. Deferred paint (pre-paint fence drift & pre-paint keeper inbox replacement): clicking still-connected choice/confirm sends ZERO POSTs!
+  await t.click(t.byKey("focus-model:worker:w-alias")!);
+  await t.click(t.byKey("model-pop:w-alias:choice:restart-only-model")!);
+  const liveChoiceBeforePaint = t.byKey("model-pop:w-alias:choice:sonnet")!;
+  const liveConfirmBeforePaint = t.byKey("model-pop:w-alias:confirm")!;
+  // Hold queued renders via pointerdown guard to simulate pre-paint SSE frame arrival.
+  for (const fn of t.dom.documentListeners.pointerdown ?? []) fn({ target: pop, pointerId: 99 });
+  await t.pushFrame("room", {
+    ...room,
+    agents: room.agents.map(a => a.worker_id === "w-alias"
+      ? { ...a, model: makeModel("w-alias", "claude-opus-4-6", { fence: "fence-w-alias-drifted", configured: "opus", default_model: "sonnet" }) }
+      : a)
+  });
+  expect(liveChoiceBeforePaint.isConnected).toBe(true);
+  expect(liveConfirmBeforePaint.isConnected).toBe(true);
+  await t.click(liveChoiceBeforePaint);
+  await t.click(liveConfirmBeforePaint);
+  expect(calls).toHaveLength(1);
+  for (const fn of t.dom.documentListeners.pointerup ?? []) fn({ target: pop, pointerId: 99 });
+  await sleep(10);
+
+  // Keeper pre-paint inbox replacement while keeper popover is open: still-connected choice sends ZERO POSTs!
+  await t.click(t.byKey("keeper-link")!);
+  await t.click(t.byKey("keeper-header-model:worker:w-keeper-1")!);
+  const keeperChoice = t.byKey("model-pop:w-keeper-1:choice:claude-opus-4-6")!;
+  for (const fn of t.dom.documentListeners.pointerdown ?? []) fn({ target: pop, pointerId: 100 });
+  await t.pushFrame("keeper", { ...keeperOne, inbox: "inbox-k2" });
+  expect(keeperChoice.isConnected).toBe(true);
+  await t.click(keeperChoice);
+  expect(calls).toHaveLength(1);
+  for (const fn of t.dom.documentListeners.pointerup ?? []) fn({ target: pop, pointerId: 100 });
+  await sleep(10);
+  expect(pop.hidden).toBe(true);
 });
