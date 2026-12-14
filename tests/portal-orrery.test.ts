@@ -235,6 +235,10 @@ interface MockNode {
   close?: () => void;
   remove?: () => void;
   append?: (...nodes: MockNode[]) => void;
+  removeChild?: (child: MockNode) => MockNode;
+  insertBefore?: (child: MockNode, ref: MockNode | null) => MockNode;
+  parentNode?: MockNode | null;
+  isConnected?: boolean;
   querySelector?: (selector: string) => MockNode | null;
   namespaceURI: string | null;
   textContent: string;
@@ -251,16 +255,41 @@ interface MockNode {
 function makeDom() {
   let active: MockNode | null = null;
   const makeNode = (tag: string, ns: string | null = null): MockNode => {
+    const attach = (parent: MockNode, child: MockNode, ref: MockNode | null = null) => {
+      if (child.parentNode) {
+        const oldIdx = child.parentNode.children.indexOf(child);
+        if (oldIdx >= 0) child.parentNode.children.splice(oldIdx, 1);
+      }
+      child.parentNode = parent;
+      if (ref) {
+        const refIdx = parent.children.indexOf(ref);
+        if (refIdx >= 0) {
+          parent.children.splice(refIdx, 0, child);
+          return child;
+        }
+      }
+      parent.children.push(child);
+      return child;
+    };
     const node: MockNode = {
       tag, ns, id: "", className: "", children: [], attributes: new Map(), listeners: {}, styles: new Map(), _text: "",
-      title: "", type: "", value: "", hidden: false, disabled: false, inert: false, namespaceURI: ns,
+      title: "", type: "", value: "", hidden: false, disabled: false, inert: false, namespaceURI: ns, parentNode: null,
       scrollTop: 0, clientHeight: 100,
+      get isConnected() {
+        let cur: MockNode | null | undefined = node;
+        while (cur) {
+          if (cur === document.body || (cur.id && byId.get(cur.id) === cur)) return true;
+          cur = cur.parentNode;
+        }
+        return false;
+      },
       get scrollHeight() { return node.className === "room-messages" ? node.children.length * 70 : 0; },
       get textContent() {
         return node.children.length ? node.children.map(child => child.textContent).join("") : node._text;
       },
       set textContent(value: string) {
         node._text = String(value);
+        for (const child of node.children) child.parentNode = null;
         node.children.length = 0;
       },
       classList: {
@@ -275,15 +304,24 @@ function makeDom() {
         contains: c => node.className.split(/\s+/).includes(c)
       },
       style: { setProperty: (k, v) => { node.styles.set(k, v); }, removeProperty: k => { node.styles.delete(k); } },
-      appendChild: child => { node.children.push(child); return child; },
-      append: (...nodes: MockNode[]) => { for (const child of nodes) node.children.push(child); },
+      appendChild: child => attach(node, child, null),
+      append: (...nodes: MockNode[]) => { for (const child of nodes) attach(node, child, null); },
+      removeChild: child => {
+        const idx = node.children.indexOf(child);
+        if (idx >= 0) node.children.splice(idx, 1);
+        if (child.parentNode === node) child.parentNode = null;
+        return child;
+      },
+      insertBefore: (child, ref) => attach(node, child, ref),
       querySelector: (selector: string) => {
         const cls = selector.startsWith(".") ? selector.slice(1) : null;
         return cls ? (findAll(node.children, hasClass(cls))[0] ?? null) : null;
       },
       remove: () => {
-        const idx = document.body.children.indexOf(node);
-        if (idx >= 0) document.body.children.splice(idx, 1);
+        const host = node.parentNode ?? document.body;
+        const idx = host.children.indexOf(node);
+        if (idx >= 0) host.children.splice(idx, 1);
+        node.parentNode = null;
       },
       setAttribute: (k, v) => { node.attributes.set(k, String(v)); if (k === "class") node.className = String(v); },
       getAttribute: k => (k === "class" ? node.className || null : node.attributes.get(k) ?? null),
@@ -8519,4 +8557,748 @@ test("G51 camera, wheel, pinch: pinch-end immediate persistence, visibilitychang
   const savedAfterHide = t2.storage.get("rooms.portal.pref.orrery.cam.g51persist1");
   expect(savedAfterHide).toBeDefined();
   expect(savedAfterHide).not.toBe(savedAfterPinch);
+});
+
+test("G47 sheet header hover stability: sheetEl transitionend ignores bubbled child transitions across header and secondary controls while honoring genuine sheetEl transitions", async () => {
+  const eastInbox = "keeper-conv-trans-1";
+  const snap = {
+    host: "local-host",
+    rooms: [
+      {
+        id: "room-east", name: "maple", path: "/w/maple", keeper: "east-keeper",
+        agents: [{ id: "claude:1", name: "claude", harness: "claude", state: "idle", menu: [] }],
+        goals: [], blockers: [], needs: [],
+        management_menu: [{ action: "room.close", label: "Close room", enabled: true }],
+        management_workers: []
+      }
+    ],
+    archived_rooms: [],
+    keepers: [
+      {
+        alias: "east-keeper", harness: "claude", reachable: true, inbox: eastInbox, sets: [],
+        server: { state: "idle", restricted: true, remote: "on", remote_url: "https://claude.ai/code/t1" },
+        menu: [{ action: "keeper.restart", label: "Restart keeper", enabled: true }]
+      }
+    ],
+    needs: [],
+    workers: [],
+    shared_goals: [],
+    world: {
+      world_id: "g47transworld1",
+      layout_version: 1,
+      terrain_seed: "seed-g47-trans",
+      topology_revision: 1,
+      patches: [
+        { key: "unassigned", kind: "unassigned", alias: null, x: 0, y: 0, radius: 136, version: 1 },
+        { key: eastInbox, kind: "keeper", alias: "east-keeper", x: 420, y: -20, radius: 136, version: 1 }
+      ],
+      rooms: {
+        "room-east": { patch_key: eastInbox, slot_index: 0, x: 540, y: -60, dx: 120, dy: -40 }
+      }
+    }
+  };
+  const t = await themeWithActions({
+    snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>,
+    width: 1200,
+    actions: () => [
+      { name: "room.message", confirm: false },
+      { name: "room.start", confirm: false },
+      { name: "map.place_patch", confirm: false },
+      { name: "keeper.restart", confirm: true }
+    ]
+  });
+  const orrery = (t.context as unknown as {
+    RoomsOrrery: { getMotionState: () => { renderCount: number } };
+  }).RoomsOrrery;
+
+  await t.click(t.byKey("orbit:east-keeper")!);
+  const sheet = t.dom.byId.get("sheet")!;
+  const startBtn = t.byKey("keeper-start-room:east-keeper")!;
+  const placeBtn = t.byKey("keeper-place-patch:east-keeper")!;
+  const composeSend = t.dom.byId.get("compose-send")!;
+  await sleep(30);
+  const countBefore = orrery.getMotionState().renderCount;
+
+  // Bubbled transitionend from header buttons or secondary sheet controls must schedule ZERO renders.
+  for (const child of [startBtn, placeBtn, composeSend]) {
+    for (const fn of sheet.listeners.transitionend ?? []) fn({ target: child, propertyName: "background-color" });
+  }
+  await sleep(30);
+  expect(orrery.getMotionState().renderCount).toBe(countBefore);
+
+  // Genuine transitionend directly on sheetEl still schedules a render.
+  for (const fn of sheet.listeners.transitionend ?? []) fn({ target: sheet, propertyName: "transform" });
+  await sleep(30);
+  expect(orrery.getMotionState().renderCount).toBeGreaterThan(countBefore);
+});
+
+test("G47 sheet header hover stability: keeper header keeps controls mounted across 5 SSE frames, patches live status/URL in place, preserves focus and click-through-refresh, and invalidates on revocation, inbox replacement, or switch", async () => {
+  let offeredActions: Array<{ name: string; confirm: boolean }> = [
+    { name: "room.message", confirm: false },
+    { name: "room.start", confirm: false },
+    { name: "map.place_patch", confirm: false },
+    { name: "keeper.restart", confirm: true }
+  ];
+  const calls: Array<{ name: string; args: unknown }> = [];
+  function makeSnap(opts?: {
+    eastInbox?: string;
+    eastState?: string;
+    eastRemoteUrl?: string | null;
+    eastMenu?: Array<Record<string, unknown>>;
+  }) {
+    const eastInbox = opts?.eastInbox ?? "keeper-conv-hover-east-1";
+    const westInbox = "keeper-conv-hover-west-1";
+    const remoteUrl = opts?.eastRemoteUrl === undefined ? "https://claude.ai/code/one" : opts.eastRemoteUrl;
+    return {
+      api: 1,
+      launch: "g47-hover-launch-k",
+      rev: 1,
+      host: "local-host",
+      rooms: [
+        {
+          id: "room-east", name: "maple", path: "/w/maple", keeper: "east-keeper",
+          agents: [{ id: "claude:1", name: "claude", harness: "claude", state: "idle", menu: [] }],
+          goals: [], blockers: [], needs: [],
+          management_menu: [{ action: "room.close", label: "Close room", enabled: true }],
+          management_workers: []
+        }
+      ],
+      archived_rooms: [],
+      keepers: [
+        {
+          alias: "east-keeper", harness: "claude", reachable: true, inbox: eastInbox, sets: [],
+          server: {
+            state: opts?.eastState ?? "idle",
+            restricted: true,
+            remote: remoteUrl ? "on" : "off",
+            ...(remoteUrl ? { remote_url: remoteUrl } : {})
+          },
+          menu: opts?.eastMenu ?? [{ action: "keeper.restart", label: "Restart keeper", enabled: true }]
+        },
+        {
+          alias: "west-keeper", harness: "codex", reachable: true, inbox: westInbox, sets: [],
+          menu: [{ action: "keeper.restart", label: "Restart keeper", enabled: true }]
+        }
+      ],
+      needs: [],
+      workers: [],
+      shared_goals: [],
+      world: {
+        world_id: "g47hoverkeeper1",
+        layout_version: 1,
+        terrain_seed: "seed-g47-hover-k",
+        topology_revision: 1,
+        patches: [
+          { key: "unassigned", kind: "unassigned", alias: null, x: 0, y: 0, radius: 136, version: 1 },
+          { key: westInbox, kind: "keeper", alias: "west-keeper", x: -420, y: 40, radius: 136, version: 1 },
+          { key: eastInbox, kind: "keeper", alias: "east-keeper", x: 420, y: -20, radius: 136, version: 1 }
+        ],
+        rooms: {
+          "room-east": { patch_key: eastInbox, slot_index: 0, x: 540, y: -60, dx: 120, dy: -40 }
+        }
+      }
+    };
+  }
+
+  let scheduledTimers: Array<{ id: number; fn: () => void; cleared: boolean }> = [];
+  let heldRenderTimers: Array<() => void> = [];
+  let holdQueuedRender = false;
+  let nextTimerId = 1;
+  const t = await themeWithActions({
+    snapshot: makeSnap() as unknown as ReturnType<typeof fixtureSnapshot>,
+    width: 720, // narrow world mode so sheetActions Expand is also mounted!
+    actions: () => offeredActions,
+    act: async (name, args) => {
+      calls.push({ name: String(name), args });
+      return { ok: true, result: {} };
+    },
+    globals: {
+      setTimeout: (fn: () => void, ms?: number) => {
+        if (ms === 500) {
+          const entry = { id: nextTimerId++, fn, cleared: false };
+          scheduledTimers.push(entry);
+          return entry.id;
+        }
+        if (holdQueuedRender) {
+          heldRenderTimers.push(fn);
+          return nextTimerId++;
+        }
+        return setTimeout(fn, ms);
+      },
+      clearTimeout: (id: number) => {
+        const found = scheduledTimers.find(e => e.id === id);
+        if (found) found.cleared = true;
+        else clearTimeout(id);
+      }
+    }
+  });
+  const ctxRaf = t.context as unknown as { requestAnimationFrame?: (fn: () => void) => number };
+  const origRaf = ctxRaf.requestAnimationFrame;
+  ctxRaf.requestAnimationFrame = (fn: () => void) => {
+    if (holdQueuedRender) {
+      heldRenderTimers.push(fn);
+      return nextTimerId++;
+    }
+    return origRaf ? origRaf(fn) : (setTimeout(fn, 0) as unknown as number);
+  };
+  const flushHeldRenders = async () => {
+    holdQueuedRender = false;
+    while (heldRenderTimers.length) {
+      const fns = heldRenderTimers.splice(0);
+      for (const fn of fns) fn();
+    }
+    await sleep(20);
+  };
+  const spyContainerMutations = (node: MockNode) => {
+    let mutations = 0;
+    const origAppend = node.appendChild;
+    const origRemove = node.removeChild;
+    const origInsert = node.insertBefore;
+    const origDesc = Object.getOwnPropertyDescriptor(node, "textContent");
+    node.appendChild = (child: MockNode) => { mutations += 1; return origAppend(child); };
+    if (origRemove) node.removeChild = (child: MockNode) => { mutations += 1; return origRemove(child); };
+    if (origInsert) node.insertBefore = (child: MockNode, ref: MockNode | null) => { mutations += 1; return origInsert(child, ref); };
+    if (origDesc && origDesc.get && origDesc.set) {
+      Object.defineProperty(node, "textContent", {
+        configurable: true,
+        get: origDesc.get,
+        set(value: string) {
+          mutations += 1;
+          origDesc.set!.call(node, value);
+        }
+      });
+    }
+    return {
+      count: () => mutations,
+      restore: () => {
+        node.appendChild = origAppend;
+        if (origRemove) node.removeChild = origRemove;
+        if (origInsert) node.insertBefore = origInsert;
+        if (origDesc) Object.defineProperty(node, "textContent", origDesc);
+      }
+    };
+  };
+
+  await t.click(t.byKey("orbit:east-keeper")!);
+  const sheet = t.dom.byId.get("sheet")!;
+  const sheetSub = t.dom.byId.get("sheet-sub")!;
+  const sheetActions = t.dom.byId.get("sheet-actions")!;
+  const objectMenu = findAll(t.roots(), hasClass("object-menu"))[0]!;
+  expect(objectMenu).toBeDefined();
+  const startBtn = t.byKey("keeper-start-room:east-keeper")!;
+  const placeBtn = t.byKey("keeper-place-patch:east-keeper")!;
+  const menuBtn = t.byKey("manage-trigger:keeper||east-keeper")!;
+  const expandBtn = t.byKey("sheet-expand")!;
+  const keeperMark = findAll([sheetSub], hasClass("keeper-mark"))[0]!;
+  const openLink = findAll([sheetSub], hasClass("keeper-remote"))[0]!;
+  const dotNode = findAll([sheetSub], hasClass("dot"))[0]!;
+  expect(startBtn).toBeDefined();
+  expect(placeBtn).toBeDefined();
+  expect(menuBtn).toBeDefined();
+  expect(expandBtn).toBeDefined();
+  expect(openLink).toBeDefined();
+  expect(openLink.getAttribute("href") || (openLink as unknown as { href?: string }).href).toBe("https://claude.ai/code/one");
+
+  // 1. Five unchanged live SSE frames preserve exact DOM identity, ZERO container detaches/re-inserts, single listener count, and active focus.
+  const initialStartClickCount = (startBtn.listeners.click ?? []).length;
+  startBtn.focus();
+  const subSpy = spyContainerMutations(sheetSub);
+  const actSpy = spyContainerMutations(sheetActions);
+  const markSpy = spyContainerMutations(keeperMark);
+  for (let i = 0; i < 5; i++) {
+    await t.pushFrame("room", makeSnap().rooms[0]);
+    expect(t.byKey("keeper-start-room:east-keeper")).toBe(startBtn);
+    expect(t.byKey("keeper-place-patch:east-keeper")).toBe(placeBtn);
+    expect(t.byKey("manage-trigger:keeper||east-keeper")).toBe(menuBtn);
+    expect(t.byKey("sheet-expand")).toBe(expandBtn);
+    expect(findAll([sheetSub], hasClass("keeper-remote"))[0]).toBe(openLink);
+    expect(findAll([sheetSub], hasClass("dot"))[0]).toBe(dotNode);
+    expect(t.dom.document.activeElement).toBe(startBtn);
+    expect((startBtn.listeners.click ?? []).length).toBe(initialStartClickCount);
+  }
+  expect(subSpy.count()).toBe(0);
+  expect(actSpy.count()).toBe(0);
+  expect(markSpy.count()).toBe(0);
+  subSpy.restore();
+  actSpy.restore();
+  markSpy.restore();
+
+  // 2. Click-through-refresh (pointerdown -> live SSE frame -> click) keeps same Place node and opens Place bar cleanly with 0 POSTs.
+  for (const fn of placeBtn.listeners.pointerdown ?? []) fn({ stopPropagation() {} });
+  await t.pushFrame("room", makeSnap().rooms[0]);
+  expect(t.byKey("keeper-place-patch:east-keeper")).toBe(placeBtn);
+  await t.click(placeBtn);
+  const placeBar = findAll([t.dom.document.body], n => n.id === "place-patch-bar")[0]!;
+  expect(placeBar.hidden).toBe(false);
+  expect(calls).toHaveLength(0);
+  for (const fn of t.dom.documentListeners.keydown ?? []) {
+    fn({ key: "Escape", target: t.dom.document.activeElement, defaultPrevented: false, preventDefault() {}, stopPropagation() {} });
+  }
+  expect(placeBar.hidden).toBe(true);
+
+  // Re-capture mounted nodes after returning from Place mode (sheet hid and reopened).
+  const startBtn2 = t.byKey("keeper-start-room:east-keeper")!;
+  const placeBtn2 = t.byKey("keeper-place-patch:east-keeper")!;
+  const openLink2 = findAll([sheetSub], hasClass("keeper-remote"))[0]!;
+  startBtn2.focus();
+
+  // 3. Live status & remote URL update patches in place without detaching unrelated focused Start/Place buttons.
+  await t.pushFrame("keeper", makeSnap({ eastState: "working", eastRemoteUrl: "https://claude.ai/code/two" }).keepers[0]);
+  expect(t.byKey("keeper-start-room:east-keeper")).toBe(startBtn2);
+  expect(t.byKey("keeper-place-patch:east-keeper")).toBe(placeBtn2);
+  expect(t.dom.document.activeElement).toBe(startBtn2);
+  expect(findAll([sheetSub], hasClass("keeper-remote"))[0]).toBe(openLink2);
+  expect(openLink2.getAttribute("href")).toBe("https://claude.ai/code/two");
+  expect(findAll([sheetSub], hasClass("dot"))[0]!.className).toContain("dot-working");
+
+  // Removing remote URL unmounts the Open link while keeping Start/Place mounted.
+  await t.pushFrame("keeper", makeSnap({ eastState: "idle", eastRemoteUrl: null }).keepers[0]);
+  expect(findAll([sheetSub], hasClass("keeper-remote"))).toHaveLength(0);
+  expect(t.byKey("keeper-start-room:east-keeper")).toBe(startBtn2);
+  expect(t.byKey("keeper-place-patch:east-keeper")).toBe(placeBtn2);
+
+  // 4a. Positive control: 500ms touch long-press on a live keeper trigger opens .object-menu; already-open menu closes across inbox replacement.
+  const menuBeforeReplace = t.byKey("manage-trigger:keeper||east-keeper")!;
+  scheduledTimers = [];
+  for (const fn of menuBeforeReplace.listeners.pointerdown ?? []) {
+    fn({ pointerType: "touch", isPrimary: true, clientX: 100, clientY: 100 });
+  }
+  expect(scheduledTimers.length).toBe(1);
+  scheduledTimers[0]!.fn();
+  expect(objectMenu.hidden).toBe(false);
+
+  // Start a second long-press while menu is already open, then replace same alias with a NEW inbox:
+  // old controls unmount, already-open old menu closes (cannot carry across replacement), and old touch timer is cancelled & blocked.
+  scheduledTimers = [];
+  for (const fn of menuBeforeReplace.listeners.pointerdown ?? []) {
+    fn({ pointerType: "touch", isPrimary: true, clientX: 100, clientY: 100 });
+  }
+  expect(scheduledTimers.length).toBe(1);
+  const replacedSnap = makeSnap({ eastInbox: "keeper-conv-hover-east-2" });
+  await t.pushFrame("world", replacedSnap.world);
+  await t.pushFrame("keeper", replacedSnap.keepers[0]);
+  expect(menuBeforeReplace.isConnected).toBe(false);
+  expect(objectMenu.hidden).toBe(true);
+  expect(t.byKey("keeper-start-room:east-keeper")).not.toBe(startBtn2);
+  expect(t.byKey("keeper-place-patch:east-keeper")).not.toBe(placeBtn2);
+  expect(t.byKey("manage-trigger:keeper||east-keeper")).not.toBe(menuBeforeReplace);
+  expect(scheduledTimers[0]!.cleared).toBe(true);
+  scheduledTimers[0]!.fn();
+  expect(objectMenu.hidden).toBe(true);
+
+  // 4b. Pre-paint same-alias NEW inbox race (held render across both world + keeper data updates):
+  // old controls are still connected when data updates; pending 500ms timer, keyboard ContextMenu,
+  // menu click, Start click, and Place click on still-connected old nodes must ALL no-op before paint.
+  const menuPrePaint = t.byKey("manage-trigger:keeper||east-keeper")!;
+  const startPrePaint = t.byKey("keeper-start-room:east-keeper")!;
+  const placePrePaint = t.byKey("keeper-place-patch:east-keeper")!;
+  scheduledTimers = [];
+  for (const fn of menuPrePaint.listeners.pointerdown ?? []) {
+    fn({ pointerType: "touch", isPrimary: true, clientX: 100, clientY: 100 });
+  }
+  expect(scheduledTimers.length).toBe(1);
+  const replacedSnap3 = makeSnap({ eastInbox: "keeper-conv-hover-east-3" });
+  holdQueuedRender = true;
+  await t.pushFrame("world", replacedSnap3.world);
+  await t.pushFrame("keeper", replacedSnap3.keepers[0]);
+  expect(menuPrePaint.isConnected).toBe(true);
+  expect(startPrePaint.isConnected).toBe(true);
+  expect(placePrePaint.isConnected).toBe(true);
+  scheduledTimers[0]!.fn();
+  expect(objectMenu.hidden).toBe(true);
+  for (const fn of menuPrePaint.listeners.keydown ?? []) {
+    fn({ key: "ContextMenu", shiftKey: false, preventDefault() {} });
+  }
+  expect(objectMenu.hidden).toBe(true);
+  await t.click(menuPrePaint);
+  expect(objectMenu.hidden).toBe(true);
+  await t.click(startPrePaint);
+  expect(findAll(t.roots(), n => n.id === "room-start-panel")).toHaveLength(0);
+  await t.click(placePrePaint);
+  expect(placeBar.hidden).toBe(true);
+  await flushHeldRenders();
+  expect(menuPrePaint.isConnected).toBe(false);
+  expect(objectMenu.hidden).toBe(true);
+
+  // 5. Revoking eligibility: pre-paint clicks on still-connected Start/Place no-op; after paint controls & keys vanish.
+  const stalePlace = t.byKey("keeper-place-patch:east-keeper")!;
+  const staleStart = t.byKey("keeper-start-room:east-keeper")!;
+  const staleMenu = t.byKey("manage-trigger:keeper||east-keeper")!;
+  offeredActions = [{ name: "room.message", confirm: false }];
+  holdQueuedRender = true;
+  await t.pushFrame("keeper", makeSnap({ eastInbox: "keeper-conv-hover-east-3", eastMenu: [] }).keepers[0]);
+  expect(staleStart.isConnected).toBe(true);
+  expect(stalePlace.isConnected).toBe(true);
+  await t.click(staleStart);
+  expect(findAll(t.roots(), n => n.id === "room-start-panel")).toHaveLength(0);
+  await t.click(stalePlace);
+  expect(placeBar.hidden).toBe(true);
+  await flushHeldRenders();
+  expect(stalePlace.isConnected).toBe(false);
+  expect(staleStart.isConnected).toBe(false);
+  expect(staleMenu.isConnected).toBe(false);
+  expect(t.byKey("keeper-place-patch:east-keeper")).toBeUndefined();
+  expect(t.byKey("keeper-start-room:east-keeper")).toBeUndefined();
+  expect(t.byKey("manage-trigger:keeper||east-keeper")).toBeUndefined();
+  expect(calls).toHaveLength(0);
+  expect(findAll([sheetActions], hasClass("sheet-expand-btn"))).toHaveLength(1);
+
+  // 6a. Remove -> restore SAME alias & SAME inbox: old detached controls still cannot act; new mounted controls work.
+  offeredActions = [
+    { name: "room.message", confirm: false },
+    { name: "room.start", confirm: false },
+    { name: "map.place_patch", confirm: false },
+    { name: "keeper.restart", confirm: true }
+  ];
+  await t.pushFrame("keeper", makeSnap({ eastInbox: "keeper-conv-hover-east-3" }).keepers[0]);
+  const eastStartAfterRestore = t.byKey("keeper-start-room:east-keeper")!;
+  const eastPlaceAfterRestore = t.byKey("keeper-place-patch:east-keeper")!;
+  const eastExpandAfterRestore = t.byKey("sheet-expand")!;
+  const eastMenuAfterRestore = t.byKey("manage-trigger:keeper||east-keeper")!;
+  expect(eastStartAfterRestore).not.toBe(staleStart);
+  expect(eastPlaceAfterRestore).not.toBe(stalePlace);
+  await t.click(staleStart);
+  expect(findAll(t.roots(), n => n.id === "room-start-panel")).toHaveLength(0);
+  await t.click(stalePlace);
+  expect(placeBar.hidden).toBe(true);
+  await t.click(staleMenu);
+  expect(objectMenu.hidden).toBe(true);
+  // Positive control on live restored Start button: opens & toggles off cleanly.
+  await t.click(eastStartAfterRestore);
+  expect(findAll(t.roots(), n => n.id === "room-start-panel")).toHaveLength(1);
+  await t.click(eastStartAfterRestore);
+  expect(findAll(t.roots(), n => n.id === "room-start-panel")).toHaveLength(0);
+
+  // 6b. Switch east -> west while east stays eligible: clicking detached east Start, Place, Expand, or menu must ALL no-op.
+  await t.click(t.byKey("orbit:west-keeper")!);
+  expect(eastStartAfterRestore.isConnected).toBe(false);
+  expect(eastPlaceAfterRestore.isConnected).toBe(false);
+  expect(eastExpandAfterRestore.isConnected).toBe(false);
+  expect(eastMenuAfterRestore.isConnected).toBe(false);
+  const westExpand = t.byKey("sheet-expand")!;
+  const westStart = t.byKey("keeper-start-room:west-keeper")!;
+  const westPlace = t.byKey("keeper-place-patch:west-keeper")!;
+  const westMenu = t.byKey("manage-trigger:keeper||west-keeper")!;
+  expect(westStart).toBeDefined();
+  expect(westExpand.getAttribute("aria-pressed")).toBe("false");
+  expect(t.byKey("keeper-start-room:east-keeper")).toBeUndefined();
+
+  await t.click(eastStartAfterRestore);
+  expect(findAll(t.roots(), n => n.id === "room-start-panel")).toHaveLength(0);
+  await t.click(eastPlaceAfterRestore);
+  expect(placeBar.hidden).toBe(true);
+  await t.click(eastExpandAfterRestore);
+  expect(westExpand.getAttribute("aria-pressed")).toBe("false");
+  await t.click(eastMenuAfterRestore);
+  expect(objectMenu.hidden).toBe(true);
+
+  // 6c. Close sheet: detached west controls must also no-op.
+  await t.click(t.byKey("sheet-close")!);
+  expect(sheet.hidden).toBe(true);
+  await t.click(westStart);
+  expect(findAll(t.roots(), n => n.id === "room-start-panel")).toHaveLength(0);
+  await t.click(westPlace);
+  expect(placeBar.hidden).toBe(true);
+  await t.click(westExpand);
+  expect(sheet.hidden).toBe(true);
+  await t.click(westMenu);
+  expect(objectMenu.hidden).toBe(true);
+  expect(calls).toHaveLength(0);
+});
+
+test("G47 sheet header hover stability: room header keeps keeper-link, narrow Expand, and ellipsis mounted across 5 SSE frames and invalidates stale room controls", async () => {
+  const eastInbox = "keeper-conv-roomhdr-e";
+  const westInbox = "keeper-conv-roomhdr-w";
+  function makeRoomSnap(opts?: { keeper?: string | null; roomDown?: boolean; memberMenu?: Array<Record<string, unknown>> }) {
+    const keeper = opts?.keeper === undefined ? "east-keeper" : opts.keeper;
+    return {
+      api: 1,
+      launch: "g47-hover-launch-r",
+      rev: 1,
+      host: "local-host",
+      rooms: [
+        {
+          id: "room-east", name: "maple", path: "/w/maple", keeper,
+          state: opts?.roomDown ? "down" : "open",
+          agents: [{
+            id: "claude:1", name: "claude", harness: "claude", state: "idle",
+            menu: opts?.memberMenu ?? [{ action: "worker.stop", label: "Stop worker", enabled: true }]
+          }],
+          goals: [], blockers: [], needs: [],
+          management_menu: [
+            { action: "room.close", label: "Close room", enabled: true },
+            ...(opts?.roomDown ? [{ action: "room.reopen", label: "Reopen room", enabled: true }] : [])
+          ],
+          management_workers: []
+        }
+      ],
+      archived_rooms: [],
+      keepers: [
+        { alias: "east-keeper", harness: "claude", reachable: true, inbox: eastInbox, sets: [], menu: [] },
+        { alias: "west-keeper", harness: "codex", reachable: true, inbox: westInbox, sets: [], menu: [] }
+      ],
+      needs: [],
+      workers: [],
+      shared_goals: [],
+      world: {
+        world_id: "g47hoverroom1",
+        layout_version: 1,
+        terrain_seed: "seed-g47-hover-r",
+        topology_revision: 1,
+        patches: [
+          { key: "unassigned", kind: "unassigned", alias: null, x: 0, y: 0, radius: 136, version: 1 },
+          { key: westInbox, kind: "keeper", alias: "west-keeper", x: -420, y: 40, radius: 136, version: 1 },
+          { key: eastInbox, kind: "keeper", alias: "east-keeper", x: 420, y: -20, radius: 136, version: 1 }
+        ],
+        rooms: {
+          "room-east": { patch_key: eastInbox, slot_index: 0, x: 540, y: -60, dx: 120, dy: -40 }
+        }
+      }
+    };
+  }
+
+  const t = await themeWithActions({
+    snapshot: makeRoomSnap() as unknown as ReturnType<typeof fixtureSnapshot>,
+    width: 720,
+    actions: () => [
+      { name: "room.message", confirm: false },
+      { name: "room.close", confirm: true },
+      { name: "room.reopen", confirm: true },
+      { name: "worker.stop", confirm: true }
+    ]
+  });
+
+  await t.click(t.byKey("room:room-east")!);
+  const sheet = t.dom.byId.get("sheet")!;
+  const sheetSub = t.dom.byId.get("sheet-sub")!;
+  const sheetActions = t.dom.byId.get("sheet-actions")!;
+  const objectMenu = findAll(t.roots(), hasClass("object-menu"))[0]!;
+  const keeperLink = t.byKey("keeper-link")!;
+  const expandBtn = t.byKey("sheet-expand")!;
+  const roomMenu = t.byKey("manage-trigger:room|room-east|room-east")!;
+  expect(keeperLink).toBeDefined();
+  expect(expandBtn).toBeDefined();
+  expect(roomMenu).toBeDefined();
+
+  // Spy container mutations to prove zero detach/re-insert across 5 unchanged SSE frames.
+  let subMutations = 0;
+  let actMutations = 0;
+  const wrapMut = (node: MockNode, inc: () => void) => {
+    const origA = node.appendChild;
+    const origR = node.removeChild;
+    const origI = node.insertBefore;
+    const origD = Object.getOwnPropertyDescriptor(node, "textContent");
+    node.appendChild = (c: MockNode) => { inc(); return origA(c); };
+    if (origR) node.removeChild = (c: MockNode) => { inc(); return origR(c); };
+    if (origI) node.insertBefore = (c: MockNode, r: MockNode | null) => { inc(); return origI(c, r); };
+    if (origD && origD.get && origD.set) {
+      Object.defineProperty(node, "textContent", {
+        configurable: true, get: origD.get, set(v: string) { inc(); origD.set!.call(node, v); }
+      });
+    }
+    return () => {
+      node.appendChild = origA;
+      if (origR) node.removeChild = origR;
+      if (origI) node.insertBefore = origI;
+      if (origD) Object.defineProperty(node, "textContent", origD);
+    };
+  };
+
+  // 5 live SSE frames keep exact DOM identity, zero container mutations, and keyboard focus.
+  keeperLink.focus();
+  const restoreSub = wrapMut(sheetSub, () => { subMutations += 1; });
+  const restoreAct = wrapMut(sheetActions, () => { actMutations += 1; });
+  for (let i = 0; i < 5; i++) {
+    await t.pushFrame("room", makeRoomSnap().rooms[0]);
+    expect(t.byKey("keeper-link")).toBe(keeperLink);
+    expect(t.byKey("sheet-expand")).toBe(expandBtn);
+    expect(t.byKey("manage-trigger:room|room-east|room-east")).toBe(roomMenu);
+    expect(t.dom.document.activeElement).toBe(keeperLink);
+  }
+  expect(subMutations).toBe(0);
+  expect(actMutations).toBe(0);
+  restoreSub();
+  restoreAct();
+
+  // managementTrigger does not register a key when wireManagement declines (member menu becomes empty).
+  await t.click(t.byKey("tab-members")!);
+  const memberTriggerKey = "manage-trigger:member|room-east|claude:1";
+  const memberTrigger = t.byKey(memberTriggerKey)!;
+  expect(memberTrigger).toBeDefined();
+  memberTrigger.focus();
+  await t.pushFrame("room", makeRoomSnap({ memberMenu: [] }).rooms[0]);
+  expect(t.byKey(memberTriggerKey)).toBeUndefined();
+  expect(t.dom.document.activeElement === null || t.dom.document.activeElement === memberTrigger).toBe(true);
+
+  // Room going down mounts room-down-note without detaching keeper-link or room ellipsis.
+  await t.pushFrame("room", makeRoomSnap({ roomDown: true, memberMenu: [] }).rooms[0]);
+  expect(t.byKey("room-down-note")).toBeDefined();
+  expect(t.byKey("keeper-link")).toBe(keeperLink);
+  expect(t.byKey("manage-trigger:room|room-east|room-east")).toBe(roomMenu);
+
+  // Reassigning east -> west -> east replaces keeper-link; clicking the first detached keeper-link must NOT leave room view.
+  await t.pushFrame("room", makeRoomSnap({ keeper: "west-keeper", memberMenu: [] }).rooms[0]);
+  const westLink = t.byKey("keeper-link")!;
+  expect(westLink).not.toBe(keeperLink);
+  expect(keeperLink.isConnected).toBe(false);
+  expect(westLink.textContent).toBe("west-keeper");
+  expect(t.byKey("manage-trigger:room|room-east|room-east")).toBe(roomMenu);
+
+  await t.pushFrame("room", makeRoomSnap({ keeper: "east-keeper", memberMenu: [] }).rooms[0]);
+  const secondEastLink = t.byKey("keeper-link")!;
+  expect(secondEastLink).not.toBe(keeperLink);
+  expect(secondEastLink).not.toBe(westLink);
+  expect(keeperLink.isConnected).toBe(false);
+  await t.click(keeperLink);
+  expect(sheet.classList.contains("is-room-chat")).toBe(true);
+  expect(t.dom.byId.get("sheet-title")!.textContent).toBe("maple");
+
+  // Switching from room to keeper via live mounted keeper-link works, and detached room Expand / room menu must no-op.
+  await t.click(secondEastLink);
+  expect(sheet.classList.contains("is-room-chat")).toBe(false);
+  expect(expandBtn.isConnected).toBe(false);
+  expect(roomMenu.isConnected).toBe(false);
+  const keeperExpand = t.byKey("sheet-expand")!;
+  expect(keeperExpand.getAttribute("aria-pressed")).toBe("false");
+  await t.click(expandBtn);
+  expect(keeperExpand.getAttribute("aria-pressed")).toBe("false");
+  await t.click(roomMenu);
+  expect(objectMenu.hidden).toBe(true);
+});
+
+test("G47 sheet header hover stability: Place patch requires exact keeper inbox and alias match across keeper-first SSE ordering, pre-paint world mismatch, and preserves unbound keepers", async () => {
+  const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  function makeWorld(eastPatch: { key: string; alias: string; x?: number; y?: number; version?: number }) {
+    return {
+      world_id: "g47placeinbox1",
+      layout_version: 1,
+      terrain_seed: "seed-g47-place-inbox",
+      topology_revision: 1,
+      patches: [
+        { key: "unassigned", kind: "unassigned", alias: null, x: 0, y: 0, radius: 136, version: 1 },
+        { key: eastPatch.key, kind: "keeper", alias: eastPatch.alias, x: eastPatch.x ?? 420, y: eastPatch.y ?? -20, radius: 136, version: eastPatch.version ?? 1 },
+        { key: "unbound-patch-1", kind: "keeper", alias: "unbound-keeper", x: -420, y: 40, radius: 136, version: 1 }
+      ],
+      rooms: {}
+    };
+  }
+  const initialSnap = {
+    api: 1,
+    launch: "g47-place-inbox-launch",
+    rev: 1,
+    host: "local-host",
+    rooms: [],
+    archived_rooms: [],
+    keepers: [
+      { alias: "east-keeper", harness: "claude", reachable: true, inbox: "inbox-east-1", sets: [], menu: [] },
+      { alias: "unbound-keeper", harness: "codex", reachable: true, sets: [], menu: [] }
+    ],
+    needs: [],
+    workers: [],
+    shared_goals: [],
+    world: makeWorld({ key: "inbox-east-1", alias: "east-keeper" })
+  };
+
+  let heldRenderTimers: Array<() => void> = [];
+  let holdQueuedRender = false;
+  let nextTimerId = 1;
+  const t = await themeWithActions({
+    snapshot: initialSnap as unknown as ReturnType<typeof fixtureSnapshot>,
+    width: 1200,
+    actions: () => [
+      { name: "room.message", confirm: false },
+      { name: "map.place_patch", confirm: false }
+    ],
+    act: async (name, args) => {
+      calls.push({ name: String(name), args: (args ?? {}) as Record<string, unknown> });
+      return { ok: true, result: { x: 444, y: -20 } };
+    },
+    globals: {
+      setTimeout: (fn: () => void, ms?: number) => {
+        if (holdQueuedRender) {
+          heldRenderTimers.push(fn);
+          return nextTimerId++;
+        }
+        return setTimeout(fn, ms);
+      }
+    }
+  });
+  const ctxRaf = t.context as unknown as { requestAnimationFrame?: (fn: () => void) => number };
+  const origRaf = ctxRaf.requestAnimationFrame;
+  ctxRaf.requestAnimationFrame = (fn: () => void) => {
+    if (holdQueuedRender) {
+      heldRenderTimers.push(fn);
+      return nextTimerId++;
+    }
+    return origRaf ? origRaf(fn) : (setTimeout(fn, 0) as unknown as number);
+  };
+  const flushHeldRenders = async () => {
+    holdQueuedRender = false;
+    while (heldRenderTimers.length) {
+      const fns = heldRenderTimers.splice(0);
+      for (const fn of fns) fn();
+    }
+    await sleep(20);
+  };
+
+  await t.click(t.byKey("orbit:east-keeper")!);
+  const getPlaceBar = () => findAll([t.dom.document.body], n => n.id === "place-patch-bar")[0] ?? null;
+  const isPlaceBarOpen = () => { const bar = getPlaceBar(); return Boolean(bar && !bar.hidden); };
+  const oldPlaceBtn = t.byKey("keeper-place-patch:east-keeper")!;
+  expect(oldPlaceBtn).toBeDefined();
+
+  // 1. Keeper frame arrives BEFORE world frame (stream.ts ordering): old Place unmounts, no stale Place opens.
+  await t.pushFrame("keeper", { alias: "east-keeper", harness: "claude", reachable: true, inbox: "inbox-east-2", sets: [], menu: [] });
+  expect(oldPlaceBtn.isConnected).toBe(false);
+  expect(t.byKey("keeper-place-patch:east-keeper")).toBeUndefined();
+  await t.click(oldPlaceBtn);
+  expect(isPlaceBarOpen()).toBe(false);
+  expect(calls).toHaveLength(0);
+
+  // 2. Matching world arrives: new Place mounts and targets exact conversation_inbox "inbox-east-2".
+  await t.pushFrame("world", makeWorld({ key: "inbox-east-2", alias: "east-keeper", x: 420, y: -20 }));
+  const newPlaceBtn = t.byKey("keeper-place-patch:east-keeper")!;
+  expect(newPlaceBtn).toBeDefined();
+  expect(newPlaceBtn).not.toBe(oldPlaceBtn);
+  await t.click(newPlaceBtn);
+  expect(isPlaceBarOpen()).toBe(true);
+  expect(calls).toHaveLength(0);
+  const confirmBtn = findAll([getPlaceBar()!], n => n.tag === "button" && n.textContent.includes("Confirm"))[0]!;
+  await t.click(confirmBtn);
+  expect(calls).toHaveLength(1);
+  expect(calls[0]!.name).toBe("map.place_patch");
+  expect(calls[0]!.args.conversation_inbox).toBe("inbox-east-2");
+  expect(isPlaceBarOpen()).toBe(false);
+
+  // 3a. Mismatched world (different patch key) arrives BEFORE click on still-mounted Place button (held paint): click no-ops.
+  await t.click(t.byKey("orbit:east-keeper")!);
+  const mountedPlace1 = t.byKey("keeper-place-patch:east-keeper")!;
+  expect(mountedPlace1).toBeDefined();
+  holdQueuedRender = true;
+  await t.pushFrame("world", makeWorld({ key: "inbox-east-3", alias: "east-keeper" }));
+  expect(mountedPlace1.isConnected).toBe(true);
+  await t.click(mountedPlace1);
+  expect(isPlaceBarOpen()).toBe(false);
+  await flushHeldRenders();
+  expect(t.byKey("keeper-place-patch:east-keeper")).toBeUndefined();
+
+  // 3b. Mismatched world (same inbox key, different alias) arrives BEFORE click on still-mounted Place button: click no-ops.
+  await t.pushFrame("world", makeWorld({ key: "inbox-east-2", alias: "east-keeper" }));
+  const mountedPlace2 = t.byKey("keeper-place-patch:east-keeper")!;
+  expect(mountedPlace2).toBeDefined();
+  holdQueuedRender = true;
+  await t.pushFrame("world", makeWorld({ key: "inbox-east-2", alias: "other-keeper" }));
+  expect(mountedPlace2.isConnected).toBe(true);
+  await t.click(mountedPlace2);
+  expect(isPlaceBarOpen()).toBe(false);
+  await flushHeldRenders();
+  expect(t.byKey("keeper-place-patch:east-keeper")).toBeUndefined();
+
+  // 4. Legitimate unbound keeper (no inbox) still resolves by alias and opens Place patch cleanly.
+  await t.click(t.byKey("orbit:unbound-keeper")!);
+  const unboundPlaceBtn = t.byKey("keeper-place-patch:unbound-keeper")!;
+  expect(unboundPlaceBtn).toBeDefined();
+  await t.click(unboundPlaceBtn);
+  expect(isPlaceBarOpen()).toBe(true);
+  expect(calls).toHaveLength(1);
 });
