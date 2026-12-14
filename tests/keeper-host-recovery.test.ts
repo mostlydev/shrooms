@@ -1309,4 +1309,153 @@ describe("G49 keeper host-PID recovery, identity fencing, reconciliation, and vi
       "SELECT status, error FROM visitor_reply_deliveries WHERE request_id = ?"
     ).get(askC.request_id)).toEqual({ status: "failed", error: "keeper_changed" });
   });
+
+  test.each(["before_can_send", "before_on_queue"] as const)(
+    "N2: archive landing %s returns only that exact unacked pre-write claim to muted pending with 0 sends while archived and 1 send on restore, without unwinding held/uncertain or ACKed writes",
+    async (archiveTiming) => {
+      const h = makeHarness();
+      const start1 = "Mon Dec 14 01:00:00 2026";
+      h.live.add(h.pidKey(9601, start1));
+      const ep1 = h.endpointFor(THREAD_A, 9601, start1);
+      h.service.registerKeeper({ alias: "n2-keeper", agent_id: KEEPER_A, endpoint: ep1 });
+      h.service.setRoomKeeper({ room_id: h.roomId, agent_id: OPERATOR, alias: "n2-keeper" });
+      h.service.setRoomKeeper({ room_id: h.room2Id, agent_id: OPERATOR, alias: "n2-keeper" });
+
+      // Room 1: recordWorkerHold notice (no open blockers so room can archive).
+      h.service.addGoal({ room_id: h.roomId, agent_id: MEMBER, brief: "Retain hold room", completion_criterion: "Done" });
+      h.service.recordWorkerHold({
+        worker_id: "w-n2",
+        generation: 1,
+        hold_reason: "crash_loop",
+        cwd: h.workspace,
+        body: "Worker held before archive race"
+      });
+      h.service.leaveRoom({ room_id: h.roomId, agent_id: MEMBER });
+
+      // Room 2: keeper-bound visitor reply.
+      const ask = await h.service.askRoom({
+        ...h.callerFor(KEEPER_A, THREAD_A, 9601, start1),
+        room_id: h.room2Id,
+        to: [MEMBER],
+        body: "Ask before archive race",
+        return_address: ep1
+      });
+      h.service.replyToRequest({ agent_id: MEMBER, request_id: ask.request_id, body: "Reply before archive race" });
+      h.service.addGoal({ room_id: h.room2Id, agent_id: MEMBER, brief: "Retain reply room", completion_criterion: "Done" });
+      h.service.leaveRoom({ room_id: h.room2Id, agent_id: MEMBER });
+
+      let archivedRoom1 = false;
+      let archivedRoom2 = false;
+      const runTransport = async (req: NativeWakeRequest): Promise<NativeWakeResult> => {
+        const isRoom1 = req.text.includes("Worker held before archive race");
+        const isRoom2 = req.text.includes("Reply before archive race");
+        if (archiveTiming === "before_can_send") {
+          if (isRoom1 && !archivedRoom1) {
+            archivedRoom1 = true;
+            h.service.setRoomArchived({ room_id: h.roomId, archived: true, agent_id: OPERATOR });
+          }
+          if (isRoom2 && !archivedRoom2) {
+            archivedRoom2 = true;
+            h.service.setRoomArchived({ room_id: h.room2Id, archived: true, agent_id: OPERATOR });
+          }
+        }
+        if (req.can_send && !req.can_send()) {
+          return { outcome: "failed", error: "not_admitted" };
+        }
+        if (archiveTiming === "before_on_queue") {
+          if (isRoom1 && !archivedRoom1) {
+            archivedRoom1 = true;
+            h.service.setRoomArchived({ room_id: h.roomId, archived: true, agent_id: OPERATOR });
+          }
+          if (isRoom2 && !archivedRoom2) {
+            archivedRoom2 = true;
+            h.service.setRoomArchived({ room_id: h.room2Id, archived: true, agent_id: OPERATOR });
+          }
+        }
+        if (req.on_queue && !req.on_queue()) {
+          return { outcome: "failed", error: "not_admitted" };
+        }
+        h.requests.push(req);
+        return { outcome: "queued" };
+      };
+      // Use a fresh service instance with direct custom transport so `can_send` runs inside our hook.
+      h.service.close();
+      const s = new TalkingStickService({
+        dataDir: h.dataDir,
+        hostId: HOST,
+        processLivenessChecker: (proc) => {
+          const pid = proc.harness_pid ?? proc.pid;
+          const started = proc.harness_process_started_at ?? proc.process_started_at;
+          return h.live.has(h.pidKey(pid, started)) ? "alive" : "gone";
+        },
+        nativeWakeTransport: { deliver: runTransport }
+      });
+      cleanup.push(() => s.close());
+      // Replace reference used by closure.
+      const prevService = h.service;
+      (h as { service: TalkingStickService }).service = s;
+
+      await s.flushWakes();
+
+      // Zero writes while archived; both rows returned cleanly to muted pending (NOT superseded / NOT not_admitted!).
+      expect(h.requests).toHaveLength(0);
+      expect(s.db.prepare<[string], { status: string; error: string | null }>(
+        "SELECT status, error FROM keeper_deliveries WHERE room_id = ?"
+      ).get(h.roomId)).toEqual({ status: "pending", error: null });
+      expect(s.db.prepare<[string], { status: string; error: string | null }>(
+        "SELECT status, error FROM visitor_reply_deliveries WHERE room_id = ?"
+      ).get(h.room2Id)).toEqual({ status: "pending", error: null });
+
+      // Restoring both rooms and flushing delivers each row exactly once.
+      s.setRoomArchived({ room_id: h.roomId, archived: false, agent_id: OPERATOR });
+      s.setRoomArchived({ room_id: h.room2Id, archived: false, agent_id: OPERATOR });
+      await s.flushWakes();
+      expect(h.requests).toHaveLength(2);
+      expect(h.requests.map((r) => r.text).join("\n")).toContain("Worker held before archive race");
+      expect(h.requests.map((r) => r.text).join("\n")).toContain("Reply before archive race");
+
+      // Negative control: archive AFTER on_queue held the row must NOT unwind a held/uncertain write.
+      const workspace3 = path.join(h.root, `room-held-${archiveTiming}`);
+      fs.mkdirSync(workspace3, { recursive: true });
+      const room3Id = s.joinPath({ agent_id: MEMBER, context_path: workspace3 }).room_id;
+      s.setRoomKeeper({ room_id: room3Id, agent_id: OPERATOR, alias: "n2-keeper" });
+      s.addGoal({ room_id: room3Id, agent_id: MEMBER, brief: "Retain held room", completion_criterion: "Done" });
+      s.recordWorkerHold({
+        worker_id: `w-held-${archiveTiming}`,
+        generation: 1,
+        hold_reason: "crash_loop",
+        cwd: workspace3,
+        body: "Held write cannot unwind on late archive"
+      });
+      s.leaveRoom({ room_id: room3Id, agent_id: MEMBER });
+
+      let lateArchived = false;
+      const sHeld = new TalkingStickService({
+        dataDir: h.dataDir,
+        hostId: HOST,
+        processLivenessChecker: (proc) => {
+          const pid = proc.harness_pid ?? proc.pid;
+          const started = proc.harness_process_started_at ?? proc.process_started_at;
+          return h.live.has(h.pidKey(pid, started)) ? "alive" : "gone";
+        },
+        nativeWakeTransport: {
+          deliver: (req) => {
+            expect(req.can_send?.()).toBe(true);
+            expect(req.on_queue?.()).toBe(true);
+            if (!lateArchived) {
+              lateArchived = true;
+              sHeld.setRoomArchived({ room_id: room3Id, archived: true, agent_id: OPERATOR });
+            }
+            return { outcome: "ambiguous", error: "codex_queue_timeout" };
+          }
+        }
+      });
+      cleanup.push(() => sHeld.close());
+      await sHeld.flushWakes(room3Id);
+      expect(sHeld.db.prepare<[string], { status: string; error: string | null }>(
+        "SELECT status, error FROM keeper_deliveries WHERE room_id = ?"
+      ).get(room3Id)).toEqual({ status: "ambiguous", error: "codex_queue_timeout" });
+      void prevService;
+    }
+  );
 });

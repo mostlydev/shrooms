@@ -9011,9 +9011,23 @@ export class TalkingStickService {
       if (!claimed) return;
       const { transport, address, secret } = claimed.inbox;
       let settledInCanSend = false;
+      const muteIfArchived = (): boolean => {
+        if (this.activeDeliveryClaims.get(claimKey) !== claimToken) return false;
+        if (!this.getRoomRow(row.room_id)?.archived_at) return false;
+        const muted = this.db.prepare(`UPDATE keeper_deliveries
+          SET status = 'pending', error = NULL, error_detail = NULL, attempted_at = NULL
+          WHERE event_seq = ? AND status = 'dispatching' AND acknowledged_at IS NULL
+            AND attempted_at = ? AND (delivery_mode IS NULL OR delivery_mode != 'codex_queue_held')`)
+          .run(row.event_seq, claimAt);
+        return muted.changes > 0;
+      };
       const incarnation = transport === "codex_queue" ? this.keeperIncarnation(claimed.inbox) : null;
       const fence = () => this.writeTransaction(() => {
         if (this.activeDeliveryClaims.get(claimKey) !== claimToken) return false;
+        if (this.getRoomRow(row.room_id)?.archived_at) {
+          if (muteIfArchived()) settledInCanSend = true;
+          return false;
+        }
         const current = this.designatedKeeper(row.room_id);
         if (!current || current.inbox_id !== row.inbox_id || !this.sameKeeperIncarnation(current, claimed.inbox) ||
             !this.keeperAlive(current) || !this.isKeeperDeliveryActionable(row) ||
@@ -9028,6 +9042,10 @@ export class TalkingStickService {
           return this.writeTransaction(() => {
             if (this.activeDeliveryClaims.get(claimKey) !== claimToken) {
               settledInCanSend = true;
+              return false;
+            }
+            if (this.getRoomRow(row.room_id)?.archived_at) {
+              if (muteIfArchived()) settledInCanSend = true;
               return false;
             }
             if (!this.isKeeperDeliveryActionable(row)) {
@@ -9271,8 +9289,22 @@ export class TalkingStickService {
         ? this.keeperIncarnation(original)
         : null;
       let settledInCanSend = false;
+      const muteIfArchived = (): boolean => {
+        if (this.activeDeliveryClaims.get(claimKey) !== claimToken) return false;
+        if (!this.getRoomRow(row.room_id)?.archived_at) return false;
+        const muted = this.db.prepare(`UPDATE visitor_reply_deliveries
+          SET status = 'pending', error = NULL, error_detail = NULL, attempted_at = NULL
+          WHERE request_id = ? AND event_seq = ? AND status = 'dispatching' AND acknowledged_at IS NULL
+            AND attempted_at = ? AND (delivery_mode IS NULL OR delivery_mode != 'codex_queue_held')`)
+          .run(row.request_id, row.event_seq, claimAt);
+        return muted.changes > 0;
+      };
       const fence = () => this.writeTransaction(() => {
         if (this.activeDeliveryClaims.get(claimKey) !== claimToken) return false;
+        if (this.getRoomRow(row.room_id)?.archived_at) {
+          if (muteIfArchived()) settledInCanSend = true;
+          return false;
+        }
         if (original) {
           const keeper = currentKeeper();
           const request = this.db.prepare<[string], VisitorRequestRow>(
@@ -9305,9 +9337,13 @@ export class TalkingStickService {
               return false;
             }
             const room = this.getRoomRow(row.room_id);
-            if (!room || room.archived_at) {
+            if (!room) {
               finish({ outcome: "failed", error: "superseded" });
               settledInCanSend = true;
+              return false;
+            }
+            if (room.archived_at) {
+              if (muteIfArchived()) settledInCanSend = true;
               return false;
             }
             if (this.getMember(row.room_id, row.requester_agent_id)) {
