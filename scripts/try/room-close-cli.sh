@@ -82,7 +82,10 @@ try {
   assert.throws(() => archive("--confirm", preview.confirmation), /Confirmation no longer matches/);
   assert.deepEqual(store.workers(), changed);
   assert.equal(archive("--confirm", archive().confirmation).status, "archived");
-  assert.deepEqual(store.workers(), []);
+  const kept = store.workers();
+  assert.deepEqual(kept.map(worker => worker.worker_id).sort(), ["try-held", "try-paused", "try-queued", "try-stopped"]);
+  assert.deepEqual(kept.map(worker => worker.desired), ["stopped", "stopped", "stopped", "stopped"]);
+  assert.deepEqual(store.liveGenerations(), []);
   console.log("PASS: queued, held and paused workers required confirmation; starting another worker invalidated the token.");
 } finally {
   store.close();
