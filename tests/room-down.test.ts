@@ -45,7 +45,7 @@ function setup() {
       await entry.settled;
     }
   });
-  const cli = async (...args: string[]) => {
+  const launch = async (...args: string[]) => {
     const pending = run(process.execPath, [path.join(process.cwd(), "dist/cli.js"), ...args], { cwd: project, env });
     const entry = { child: pending.child, settled: pending.then(() => {}, () => {}), stopped: false };
     running.add(entry);
@@ -60,7 +60,16 @@ function setup() {
       running.delete(entry);
     }
   };
-  return { root, dataDir, project, room, service, env, cli };
+  // Observed at launch: a CLI that fails before the test awaits it (say, during a phase poll) must not
+  // surface as an unhandled rejection. Callers that await still get the real exit error.
+  const cli = (...args: string[]) => {
+    const result = launch(...args);
+    result.catch(() => {});
+    return result;
+  };
+  // Resolves once every CLI child launched so far has exited.
+  const cliSettled = () => Promise.all([...running].map(entry => entry.settled));
+  return { root, dataDir, project, room, service, env, cli, cliSettled };
 }
 
 async function startTestProcess() {
@@ -230,6 +239,15 @@ test.skipIf(process.platform === "win32")("compiled shutdown requests a park and
   expect(record.members[0]).toMatchObject({ park_status: "parked", report: { unpushed: ["refs/heads/a", "refs/heads/b"] } });
   expect(await pending).toMatchObject({ phase: "down", members: [{ agent_id: WORKER, stop_status: "stopped" }] });
   expect(await exit).toEqual([null, "SIGTERM"]);
+});
+
+test("a CLI that fails before the test awaits it keeps its error for the await", async () => {
+  const { cli, cliSettled } = setup();
+  const pending = cli("room", "down", "--timeout", "not-a-duration", "--agent", OPERATOR, "--json");
+  await cliSettled();
+  // Let an unobserved rejection reach Node's unhandled-rejection check before anyone awaits it.
+  await new Promise(resolve => setImmediate(resolve));
+  await expect(pending).rejects.toThrow(/Command failed[\s\S]*not-a-duration/);
 });
 
 test.skipIf(process.platform === "win32")("a joined server generation appears once and its departure does not prove it stopped", async () => {
