@@ -12773,18 +12773,30 @@ test("G14 keeper remote_control status and confirmed toggle in Orrery and shared
     }
   });
 
-  // Verify shared serverKeeperInfo renders separated desired vs confirmed live states honestly.
+  // Verify shared serverKeeperInfo renders separated desired vs confirmed live states honestly
+  // and exposes remote_url ONLY when confirmed live state is "on" (P01).
   const shared = view.portal as unknown as {
     serverKeeperInfo(keeper: object): { text: string; url: string | null } | null;
   };
-  expect(shared.serverKeeperInfo({ alias: "k", server: { state: "idle", restricted: true, remote_desired: false, remote: "pending", remote_url: null } })!.text)
-    .toContain("Remote Control pending (turning off)");
-  expect(shared.serverKeeperInfo({ alias: "k", server: { state: "idle", restricted: true, remote_desired: false, remote: "unavailable", remote_url: null } })!.text)
-    .toContain("Remote Control disable refused");
-  expect(shared.serverKeeperInfo({ alias: "k", server: { state: "idle", restricted: true, remote_desired: false, remote: "uncertain", remote_url: null } })!.text)
-    .toContain("Remote Control disable uncertain");
-  expect(shared.serverKeeperInfo({ alias: "k", server: { state: "idle", restricted: true, remote_desired: true, remote: "uncertain", remote_url: null } })!.text)
-    .toContain("Remote Control uncertain");
+  const staleUrl = "https://remote.example/code/stale";
+  const offInfo = shared.serverKeeperInfo({ alias: "k", server: { state: "idle", restricted: true, remote_desired: false, remote: "off", remote_url: staleUrl } })!;
+  expect(offInfo.text).toContain("Remote Control off");
+  expect(offInfo.url).toBeNull();
+  const pendingOff = shared.serverKeeperInfo({ alias: "k", server: { state: "idle", restricted: true, remote_desired: false, remote: "pending", remote_url: staleUrl } })!;
+  expect(pendingOff.text).toContain("Remote Control pending (turning off)");
+  expect(pendingOff.url).toBeNull();
+  const refusedOff = shared.serverKeeperInfo({ alias: "k", server: { state: "idle", restricted: true, remote_desired: false, remote: "unavailable", remote_url: staleUrl } })!;
+  expect(refusedOff.text).toContain("Remote Control disable refused");
+  expect(refusedOff.url).toBeNull();
+  const uncertainOff = shared.serverKeeperInfo({ alias: "k", server: { state: "idle", restricted: true, remote_desired: false, remote: "uncertain", remote_url: staleUrl } })!;
+  expect(uncertainOff.text).toContain("Remote Control disable uncertain");
+  expect(uncertainOff.url).toBeNull();
+  const uncertainOn = shared.serverKeeperInfo({ alias: "k", server: { state: "idle", restricted: true, remote_desired: true, remote: "uncertain", remote_url: staleUrl } })!;
+  expect(uncertainOn.text).toContain("Remote Control uncertain");
+  expect(uncertainOn.url).toBeNull();
+  const liveOn = shared.serverKeeperInfo({ alias: "k", server: { state: "idle", restricted: true, remote_desired: true, remote: "on", remote_url: "https://remote.example/code/live" } })!;
+  expect(liveOn.text).toContain("Remote Control on");
+  expect(liveOn.url).toBe("https://remote.example/code/live");
 
   // Verify Orrery renders the confirmed keeper.remote_control action from keeper.menu and posts exact fenced args.
   await view.click(view.byKey("orbit:night-keeper")!);

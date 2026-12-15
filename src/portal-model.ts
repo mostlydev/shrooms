@@ -686,7 +686,7 @@ function keeperRemoteMenuItem(keeper: ServerKeeper, conversationInbox?: string |
   const resume = keeper.desired !== "running" || keeper.hold_reason;
   const nextEnabled = keeper.remote === "off" && !keeper.remote_desired
     ? true
-    : keeper.remote === "unavailable" && keeper.remote_desired
+    : (keeper.remote === "unavailable" || keeper.remote === "uncertain") && keeper.remote_desired
       ? true
       : false;
   const label = !nextEnabled && !keeper.remote_desired && (keeper.remote === "unavailable" || keeper.remote === "uncertain")

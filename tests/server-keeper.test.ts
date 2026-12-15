@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { ServerStore, serverDatabasePath } from "../src/server/state.js";
 import { Server } from "../src/server/daemon.js";
 import { RemoteControlRefused, type WorkerSpec } from "../src/server/adapter.js";
@@ -11,6 +11,8 @@ import type { RoomBridge } from "../src/server/room-bridge.js";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
+
+const settle = () => new Promise(resolve => setTimeout(resolve, 20));
 
 const REGISTER_LINE = "Use the rooms-keeper skill. Run this one command exactly as written, on its own, with nothing added before or after it: " +
   "rooms keeper register night-desk";
@@ -472,5 +474,152 @@ describe("a keeper the server runs", () => {
     const memberHandle = adapter.handles.find(h => h.spec.worker_id === "room-member-claude")!;
     expect(memberHandle).toBeDefined();
     expect(memberHandle.remoteCalls).toEqual([]);
+  });
+
+  test("records uncertain on disable timeout (CONTROL_TIMEOUT) and non-null disable reply (D04)", async () => {
+    const { store, adapter, server } = setup({ remote_control: true });
+    await server.tick();
+    const handle = adapter.last;
+    expect(store.keeperSession("keeper-night-desk")).toMatchObject({ remote_state: "on", remote_version: 1 });
+
+    // 1. Real KEEPER_REMOTE_TIMEOUT_MS timeout on disable -> uncertain (never "off").
+    vi.useFakeTimers();
+    try {
+      handle.remote = () => new Promise(() => {});
+      store.setKeeperRemoteControl({
+        worker_id: "keeper-night-desk", alias: "night-desk", generation: 1, session_id: "native-keeper",
+        expected_version: 1, enabled: false, actor: "human:op", at: "t1"
+      });
+      await server.tick();
+      await vi.advanceTimersByTimeAsync(15_500);
+      expect(store.keeperSession("keeper-night-desk")).toMatchObject({
+        remote_state: "uncertain", remote_error: "uncertain", remote_version: 2
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 2. Non-null RemoteControlEntry returned from disable -> uncertain (only null confirms disable).
+    handle.remote = async () => ({ remote_session_id: "still-on", url: "https://remote.example/still-on" });
+    store.setKeeperRemoteControl({
+      worker_id: "keeper-night-desk", alias: "night-desk", generation: 1, session_id: "native-keeper",
+      expected_version: 2, enabled: false, actor: "human:op", at: "t2"
+    });
+    await server.tick();
+    await settle();
+    expect(store.keeperSession("keeper-night-desk")).toMatchObject({
+      remote_state: "uncertain", remote_error: "uncertain", remote_version: 3
+    });
+  });
+
+  test("commitFenced individually drops late replies on desired_version bump (D02), session swap (D03), and handle swap (D01)", async () => {
+    // D02: desired_version-only bump (no restart_next) drops late disable reply.
+    {
+      const { store, adapter, server } = setup({ remote_control: true });
+      await server.tick();
+      const handle = adapter.last;
+      let resolveLate!: (value: null) => void;
+      handle.remote = () => new Promise(resolve => { resolveLate = resolve; });
+      store.setKeeperRemoteControl({
+        worker_id: "keeper-night-desk", alias: "night-desk", generation: 1, session_id: "native-keeper",
+        expected_version: 1, enabled: false, actor: "human:op", at: "t1"
+      });
+      await server.tick();
+      // Bump desired_version ONLY while keeping desired='running' and restart_next=0.
+      store.db.prepare("UPDATE workers SET desired_version = desired_version + 1 WHERE worker_id = ?").run("keeper-night-desk");
+      resolveLate(null);
+      await settle();
+      expect(store.keeperSession("keeper-night-desk")).toMatchObject({ remote_state: "on", remote_version: 1 });
+    }
+
+    // D03: session_id change ONLY (same handle, same desired_version, restart_next=0) drops late disable reply.
+    {
+      const { store, adapter, server } = setup({ remote_control: true });
+      await server.tick();
+      const handle = adapter.last;
+      let resolveLate!: (value: null) => void;
+      handle.remote = () => new Promise(resolve => { resolveLate = resolve; });
+      store.setKeeperRemoteControl({
+        worker_id: "keeper-night-desk", alias: "night-desk", generation: 1, session_id: "native-keeper",
+        expected_version: 1, enabled: false, actor: "human:op", at: "t1"
+      });
+      await server.tick();
+      store.db.prepare("UPDATE generations SET session_id = ? WHERE worker_id = ? AND generation = 1").run("swapped-session", "keeper-night-desk");
+      resolveLate(null);
+      await settle();
+      expect(store.keeperSession("keeper-night-desk")).toMatchObject({ remote_state: "on", remote_version: 1 });
+    }
+
+    // D01: handle replacement ONLY (same DB desired_version/generation/session_id, restart_next=0) drops late disable reply.
+    {
+      const { store, adapter, server } = setup({ remote_control: true });
+      await server.tick();
+      const handle = adapter.last;
+      let resolveLate!: (value: null) => void;
+      handle.remote = () => new Promise(resolve => { resolveLate = resolve; });
+      store.setKeeperRemoteControl({
+        worker_id: "keeper-night-desk", alias: "night-desk", generation: 1, session_id: "native-keeper",
+        expected_version: 1, enabled: false, actor: "human:op", at: "t1"
+      });
+      await server.tick();
+      // Replace the active handle map entry without changing the DB row.
+      const handlesMap = (server as unknown as { handles: Map<string, unknown> }).handles;
+      handlesMap.set("keeper-night-desk", { ...handle });
+      resolveLate(null);
+      await settle();
+      expect(store.keeperSession("keeper-night-desk")).toMatchObject({ remote_state: "on", remote_version: 1 });
+    }
+  });
+
+  test("daemon blocks second bridge after uncertain (D05), deduplicates concurrent ticks (D09), and skips title sync while busy (D13)", async () => {
+    const { store, adapter, server, finishRegistration, renameRegistration } = setup({ remote_control: true });
+    await server.tick();
+    finishRegistration(true);
+    const handle = adapter.last;
+    const startupCalls = handle.remoteCalls.length;
+    expect(startupCalls).toBe(1);
+
+    // D09 + D13: hold an in-flight remoteControl call while keeper.remote_control=true,
+    // session.remote_state="on", and alias is renamed so keeperRemoteBusy is the ONLY guard
+    // stopping syncKeeperRemoteTitle (D13) and duplicate remoteControl calls (D09).
+    let resolveToggle!: (value: { remote_session_id: string; url: string }) => void;
+    handle.remote = () => new Promise(resolve => { resolveToggle = resolve; });
+    renameRegistration("later-desk");
+    store.renameKeeper("keeper-night-desk", "night-desk", "later-desk", "human:op", "t1");
+    // Bump desired_version while keeping remote_control=true and remote_state="on" so
+    // syncKeeperRemoteControl enters applyKeeperRemoteControl and sets keeperRemoteBusy.
+    store.db.prepare("UPDATE workers SET desired_version = 2 WHERE worker_id = ?").run("keeper-night-desk");
+    await server.tick();
+    await server.tick();
+    await server.tick();
+    // D09: only one remoteControl call per desired_version despite repeated ticks while in flight.
+    expect(handle.remoteCalls).toHaveLength(startupCalls + 1);
+    // D13: syncKeeperRemoteTitle did not call renameRemoteControl while keeperRemoteBusy held the worker.
+    expect(handle.renameCalls).toEqual([]);
+    const priorUrl = store.keeperSession("keeper-night-desk")!.remote_url!;
+    const priorRemoteId = store.keeperSession("keeper-night-desk")!.remote_session_id!;
+    resolveToggle({ remote_session_id: priorRemoteId, url: priorUrl });
+    await settle();
+    expect(store.keeperSession("keeper-night-desk")).toMatchObject({ remote_state: "on", remote_version: 2 });
+    // Now that keeperRemoteBusy is released, the next tick runs syncKeeperRemoteTitle (proving D13 was the active guard).
+    await server.tick();
+    await settle();
+    expect(handle.renameCalls).toHaveLength(1);
+
+    // D05: daemon's own no-second-bridge guard refuses enable on an uncertain generation even if store R10 is bypassed.
+    store.recordKeeperRemote("keeper-night-desk", "later-desk", 1, "t3", {
+      state: "uncertain", remote_error: "uncertain", version: 2
+    });
+    const spec = JSON.parse(store.worker("keeper-night-desk")!.spec_json) as WorkerSpec;
+    spec.keeper = { ...spec.keeper!, remote_control: true };
+    store.db.prepare("UPDATE workers SET spec_json = ?, desired_version = 3 WHERE worker_id = ?")
+      .run(JSON.stringify(spec), "keeper-night-desk");
+    const callsBeforeEnable = handle.remoteCalls.length;
+    await server.tick();
+    await settle();
+    expect(handle.remoteCalls).toHaveLength(callsBeforeEnable);
+    expect(store.keeperSession("keeper-night-desk")).toMatchObject({
+      remote_state: "uncertain", remote_error: "uncertain", remote_version: 3
+    });
   });
 });

@@ -444,6 +444,8 @@ describe("toggling keeper remote control", () => {
     expect(() => setServerKeeperRemoteControl(f.dataDir, {
       ...base, alias: "codex-k", worker_id: "keeper-codex-k", session_id: "sess-codex", enabled: true
     })).toThrow(/not supported/);
+    expect(() => setServerKeeperRemoteControl(f.dataDir, { ...base, worker_id: "keeper-other" }))
+      .toThrow(/replaced/i);
     expect(() => setServerKeeperRemoteControl(f.dataDir, { ...base, expected_version: 99 }))
       .toThrow(/changed/);
     expect(() => setServerKeeperRemoteControl(f.dataDir, { ...base, generation: 2 }))
@@ -457,6 +459,11 @@ describe("toggling keeper remote control", () => {
     const requested = setServerKeeperRemoteControl(f.dataDir, base);
     expect(requested).toMatchObject({ remote_desired: false, remote: "pending", desired_version: 2, remote_url: null });
     expect(serverKeeperLine(requested)).toContain("Remote Control pending (turning off)");
+
+    // Stale expected_version (1 after bump to 2) is refused and leaves version/state untouched.
+    expect(() => setServerKeeperRemoteControl(f.dataDir, { ...base, expected_version: 1, enabled: false }))
+      .toThrow(/changed/i);
+    expect(f.store.worker("keeper-lead")?.desired_version).toBe(2);
 
     // Second toggle while pending is rejected.
     expect(() => setServerKeeperRemoteControl(f.dataDir, { ...base, expected_version: 2, enabled: true }))
