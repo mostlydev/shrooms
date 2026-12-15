@@ -1,5 +1,5 @@
 import { deriveCliIdentity } from "./identity.js";
-import { readAllStdin } from "./handoff.js";
+import { readAllStdin, rejectTextWithStdin } from "./handoff.js";
 import { attachFile } from "../attachments.js";
 import { resolveDataDir } from "../config.js";
 import { ProtocolError } from "../errors.js";
@@ -53,9 +53,12 @@ async function handleMsgSendCommand(
   runtime: Runtime,
   parsed: ParsedCommand
 ): Promise<void> {
+  const usesRoomFlag = hasOption(parsed, "room");
+  // Before resolving a session, which can join a room: a refused send writes nothing.
+  rejectTextWithStdin(parsed, parsed.positionals.slice(usesRoomFlag ? 0 : 1),
+    "For several recipients, join them with commas in one argument (for example tt msg send codex,grok --stdin).");
   const identity = deriveCliIdentity(parsed);
   const session = resolveSessionForNotes(runtime, parsed, identity);
-  const usesRoomFlag = hasOption(parsed, "room");
 
   const recipientSelector = usesRoomFlag ? "room" : parsed.positionals[0];
   if (!recipientSelector) {

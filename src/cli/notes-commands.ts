@@ -1,5 +1,5 @@
 import { deriveCliIdentity } from "./identity.js";
-import { readAllStdin } from "./handoff.js";
+import { readAllStdin, rejectTextWithStdin } from "./handoff.js";
 import {
   getStringOption,
   hasOption,
@@ -46,6 +46,8 @@ async function handleNotesAddCommand(
   runtime: Runtime,
   parsed: ParsedCommand
 ): Promise<void> {
+  // Before resolving a session, which can join a room: a refused note writes nothing.
+  rejectTextWithStdin(parsed, parsed.positionals);
   const identity = deriveCliIdentity(parsed);
   const session = resolveSessionForNotes(runtime, parsed, identity);
 

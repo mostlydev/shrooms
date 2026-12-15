@@ -1,5 +1,5 @@
 import type { PathRoom, RequestRepliesResult } from "../types.js";
-import { readAllStdin } from "./handoff.js";
+import { readAllStdin, rejectTextWithStdin } from "./handoff.js";
 import { deriveCliIdentity } from "./identity.js";
 import { printResult } from "./output.js";
 import { getStringOption, hasOption, parseOptionalInteger, parseWaitTimeout, type ParsedCommand } from "./parser.js";
@@ -12,6 +12,7 @@ const MAX_WAIT_SECONDS = 60;
 const POLL_MS = 250;
 
 async function messageBody(parsed: ParsedCommand, positional: string[]): Promise<string> {
+  rejectTextWithStdin(parsed, positional);
   const body = positional.length > 0 ? positional.join(" ") : hasOption(parsed, "stdin") ? await readAllStdin() : "";
   if (body.trim().length === 0) {
     throw new Error("Message body is required (pass as a positional or use --stdin to read from stdin).");
