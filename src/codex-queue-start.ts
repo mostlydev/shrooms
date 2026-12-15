@@ -233,7 +233,8 @@ export function startQueuedCodexThread(
   queuedSubmissionId: string,
   socketPath = codexControlSocket(),
   timeoutMs = 3_000,
-  correlation?: CodexQueueCorrelation
+  correlation?: CodexQueueCorrelation,
+  skipStart?: () => boolean
 ): Promise<CodexQueueStartResult> {
   return new Promise((resolve) => {
     let settled = false;
@@ -364,6 +365,11 @@ export function startQueuedCodexThread(
           return;
         }
         if (queuedIds[0] === queuedSubmissionId) {
+          // The queue receipt and socket round trips can race inbox catch-up.
+          // Only skip our explicit start. The native queue remains untouched.
+          let redundant = false;
+          try { redundant = skipStart?.() === true; } catch { /* uncertain: preserve the wake */ }
+          if (redundant) { finish({ started: false }); return; }
           send("thread/queue/start", 5, { threadId, queuedSubmissionId });
           return;
         }

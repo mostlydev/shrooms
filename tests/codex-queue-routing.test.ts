@@ -19,11 +19,17 @@ async function fixture(status: "idle" | "notLoaded" = "idle", queueHead = queued
   const home = path.join(root, "home"), bin = path.join(root, "bin"), capture = path.join(root, "argv.jsonl");
   const socket = codexControlSocket({ CODEX_HOME: home });
   fs.mkdirSync(path.dirname(socket), { recursive: true }); fs.mkdirSync(bin);
-  fs.writeFileSync(path.join(bin, "codex"), `#!${process.execPath}\nrequire("node:fs").appendFileSync(process.env.CAPTURE, JSON.stringify(process.argv.slice(2)) + "\\n");\nconsole.log(${JSON.stringify(receipt)});\n`, { mode: 0o700 });
+  fs.writeFileSync(path.join(bin, "codex"), `#!${process.execPath}\nrequire("node:fs").appendFileSync(process.env.CAPTURE, JSON.stringify(process.argv.slice(2)) + "\\n");
+if (process.env.HOLD_RECEIPT) {
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  while (!require("node:fs").existsSync(process.env.HOLD_RECEIPT)) Atomics.wait(wait, 0, 0, 10);
+}
+console.log(${JSON.stringify(receipt)});\n`, { mode: 0o700 });
   const previous = process.env.CODEX_HOME;
   process.env.CODEX_HOME = path.join(root, "wrong-default");
   const server = http.createServer(); const ws = new WebSocketServer({ server });
   const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+  let holdList: ((send: () => void) => void) | undefined;
   ws.on("connection", client => client.on("message", raw => {
     const r = JSON.parse(raw.toString()); requests.push(r);
     if (r.id === undefined) return;
@@ -31,7 +37,9 @@ async function fixture(status: "idle" | "notLoaded" = "idle", queueHead = queued
       : r.method === "thread/turns/list" ? { data: [{ id: "old", status: "completed" }] }
       : r.method === "thread/queue/list" ? { data: [{ id: queueHead }] }
       : r.method === "thread/queue/start" ? { turn: { id: "started-existing-item" } } : {};
-    client.send(JSON.stringify({ id: r.id, result }));
+    const send = () => client.send(JSON.stringify({ id: r.id, result }));
+    if (r.method === "thread/queue/list" && holdList) holdList(send);
+    else send();
   }));
   cleanup.push(async () => {
     for (const client of ws.clients) client.terminate();
@@ -42,6 +50,7 @@ async function fixture(status: "idle" | "notLoaded" = "idle", queueHead = queued
   });
   await new Promise<void>(resolve => server.listen(socket, resolve));
   return { home, socket, requests, env: { PATH: bin, CODEX_HOME: home, CAPTURE: capture },
+    holdList: (hold: (send: () => void) => void) => { holdList = hold; },
     argv: () => fs.readFileSync(capture, "utf8").trim().split("\n").map(line => JSON.parse(line)) };
 }
 
@@ -86,6 +95,86 @@ describe.skipIf(process.platform === "win32")("Codex queue wake routing", () => 
       text: "held until native resume", start_queued: true }, { env: f.env, timeout_ms: 2_000 })).toEqual({ outcome: "queued", error: "codex_turn_start_unconfirmed" });
     expect(f.argv()).toHaveLength(1);
     expect(f.requests.map(r => r.method)).toEqual(["initialize", "initialized", "thread/read"]);
+  });
+
+  test.each(["before receipt", "after receipt", "reply", "unread", "new item", "gap", "overdue",
+    "missing proof", "incarnation change", "read error"])("keeper hint start with a second service: %s", async scenario => {
+    const f = await fixture();
+    const release = path.join(f.home, "release");
+    if (scenario === "before receipt") Object.assign(f.env, { HOLD_RECEIPT: release });
+    let now = Date.now();
+    const options = { dataDir: path.join(f.home, "data"), hostId: "test", now: () => new Date(now),
+      processLivenessChecker: () => "alive" as const };
+    const service = new TalkingStickService({ ...options,
+      nativeWakeTransport: { deliver: request => deliverCodexQueue(request, { env: f.env, timeout_ms: 5_000 }) } });
+    const reader = new TalkingStickService(options);
+    cleanup.push(async () => { reader.close(); service.close(); });
+    const endpoint = { transport: "codex_queue" as const, address: thread, secret: null,
+      harness_session_id: `harness:${thread}`, host_id: "test", pid: 222, process_started_at: "start" };
+    const keeper = { agent_id: "codex:alpha", process_metadata: endpoint };
+    const { room_id } = service.joinPath({ agent_id: "agy:member", context_path: f.home });
+    service.registerKeeper({ ...keeper, endpoint, alias: "alpha" });
+    service.setRoomKeeper({ room_id, agent_id: "human:operator", alias: "alpha" });
+    const { request_id } = await service.askRoom({ ...keeper, room_id, to: ["agy:member"], body: "Status?",
+      return_address: endpoint });
+
+    const add = (writer: TalkingStickService, body: string) => writer.addBlocker({ room_id, agent_id: "agy:member", body });
+    const ack = () => {
+      const items = reader.keeperInboxCatchUp(keeper).items;
+      expect(items).toHaveLength(scenario === "reply" ? 1 : 2);
+      for (const item of items) {
+        expect(reader.acknowledgeNativeDelivery({ agent_id: keeper.agent_id, host_id: "test",
+          harness_session_id: endpoint.harness_session_id, token: item.token }).status).toBe("acknowledged");
+      }
+      expect(reader.keeperInboxCatchUp(keeper).items).toEqual([]);
+      return items;
+    };
+    // Hold the daemon's queue-head response so the second service can commit
+    // after the CLI receipt but before the explicit start decision.
+    const listed = new Promise<() => void>(resolve => f.holdList(resolve));
+    const dispatch = async () => {
+      if (scenario === "reply") {
+        await service.replyToRequestAndWake({ agent_id: "agy:member", request_id, body: "Reply" });
+      } else {
+        add(service, "First");
+        add(service, "Second");
+        await service.flushWakes();
+      }
+    };
+    const pending = dispatch();
+    if (scenario === "before receipt") {
+      await expect.poll(() => fs.existsSync(f.env.CAPTURE)).toBe(true);
+      ack();
+      fs.writeFileSync(release, "ok");
+    }
+    const resume = await listed;
+    if (scenario !== "before receipt" && scenario !== "unread") {
+      const items = ack();
+      if (scenario === "new item" || scenario === "gap") {
+        add(reader, "Not covered by the first queue insertion");
+        if (scenario === "new item") {
+          reader.db.prepare("UPDATE keeper_deliveries SET status='queued' WHERE acknowledged_at IS NULL").run();
+          expect(reader.keeperInboxCatchUp(keeper).items).toHaveLength(1);
+        } else {
+          expect(reader.keeperInboxCatchUp(keeper).delivery_gaps).toBeDefined();
+        }
+      }
+      if (scenario === "overdue") {
+        now += 16 * 60_000;
+        expect(reader.keeperInboxCatchUp(keeper).overdue_blockers).toBeDefined();
+      }
+      if (scenario === "missing proof") {
+        reader.db.prepare("DELETE FROM keeper_deliveries WHERE token=?").run(items[1].token);
+      }
+      if (scenario === "incarnation change") reader.db.exec("UPDATE keeper_inboxes SET pid=333");
+      if (scenario === "read error") service.listOverdueBlockers = () => { throw new Error("read failed"); };
+    }
+    resume();
+    await pending;
+    expect(f.argv()).toHaveLength(1);
+    const queueMethods = f.requests.map(r => r.method).filter(m => m.startsWith("thread/queue/"));
+    expect(queueMethods).toEqual(["before receipt", "after receipt", "reply"].includes(scenario)
+      ? ["thread/queue/list"] : ["thread/queue/list", "thread/queue/start"]);
   });
 
   test.each(["idle", "notLoaded"] as const)("keeper queue stores only a hint on %s and late hints find no ACKed work", async status => {
@@ -159,7 +248,8 @@ console.log("Queued message " + ids[idx] + " for thread ${thread}.");
     );
     const server = http.createServer();
     const ws = new WebSocketServer({ server });
-    ws.on("connection", (client) => client.on("message", (raw) => {
+    let holdList: ((send: () => void) => void) | undefined;
+  ws.on("connection", (client) => client.on("message", (raw) => {
       const r = JSON.parse(raw.toString()) as { id?: number; method: string; params: Record<string, unknown> };
       if (r.id === undefined) return;
       if (r.method === "initialize") { client.send(JSON.stringify({ id: r.id, result: {} })); return; }

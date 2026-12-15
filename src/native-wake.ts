@@ -38,7 +38,12 @@ export interface NativeWakeRequest extends NativeWakeRegistration {
   start_queued?: boolean;
   /** Optional strict auto-drain correlation for unique native room wake envelopes only. */
   queue_correlation?: { token: string; expected_text: string };
-  keeper_hint?: { queue: KeeperHintQueue; incarnation: string };
+  keeper_hint?: {
+    queue: KeeperHintQueue;
+    incarnation: string;
+    acknowledged: () => boolean;
+    canSkipStart: (allAcknowledged: () => boolean) => boolean;
+  };
   /** Persist and revalidate the exact target before any steering input is sent. */
   on_steer_target?(turnId: string): boolean;
   can_queue?(): boolean;
@@ -438,7 +443,12 @@ export class KeeperHintQueue {
           // Starting the hint says nothing about delivery of any individual item.
           for (const entry of ready) entry.resolve(result.outcome === "woken" ? { outcome: "queued" } : result);
         };
-        void spawnCodexQueue({ ...ready[0].request, text: KEEPER_HINT, queue_correlation: undefined }, options, null)
+        // Freeze the admitted batch before spawn. Its service checks every proof
+        // and the rest of this inbox in one read transaction at start time.
+        const covered = ready.map(entry => entry.request.keeper_hint!.acknowledged);
+        const check = ready[0].request.keeper_hint!.canSkipStart;
+        void spawnCodexQueue({ ...ready[0].request, text: KEEPER_HINT, queue_correlation: undefined }, options, null,
+          () => check(() => covered.every(acknowledged => acknowledged())))
           .then(finish, () => finish({ outcome: "ambiguous", error: "codex_queue_unconfirmed" }));
       }, 50);
     });
@@ -483,7 +493,8 @@ export async function deliverCodexQueue(request: NativeWakeRequest, options: Nat
 function spawnCodexQueue(
   request: NativeWakeRequest,
   options: NativeWakeOptions,
-  baseline: CodexTurnWatermark | null
+  baseline: CodexTurnWatermark | null,
+  skipStart?: () => boolean
 ): Promise<NativeWakeResult> {
   return new Promise((resolve) => {
     // Keep queue insertion and the loaded-thread start on the same daemon.
@@ -508,7 +519,7 @@ function spawnCodexQueue(
           ? { token: request.queue_correlation.token, expectedText: request.queue_correlation.expected_text, baseline }
           : undefined;
         void startQueuedCodexThread(request.address, receipt[1],
-          options.codex_socket ?? codexControlSocket(options.env), options.timeout_ms ?? 3_000, correlation)
+          options.codex_socket ?? codexControlSocket(options.env), options.timeout_ms ?? 3_000, correlation, skipStart)
           .then((started) => resolve(started.started ? { outcome: "woken", turn_id: started.turnId } : unconfirmed), () => resolve(unconfirmed));
         return;
       }
