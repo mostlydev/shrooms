@@ -11546,11 +11546,23 @@ test("G59 PR-A: stale room history fencing (both orders + retry), rAF pin/scroll
     expect(t.byKey("reader-retry")).toBeUndefined();
   }
 
-  // 3. rAF pin guard (F05), pinning scroll guard both directions (F06), and targeted Back paused restore (F07).
+  // 3. N06 (paused before late history settles under rAF), rAF pin guards (F05 / F05b),
+  //    pinning scroll guard both directions (F06), and targeted Back paused restore (F07 + same-room N05).
   {
     const rafQueue: Array<() => void> = [];
     const flushRaf = () => {
       while (rafQueue.length) rafQueue.shift()!();
+    };
+    let releaseHeldA = () => {};
+    let heldCalls = 0;
+    const needA = {
+      id: "blocker:room-a:b-a",
+      kind: "blocker" as const,
+      room_id: "room-a",
+      room_name: "alpha",
+      subject_id: "B-A",
+      summary: "Check alpha",
+      actions: []
     };
     const needB = {
       id: "blocker:room-b:b-z",
@@ -11561,20 +11573,37 @@ test("G59 PR-A: stale room history fencing (both orders + retry), rAF pin/scroll
       summary: "Check beta",
       actions: []
     };
-    const snap = { ...base, rooms: [roomA, roomB], needs: [needB] };
+    const snap = { ...base, rooms: [roomA, roomB], needs: [needA, needB] };
     const t = await loadTheme({
       snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>,
-      roomHistory: async () => ({ api: 1, room_id: "room-a", messages: batchA, has_more: false }),
+      roomHistory: async () => {
+        heldCalls++;
+        if (heldCalls === 1) {
+          await new Promise<void>(resolve => { releaseHeldA = resolve; });
+        }
+        return { api: 1, room_id: "room-a", messages: batchA, has_more: false };
+      },
       globals: {
         requestAnimationFrame: (fn: () => void) => { rafQueue.push(fn); return rafQueue.length; },
         cancelAnimationFrame: () => {}
       }
     });
     flushRaf();
+    // N06: open room-a with history held and deferred rAF, explicitly pause BEFORE history settles.
+    // Because rAF defers onChange's render, loadRoomHistory's .then() runs while thread.paused === true and thread.end is still 0.
+    // Dropping !ui.roomThread.paused would set thread.jump = true and unpause the thread on flushRaf().
     await t.click(t.byKey("room:room-a")!);
-    await sleep(30);
-    // Flush initial load render so messages are mounted, then trigger a clean Members -> Chat pin rAF.
+    expect(heldCalls).toBe(1);
     flushRaf();
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
+    await t.click(t.byKey("reader-follow")!);
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+    releaseHeldA();
+    await sleep(30);
+    flushRaf();
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+
+    // Flush initial load render so messages are mounted, then trigger a clean Members -> Chat pin rAF.
     await t.click(t.byKey("tab-members")!);
     flushRaf();
     await t.click(t.byKey("tab-conversation")!);
@@ -11605,28 +11634,41 @@ test("G59 PR-A: stale room history fencing (both orders + retry), rAF pin/scroll
     expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
     expect(msgNodeB.scrollTop).toBe(120);
 
-    // F05: capture a pin rAF callback, switch away to Members before it runs, and verify firing the stale rAF does not mutate scrollTop.
+    // F05 (tab switch): capture a pin rAF callback, switch away to Members before it runs, and verify firing the stale rAF does not mutate scrollTop.
     await t.click(t.byKey("tab-members")!);
     flushRaf();
     await t.click(t.byKey("tab-conversation")!);
-    const staleNode = t.byKey("room-messages")!;
-    staleNode.clientHeight = 200;
-    staleNode.scrollTop = 50;
-    const staleCallbacks = rafQueue.splice(0);
-    expect(staleCallbacks.length).toBeGreaterThan(0);
+    const staleNodeTab = t.byKey("room-messages")!;
+    staleNodeTab.clientHeight = 200;
+    staleNodeTab.scrollTop = 50;
+    const staleTabCallbacks = rafQueue.splice(0);
+    expect(staleTabCallbacks.length).toBeGreaterThan(0);
     await t.click(t.byKey("tab-members")!);
-    for (const cb of staleCallbacks) cb();
-    expect(staleNode.scrollTop).toBe(50);
+    for (const cb of staleTabCallbacks) cb();
+    expect(staleNodeTab.scrollTop).toBe(50);
 
-    // F07: targeted visitNeeds to room-b then returnFromNeeds via attention-back MUST restore room-a's paused scroll anchor (140).
+    // F05b (thread/node identity across A -> B -> A on chat tab): capture a pin rAF callback on room-a chat,
+    // reopen A -> B -> A so ui.roomId === "room-a" and ui.roomTab === "chat" again, then fire the stale rAF.
+    // ui.roomThread !== thread || thread.node !== node MUST block mutating the stale node.
     await t.click(t.byKey("tab-conversation")!);
+    const staleNodeReopen = t.byKey("room-messages")!;
+    staleNodeReopen.clientHeight = 200;
+    staleNodeReopen.scrollTop = 55;
+    const staleReopenCallbacks = rafQueue.splice(0);
+    expect(staleReopenCallbacks.length).toBeGreaterThan(0);
+    await t.click(t.byKey("room:room-b")!);
     flushRaf();
+    await t.click(t.byKey("room:room-a")!);
+    flushRaf();
+    for (const cb of staleReopenCallbacks) cb();
+    expect(staleNodeReopen.scrollTop).toBe(55);
+
+    // F07: targeted visitNeeds to a different room (room-b) then returnFromNeeds via attention-back MUST restore room-a's paused scroll anchor (140).
     const pausedNode = t.byKey("room-messages")!;
     pausedNode.clientHeight = 200;
     pausedNode.scrollTop = 140;
     for (const fn of pausedNode.listeners.scroll ?? []) fn({});
     expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
-    // Click map-alert badge for room-b (triggers visitNeeds -> opens room-b), then click attention-back (returnFromNeeds).
     await t.click(t.byKey("attention:room-b")!);
     flushRaf();
     expect(t.dom.byId.get("sheet-title")!.textContent).toBe("beta");
@@ -11635,5 +11677,36 @@ test("G59 PR-A: stale room history fencing (both orders + retry), rAF pin/scroll
     expect(t.dom.byId.get("sheet-title")!.textContent).toBe("alpha");
     expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
     expect(t.byKey("room-messages")!.scrollTop).toBe(140);
+
+    // N05: same-room visitNeeds (room-a -> attention:room-a):
+    // (a) paused at 140 -> Follow during visit -> attention-back restores 140 paused.
+    // (b) Following -> Pause during visit -> attention-back bumps roomOpenEpoch and restores Following.
+    const sameRoomNode = t.byKey("room-messages")!;
+    sameRoomNode.clientHeight = 200;
+    sameRoomNode.scrollTop = 140;
+    for (const fn of sameRoomNode.listeners.scroll ?? []) fn({});
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+    await t.click(t.byKey("attention:room-a")!);
+    flushRaf();
+    await t.click(t.byKey("reader-follow")!);
+    flushRaf();
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
+    await t.click(t.dom.byId.get("attention-back")!);
+    flushRaf();
+    expect(t.dom.byId.get("sheet-title")!.textContent).toBe("alpha");
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+    expect(t.byKey("room-messages")!.scrollTop).toBe(140);
+    // (b) Start Following -> same-room visitNeeds -> pause during visit -> attention-back restores Following.
+    await t.click(t.byKey("reader-follow")!);
+    flushRaf();
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
+    await t.click(t.byKey("attention:room-a")!);
+    flushRaf();
+    await t.click(t.byKey("reader-follow")!);
+    flushRaf();
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+    await t.click(t.dom.byId.get("attention-back")!);
+    flushRaf();
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
   }
 });
