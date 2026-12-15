@@ -184,7 +184,10 @@ test("synthetic stranded room with vanished folder: portal member.detach frees r
   expect(serialized).not.toContain(TOKEN_HASH);
 
   const stranded = snapshot.rooms.find(r => r.id === fx.strandedRoomId)!;
+  const ownerRoom = snapshot.rooms.find(r => r.id === fx.ownerRoomId)!;
   const agent = stranded.agents.find(a => a.id === AGENT_ID)!;
+  expect(agent.pairing).toBe("foreign");
+  expect(ownerRoom.agents.find(a => a.id === AGENT_ID)?.pairing).toBe("paired");
   const detachItem = agent.menu.find(item => item.action === "member.detach")!;
   expect(detachItem).toMatchObject({
     action: "member.detach",

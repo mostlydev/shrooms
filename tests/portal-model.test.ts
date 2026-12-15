@@ -1472,3 +1472,138 @@ test("stick holder whose per-turn guardian heartbeats as human_guardian stays in
   const updated = afterJoin.rooms.find(entry => entry.id === roomId)!;
   expect(updated.agents.map(a => a.id)).toEqual(["agy:4f4cad99", "claude:eac2f49a", "codex:c656d9ed", "grok:ddd44444"]);
 });
+
+test("G59 truthful pairing: never infers external or running for lost, ended, or ambiguous workers and preserves foreign safety", () => {
+  const { service, dataDir, makeRoomFolder } = fixture();
+  const roomA = makeRoomFolder("alpha");
+  const roomB = makeRoomFolder("beta");
+  const joinedA = service.joinPath({
+    context_path: roomA,
+    agent_id: "claude:paired01",
+    process_metadata: { ...member("claude-paired", 201), harness_name: "claude", display_name: "claude" }
+  });
+  const roomIdA = joinedA.room_id;
+  // Proven live external member (no worker anywhere).
+  service.joinPath({
+    context_path: roomA,
+    agent_id: "grok:ext00001",
+    process_metadata: { ...member("grok-ext", 202), harness_name: "grok", display_name: "grok" }
+  });
+  // Disconnected / lost member (pid 401 is gone in fixture) whose managed worker actually ended while desired=running.
+  service.joinPath({
+    context_path: roomA,
+    agent_id: "codex:lost0001",
+    process_metadata: { ...member("codex-lost", 401), harness_name: "codex", display_name: "codex" }
+  });
+  // Ambiguous duplicate-worker member: two workers in roomA claim the same session/agent.
+  service.joinPath({
+    context_path: roomA,
+    agent_id: "agy:dup00001",
+    process_metadata: { ...member("agy-dup", 204), harness_name: "antigravity", display_name: "agy" }
+  });
+  // Foreign-hosted member: worker lives in roomB, agent joined roomA too (with server wake endpoint so it is a managed member).
+  const foreignB = service.joinPath({
+    context_path: roomB,
+    agent_id: "codex:foreign1",
+    process_metadata: { ...member("codex-foreign", 205), harness_name: "codex", display_name: "codex" }
+  });
+  service.joinPath({
+    context_path: roomA,
+    agent_id: "codex:foreign1",
+    process_metadata: { ...member("codex-foreign", 205), harness_name: "codex", display_name: "codex" }
+  });
+  const pathsObj = serverPaths(prepareServerRoot(dataDir).dir);
+  const store = new ServerStore(pathsObj.database);
+  cleanup.push(() => store.close());
+  for (const rId of [foreignB.room_id, roomIdA]) {
+    service.registerNativeWakeEndpoint({
+      room_id: rId, agent_id: "codex:foreign1", transport: "server",
+      address: `${pathsObj.legacySocket}#w-foreign@1`, secret: "foreign-fixture",
+      harness_session_id: "harness:codex-foreign", host_id: HOST
+    });
+  }
+  // 1. Proven live pair in roomA.
+  store.addWorker({ worker_id: "w-paired", harness: "claude", cwd: roomA, permissions: { harness: "claude", mode: "default" }, env: [] }, OPERATOR, AT);
+  store.recordGeneration({
+    worker_id: "w-paired", generation: 1, pid: 201, process_started_at: AT, pgid: 201,
+    session_id: "claude-paired", state: "idle", started_at: AT
+  });
+
+  // 2. Worker desired=running whose latest generation ACTUALLY ENDED (restart/crash mismatch).
+  store.addWorker({ worker_id: "w-ended", harness: "codex", cwd: roomA, permissions: { harness: "codex", sandbox: "workspace-write", approval: "never" }, env: [] }, OPERATOR, AT);
+  store.recordGeneration({
+    worker_id: "w-ended", generation: 1, pid: 401, process_started_at: AT, pgid: 401,
+    session_id: "codex-lost", state: "idle", started_at: AT
+  });
+  store.endGeneration("w-ended", 1, AT, { reason: "exited", code: 0, signal: null });
+
+  // 3. Ambiguous duplicate workers claiming agy:dup00001 in roomA (same session and pid -> ambiguous!).
+  for (const wid of ["w-dup-1", "w-dup-2"] as const) {
+    store.addWorker({ worker_id: wid, harness: "antigravity", cwd: roomA, permissions: { harness: "antigravity", mode: "default" }, env: [] }, OPERATOR, AT);
+    store.recordGeneration({
+      worker_id: wid, generation: 1, pid: 204, process_started_at: AT, pgid: 204,
+      session_id: "agy-dup", state: "idle", started_at: AT
+    });
+  }
+
+  // 4. Unlinked running worker waiting to join roomA.
+  store.addWorker({ worker_id: "w-waiting", harness: "grok", cwd: roomA, permissions: { harness: "grok", mode: "default" }, env: [] }, OPERATOR, AT);
+  store.recordGeneration({
+    worker_id: "w-waiting", generation: 1, pid: 210, process_started_at: AT, pgid: 210,
+    session_id: "grok-wait", state: "starting", started_at: AT
+  });
+
+  // 5. Foreign worker owned by roomB.
+  store.addWorker({ worker_id: "w-foreign", harness: "codex", cwd: roomB, permissions: { harness: "codex", sandbox: "workspace-write", approval: "never" }, env: [] }, OPERATOR, AT);
+  store.recordGeneration({
+    worker_id: "w-foreign", generation: 1, pid: 205, process_started_at: AT, pgid: 205,
+    session_id: "codex-foreign", state: "idle", started_at: AT
+  });
+
+  const snapshot = buildPortalSnapshot(service, { kind: "ready", daemon: "running", workers: readServerWorkers(store.db) }, OPERATOR, new Date(AT));
+  const alpha = snapshot.rooms.find(entry => entry.id === roomIdA)!;
+  const byId = new Map(alpha.agents.map(agent => [agent.id, agent]));
+
+  // Proven pair: paired and omitted from management_workers.
+  expect(byId.get("claude:paired01")?.pairing).toBe("paired");
+  expect(byId.get("claude:paired01")?.worker_id).toBe("w-paired");
+
+  // Proven live external: explicitly external.
+  expect(byId.get("grok:ext00001")?.pairing).toBe("external");
+  expect(byId.get("grok:ext00001")?.worker_id).toBeNull();
+  expect(byId.get("grok:ext00001")?.model?.unsupported_reason).toBe("External session — shrooms cannot inspect or switch its model.");
+
+  // Lost member: NEVER labeled external; unlinked with honest model reason.
+  expect(byId.get("codex:lost0001")?.state).toBe("lost");
+  expect(byId.get("codex:lost0001")?.pairing).toBe("unlinked");
+  expect(byId.get("codex:lost0001")?.worker_id).toBeNull();
+  expect(byId.get("codex:lost0001")?.model?.unsupported_reason).toBe("Worker link unavailable");
+
+  // Ambiguous duplicate workers: refused (no linking by name/order).
+  expect(byId.get("agy:dup00001")?.pairing).toBe("unlinked");
+  expect(byId.get("agy:dup00001")?.worker_id).toBeNull();
+  expect(byId.get("agy:dup00001")?.model?.unsupported_reason).toBe("Worker link unavailable");
+
+  // Managed member without positive foreign-ownership socket/lock proof fails closed to unlinked (never external, never member.remove).
+  const foreignAgent = byId.get("codex:foreign1");
+  expect(foreignAgent?.pairing).toBe("unlinked");
+  expect(foreignAgent?.worker_id).toBeNull();
+  expect(foreignAgent?.menu).toEqual([]);
+
+  // Unlinked workers report true actual_state / running / status_label instead of raw desired=running.
+  const unlinked = new Map(alpha.management_workers.map(w => [w.id, w]));
+  expect(unlinked.has("w-paired")).toBe(false);
+  expect(unlinked.get("w-ended")).toMatchObject({
+    desired: "running",
+    actual_state: "ended",
+    running: false,
+    status_label: "Ended (configured to run)"
+  });
+  expect(unlinked.get("w-waiting")).toMatchObject({
+    desired: "running",
+    running: true,
+    status_label: "Waiting to join"
+  });
+  expect(unlinked.has("w-dup-1")).toBe(true);
+  expect(unlinked.has("w-dup-2")).toBe(true);
+});

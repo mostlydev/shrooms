@@ -105,6 +105,7 @@ interface PortalAgent {
   /** Null unless its worker is held or its folder is gone. */
   hold: PortalHold | null;
   worker_id: string | null;
+  pairing?: "paired" | "foreign" | "external" | "unlinked";
   doing: string | null;
   since: string | null;
   queued?: { unknown?: boolean; idle_only?: boolean; count: number; oldest_at: string | null };
@@ -224,15 +225,36 @@ function agentView(member: RoomMember, owner: string | null, worker: RoutedWorke
   };
 }
 
-function roomAgents(read: GetRoomStateResult, workerByAgent: ReadonlyMap<string, RoutedWorker>): PortalAgent[] {
+function unlinkedWorkerStatus(worker: ServerWorkerStatus, daemonRunning: boolean): {
+  actual_state: string;
+  running: boolean;
+  hold_reason: string | null;
+  status_label: string;
+} {
+  const running = Boolean(worker.generation && worker.generation.ended_at === null);
+  const actual_state = worker.generation ? (running ? worker.generation.state : "ended") : "never_started";
+  const hold_reason = worker.hold_reason ?? null;
+  const status_label = hold_reason ? `Held: ${hold_reason}`
+    : worker.desired === "stopped" ? (running ? "Stopping" : "Stopped")
+    : worker.desired === "paused" ? (running ? "Pausing" : "Paused")
+    : !daemonRunning ? "Server stopped (configured to run)"
+    : running ? "Waiting to join"
+    : worker.generation?.ended_at ? "Ended (configured to run)"
+    : "Starting (no live generation)";
+  return { actual_state, running, hold_reason, status_label };
+}
+
+function roomAgents(read: GetRoomStateResult, workerByAgent: ReadonlyMap<string, RoutedWorker | null>): PortalAgent[] {
   const agents = new Map<string, PortalAgent>();
   for (const member of read.members) {
-    if (!human(member)) agents.set(member.agent_id, agentView(member, read.room.owner, workerByAgent.get(member.agent_id)));
+    if (!human(member)) agents.set(member.agent_id, agentView(member, read.room.owner, workerByAgent.get(member.agent_id) ?? undefined));
   }
   for (const member of read.lost_members ?? []) {
     if (member.agent_id.startsWith("human:") || agents.has(member.agent_id)) continue;
+    const worker = workerByAgent.get(member.agent_id) ?? undefined;
     agents.set(member.agent_id, {
-      id: member.agent_id, harness: member.harness_name, state: "lost", hold: null, worker_id: null, doing: null, since: member.lost_at
+      id: member.agent_id, harness: member.harness_name, state: "lost", hold: holdView(worker),
+      worker_id: worker?.worker_id ?? null, doing: null, since: member.lost_at
     });
   }
   return [...agents.values()].sort((left, right) => left.id.localeCompare(right.id));
@@ -301,11 +323,12 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
       return { room_path: match.room_path, room_id: match.room?.room_id ?? null };
     }
   }).workers;
-  const workersByRoom = new Map<string, Map<string, RoutedWorker>>();
+  const workersByRoom = new Map<string, Map<string, RoutedWorker | null>>();
   for (const worker of routed) {
     if (!worker.room_id || !worker.agent_id) continue;
-    const group = workersByRoom.get(worker.room_id) ?? new Map<string, RoutedWorker>();
-    group.set(worker.agent_id, worker);
+    const group = workersByRoom.get(worker.room_id) ?? new Map<string, RoutedWorker | null>();
+    // Reject ambiguous duplicates: if two workers claim the same (room_id, agent_id), pair neither.
+    group.set(worker.agent_id, group.has(worker.agent_id) ? null : worker);
     workersByRoom.set(worker.room_id, group);
   }
   const resolve = roomResolver(context_path => service.peekRoomForPath({ context_path }));
@@ -313,7 +336,8 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
   const rooms = roster.map(read => {
     const room = read.room;
     const name = roomShortName(room);
-    const agents = roomAgents(read, workersByRoom.get(room.room_id) ?? new Map());
+    const roomWorkerMap = workersByRoom.get(room.room_id) ?? new Map();
+    const agents = roomAgents(read, roomWorkerMap);
     const roomWorkers = routed.filter(worker => worker.room_id === room.room_id);
     const records = server.kind === "ready"
       ? server.workers.filter(worker => workerBelongsToRoom(worker.cwd, room.canonical_path, resolve)) : [];
@@ -321,6 +345,7 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
     const foreignHosted = foreignWorkerRecords !== null
       ? resolveForeignHostedMembers(service.inspectForeignHostedCandidates(room.room_id), foreignWorkerRecords, room.canonical_path, resolve)
       : new Map();
+    const workersUnavailable = server.kind !== "none" && server.kind !== "ready";
     const daemonRunning = server.kind === "ready" && server.daemon === "running";
     const shownWorkers = new Set<string>();
     const members = new Map(read.members.map(member => [member.agent_id, member]));
@@ -339,7 +364,7 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
           `Stop and remove ${member.display_name || shortMemberLabel(member.agent_id)}`,
           "This stops the worker, interrupting any work in progress, then removes it from this room."));
         }
-        return { ...agent, menu, model: record.model ?? externalModelSnapshot() };
+        return { ...agent, pairing: "paired" as const, menu, model: record.model ?? externalModelSnapshot() };
       }
       if (member && service.isManagedRoomMember(member)) {
         const foreign = foreignHosted.get(member.agent_id);
@@ -353,24 +378,36 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
           `Removes ${memberLabel} from ${name} only. Its worker (${foreign.worker_id}) stays running in ${foreign.owner_room_name}.`)];
           return {
             ...agent,
+            worker_id: null,
+            pairing: "foreign" as const,
             hosted_by: { room_id: foreign.owner_room_id, room_name: foreign.owner_room_name, worker_id: foreign.worker_id },
             menu,
             model: externalModelSnapshot()
           };
         }
       }
-      const menu = member && !service.isManagedRoomMember(member)
+      const ambiguous = roomWorkerMap.has(agent.id) && roomWorkerMap.get(agent.id) === null;
+      const provenExternal = Boolean(!workersUnavailable && !ambiguous && member && live(member) && !service.isManagedRoomMember(member));
+      const menu = !ambiguous && member && !service.isManagedRoomMember(member)
         ? [menuItem("member.remove", { room_id: room.room_id, agent_id: member.agent_id, joined_at: member.joined_at },
           "Remove from room", null, `Remove ${member.display_name || agent.harness} from room`,
           "Removing this member does not stop the agent. To stop it, exit the agent session in the terminal or app where it was started.")] : [];
-      return { ...agent, menu, model: externalModelSnapshot() };
+      return {
+        ...agent,
+        worker_id: null,
+        pairing: (provenExternal ? "external" : "unlinked") as "external" | "unlinked",
+        menu,
+        model: provenExternal
+          ? externalModelSnapshot()
+          : { ...externalModelSnapshot(), unsupported_reason: "Worker link unavailable" }
+      };
     });
     const managementWorkers = records.filter(worker => !shownWorkers.has(worker.worker_id)).map(worker => ({
       id: worker.worker_id, harness: worker.harness, desired: worker.desired,
+      ...unlinkedWorkerStatus(worker, daemonRunning),
       menu: workerManagementMenu(room.room_id, worker, { lifecycle: room.lifecycle, move: read.move }, daemonRunning),
       ...(worker.model ? { model: worker.model } : {})
     }));
-    const workersUnavailable = server.kind !== "none" && server.kind !== "ready";
     const goals = service.listGoals({ room_id: room.room_id, all: true }).map(goalView);
     const blockers = service.listBlockers({ room_id: room.room_id, now }).map(blockerView);
     // One step closes the whole room: its workers are stopped and its other members removed, then it is archived or deleted.
