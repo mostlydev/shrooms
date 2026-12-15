@@ -525,8 +525,27 @@
   function pruneIssued() {
     var now = root.Date.now();
     session.issued.forEach(function (entry, id) {
-      if (now - entry.first > RETRY_WINDOW_MS) session.issued.delete(id);
+      if (!entry.durable && now - entry.first > RETRY_WINDOW_MS) session.issued.delete(id);
     });
+  }
+
+  function actionFingerprint(name, args, confirmed) {
+    return name + "\n" + (confirmed ? "1" : "0") + "\n" + JSON.stringify(args || {});
+  }
+
+  function reserveAction(name, args, options) {
+    var confirmed = Boolean(options && options.confirmed === true);
+    var offered = offeredAction(name);
+    if (!session.token || session.switching || !offered) return null;
+    if (offered.confirm && !confirmed) return null;
+    pruneIssued();
+    var requestId = newRequestId();
+    session.issued.set(requestId, {
+      fingerprint: actionFingerprint(name, args, confirmed),
+      first: root.Date.now(),
+      durable: Boolean(options && options.durable)
+    });
+    return requestId;
   }
 
   function dismissRetry(requestId) {
@@ -745,14 +764,14 @@
 
     pruneIssued();
     var now = root.Date.now();
-    var fingerprint = name + "\n" + JSON.stringify(args || {});
+    var fingerprint = actionFingerprint(name, args, confirmed);
     if (retrying) {
       var issued = session.issued.get(requestId);
       if (!issued || issued.fingerprint !== fingerprint) {
         return refused("retry_expired", "This request can no longer be repeated safely. Check whether it went through before sending it again.");
       }
     } else {
-      session.issued.set(requestId, { fingerprint: fingerprint, first: now });
+      session.issued.set(requestId, { fingerprint: fingerprint, first: now, durable: Boolean(options && options.durable) });
     }
 
     var body = { request_id: requestId, args: args || {} };
@@ -2815,6 +2834,7 @@
     hasKeeperNameDraft: hasKeeperNameDraft,
     actions: actions,
     act: act,
+    reserveAction: reserveAction,
     themes: themes,
     activeTheme: activeTheme,
     busyReason: busyReason,

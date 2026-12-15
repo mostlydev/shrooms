@@ -252,9 +252,32 @@ export function admitSettingsBatch<Role>(store: ServerStore, env: () => ModelEnv
         row("blocked", refusal);
         continue;
       }
-      if (admittedBefore.has(confirmation)) {
-        // Admitted before under this exact confirmation. Track it; never write it twice.
-        row("queued", null);
+      const priorReceipt = admittedBefore.get(confirmation);
+      if (priorReceipt) {
+        const matchesPrior =
+          priorReceipt.workers.length === 1 &&
+          priorReceipt.workers[0] === group.worker_id &&
+          modelDigest(priorReceipt.scope) === modelDigest({ worker: group.worker_id }) &&
+          priorReceipt.edit.model === group.edit.model &&
+          priorReceipt.edit.effort === group.edit.effort &&
+          modelDigest(priorReceipt.edit.expected ?? null) === modelDigest(group.edit.expected ?? null);
+        if (!matchesPrior) {
+          row("drifted", "Confirmation belongs to a different worker or edit. Preview it again.");
+          continue;
+        }
+        // Admitted before under this exact confirmation + worker + normalized edit.
+        // Preserve any already-recorded terminal outcome if the worker record has since moved on.
+        const recorded = store.db.prepare(
+          `SELECT status, error, timing FROM settings_batch_items
+           WHERE kind = 'model' AND worker_id = ? AND confirmation = ?
+             AND status IN ('applied', 'failed')
+           ORDER BY updated_at DESC LIMIT 1`
+        ).get(group.worker_id, confirmation) as { status: BatchItemStatus; error: string | null; timing: string | null } | undefined;
+        if (recorded) {
+          row(recorded.status, recorded.error, recorded.timing);
+        } else {
+          row("queued", null);
+        }
         continue;
       }
       let prepared: ReturnType<typeof prepareModelPlan>;

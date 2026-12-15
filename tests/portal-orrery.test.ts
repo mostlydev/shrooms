@@ -475,6 +475,9 @@ async function loadTheme(options: {
   folders?: (query: string) => unknown;
   // An older shared client: connect() returns no keeper-thread functions.
   withoutKeeperThreads?: boolean;
+  // Optional real /api/v1/meta action catalogue + /api/v1/actions/* POST handler to exercise real Portal.act + Portal.reserveAction.
+  metaActions?: Array<{ name: string; confirm: boolean }>;
+  onActionPost?: (name: string, body: { request_id: string; args: Record<string, unknown>; confirmed?: boolean }, init: { signal?: AbortSignal }) => Promise<unknown>;
   // Extra or replaced globals of the page, such as its timers.
   globals?: Record<string, unknown>;
 } = {}) {
@@ -493,7 +496,12 @@ async function loadTheme(options: {
     if (reader) reader(chunk); else frames.push(chunk);
     await sleep(20);
   };
-  const fetch = (url: string) => {
+  const fetch = (url: string, init?: { method?: string; body?: string; signal?: AbortSignal }) => {
+    if (url.startsWith("/api/v1/actions/") && init?.method === "POST" && options.onActionPost) {
+      const actionName = decodeURIComponent(url.slice("/api/v1/actions/".length));
+      const parsedBody = JSON.parse(init.body ?? "{}") as { request_id: string; args: Record<string, unknown>; confirmed?: boolean };
+      return options.onActionPost(actionName, parsedBody, { signal: init.signal });
+    }
     if (url === "/api/v1/snapshot") return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(snapshot) });
     if (url.startsWith("/api/v1/events")) {
       return Promise.resolve({ ok: true, status: 200, body: { getReader: () => ({
@@ -512,14 +520,15 @@ async function loadTheme(options: {
       return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ api: 1, messages: [] }) });
     }
     if (url === "/api/v1/meta") {
-      // A catalogue with no actions: tests that act replace act() and actions() themselves.
+      // A catalogue with no actions unless metaActions is supplied (for real Portal.act tests).
+      const offered = options.metaActions ?? [];
       return Promise.resolve({
         ok: true,
         status: 200,
         json: () => Promise.resolve({
           api: 1,
-          catalogue: { actions: [] },
-          theme: { name: "orrery" },
+          catalogue: { actions: offered },
+          theme: { name: "orrery", uses: { data: ["workers", "rooms"], actions: offered.map(a => a.name) } },
           themes: options.metaThemes ?? []
         })
       });
@@ -594,7 +603,10 @@ async function loadTheme(options: {
   const context = vm.createContext(sandbox);
   vm.runInContext(fs.readFileSync(path.resolve("themes/portal.js"), "utf8"), context);
   const portal = (context as unknown as { RoomsPortal: Record<string, unknown> }).RoomsPortal;
-  if (options.act) portal.act = options.act;
+  if (options.act) {
+    portal.act = options.act;
+    delete portal.reserveAction;
+  }
   if (options.actions) portal.actions = options.actions;
   const connect = portal.connect as (handlers: unknown) => Record<string, unknown>;
   portal.connect = (handlers: unknown) => {
@@ -13632,4 +13644,177 @@ test("G54 Settings bulk adversarial guards: preview timeout abort + late drop, n
   await sharedApplyP;
   await sleep(30);
   expect(appliedWorkers).toEqual(["w-1"]); // w-s skipped because its contributing rs2 membership changed!
+});
+
+test("G54 real unstubbed Portal.act + reserveAction: first Settings Apply reaches server, uncertainty fences second click, never-settling Apply times out & ignores late reply, and SSE proves admission", async () => {
+  const base = fixtureSnapshot();
+  const mkCat = (workerId: string, fence: string) => ({
+    worker_id: workerId, fence, supported: true, configured: "m1", thread: "m1", thread_source: "observed" as const, default_model: "m1",
+    choices: [{ id: "m1", label: "M1", applies_live: true }, { id: "m2", label: "M2", applies_live: true }],
+    catalog: { digest: `dig-${fence}`, timing: "when_idle" as const, refresh_status: "fresh" as const, refresh_mode: "live" as const }
+  });
+  const m1 = mkCat("w-1", "f-1");
+  const rooms = [
+    { id: "r1", name: "Room 1", path: "/tmp/r1", state: "idle", agents: [{ id: "codex:c1", harness: "codex", state: "idle", worker_id: "w-1", model: m1 }], roles: { version: 1, palette: [], room_defaults: {}, user_defaults: {}, bundled_defaults: {}, members: {} } }
+  ];
+  const workers = [{ id: "w-1", harness: "codex", state: "idle", cwd: "/tmp/r1", model: m1 }];
+
+  const timers = new Map<number, { fn: () => void; ms: number }>();
+  let nextTimerId = 0;
+  let randByte = 1;
+  const applyPosts: Array<{ request_id: string; args: Record<string, unknown>; signal?: AbortSignal }> = [];
+  const statusPosts: Array<{ operation_id: string }> = [];
+  let applyPostMode: "drop" | "hang" | "ok" = "drop";
+  let statusPostMode: "unknown" | "saved" = "unknown";
+  let resolveHungApply!: (res: unknown) => void;
+
+  const t = await loadTheme({
+    snapshot: { ...base, rev: 1, needs: [], rooms, keepers: [], workers, sets: [], shared_goals: [], settings_batches: [] } as unknown as ReturnType<typeof fixtureSnapshot>,
+    globals: {
+      AbortController,
+      crypto: {
+        getRandomValues: (bytes: Uint8Array) => {
+          for (let i = 0; i < bytes.length; i += 1) bytes[i] = (randByte++ * 17 + i) & 0xff;
+          return bytes;
+        }
+      },
+      setTimeout: (fn: () => void, ms: number) => {
+        const id = ++nextTimerId;
+        timers.set(id, { fn, ms });
+        return id;
+      },
+      clearTimeout: (id: number) => { timers.delete(id); }
+    },
+    metaActions: [
+      { name: "models.batch_preview", confirm: false },
+      { name: "models.batch_apply", confirm: false },
+      { name: "models.batch_status", confirm: false }
+    ],
+    onActionPost: async (name, body, init) => {
+      if (name === "models.batch_preview") {
+        const items = body.args.items as Array<{ worker_id: string }>;
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            ok: true,
+            result: {
+              items: items.map((it) => ({
+                worker_id: it.worker_id, rows: 1, rooms: ["r1"], status: "ready", state: "idle",
+                timing: "when_idle", confirmation: `conf-${it.worker_id}`, reason: null, restart_required: false
+              }))
+            }
+          })
+        };
+      }
+      if (name === "models.batch_apply") {
+        applyPosts.push({ request_id: body.request_id, args: body.args, signal: init.signal });
+        if (applyPostMode === "drop") throw new Error("socket reset");
+        if (applyPostMode === "hang") {
+          return await new Promise((resolve) => { resolveHungApply = resolve; });
+        }
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            ok: true,
+            result: {
+              operation_id: body.request_id, status: "active", created_at: "2026-12-15T19:00:00Z", updated_at: "2026-12-15T19:00:00Z",
+              counts: { total: 1, queued: 1, waiting_busy: 0, applying: 0, applied: 0, failed: 0, drifted: 0, blocked: 0, conflict: 0, superseded: 0 },
+              items: [{ item_key: "model:w-1", kind: "model", worker_id: "w-1", room_id: null, confirmation: "conf-w-1", status: "queued", worker_state: "idle", timing: "when_idle", target_model: "m2", target_effort: null, error: null, updated_at: "2026-12-15T19:00:00Z" }]
+            }
+          })
+        };
+      }
+      if (name === "models.batch_status") {
+        const opId = String(body.args.operation_id);
+        statusPosts.push({ operation_id: opId });
+        if (statusPostMode === "unknown") {
+          return { ok: false, status: 404, json: async () => ({ ok: false, code: "operation_not_found", message: "Not found" }) };
+        }
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            ok: true,
+            result: {
+              operation_id: opId, status: "complete", created_at: "2026-12-15T19:00:00Z", updated_at: "2026-12-15T19:00:02Z",
+              counts: { total: 1, queued: 0, waiting_busy: 0, applying: 0, applied: 1, failed: 0, drifted: 0, blocked: 0, conflict: 0, superseded: 0 },
+              items: [{ item_key: "model:w-1", kind: "model", worker_id: "w-1", room_id: null, confirmation: "conf-w-1", status: "applied", worker_state: "idle", timing: "when_idle", target_model: "m2", target_effort: null, error: null, updated_at: "2026-12-15T19:00:02Z" }]
+            }
+          })
+        };
+      }
+      throw new Error(`Unexpected action ${name}`);
+    }
+  });
+
+  await t.click(t.byKey("settings-gear")!);
+  await t.click(t.byKey("settings:cell:room:r1:agent:codex:c1:model")!);
+  await t.click(t.byKey("settings-pop:model:m2")!);
+  await sleep(30);
+
+  // 1. First real Settings Apply MUST reach /api/v1/actions/models.batch_apply with a 32-hex reserved ID (NOT retry_expired!).
+  await t.click(t.byKey("settings:apply")!);
+  await sleep(30);
+  expect(applyPosts).toHaveLength(1);
+  const firstOpId = applyPosts[0]!.request_id;
+  expect(firstOpId).toMatch(/^[0-9a-f]{32}$/);
+
+  // 2. While uncertain, Apply MUST be disabled AND clicking it programmatically MUST NOT clear uncertainty or mint a fresh ID!
+  expect(t.byKey("settings:apply")!.disabled).toBe(true);
+  expect(t.byKey("settings:reconcile-batch")).toBeDefined();
+  await t.click(t.byKey("settings:apply")!);
+  await sleep(20);
+  expect(applyPosts).toHaveLength(1);
+  expect(t.byKey("settings:reconcile-batch")).toBeDefined();
+
+  // 3. Reconcile checks batch_status (operation_not_found) and replays the EXACT SAME reserved operation_id via real Portal.act!
+  applyPostMode = "ok";
+  await t.click(t.byKey("settings:reconcile-batch")!);
+  await sleep(30);
+  expect(statusPosts).toEqual([{ operation_id: firstOpId }]);
+  expect(applyPosts).toHaveLength(2);
+  expect(applyPosts[1]!.request_id).toBe(firstOpId);
+  expect(t.byKey("settings:reconcile-batch")).toBeUndefined();
+
+  // 4. Never-settling Apply response hits 15s deadline -> aborts signal, clears Applying, fences Apply, preserves opId,
+  //    then SSE settings_batches proves admission (clearing uncertainty with 0 extra POSTs) and late HTTP response is ignored!
+  applyPostMode = "hang";
+  await t.click(t.byKey("settings:cell:room:r1:agent:codex:c1:model")!);
+  await t.click(t.byKey("settings-pop:model:m2")!);
+  await sleep(30);
+  await t.click(t.byKey("settings:apply")!);
+  await sleep(20);
+  expect(applyPosts).toHaveLength(3);
+  const hungOpId = applyPosts[2]!.request_id;
+  expect(hungOpId).not.toBe(firstOpId);
+  expect(hungOpId).toMatch(/^[0-9a-f]{32}$/);
+  expect(t.byKey("settings:apply")!.textContent).toContain("Applying");
+
+  // Fire the 15000ms Apply deadline timer!
+  const applyTimers = [...timers.entries()].filter(([, entry]) => entry.ms === 15000);
+  expect(applyTimers.length).toBeGreaterThanOrEqual(1);
+  for (const [id, entry] of applyTimers) {
+    timers.delete(id);
+    entry.fn();
+  }
+  await sleep(20);
+  expect(applyPosts[2]!.signal?.aborted).toBe(true);
+  expect(t.byKey("settings:apply")!.disabled).toBe(true);
+  expect(t.byKey("settings:reconcile-batch")).toBeDefined();
+
+  // SSE proves admission despite the missing HTTP reply -> automatically reconciles with ZERO extra POSTs!
+  const sseBatch = {
+    operation_id: hungOpId, status: "active", created_at: "2026-12-15T19:01:00Z", updated_at: "2026-12-15T19:01:01Z",
+    counts: { total: 1, queued: 1, waiting_busy: 0, applying: 0, applied: 0, failed: 0, drifted: 0, blocked: 0, conflict: 0, superseded: 0 },
+    items: [{ item_key: "model:w-1", kind: "model", worker_id: "w-1", room_id: null, confirmation: "conf-w-1", status: "queued", worker_state: "idle", timing: "when_idle", target_model: "m2", target_effort: null, error: null, updated_at: "2026-12-15T19:01:01Z" }]
+  };
+  await t.pushFrame("settings_batches", [sseBatch]);
+  await sleep(20);
+  expect(t.byKey("settings:reconcile-batch")).toBeUndefined();
+  expect(applyPosts).toHaveLength(3);
+
+  // Late hung HTTP response arrives AFTER SSE reconciliation -> ignored cleanly with zero regression!
+  resolveHungApply({ ok: false, status: 500, json: async () => { throw new Error("truncated"); } });
+  await sleep(20);
+  expect(t.byKey("settings:reconcile-batch")).toBeUndefined();
+  expect(applyPosts).toHaveLength(3);
 });

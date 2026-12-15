@@ -172,6 +172,24 @@ describe("durable settings batches", () => {
     expect(store.worker("w00")!.model_revision).toBe(1);
     expect(store.worker("w01")!.model_revision).toBe(1);
     expect(settingsBatchStatus(store, "op-2", AT).items.map(i => i.status)).toEqual(["queued", "queued"]);
+    // Reusing an admitted confirmation for a crossed worker or altered edit MUST fail as drifted with zero writes!
+    const crossed = [{ worker_id: "w01", confirmation: items[0]!.confirmation, edit: items[1]!.edit }];
+    admitSettingsBatch(store, () => env, { items: crossed }, "op-crossed", OPERATOR, AT);
+    expect(settingsBatchStatus(store, "op-crossed", AT).items[0]).toMatchObject({ worker_id: "w01", status: "drifted" });
+    const altered = [{ worker_id: "w00", confirmation: items[0]!.confirmation, edit: { ...items[0]!.edit, model: "one" } }];
+    admitSettingsBatch(store, () => env, { items: altered }, "op-altered", OPERATOR, AT);
+    expect(settingsBatchStatus(store, "op-altered", AT).items[0]).toMatchObject({ worker_id: "w00", status: "drifted" });
+    expect(store.worker("w00")!.model_revision).toBe(1);
+    expect(store.worker("w01")!.model_revision).toBe(1);
+
+    // If w00 finishes applied and a LATER change overwrites its worker record, a duplicate click under a new op id
+    // with the exact original confirmation + worker + edit preserves the recorded "applied" outcome (NOT superseded)!
+    const w00Change = JSON.parse(store.worker("w00")!.model_change_json!);
+    store.updateWorkerModelChange("w00", { ...w00Change, status: "applied", updated_at: "2026-12-15T12:01:00.000Z" });
+    store.updateWorkerModelChange("w00", { ...w00Change, request_id: "newer-change-after-applied", status: "queued", updated_at: "2026-12-15T12:02:00.000Z" });
+    admitSettingsBatch(store, () => env, { items: [items[0]!] }, "op-dup-after-move", OPERATOR, "2026-12-15T12:03:00.000Z");
+    expect(settingsBatchStatus(store, "op-dup-after-move", "2026-12-15T12:03:00.000Z").items[0])
+      .toMatchObject({ worker_id: "w00", status: "applied" });
   });
 
   it("projects progress from each worker's change and stores lasting outcomes", () => {

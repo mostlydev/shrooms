@@ -10178,6 +10178,7 @@
   var SETTINGS_BATCH_PREVIEW_CHUNK = 50;
   var SETTINGS_APPLY_CONCURRENCY = 6;
   var SETTINGS_PREVIEW_TIMEOUT_MS = 12000;
+  var SETTINGS_BATCH_APPLY_TIMEOUT_MS = 15000;
   var SETTINGS_RESULT_TIMEOUT_MS = 8000;
   var KNOWN_SETTINGS_RECEIPT_STATUSES = { applied: true, queued: true, applying: true, failed: true, superseded: true };
   var SETTINGS_ADMITTED_BATCH_STATUSES = { queued: true, waiting_busy: true, applying: true, applied: true, already_applied: true };
@@ -10364,6 +10365,7 @@
       previewTokenSeq: 0,
       applyProgress: { done: 0, total: 0 },
       inFlightBatchWorkers: null,
+      activeBatchSubmission: null,
       batchPreviewControllers: new Set(),
       confirmExit: false,
       confirmRestart: null, // null or exact canonical signature string of displayed restart subset
@@ -12140,9 +12142,16 @@
 
   function applyDurableBatchReceipt(st, receipt, modelPlans, roleBatch) {
     if (!receipt || !receipt.operation_id) return;
+    if (st && st.activeBatchSubmission && st.activeBatchSubmission.operationId === receipt.operation_id) {
+      settingsClearTimeout(st.activeBatchSubmission.timerId);
+      st.activeBatchSubmission = null;
+    }
+    if (typeof Portal.dismissRetry === "function") Portal.dismissRetry(receipt.operation_id);
     ui.settingsBatches.set(receipt.operation_id, receipt);
     ui.settingsBatchDismissed.delete(receipt.operation_id);
-    ui.settingsBatchUncertain = null;
+    if (ui.settingsBatchUncertain && ui.settingsBatchUncertain.operationId === receipt.operation_id) {
+      ui.settingsBatchUncertain = null;
+    }
 
     var planByWorker = new Map();
     list(modelPlans).forEach(function (p) { planByWorker.set(p.workerId, p); });
@@ -12244,9 +12253,33 @@
     }
   }
 
+  function boundedBatchStatusCheck(operationId) {
+    if (!operationId || !actionAvailable("models.batch_status")) return Promise.resolve(null);
+    return new Promise(function (resolve) {
+      var settled = false;
+      var abortCtrl = settingsNewAbortController();
+      var finish = function (ans) {
+        if (settled) return;
+        settled = true;
+        settingsClearTimeout(timer);
+        resolve(ans);
+      };
+      var timer = settingsSetTimeout(function () {
+        if (abortCtrl) {
+          try { abortCtrl.abort(); } catch (_e) { /* ignore */ }
+        }
+        finish({ ok: false, code: "aborted", message: "Batch status check timed out.", retry: true });
+      }, SETTINGS_RESULT_TIMEOUT_MS);
+      var opts = abortCtrl ? { signal: abortCtrl.signal } : undefined;
+      Promise.resolve(Portal.act("models.batch_status", { operation_id: operationId }, opts)).then(finish, function (err) {
+        finish({ ok: false, code: "unreachable", message: str(err && err.message) || "Status check failed.", retry: true });
+      });
+    });
+  }
+
   function refreshSettingsBatchStatus(operationId) {
     if (!operationId || !actionAvailable("models.batch_status")) return;
-    Promise.resolve(Portal.act("models.batch_status", { operation_id: operationId })).then(function (ans) {
+    boundedBatchStatusCheck(operationId).then(function (ans) {
       if (ans && ans.ok && ans.result && ans.result.operation_id === operationId) {
         ui.settingsBatches.set(operationId, ans.result);
         if (ui.settingsOpen) renderSettingsGrid();
@@ -12254,18 +12287,143 @@
     });
   }
 
+  function reconcileUncertainBatchFromStream(st) {
+    var streamBatches = list(data && data.settings_batches);
+    if (!streamBatches.length) return false;
+    var ub = ui.settingsBatchUncertain;
+    if (ub) {
+      var matched = streamBatches.find(function (b) { return b && b.operation_id === ub.operationId; });
+      if (matched) {
+        applyDurableBatchReceipt(st, matched, ub.modelPlans, ub.roleBatch);
+        return true;
+      }
+    }
+    if (st && st.activeBatchSubmission) {
+      var sub = st.activeBatchSubmission;
+      var activeMatch = streamBatches.find(function (b) { return b && b.operation_id === sub.operationId; });
+      if (activeMatch) {
+        applyDurableBatchReceipt(st, activeMatch, sub.modelPlans, sub.roleBatch);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function sendDurableBatchApply(st, operationId, payload, modelPlans, roleBatch) {
+    var abortCtrl = settingsNewAbortController();
+    var settled = false;
+    var sub = {
+      operationId: operationId,
+      modelPlans: modelPlans,
+      roleBatch: roleBatch,
+      abortCtrl: abortCtrl,
+      timerId: null
+    };
+    if (st && ui.settingsState === st) {
+      st.applying = true;
+      st.inFlightBatchWorkers = new Set(modelPlans.map(function (p) { return p.workerId; }));
+      st.activeBatchSubmission = sub;
+      st.applyError = "";
+      renderSettingsGrid();
+    }
+
+    var markBatchUncertain = function (msg) {
+      if (ui.settingsBatches.has(operationId)) return;
+      ui.settingsBatchUncertain = {
+        operationId: operationId,
+        payload: payload,
+        modelPlans: modelPlans,
+        roleBatch: roleBatch,
+        error: msg
+      };
+      if (st && ui.settingsState === st) {
+        if (st.activeBatchSubmission === sub) st.activeBatchSubmission = null;
+        st.applying = false;
+        st.inFlightBatchWorkers = null;
+        st.applyProgress = { done: 0, total: 0 };
+        st.applyError = msg;
+        renderSettingsGrid();
+      }
+    };
+
+    sub.timerId = settingsSetTimeout(function () {
+      if (settled) return;
+      settled = true;
+      sub.timerId = null;
+      if (abortCtrl) {
+        try { abortCtrl.abort(); } catch (_e) { /* ignore */ }
+      }
+      if (reconcileUncertainBatchFromStream(st)) return;
+      markBatchUncertain("Batch submission timed out — reconcile without duplicating.");
+    }, SETTINGS_BATCH_APPLY_TIMEOUT_MS);
+
+    var actOpts = { requestId: operationId, durable: true };
+    if (abortCtrl) actOpts.signal = abortCtrl.signal;
+
+    Promise.resolve(Portal.act("models.batch_apply", payload, actOpts)).then(function (ans) {
+      var wasTimedOut = settled;
+      settled = true;
+      if (sub.timerId !== null) {
+        settingsClearTimeout(sub.timerId);
+        sub.timerId = null;
+      }
+      if (st && st.activeBatchSubmission === sub) st.activeBatchSubmission = null;
+
+      // Late reply after SSE or batch_status already reconciled this operationId: merge only if fresher.
+      if (ui.settingsBatches.has(operationId)) {
+        if (ans && ans.ok && ans.result && ans.result.operation_id === operationId) {
+          var prev = ui.settingsBatches.get(operationId);
+          if (!prev || str(ans.result.updated_at) >= str(prev.updated_at)) {
+            ui.settingsBatches.set(operationId, ans.result);
+            if (ui.settingsOpen) renderSettingsGrid();
+          }
+        }
+        return;
+      }
+      if (ans && ans.ok && ans.result && ans.result.operation_id === operationId) {
+        applyDurableBatchReceipt(st, ans.result, modelPlans, roleBatch);
+        return;
+      }
+      // Late abort caused by our own deadline timer must keep the uncertain record intact.
+      if (wasTimedOut && ans && ans.code === "aborted") {
+        return;
+      }
+      if (ans && !ans.retry && ans.code !== "unreachable" && ans.code !== "uncertain" &&
+          ans.code !== "aborted" && ans.code !== "retry_expired") {
+        if (typeof Portal.dismissRetry === "function") Portal.dismissRetry(operationId);
+        if (ui.settingsBatchUncertain && ui.settingsBatchUncertain.operationId === operationId) {
+          ui.settingsBatchUncertain = null;
+        }
+        if (st && ui.settingsState === st) {
+          st.applying = false;
+          st.inFlightBatchWorkers = null;
+          st.applyProgress = { done: 0, total: 0 };
+          st.applyError = str(ans.message) || "Batch apply rejected.";
+          renderSettingsGrid();
+        }
+        return;
+      }
+      markBatchUncertain(str(ans && ans.message) || "Batch submission uncertain — reconcile without duplicating.");
+    }, function (err) {
+      var wasTimedOut = settled;
+      settled = true;
+      if (sub.timerId !== null) {
+        settingsClearTimeout(sub.timerId);
+        sub.timerId = null;
+      }
+      if (st && st.activeBatchSubmission === sub) st.activeBatchSubmission = null;
+      if (ui.settingsBatches.has(operationId)) return;
+      if (wasTimedOut && ui.settingsBatchUncertain && ui.settingsBatchUncertain.operationId === operationId) return;
+      markBatchUncertain(str(err && err.message) || "Batch submission uncertain — reconcile without duplicating.");
+    });
+  }
+
   function reconcileUncertainSettingsBatch() {
     var st = ui.settingsState;
     var ub = ui.settingsBatchUncertain;
     if (!ub || (st && st.applying)) return;
-    // 1. Check live server snapshot first — zero writes if already persisted!
-    var fromSnap = list(data && data.settings_batches).find(function (b) {
-      return b && b.operation_id === ub.operationId;
-    });
-    if (fromSnap) {
-      applyDurableBatchReceipt(st, fromSnap, ub.modelPlans, ub.roleBatch);
-      return;
-    }
+    // 1. Check live server snapshot first — zero writes if SSE already proved admission!
+    if (reconcileUncertainBatchFromStream(st)) return;
     if (st) {
       st.applying = true;
       st.applyError = "";
@@ -12280,38 +12438,25 @@
         renderSettingsGrid();
       }
     };
-    // 2. Check durable batch_status before any replay.
-    var statusCheck = actionAvailable("models.batch_status")
-      ? Promise.resolve(Portal.act("models.batch_status", { operation_id: ub.operationId }))
-      : Promise.resolve(null);
-    statusCheck.then(function (statusAns) {
+    // 2. Bounded durable batch_status check before any replay.
+    boundedBatchStatusCheck(ub.operationId).then(function (statusAns) {
+      if (reconcileUncertainBatchFromStream(st)) return;
       if (statusAns && statusAns.ok && statusAns.result && statusAns.result.operation_id === ub.operationId) {
         applyDurableBatchReceipt(st, statusAns.result, ub.modelPlans, ub.roleBatch);
         return;
       }
-      // 3. Only replay with the EXACT SAME operationId + payload when server confirmed it is unknown (or unreachable retry).
+      // 3. Replay with the EXACT SAME operationId + payload ONLY when server confirmed unknown (or transport retry).
       if (statusAns && statusAns.code !== "operation_not_found" && statusAns.code !== "invalid_input" &&
           statusAns.code !== "not_found" && statusAns.code !== "unreachable" && !statusAns.retry) {
         finishErr(str(statusAns.message) || "Batch status still uncertain — check again.");
         return;
       }
-      if (st && ui.settingsState === st) {
-        st.inFlightBatchWorkers = new Set(ub.modelPlans.map(function (p) { return p.workerId; }));
+      if (statusAns && (statusAns.code === "aborted" || statusAns.code === "unreachable" || statusAns.retry) &&
+          statusAns.code !== "operation_not_found") {
+        finishErr(str(statusAns.message) || "Could not verify batch status — reconcile again before retrying.");
+        return;
       }
-      Promise.resolve(Portal.act("models.batch_apply", ub.payload, { requestId: ub.operationId })).then(function (ans) {
-        if (ans && ans.ok && ans.result && ans.result.operation_id === ub.operationId) {
-          applyDurableBatchReceipt(st, ans.result, ub.modelPlans, ub.roleBatch);
-          return;
-        }
-        if (ans && !ans.retry && ans.code !== "unreachable" && ans.code !== "retry_expired") {
-          ui.settingsBatchUncertain = null;
-          finishErr(str(ans.message) || "Batch apply rejected.");
-          return;
-        }
-        finishErr(str(ans && ans.message) || "Batch submission still uncertain — reconcile again.");
-      }, function (err) {
-        finishErr(str(err && err.message) || "Batch submission still uncertain — reconcile again.");
-      });
+      sendDurableBatchApply(st, ub.operationId, ub.payload, ub.modelPlans, ub.roleBatch);
     }, function (err) {
       finishErr(str(err && err.message) || "Batch status still uncertain — reconcile again.");
     });
@@ -12320,6 +12465,14 @@
   function applySettingsGrid(forceRestartsOnly) {
     var st = ui.settingsState;
     if (!ui.settingsOpen || !st || st.applying) return;
+    // Fence overlapping fresh Apply whenever an uncertain batch awaits reconciliation.
+    if (ui.settingsBatchUncertain) {
+      if (!reconcileUncertainBatchFromStream(st)) {
+        st.applyError = "Reconcile the uncertain batch before applying again.";
+        renderSettingsGrid();
+      }
+      return;
+    }
     var groups = buildLiveSettingsSnapshot();
     syncSettingsDrift(groups, st);
     var analysis = analyzeSettingsTargets(groups, st);
@@ -12366,7 +12519,6 @@
         return;
       }
 
-      var operationId = "sb-" + Date.now() + "-" + (++ui.settingsOpSeq);
       var payload = {
         items: validLivePlans.map(function (p) {
           return {
@@ -12381,61 +12533,18 @@
         confirmed_restart_workers: []
       };
 
-      st.applying = true;
-      st.inFlightBatchWorkers = new Set(validLivePlans.map(function (p) { return p.workerId; }));
-      st.applyProgress = { done: 0, total: validLivePlans.length + analysis.readyRoleChangesCount };
-      st.applyError = "";
-      st.lastApplySummary = "";
-      ui.settingsBatchUncertain = null;
-      renderSettingsGrid();
+      var operationId = typeof Portal.reserveAction === "function"
+        ? Portal.reserveAction("models.batch_apply", payload, { durable: true })
+        : ("sb-" + Date.now() + "-" + (++ui.settingsOpSeq));
+      if (!operationId) {
+        st.applyError = "Portal is not ready to submit settings — check connection and try again.";
+        renderSettingsGrid();
+        return;
+      }
 
-      Promise.resolve(Portal.act("models.batch_apply", payload, { requestId: operationId })).then(function (ans) {
-        if (ans && ans.ok && ans.result && ans.result.operation_id === operationId) {
-          applyDurableBatchReceipt(st, ans.result, validLivePlans, frozenBatchRoles);
-          return;
-        }
-        if (ans && !ans.retry && ans.code !== "unreachable") {
-          if (st && ui.settingsState === st) {
-            st.applying = false;
-            st.inFlightBatchWorkers = null;
-            st.applyProgress = { done: 0, total: 0 };
-            st.applyError = str(ans.message) || "Batch apply failed.";
-            renderSettingsGrid();
-          }
-          return;
-        }
-        var uMsg = str(ans && ans.message) || "Batch submission uncertain — reconcile without duplicating.";
-        ui.settingsBatchUncertain = {
-          operationId: operationId,
-          payload: payload,
-          modelPlans: validLivePlans,
-          roleBatch: frozenBatchRoles,
-          error: uMsg
-        };
-        if (st && ui.settingsState === st) {
-          st.applying = false;
-          st.inFlightBatchWorkers = null;
-          st.applyProgress = { done: 0, total: 0 };
-          st.applyError = uMsg;
-          renderSettingsGrid();
-        }
-      }, function (err) {
-        var uMsg = str(err && err.message) || "Batch submission uncertain — reconcile without duplicating.";
-        ui.settingsBatchUncertain = {
-          operationId: operationId,
-          payload: payload,
-          modelPlans: validLivePlans,
-          roleBatch: frozenBatchRoles,
-          error: uMsg
-        };
-        if (st && ui.settingsState === st) {
-          st.applying = false;
-          st.inFlightBatchWorkers = null;
-          st.applyProgress = { done: 0, total: 0 };
-          st.applyError = uMsg;
-          renderSettingsGrid();
-        }
-      });
+      st.applyProgress = { done: 0, total: validLivePlans.length + analysis.readyRoleChangesCount };
+      st.lastApplySummary = "";
+      sendDurableBatchApply(st, operationId, payload, validLivePlans, frozenBatchRoles);
       return;
     }
 
@@ -12772,6 +12881,7 @@
       settingsShadeEl.hidden = true;
       return;
     }
+    if (reconcileUncertainBatchFromStream(st)) return;
     var restoreKey = !ui.settingsPopover ? settingsActiveFocusKey() : null;
     var groups = buildLiveSettingsSnapshot();
     syncSettingsDrift(groups, st);
@@ -13319,11 +13429,12 @@
     } else {
       applyLabel = "Apply";
     }
+    var batchUncertainActive = Boolean(ui.settingsBatchUncertain);
     var applyBtn = el("button", "pill-btn settings-apply-btn", applyLabel);
     applyBtn.type = "button";
-    applyBtn.disabled = st.applying || readyCount === 0;
-    if (applyBtn.disabled && changedCount > 0) {
-      applyBtn.title = summaryMsg;
+    applyBtn.disabled = st.applying || readyCount === 0 || batchUncertainActive;
+    if (applyBtn.disabled && (changedCount > 0 || batchUncertainActive)) {
+      applyBtn.title = batchUncertainActive ? "Reconcile the uncertain batch before applying again." : summaryMsg;
     }
     keep(applyBtn, "settings:apply");
     applyBtn.addEventListener("click", function () { applySettingsGrid(false); });
@@ -13333,7 +13444,7 @@
         ? ("Confirm restart (" + restartCount + ")")
         : ("Restart " + restartCount + " separately"));
       restBtn.type = "button";
-      restBtn.disabled = st.applying;
+      restBtn.disabled = st.applying || batchUncertainActive;
       keep(restBtn, "settings:apply-restarts");
       restBtn.addEventListener("click", function () { applySettingsGrid(true); });
       bottom.appendChild(restBtn);

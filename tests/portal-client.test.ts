@@ -258,7 +258,9 @@ interface ActionClient {
     state: unknown;
   };
   actions(): Array<{ name: string; confirm: boolean }>;
-  act(name: string, args: unknown, options?: { confirmed?: boolean; requestId?: string; signal?: AbortSignal }): Promise<ActAnswer>;
+  act(name: string, args: unknown, options?: { confirmed?: boolean; requestId?: string; signal?: AbortSignal; durable?: boolean }): Promise<ActAnswer>;
+  reserveAction(name: string, args: unknown, options?: { confirmed?: boolean; durable?: boolean }): string | null;
+  dismissRetry(requestId: string): void;
   readOffer(meta: unknown): Array<{ name: string; confirm: boolean }>;
   emptyState(): { rev: number; launch: string | null; keeper_messages: Map<string, Array<{ seq: number }>> };
   applySnapshot(state: unknown, snapshot: unknown): void;
@@ -1556,5 +1558,54 @@ test("G54 Portal.act supports AbortSignal and passes through snapshot/SSE settin
   f.feed({ api: 1, launch: "launch-1", rev: 4, kind: "settings_batches", payload: [batch2] });
   await f.settle();
   expect((f.changes[f.changes.length - 1] as { settings_batches?: unknown[] }).settings_batches).toEqual([batch2]);
+  f.portal.stop();
+});
+
+test("G54 Portal.reserveAction enables first-send durable batch_apply through lost reply and exact-ID reconcile", async () => {
+  let mode: "drop" | "ok" = "drop";
+  const f = connected({
+    meta: {
+      ...META,
+      theme: { name: "fixture", uses: { data: ["workers"], actions: ["models.batch_apply", "models.batch_status"] } },
+      catalogue: { data: ["workers"], actions: [
+        { name: "models.batch_apply", confirm: false },
+        { name: "models.batch_status", confirm: false }
+      ] }
+    },
+    onPost: (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (mode === "drop") throw new Error("network down");
+      return { ok: true, status: 200, json: async () => ({ ok: true, result: { operation_id: body.request_id, status: "active", items: [] } }) };
+    }
+  });
+  await f.settle();
+
+  const args = { items: [{ worker_id: "w1", confirmation: "c1", edit: { model: "m2", expected: { worker_id: "w1", fence: "f1" } } }], role_batches: [], confirmed_restart_workers: [] };
+  // Unreserved arbitrary ID still fails retry_expired with zero POSTs.
+  const unreserved = await f.client.act("models.batch_apply", args, { requestId: "sb-arbitrary" });
+  expect(unreserved).toMatchObject({ ok: false, code: "retry_expired" });
+  expect(f.posts).toHaveLength(0);
+
+  // Reserved collision-resistant ID posts on first send, survives past RETRY_WINDOW_MS when durable, rejects altered payload/confirmed, and replays exact ID.
+  const opId = f.client.reserveAction("models.batch_apply", args, { durable: true });
+  expect(opId).toMatch(/^[0-9a-f]{32}$/);
+  const first = await f.client.act("models.batch_apply", args, { requestId: opId!, durable: true });
+  expect(first).toMatchObject({ ok: false, code: "unreachable", retry: true, request_id: opId });
+  expect(f.posts).toHaveLength(1);
+  expect(f.posts[0]!.body.request_id).toBe(opId);
+
+  // Advance past normal 45s retry window: durable reservation still allows exact-ID reconcile, while altered args or confirmed bit fail retry_expired.
+  f.clock.now += 120_000;
+  expect(await f.client.act("models.batch_apply", { ...args, items: [] }, { requestId: opId!, durable: true }))
+    .toMatchObject({ ok: false, code: "retry_expired" });
+  expect(await f.client.act("models.batch_apply", args, { requestId: opId!, confirmed: true, durable: true }))
+    .toMatchObject({ ok: false, code: "retry_expired" });
+  expect(f.posts).toHaveLength(1);
+
+  mode = "ok";
+  const replay = await f.client.act("models.batch_apply", args, { requestId: opId!, durable: true });
+  expect(replay).toMatchObject({ ok: true, request_id: opId, result: { operation_id: opId } });
+  expect(f.posts).toHaveLength(2);
+  expect(f.posts[1]!.body.request_id).toBe(opId);
   f.portal.stop();
 });

@@ -250,12 +250,18 @@ export function modelResults(store: ServerStore, id: string) {
   }) };
 }
 
-/** Which of these confirmations were already admitted, in one pass over the audit log. */
-export function modelReceipts(store: ServerStore, ids: readonly string[]): Set<string> {
-  if (!ids.length) return new Set();
-  const rows = store.db.prepare(`SELECT json_extract(detail,'$.id') AS id FROM audit WHERE action = 'models_confirmed'
-    AND json_extract(detail,'$.id') IN (SELECT value FROM json_each(?))`).all(JSON.stringify(ids)) as Array<{ id: string }>;
-  return new Set(rows.map(row => row.id));
+/** Previously admitted confirmation receipts with full scope/edit metadata, in one pass over the audit log. */
+export function modelReceipts(store: ServerStore, ids: readonly string[]): Map<string, Receipt> {
+  const found = new Map<string, Receipt>();
+  if (!ids.length) return found;
+  const rows = store.db.prepare(`SELECT json_extract(detail,'$.id') AS id, detail FROM audit WHERE action = 'models_confirmed'
+    AND json_extract(detail,'$.id') IN (SELECT value FROM json_each(?))`).all(JSON.stringify(ids)) as Array<{ id: string; detail: string }>;
+  for (const row of rows) {
+    if (!found.has(row.id)) {
+      try { found.set(row.id, JSON.parse(row.detail) as Receipt); } catch { /* ignore malformed audit rows */ }
+    }
+  }
+  return found;
 }
 
 /** One write transaction. Only queue intents. The normal idle/turn path owns all adapter writes. */
