@@ -11,9 +11,45 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+## [0.52.0] — 2026-12-15
+
+Full notes: [`docs/releases/0.52.0.md`](docs/releases/0.52.0.md).
+
+### Added
+
+- Operators can inspect and change the model of managed Codex, Claude, OpenCode, Grok and Antigravity workers and keepers on macOS and Linux. `tt server model <worker>` shows the thread, last-turn and configured models and the live model list. `tt server model <worker> <model>|--default|--cancel [--mode next-turn|restart|fresh] [--yes]` queues, resets or cancels a switch. `restart` and `fresh` need `--yes`, and `fresh` starts a new conversation. Claude, Grok and Antigravity can switch a running session **Now**. Codex switches on the next turn. OpenCode takes `provider/model` with the default variant, and a live switch is limited to providers allowed by the worker's OAuth subscription policy.
+- `tt server models <worker>` and `tt server models --harness H` show each session's model, effort, pins and live catalog, and preview a change with `--model`, `--effort`, `--reset-model`, `--reset-effort` and `--except`. From an operator shell, `--confirm ID` queues the previewed plan once, `--result ID` shows its progress and `--retry ID` retries failed workers. Plans never restart workers or create sessions. `--refresh-catalog` reloads a worker's model list without sending a prompt: Codex reloads live (fenced by session/account, distinguishing reload failures from empty catalogs and giving reloads time to verify the account while keeping prior choices), and other harnesses need a separately confirmed restart in the same conversation. `tt server models` reports catalog status, missing pins and read-only settings.
+- In `tt chat`, `/model` takes the same options as `tt server models`, and Tab completes workers, harnesses, models and effort values. In Orrery, Focus seats, **Members** rows and keeper headers provide catalog-driven inline **Model choices** (with effort slider, read-only unknown settings, missing-pin status, cancel, revert, catalog refresh and restart confirmation) and in-place multi-select room role popovers (with **Visual Designer**, custom roles, distinct **None** vs **Inherit**, stale drift refusal and **Undo**). A top-gear **Settings** grid groups sessions by harness across rooms with **Harness/Room**, **Roles**, **Model**, **Effort** and **Session** columns, **Edit room default**, live preview/impact, staged catalog-drift rejection, explicit restart confirmation and partial-failure retry. Changing models or roles in the portal is operator-only.
+- `/invite <harness>` in `tt chat` accepts `--model`, `--headless`, `--pane` and `--restricted`. Headless Grok workers can be invited with `--model`. Antigravity still rejects `--model` when the worker is added, and its model is switched after it starts.
+- `tt server` checks open rooms whose open goals have made no progress for 15 minutes and wakes the current liaison. After another 15 minutes without progress, or with no liaison or a failed wake, it escalates once to the room's keeper. `tt room idle-wait --episode <key> --goals <G1,...> --blockers <B1,...> <reason>` records that open goals are waiting on unchanged human decisions, so rechecks stay quiet. Chat, `/goals` and `tt room brief` show the wait.
+- A blocker left open for 15 minutes triggers one combined recheck to the room's keeper, and `tt keeper inbox` lists overdue open blockers. Blocker lists in chat and the CLI show each blocker's age and state. After asking the operator, a keeper or the operator can defer reminders with `tt blocker wait <B<N>> --until <duration|ISO> --asked-operator "<reason>"` or `/blockers wait`. The blocker stays open, and the reason is visible only to the operator shell and the designated keeper.
+- `tt keeper inbox [--limit N] [--timeout S] [--json]` reads the registered keeper session's unacknowledged notices and visitor replies, and reports remaining delivery gaps per room. `/keeper inbox` in chat explains routing and acknowledgement.
+- `tt room detach <room> <agent_id> [--confirm TOKEN]` (documented in `tt room --help`), and **Detach from room** in chat and the portal, remove a managed member whose worker belongs to another active room from this room only. The worker keeps running in its own room. A confirmed `tt room archive` or portal **Close room** detaches such members. `tt room remove` and **Delete room** refuse while one is attached.
+- The operator can move a keeper's map patch with **Place patch** in Orrery or `/keeper place <alias> <x> <y>` in chat. `/keeper place` alone lists patches. Spots that overlap other patches or rooms, and stale maps, are refused.
+- The Orrery top bar has **Messages**, a paged history of confirmed keeper-to-room exchanges, including cross-group asks and replies, with delivery and acknowledgement badges. Live packets on the map can be hovered, focused or tapped for detail. Private operator conversations are excluded.
+- Orrery conversations page with **Older** and **Newer**, keep the reading position during live updates, and recover a gap after a reconnect with **History incomplete · Retry**. Messages and code blocks have **Copy**.
+- An optional **Visual Designer** room role (`visual-designer`) covers visual hierarchy, layout, typography, colour, iconography and accessible responsive states. It has no default assignment and adds no stage or write authority.
+- Managed Antigravity and Grok workers can read pending messages at a safe break with `tt events --read --after N --json`. A read counts only when its complete tool result is observed.
+
 ### Changed
 
+- The Orrery map is a dark **Regions** map. Each keeper's rooms sit in a persistent region, unassigned rooms are under **No keeper**, and positions survive reloads. The map has zoom and fit controls, keyboard and drag panning, **Find room**, and a chooser for overlapping rooms. Opening a room shows Focus on every screen size, Map and Focus animate as one camera, and returning to the Map restores its position. The light colour scheme is removed.
+- The Orrery room panel uses a compact two-row header (~80px): row one holds the room name (deduplicated when it matches the keeper name, with an accessible keeper link), **Following**/**↓ Latest**, **Expand**/**Restore**, **Map**, **⋯** and **×**; row two pins **Goals**, **Needs you**/**Notices** and **Members** badges with counts plus contextual **Hide**. Each badge opens one bounded flyover overlay above mounted Chat (remaining visible over expanded Chat too) with zero chat reflow: a single open goal opens directly, multiple goals show compact rows with sticky **← All goals** restoring row focus and scroll, criteria fold under **Done when**, **Resolve…** is separate with explicit outcome and evidence, and informational notices are separated from actionable decisions. Escape dismisses one innermost visible layer without losing drafts or leaving room chat (explicit **Map** or **×** leaves; **Back** exits attention visits). Opening or reopening a room enables **Following** at the latest message and keeps it across resize/reflow; clicking a harness highlights it without obstructing Chat; unlinked/waiting workers are labelled truthfully.
+- The Orrery global attention dock uses a compact chevron toggle beside its heading and renders full blocker bodies inline (deduplicating only an exact matching first line) with no secondary **Show more**. Room, keeper and blocker-reply composers widen to autogrow cleanly (`Enter` sends, `Shift+Enter` adds a line, IME guarded) and clear the submitted draft immediately while preserving newer typing and exact-request retry/restore (**Check conversation** for unconfirmed/expired outcomes; **Not sent** + **Retry** only for definitive refusals; non-destructive **Restore** disabled while a draft is non-empty).
+- Orrery Focus seats show an activity icon and elapsed time instead of floating captions. **Members** shows each room's roster and activity, numbered alerts open pending decisions, and **Keep** on a blocker acknowledges it for review.
+- Moving a keeper in `tt chat` (`/keeper set`, `/keeper clear` or Unassign) or in Orrery (**Move to keeper**) first shows a preview of pending deliveries that will fail and in-flight deliveries that stay with the previous keeper. Press `y` or **Confirm move** to apply it. A move is rejected if the keeper or its pending deliveries changed since the preview.
+- The server names each new managed Codex chat after its worker ID, or its keeper alias, before the first prompt. The queued Codex keeper wake prompt is shorter and marked `[shrooms]`.
 - The `rooms-keeper` skill explains why a Codex keeper open in a terminal is locked in the ChatGPT desktop app, and how to move it there without losing its conversation or rooms.
+
+### Fixed
+
+- Keeper notices and replies that were not sent are re-sent after a keeper's host process changes in the same session, including a Codex process change on the same thread. Deliveries that failed before this release are not re-sent automatically.
+- When a managed headless worker refuses a stale delivery batch, unread room messages outside any open batch are delivered once the worker is idle.
+- `tt msg send` and `tt status` report when a queued Codex turn has started and is awaiting acknowledgement, and turns Codex starts on its own are matched to their delivery.
+- `/who` and the Orrery queue count only undelivered messages and mark unknown receipt or delivery on idle.
+- A worker held because its configured model is unavailable is labelled `held: configured model unavailable` in room notices and keeper digests, with recovery steps instead of removal.
+- Idle and overdue-blocker checks restart their interval after a room is reopened, resumed, restored or moved, and stay quiet on both ends of a move until it finishes.
+- In Orrery, `/invite <harness>` opens the invite picker instead of inviting straight away, and `/kick` opens the removal confirmation with Cancel focused. Escape closes the snippet dialog, touch gestures and pinch keep the patch and camera state, stale room history responses cannot clobber a newer room load, and sheet headers and badges keep focus and hover across live updates.
 
 ## [0.51.7] — 2026-12-11
 
@@ -1771,6 +1807,7 @@ Initial alpha. Core room protocol, SQLite-backed persistence, multi-process
 contention coverage, MCP smoke coverage, human guardian flow, harness
 installers, and the portable `talking-stick` skill.
 
+[0.52.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.52.0
 [0.51.7]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.7
 [0.51.6]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.6
 [0.51.5]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.5
