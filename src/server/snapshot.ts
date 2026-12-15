@@ -17,6 +17,7 @@ import { serverPaths, systemProcessLiveness } from "./run.js";
 import { longToolOverdue, queuedInputOverdue } from "./worker-attention.js";
 import { MEMBERSHIP_STOP_REASON_SQL, parseWorkerModelCatalog, parseWorkerModelChange, WAITING_INPUT_FILTER, WAITING_JOURNAL, type DesiredState, type GenerationState, type HoldReason } from "./state.js";
 import { buildWorkerModelSnapshot } from "./worker-model.js";
+import { attachForeignHostedWorkers, readForeignHostedWorkerRecordsFromDb, type ForeignHostedWorkerRecord } from "../portal/foreign-hosted.js";
 
 interface WorkerStatusRow {
   worker_id: string;
@@ -431,7 +432,12 @@ export type ServerSnapshot =
   | { kind: "none" }
   | { kind: "needs_migration" }
   | { kind: "unavailable"; reason: "state" | "database" }
-  | { kind: "ready"; daemon: ServerDaemonStatus; workers: ServerWorkerStatus[]; capabilities?: readonly string[] };
+  | {
+      kind: "ready";
+      daemon: ServerDaemonStatus;
+      workers: ServerWorkerStatus[];
+      capabilities?: readonly string[];
+    };
 
 /** Why a snapshot holds no roster, or null when its roster is complete. */
 export function snapshotProblem(snapshot: ServerSnapshot): string | null {
@@ -469,6 +475,7 @@ export function readServerSnapshot(dataDir: string, options: {
 
   const paths = serverPaths(state.root.dir);
   let workers: ServerWorkerStatus[];
+  let foreignWorkers: ForeignHostedWorkerRecord[] | null = null;
   try {
     const db = openSqlite(paths.database, { readonly: true, timeout: 25 });
     try {
@@ -477,7 +484,10 @@ export function readServerSnapshot(dataDir: string, options: {
         const file = resolveDatabasePath({ dataDir });
         if (fs.existsSync(file)) roomDb = openSqlite(file, { readonly: true, timeout: 25 });
       } catch { /* Unavailable receipts leave raw counts visible. */ }
-      try { workers = readServerWorkers(db, Date.now(), roomDb); }
+      try {
+        workers = readServerWorkers(db, Date.now(), roomDb);
+        foreignWorkers = readForeignHostedWorkerRecordsFromDb(db);
+      }
       finally { roomDb?.close(); }
     } finally {
       db.close();
@@ -501,5 +511,8 @@ export function readServerSnapshot(dataDir: string, options: {
   };
   const daemon = readServerDaemonStatus(paths.lock, liveness);
   const capabilities = daemon === "running" ? readLiveServerCapabilities(paths.lock, liveness) : [];
-  return { kind: "ready", daemon, workers, ...(capabilities.length ? { capabilities } : {}) };
+  return attachForeignHostedWorkers(
+    { kind: "ready", daemon, workers, ...(capabilities.length ? { capabilities } : {}) },
+    foreignWorkers
+  );
 }

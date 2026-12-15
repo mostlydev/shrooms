@@ -41,6 +41,7 @@
       "room.archive",
       "room.restore",
       "member.remove",
+      "member.detach",
       "keeper.unassign",
       "portal.restart",
       "portal.update.check",

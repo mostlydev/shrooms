@@ -3,7 +3,7 @@ import { confirmPortalHeadlessAccess } from "../headless-access.js";
 import { stopAndRemovePortalWorker, workerStartFingerprint, type WorkerRemoval } from "./worker-removal.js";
 import type { DerivedIdentity } from "../identity.js";
 import { changeRoomArchive, reopenDownRoom } from "../room-archive.js";
-import { closePortalRoom, retirePortalRoom } from "./room-management.js";
+import { closePortalRoom, detachPortalForeignMember, retirePortalRoom } from "./room-management.js";
 import { steerHeldDeliveryFromPortal } from "./held-delivery.js";
 import { startPortalRoom } from "./room-start.js";
 import { inviteHeadlessFromPortal } from "../cli/room-invite.js";
@@ -54,6 +54,7 @@ const actionInfo = {
   "keeper.unassign": false,
   "map.place_patch": false,
   "member.remove": true,
+  "member.detach": true,
   "goal.confirm": false,
   "goal.close": false,
   "worker.resume": false,
@@ -138,6 +139,7 @@ type ActionInput =
       };
     }
   | { name: "member.remove"; args: { room_id: string; agent_id: string; joined_at: string } }
+  | { name: "member.detach"; args: { room_id: string; agent_id: string; joined_at: string; owner_room_id: string; fence: string } }
   | { name: "goal.confirm"; args: { room_id: string; goal_id: string } }
   | { name: "goal.close"; args: { room_id: string; goal_id: string; status: "done" | "failed" | "withdrawn"; evidence: string } }
   | { name: "portal.restart"; args: { build: string } }
@@ -444,6 +446,22 @@ function parseRequest(name: ActionName, value: unknown): Request {
     case "member.remove": {
       const args = object(root.args, ["room_id", "agent_id", "joined_at"]);
       input = { name, args: { room_id: scope(args), agent_id: string(args, "agent_id"), joined_at: string(args, "joined_at", 64) } };
+      break;
+    }
+    case "member.detach": {
+      const args = object(root.args, ["room_id", "agent_id", "joined_at", "owner_room_id", "fence"]);
+      const fence = string(args, "fence", 32);
+      if (!/^[0-9a-f]{32}$/.test(fence)) throw new ProtocolError("invalid_input", "Invalid detach fence.");
+      input = {
+        name,
+        args: {
+          room_id: scope(args),
+          agent_id: string(args, "agent_id"),
+          joined_at: string(args, "joined_at", 64),
+          owner_room_id: string(args, "owner_room_id", 128),
+          fence
+        }
+      };
       break;
     }
     case "keeper.assign": {
@@ -798,6 +816,9 @@ export class PortalActions {
           }
         });
       } finally { store.close(); }
+    }
+    if (input.name === "member.detach") {
+      return detachPortalForeignMember(this.roomCommands(), this.dataDir, this.operator, input.args);
     }
     if (input.name === "worker.stop_remove") {
       return stopAndRemovePortalWorker(this.roomCommands(), this.dataDir, this.operator, input.args, { now: this.now });

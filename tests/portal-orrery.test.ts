@@ -58,7 +58,7 @@ test("orrery manifest validates and declares only what it reads", () => {
     "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "keeper.open",
     "keeper.start", "keeper.restart", "keeper.stop", "keeper.remove", "keeper.rename", "map.place_patch", "goal.confirm", "goal.close",
     "worker.resume", "worker.restart", "worker.set_model", "worker.ack_reminder", "room.up", "room.reopen", "room.invite", "room.start", "worker.pause", "worker.stop", "worker.remove", "worker.stop_remove",
-    "room.delete", "room.close", "room.archive", "room.restore", "member.remove", "keeper.unassign", "portal.restart",
+    "room.delete", "room.close", "room.archive", "room.restore", "member.remove", "member.detach", "keeper.unassign", "portal.restart",
     "portal.update.check", "portal.update.build", "portal.update.install", "portal.update.discard"
   ]);
   expect(resolveBuiltinThemeByName("orrery").manifest.name).toBe("orrery");
@@ -10205,5 +10205,107 @@ test("G54.1 discriminating click-time guards, bidirectional draft key, alias-onl
     await t.click(t.byKey("row-model:worker:w-ca")!);
     expect(t.byKey("model-pop:w-ca:confirm")).toBeDefined();
     expect(calls).toHaveLength(0);
+  }
+});
+
+test("G56 Orrery desktop and phone expose confirmed member.detach and reversible Close while keeping Delete disabled", async () => {
+  const base = fixtureSnapshot();
+  const detachArgs = {
+    room_id: "room-stranded",
+    agent_id: "codex:shared11",
+    joined_at: "2026-12-14T10:00:00.000Z",
+    owner_room_id: "room-owner",
+    fence: "0123456789abcdef0123456789abcdef"
+  };
+  const closeArgs = { room_id: "room-stranded", name: "stranded-scratch", then: "archive", members: "abcdef0123456789" };
+  const deleteArgs = { room_id: "room-stranded", name: "stranded-scratch", then: "delete", members: "fedcba9876543210" };
+  const strandedRoom = {
+    ...base.rooms[0]!,
+    id: "room-stranded",
+    name: "stranded-scratch",
+    path: "/workspace/synthetic-stranded",
+    keeper: null,
+    stick_holder: null,
+    agents: [{
+      id: "codex:shared11",
+      harness: "codex",
+      display_name: "Codex",
+      state: "idle",
+      hold: null,
+      worker_id: null,
+      doing: null,
+      since: null,
+      hosted_by: { room_id: "room-owner", room_name: "owner-room", worker_id: "w-owner-codex" },
+      menu: [{
+        action: "member.detach",
+        args: detachArgs,
+        label: "Detach from room",
+        enabled: true,
+        effect: "Detach Codex from stranded-scratch",
+        note: "Removes Codex from stranded-scratch only. Its worker (w-owner-codex) stays running in owner-room."
+      }]
+    }],
+    management_menu: [
+      {
+        action: "room.close",
+        args: closeArgs,
+        label: "Close room",
+        enabled: true,
+        effect: "Close stranded-scratch",
+        note: "Detaches Codex from this room only; its worker stays running in owner-room. The room is archived with its history; Restore brings it back."
+      },
+      {
+        action: "room.close",
+        args: deleteArgs,
+        label: "Delete room",
+        enabled: false,
+        reason: "Detach hosted member first",
+        effect: "Delete stranded-scratch and its history",
+        note: "Messages, notes, goals and blockers are deleted for good. Folder files stay."
+      }
+    ],
+    counts: { agents: 1, working: 0, held: 0, stale: 0, folder_missing: 0, lost: 0, open_goals: 0, open_blockers: 0 }
+  };
+
+  for (const width of [1360, 390]) {
+    const calls: Array<{ name: string; args: Record<string, unknown>; confirmed: boolean }> = [];
+    const t = await loadTheme({
+      width,
+      snapshot: { ...base, needs: [], rooms: [strandedRoom], keepers: [] } as unknown as ReturnType<typeof fixtureSnapshot>,
+      actions: () => [
+        { name: "member.detach", confirm: true },
+        { name: "room.close", confirm: true }
+      ],
+      act: (name, args, confirmed) => {
+        calls.push({ name: String(name), args: args as Record<string, unknown>, confirmed: Boolean(confirmed) });
+        return { ok: true, result: {} };
+      }
+    });
+
+    await t.click(t.byKey("room:room-stranded")!);
+    // Room header ellipsis shows enabled Close room (archive) and disabled Delete room.
+    await t.click(t.byKey("manage-trigger:room|room-stranded|room-stranded")!);
+    const objectMenu = findAll(t.roots(), hasClass("object-menu"))[0]!;
+    expect(objectMenu.hidden).toBe(false);
+    const menuButtons = findAll([objectMenu], n => n.tag === "button");
+    const closeBtn = menuButtons.find(b => b.textContent.includes("Close room"))!;
+    const deleteBtn = menuButtons.find(b => b.textContent.includes("Delete room"))!;
+    expect(closeBtn.disabled).toBe(false);
+    expect(deleteBtn.disabled).toBe(true);
+    expect(deleteBtn.textContent).toContain("Detach hosted member first");
+
+    // Members tab exposes member.detach on the hosted member with confirmation copy naming owner-room.
+    await t.click(t.byKey("tab-members")!);
+    await t.click(t.byKey("manage-trigger:member|room-stranded|codex:shared11")!);
+    const detachBtn = findAll([objectMenu], n => n.tag === "button" && n.textContent.includes("Detach from room"))[0]!;
+    expect(detachBtn.disabled).toBe(false);
+    await t.click(detachBtn);
+    expect(calls).toHaveLength(0);
+    expect(objectMenu.textContent).toContain("owner-room");
+    expect(objectMenu.textContent).toContain("w-owner-codex");
+    const confirmDetach = findAll([objectMenu], n => n.tag === "button" && n.textContent.includes("Detach Codex"))[0]!;
+    await t.click(confirmDetach);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toEqual({ name: "member.detach", args: detachArgs, confirmed: true });
   }
 });

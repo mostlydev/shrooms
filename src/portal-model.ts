@@ -3,6 +3,7 @@ import { workerRemovalFingerprint, workerStartFingerprint } from "./portal/worke
 import { DOWN_ROOM_WORKER_REASON, downRoomRecoveryCommand } from "./server/down-room-recovery.js";
 import { heldDeliveryLabel, heldDeliveryRemedy } from "./held-delivery.js";
 import { closeNote, isActiveRoomCloseWorker, roomCloseFingerprint, roomCloseWorkerScope } from "./portal/room-management.js";
+import { getForeignHostedWorkers, resolveForeignHostedMembers } from "./portal/foreign-hosted.js";
 import { shortMemberLabel } from "./service.js";
 import fs from "node:fs";
 import { resolveDataDir } from "./config.js";
@@ -307,13 +308,18 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
     workersByRoom.set(worker.room_id, group);
   }
   const resolve = roomResolver(context_path => service.peekRoomForPath({ context_path }));
+  const foreignWorkerRecords = server.kind === "ready" ? getForeignHostedWorkers(server) : null;
   const rooms = roster.map(read => {
     const room = read.room;
+    const name = roomShortName(room);
     const agents = roomAgents(read, workersByRoom.get(room.room_id) ?? new Map());
     const roomWorkers = routed.filter(worker => worker.room_id === room.room_id);
     const records = server.kind === "ready"
       ? server.workers.filter(worker => workerBelongsToRoom(worker.cwd, room.canonical_path, resolve)) : [];
     const recordsById = new Map(records.map(worker => [worker.worker_id, worker]));
+    const foreignHosted = foreignWorkerRecords !== null
+      ? resolveForeignHostedMembers(service.inspectForeignHostedCandidates(room.room_id), foreignWorkerRecords, room.canonical_path, resolve)
+      : new Map();
     const daemonRunning = server.kind === "ready" && server.daemon === "running";
     const shownWorkers = new Set<string>();
     const members = new Map(read.members.map(member => [member.agent_id, member]));
@@ -334,6 +340,24 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
         }
         return { ...agent, menu, model: record.model ?? externalModelSnapshot() };
       }
+      if (member && service.isManagedRoomMember(member)) {
+        const foreign = foreignHosted.get(member.agent_id);
+        if (foreign) {
+          const memberLabel = member.display_name || shortMemberLabel(member.agent_id);
+          const menu = [menuItem("member.detach", {
+            room_id: room.room_id, agent_id: member.agent_id, joined_at: member.joined_at,
+            owner_room_id: foreign.owner_room_id, fence: foreign.fence
+          }, "Detach from room", foreign.detach_disabled_reason,
+          `Detach ${memberLabel} from ${name}`,
+          `Removes ${memberLabel} from ${name} only. Its worker (${foreign.worker_id}) stays running in ${foreign.owner_room_name}.`)];
+          return {
+            ...agent,
+            hosted_by: { room_id: foreign.owner_room_id, room_name: foreign.owner_room_name, worker_id: foreign.worker_id },
+            menu,
+            model: externalModelSnapshot()
+          };
+        }
+      }
       const menu = member && !service.isManagedRoomMember(member)
         ? [menuItem("member.remove", { room_id: room.room_id, agent_id: member.agent_id, joined_at: member.joined_at },
           "Remove from room", null, `Remove ${member.display_name || agent.harness} from room`,
@@ -346,40 +370,62 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
       ...(worker.model ? { model: worker.model } : {})
     }));
     const workersUnavailable = server.kind !== "none" && server.kind !== "ready";
-    const name = roomShortName(room);
     const goals = service.listGoals({ room_id: room.room_id, all: true }).map(goalView);
     const blockers = service.listBlockers({ room_id: room.room_id, now }).map(blockerView);
     // One step closes the whole room: its workers are stopped and its other members removed, then it is archived or deleted.
     // An archived room keeps its workers' stopped records to start again after Restore; a deleted one removes them.
     // A keeper belongs to no room, so closing one never stops it.
     const closing = records.filter(worker => !worker.keeper);
+    const closingIds = new Set(closing.map(worker => worker.worker_id));
     // With the server's records readable, every ended server-run member that is not one of this room's own
     // workers is named and removed too, so the confirmation covers each member the close takes out.
-    const others = service.roomCloseMembers(room.room_id, workersUnavailable ? undefined
-      : new Set(closing.map(worker => worker.worker_id)));
+    const others = service.roomCloseMembers(room.room_id, workersUnavailable ? undefined : closingIds);
+    const detachableForeign = [...foreignHosted.values()]
+      .filter(proof => proof.close_disabled_reason === null)
+      .sort((a, b) => a.agent_id.localeCompare(b.agent_id));
+    const blockedForeign = [...foreignHosted.values()].filter(proof => proof.close_disabled_reason !== null);
+    const detachableIds = new Set(detachableForeign.map(proof => proof.agent_id));
+    const detachedScopes = detachableForeign.map(proof => ({
+      agent_id: proof.agent_id, joined_at: proof.joined_at, owner_room_id: proof.owner_room_id, fence: proof.fence
+    }));
     const closeArgs = { room_id: room.room_id, name };
     const workerScopes = closing.map(roomCloseWorkerScope);
-    const closeMembers = (discarded: readonly string[] = []) => roomCloseFingerprint(workerScopes, others, discarded);
-    const cannotStop = workersUnavailable ? "Worker state unavailable"
-      : server.kind === "ready" && server.daemon !== "running" && closing.some(worker => worker.generation?.ended_at === null)
+    const ownedRunning = closing.some(worker => worker.generation?.ended_at === null);
+    const runningMembers = service.roomCloseRunningMembers(room.room_id);
+    const unownedRunningForArchive = runningMembers.filter(member =>
+      !(member.worker_id && closingIds.has(member.worker_id)) && !detachableIds.has(member.agent_id));
+    const unownedRunningForDelete = runningMembers.filter(member =>
+      !(member.worker_id && closingIds.has(member.worker_id)));
+    const cannotStopArchive = workersUnavailable ? "Worker state unavailable"
+      : server.kind === "ready" && server.daemon !== "running" && ownedRunning
         ? "Rooms server not running"
-        // A server-run member this room holds no running record for cannot be stopped from here.
-        : !closing.some(worker => worker.generation?.ended_at === null) && service.roomCloseRunning(room.room_id).length
-          ? "Worker still running" : null;
-    const leavingNote = (keepWorkers: boolean) => closeNote(
+        : unownedRunningForArchive.length
+          ? (blockedForeign.find(proof => unownedRunningForArchive.some(member => member.agent_id === proof.agent_id))?.close_disabled_reason ?? "Worker still running")
+          : null;
+    const cannotStopDelete = workersUnavailable ? "Worker state unavailable"
+      : server.kind === "ready" && server.daemon !== "running" && ownedRunning
+        ? "Rooms server not running"
+        : unownedRunningForDelete.length
+          ? (unownedRunningForDelete.every(member => foreignHosted.has(member.agent_id)) ? "Detach hosted member first" : "Worker still running")
+          : null;
+    const leavingNote = (keepWorkers: boolean, detached: ReadonlyArray<{ label: string; owner_room_name: string }> = []) => closeNote(
       closing.map((worker, i) => ({ label: workerLabel(worker, agents), running: worker.generation?.ended_at === null,
         active: isActiveRoomCloseWorker(workerScopes[i]!) })),
-      others.map(member => ({ label: member.label, live: member.live })), keepWorkers);
+      others.map(member => ({ label: member.label, live: member.live })), keepWorkers, detached);
     const leaving = leavingNote(false);
     const openGoals = goals.filter(goal => goal.status === "open").length;
     const openBlockers = blockers.length;
     const discarded = [openGoals ? `${openGoals} open ${openGoals === 1 ? "goal" : "goals"}` : "",
       openBlockers ? `${openBlockers} open ${openBlockers === 1 ? "blocker" : "blockers"}` : ""].filter(Boolean).join(" and ");
-    const archiveItem = menuItem("room.close", { ...closeArgs, members: closeMembers(), then: "archive" }, "Close room",
-      service.roomCloseRefusal(room.room_id, true) ?? cannotStop, `Close ${name}`,
-      `${leavingNote(true)}The room is archived with its history; Restore brings it back.`);
-    const deleteItem = menuItem("room.close", { ...closeArgs, members: closeMembers(service.roomCloseOpen(room.room_id)), then: "delete" }, "Delete room",
-      service.roomCloseRefusal(room.room_id, false) ?? cannotStop, `Delete ${name} and its history`,
+    const archiveItem = menuItem("room.close", {
+      ...closeArgs, members: roomCloseFingerprint(workerScopes, others, [], null, detachedScopes), then: "archive"
+    }, "Close room",
+      service.roomCloseRefusal(room.room_id, true) ?? cannotStopArchive, `Close ${name}`,
+      `${leavingNote(true, detachableForeign)}The room is archived with its history; Restore brings it back.`);
+    const deleteItem = menuItem("room.close", {
+      ...closeArgs, members: roomCloseFingerprint(workerScopes, others, service.roomCloseOpen(room.room_id)), then: "delete"
+    }, "Delete room",
+      service.roomCloseRefusal(room.room_id, false) ?? cannotStopDelete, `Delete ${name} and its history`,
       `${leaving}${discarded ? `${discarded} ${openGoals + openBlockers === 1 ? "is" : "are"} discarded. ` : ""}` +
       "Messages, notes, goals and blockers are deleted for good. Folder files stay.");
     const [message] = service.getRecentRoomEvents({ room_id: room.room_id, limit: 1, event_types: ["message_sent"] });

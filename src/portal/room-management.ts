@@ -15,6 +15,7 @@ import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { DerivedIdentity } from "../identity.js";
 import { removeStoppedWorker, requestWorkerControl } from "../server/worker-control.js";
+import { readForeignHostedWorkerRecords, resolveForeignHostedMembers, type ForeignHostedMemberProof } from "./foreign-hosted.js";
 
 export function retirePortalRoom(commands: TalkingStickCommands, dataDir: string,
   input: { room_id: string; name: string }) {
@@ -66,8 +67,15 @@ function namesList(names: readonly string[]): string {
  * What a one-step close does to each member, in the sentences its confirmation shows. Members that are
  * running are told first and interrupted; ones that have already ended are only cleared away. Empty for an empty room.
  */
+export interface DetachedForeignMemberScope {
+  agent_id: string;
+  joined_at: string;
+  owner_room_id: string;
+  fence: string;
+}
+
 export function closeNote(workers: ReadonlyArray<{ label: string; running: boolean; active?: boolean }>, others: ReadonlyArray<{ label: string; live: boolean }>,
-  keepWorkers = false): string {
+  keepWorkers = false, detached: ReadonlyArray<{ label: string; owner_room_name: string }> = []): string {
   const names = (list: ReadonlyArray<{ label: string }>) => namesList(list.map(entry => entry.label));
   const running = workers.filter(worker => worker.running);
   const pending = workers.filter(worker => !worker.running && worker.active);
@@ -83,6 +91,9 @@ export function closeNote(workers: ReadonlyArray<{ label: string; running: boole
   if (live.length) {
     parts.push(`${names(live)} ${live.length === 1 ? "is" : "are"} told and removed from the room; ` +
       `${live.length === 1 ? "its session stays" : "their sessions stay"} open.`);
+  }
+  for (const foreign of detached) {
+    parts.push(`Detaches ${foreign.label} from this room only; its worker stays running in ${foreign.owner_room_name}.`);
   }
   // An archived room keeps its workers' records, stopped, so they can be started again once it is restored.
   const cleared = keepWorkers ? gone : [...stopped, ...gone];
@@ -127,13 +138,18 @@ function handoffScope(handoff: RoomCloseWorker["pane_handoff"]): string | null {
  */
 export function roomCloseFingerprint(workers: readonly RoomCloseWorker[],
   members: ReadonlyArray<{ agent_id: string; joined_at: string; lost?: true; live?: boolean }>, discarded: readonly string[] = [],
-  archivedAt: string | null = null): string {
+  archivedAt: string | null = null, detached: readonly DetachedForeignMemberScope[] = []): string {
   // An archived room's confirmation names when it was archived, so it is no use once the room is restored
   // or archived again; an open room's confirmation is no use once the room is archived.
   return createHash("sha256").update(JSON.stringify([
     ...(archivedAt ? [`archived:${archivedAt}`] : []),
     workers.map(worker => JSON.stringify([worker.worker_id, worker.created_at, worker.run?.generation ?? null,
-      worker.run?.started_at ?? null, worker.desired, worker.desired_version, handoffScope(worker.pane_handoff)])).sort(), members.map(member => JSON.stringify([member.agent_id, member.joined_at, Boolean(member.lost), Boolean(member.live)])).sort(), [...discarded].sort()
+      worker.run?.started_at ?? null, worker.desired, worker.desired_version, handoffScope(worker.pane_handoff)])).sort(),
+    members.map(member => JSON.stringify([member.agent_id, member.joined_at, Boolean(member.lost), Boolean(member.live)])).sort(),
+    [...discarded].sort(),
+    ...(detached.length ? [detached.map(member => JSON.stringify([
+      member.agent_id, member.joined_at, member.owner_room_id, member.fence
+    ])).sort()] : [])
   ])).digest("hex").slice(0, 16);
 }
 
@@ -148,7 +164,7 @@ export interface RoomCloseResult {
   room_id: string;
   outcome: "archived" | "deleted";
   /** Each member the close acted on, in the words the operator reads. */
-  members: Array<{ id: string; label: string; result: "stopped and removed" | "stopped, record kept" | "removed from the room" | "stopped, record left behind";
+  members: Array<{ id: string; label: string; result: "stopped and removed" | "stopped, record kept" | "removed from the room" | "detached from the room" | "stopped, record left behind";
     /** Whether the closing notice reached the member. Absent when there was no running member to notify. */
     told?: RoomCloseTold }>;
   /** Set only when the room closed but some cleanup did not finish: what is left and how to clear it. */
@@ -182,6 +198,79 @@ export const ROOM_CLOSE_WAIT_MS = 30_000;
  * Only workers whose folder resolves to this room are touched, and no file
  * in the room's folder is.
  */
+/**
+ * Detach a single proven foreign-hosted managed member from `input.room_id` ONLY,
+ * leaving its owning room and running server worker untouched.
+ */
+export function detachPortalForeignMember(
+  commands: TalkingStickCommands,
+  dataDir: string,
+  operator: DerivedIdentity,
+  input: { room_id: string; agent_id: string; joined_at: string; owner_room_id: string; fence: string }
+): { room_id: string; agent_id: string; owner_room_id: string; owner_room_name: string; worker_id: string; detached: true; remaining_members: number } {
+  const { room } = commands.getRoomState({ room_id: input.room_id, read_only: true });
+  const unlock = acquireLaunchLock(dataDir, room.canonical_path);
+  try {
+    const root = inspectServerState(dataDir);
+    if (root.kind !== "ready") {
+      throw new ProtocolError("target_active", "Worker state is unavailable. Check server status before detaching this member.");
+    }
+    const store = new ServerStore(serverDatabasePath(root.root.dir));
+    try {
+      const resolve = roomResolver(context_path => commands.peekRoomForPath({ context_path }));
+      return store.transaction(() => {
+        const resolveProof = (): ForeignHostedMemberProof => {
+          const current = commands.getRoomState({ room_id: input.room_id, read_only: true }).room;
+          commands.checkRoomCloseOperator(current.room_id, operator);
+          if (current.canonical_path !== room.canonical_path) {
+            throw new ProtocolError("invalid_input", "The room changed. Open its menu again.");
+          }
+          const proofs = resolveForeignHostedMembers(
+            commands.inspectForeignHostedCandidates(current.room_id),
+            readForeignHostedWorkerRecords(store),
+            current.canonical_path,
+            resolve
+          );
+          const proof = proofs.get(input.agent_id);
+          if (!proof || proof.joined_at !== input.joined_at || proof.owner_room_id !== input.owner_room_id || proof.fence !== input.fence) {
+            throw new ProtocolError("target_active", "The member or its hosting worker changed. Open its menu again.");
+          }
+          if (proof.detach_disabled_reason) {
+            throw new ProtocolError("target_active", `${proof.detach_disabled_reason}. Nothing was detached.`);
+          }
+          return proof;
+        };
+        const initial = resolveProof();
+        const detached = commands.detachForeignHostedMember({
+          room_id: initial.room_id,
+          agent_id: initial.agent_id,
+          joined_at: initial.joined_at,
+          host_id: initial.host_id,
+          address: initial.address,
+          token_hash: initial.token_hash,
+          session_id: initial.session_id,
+          pid: initial.pid,
+          process_started_at: initial.process_started_at,
+          owner_room_name: initial.owner_room_name,
+          operator_id: operator.agent_id,
+          process_metadata: operator.process_metadata,
+          verify: () => { resolveProof(); }
+        });
+        return {
+          ...detached,
+          owner_room_id: initial.owner_room_id,
+          owner_room_name: initial.owner_room_name,
+          worker_id: initial.worker_id
+        };
+      });
+    } finally {
+      store.close();
+    }
+  } finally {
+    unlock();
+  }
+}
+
 export async function closePortalRoom(commands: TalkingStickCommands, dataDir: string,
   who: { operator: DerivedIdentity; observer?: DerivedIdentity },
   input: { room_id: string; name: string; then: "archive" | "delete"; members: string },
@@ -230,12 +319,30 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
             run: worker.run ?? stop.before.run }
           : worker;
       });
+      // Proven foreign-hosted members can be detached ONLY during a reversible archive close, never delete.
+      const detachedProofs = (currentCanonicalPath = room.canonical_path): ForeignHostedMemberProof[] => {
+        if (input.then !== "archive" || !store) return [];
+        const resolved = resolveForeignHostedMembers(
+          commands.inspectForeignHostedCandidates(input.room_id),
+          readForeignHostedWorkerRecords(store),
+          currentCanonicalPath,
+          resolve
+        );
+        return [...resolved.values()]
+          .filter(proof => proof.close_disabled_reason === null)
+          .sort((a, b) => a.agent_id.localeCompare(b.agent_id));
+      };
+      const detachedScopes = (proofs: readonly ForeignHostedMemberProof[]): DetachedForeignMemberScope[] => proofs.map(proof => ({
+        agent_id: proof.agent_id, joined_at: proof.joined_at, owner_room_id: proof.owner_room_id, fence: proof.fence
+      }));
       // The room must still be what the operator confirmed. Checked now, again after the notice, and in the final write.
       const verify = (still = "") => {
         const current = commands.getRoomState({ room_id: input.room_id, read_only: true }).room;
         commands.checkRoomCloseOperator(current.room_id, who.operator);
         const currentWorkers = scopes();
+        const currentDetached = detachedProofs(current.canonical_path);
         if (options.inactiveOnly && (currentWorkers.some(isActiveRoomCloseWorker) ||
+            currentDetached.length > 0 ||
             commands.roomCloseAudience(current.room_id).some(member => member.live))) {
           throw new ProtocolError("invalid_input", "A member or worker is active now. Preview the room again, then confirm.");
         }
@@ -244,29 +351,48 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
         }
         checkRoomCloseRefusal(commands, input.room_id, input.then, still);
         if (roomCloseFingerprint(confirmedScopes(currentWorkers), commands.roomCloseMembers(input.room_id, recordIds()),
-          input.then === "delete" ? commands.roomCloseOpen(input.room_id) : [], current.archived_at ?? null) !== input.members) {
+          input.then === "delete" ? commands.roomCloseOpen(input.room_id) : [], current.archived_at ?? null,
+          detachedScopes(currentDetached)) !== input.members) {
           throw new ProtocolError("invalid_input", `The room's members or open work changed${still}.` +
             " Open the room's menu again to see what is there now.");
         }
       };
       verify();
       const workers = roomWorkers();
-      const others = commands.roomCloseMembers(input.room_id, recordIds());
+      const ownedIds = recordIds();
+      const others = commands.roomCloseMembers(input.room_id, ownedIds);
+      const detached = detachedProofs();
+      const detachedIds = new Set(detached.map(member => member.agent_id));
+      // Refuse before sending any closing notice or wake if an unowned live managed member
+      // remains attached (e.g. permanent delete while a foreign-hosted member is still attached,
+      // or an unowned member that failed positive foreign-ownership proof).
+      const unownedLive = commands.roomCloseRunningMembers(input.room_id)
+        .filter(member => !(member.worker_id && ownedIds.has(member.worker_id)) && !detachedIds.has(member.agent_id));
+      if (unownedLive.length) {
+        throw new ProtocolError("target_active",
+          input.then === "delete"
+            ? "Detach hosted members before deleting this room, so it is still open and nothing was stopped or removed."
+            : `${unownedLive.map(member => member.label).join(", ")} cannot be stopped from this room, so it is still open and nothing was stopped or removed.`);
+      }
       const live = () => new Set(store ? store.liveGenerations().map(row => row.worker_id) : []);
       // A worker is done when its process has ended and the room sees its member as gone.
+      // Proven foreign-hosted members being detached on archive are never stopped or waited on.
       const unfinished = () => {
         const alive = live();
         return [...new Set([...workers.filter(worker => alive.has(worker.worker_id)).map(worker => worker.worker_id),
-          ...commands.roomCloseRunning(input.room_id)])];
+          ...commands.roomCloseRunningMembers(input.room_id)
+            .filter(member => !detachedIds.has(member.agent_id))
+            .map(member => member.label)])];
       };
       const running = workers.filter(worker => live().has(worker.worker_id));
       if (running.length && daemonStatus(dataDir) !== "running") {
         throw new ProtocolError("server_not_running",
           `The rooms server is not running, so ${running.map(worker => worker.worker_id).join(", ")} cannot be stopped. Start it, then close the room.`);
       }
-      // Running members hear it first through their usual wake path. Ended and lost members are just cleared.
+      // Running members hear it first through their usual wake path. Ended, lost, and detached foreign-hosted
+      // members are not sent a closing notice or wake.
       const audience = commands.roomCloseAudience(input.room_id);
-      const noticeRecipients = audience.filter(member => member.live);
+      const noticeRecipients = audience.filter(member => member.live && !detachedIds.has(member.agent_id));
       const observer = who.observer ?? who.operator;
       const toldBy = new Map<string, RoomCloseTold>();
       const tell = async (body: string) => commands.sendMessageAndWake(observer,
@@ -333,9 +459,17 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
         // The room's side is one write: the members leave and the room is archived or deleted, or nothing changes.
         // It runs under the server's write lock, taken first as archive and delete do, with the stopped records
         // checked under that lock, so no worker of this room can change or start while the room commits.
-        const closeRoomSide = () => commands.closeRoom({ room_id: input.room_id, then: input.then, observer_id: observer.agent_id,
-          operator_id: who.operator.agent_id, process_metadata: who.operator.process_metadata, members: others, worker_ids: recordIds(),
-          verify: () => verify(", so it is still open and nothing was removed") });
+        const closeRoomSide = (finalDetached: readonly ForeignHostedMemberProof[] = []) => commands.closeRoom({
+          room_id: input.room_id, then: input.then, observer_id: observer.agent_id,
+          operator_id: who.operator.agent_id, process_metadata: who.operator.process_metadata,
+          members: others, worker_ids: recordIds(),
+          ...(finalDetached.length ? { detached: finalDetached.map(member => ({
+            agent_id: member.agent_id, joined_at: member.joined_at, host_id: member.host_id,
+            address: member.address, token_hash: member.token_hash, session_id: member.session_id,
+            pid: member.pid, process_started_at: member.process_started_at, owner_room_name: member.owner_room_name
+          })) } : {}),
+          verify: () => verify(", so it is still open and nothing was removed")
+        });
         if (store) {
           store.transaction(() => {
             const alive = live();
@@ -346,17 +480,21 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
                 throw new ProtocolError("target_active", `${worker.worker_id} changed, so the room is still open and nothing was removed.`);
               }
             }
+            const finalDetached = detachedProofs();
             // An archived room keeps these records. Their members leave with the room, which retires each
             // saved conversation; it is recorded here, in the step that commits only if the room's side does.
             if (input.then === "archive") {
               for (const worker of workers) store.recordRoomClosed(worker.worker_id, who.operator.agent_id, at(), input.room_id);
             }
-            closeRoomSide();
+            closeRoomSide(finalDetached);
           });
         } else closeRoomSide();
         for (const member of others) {
           results.push({ id: member.agent_id, label: member.label, result: "removed from the room",
             ...(member.live ? { told: told(member.agent_id) } : {}) });
+        }
+        for (const member of detached) {
+          results.push({ id: member.agent_id, label: member.label, result: "detached from the room" });
         }
       } catch (error) {
         // A refusal after stops began says exactly which workers this attempt stopped.

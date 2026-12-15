@@ -114,7 +114,8 @@ import {
   type IdleRoomEndpointRef,
   type RoomIdleWatchRow
 } from "./room-idle.js";
-import { pruneOrphanedManagedRecords, recordManagedDeparture, recordManagedMembership } from "./server/membership-gc.js";
+import { deliveryTokenHash, pruneOrphanedManagedRecords, recordManagedDeparture, recordManagedMembership } from "./server/membership-gc.js";
+import type { ForeignHostedMemberCandidate } from "./portal/foreign-hosted.js";
 import {
   extractReferencedAttachmentNames,
   reverifyValidatedAttachments,
@@ -12939,6 +12940,11 @@ export class TalkingStickService {
 
   closeRoom(input: { room_id: string; then: "archive" | "delete"; observer_id: string; operator_id: string;
     process_metadata?: ProcessMetadata; members: ReadonlyArray<{ agent_id: string; joined_at: string; ended_worker?: true; lost?: true }>;
+    /** Proven foreign-hosted members detached from this room only (archive only; never delete). */
+    detached?: ReadonlyArray<{
+      agent_id: string; joined_at: string; host_id: string; address: string; token_hash: string;
+      session_id: string; pid: number; process_started_at: string; owner_room_name: string;
+    }>;
     /** The room's own worker records. A named ended member is removed only while it belongs to none of them. */
     worker_ids?: ReadonlySet<string>;
     verify: () => void }): void {
@@ -12948,6 +12954,9 @@ export class TalkingStickService {
     this.writeTransaction(() => {
       input.verify();
       this.requireRoomLifecycleOperator(input.room_id, input.operator_id, input.process_metadata);
+      if (input.then === "delete" && input.detached?.length) {
+        throw new ProtocolError("target_active", "Detach hosted members before deleting this room.");
+      }
       for (const member of input.members) {
         if (member.lost && this.getLostMember(input.room_id, member.agent_id)?.lost_at !== member.joined_at) {
           throw new ProtocolError("unknown_target", "The member changed. Open its menu again.");
@@ -12962,6 +12971,11 @@ export class TalkingStickService {
         this.kickMemberWrite({ agent_id: input.observer_id, room_id: input.room_id, target_agent_id: member.agent_id, force: true,
           preserve_room: true, ...(member.agent_id.startsWith("human:") || member.ended_worker || member.lost
             ? {} : { unmanaged_joined_at: member.joined_at }) }, now, true);
+      }
+      for (const foreign of input.detached ?? []) {
+        this.detachForeignHostedMemberWrite({
+          room_id: input.room_id, operator_id: input.operator_id, ...foreign
+        }, now);
       }
       // The member of each worker this close stopped leaves with it, so a restored room has nobody in it
       // and no ended worker to clear away. One that is somehow still running is left for the checks below to refuse.
@@ -12984,6 +12998,223 @@ export class TalkingStickService {
     });
   }
 
+  /**
+   * Inspect live managed members of `roomId` that have full server-wake identity and active
+   * non-archived ownership evidence in another room. Server-side worker and generation
+   * corroboration runs in `resolveForeignHostedMembers`.
+   */
+  inspectForeignHostedCandidates(roomId: string): ForeignHostedMemberCandidate[] {
+    const room = this.requireRoom(roomId);
+    const phase = this.roomDown.phase(room.room_id);
+    const roomBlock = room.archived_at ? "Room archived"
+      : phase === "closing" || phase === "stopping" ? "Room closing"
+      : this.roomMoves.retainRoom(room.room_id) ? "Room moving"
+      : null;
+    const candidates: ForeignHostedMemberCandidate[] = [];
+    for (const member of this.getMembers(roomId)) {
+      if (isObserverMember(member) || member.agent_id.startsWith("human:") ||
+          !this.isManagedRoomMember(member) || this.getMemberProcessLiveness(member) !== "alive") continue;
+      if (member.harness_host_id !== this.hostId || !member.harness_session_id ||
+          !member.harness_session_id.startsWith("harness:") ||
+          member.harness_pid === null || member.harness_pid <= 1 ||
+          !member.harness_process_started_at?.trim()) continue;
+      const ep = this.getNativeWakeEndpoint(roomId, member.agent_id, "server");
+      if (!ep || !ep.secret || ep.host_id !== this.hostId || ep.harness_session_id !== member.harness_session_id) continue;
+      const parsed = /^(.+)#([^#@]+)@(\d+)$/.exec(ep.address);
+      if (!parsed) continue;
+      const workerId = parsed[2]!;
+      const generation = Number(parsed[3]!);
+      if (!Number.isInteger(generation) || generation < 1) continue;
+      const trimmedStarted = member.harness_process_started_at.trim();
+      const tokenHash = deliveryTokenHash(ep.secret);
+      const rawSessionId = member.harness_session_id.slice("harness:".length);
+      if (!rawSessionId) continue;
+
+      const owners = this.db.prepare<unknown[], { room_id: string; canonical_path: string; joined_at: string }>(`
+        SELECT DISTINCT m.room_id, r.canonical_path, rm.joined_at
+        FROM managed_room_memberships m
+        JOIN path_rooms r ON r.room_id = m.room_id
+        JOIN room_members rm ON rm.room_id = m.room_id AND rm.agent_id = m.agent_id
+        JOIN member_wake_endpoints oep ON oep.room_id = m.room_id AND oep.agent_id = m.agent_id AND oep.transport = 'server'
+        WHERE m.room_id != ?
+          AND m.host_id = ?
+          AND m.address = ?
+          AND m.token_hash = ?
+          AND m.session_id = ?
+          AND m.pid = ?
+          AND m.process_started_at = ?
+          AND m.agent_id = ?
+          AND m.departure IS NULL
+          AND r.archived_at IS NULL
+          AND rm.harness_host_id = ?
+          AND rm.harness_session_id = ?
+          AND rm.harness_pid = ?
+          AND trim(rm.harness_process_started_at) = ?
+          AND oep.host_id = ?
+          AND oep.address = ?
+          AND oep.secret = ?
+          AND oep.harness_session_id = ?
+      `).all(
+        roomId, this.hostId, ep.address, tokenHash, member.harness_session_id, member.harness_pid, trimmedStarted,
+        member.agent_id, this.hostId, member.harness_session_id, member.harness_pid, trimmedStarted,
+        this.hostId, ep.address, ep.secret, member.harness_session_id
+      );
+
+      const hasGuard = Boolean(this.db.prepare(
+        `SELECT 1 FROM managed_room_guards
+         WHERE host_id = ? AND pid = ? AND process_started_at = ? AND room_id = ? AND agent_id = ? LIMIT 1`
+      ).get(this.hostId, member.harness_pid, trimmedStarted, roomId, member.agent_id));
+      const hasStickOrGuard = room.owner === member.agent_id || room.reserved_for === member.agent_id || hasGuard;
+      const hasPendingDelivery = Boolean(
+        ep.batch_id !== null || ep.awaiting_wait === 1 || ep.wake_pending === 1 ||
+        this.db.prepare("SELECT 1 FROM native_delivery_batches WHERE room_id = ? AND agent_id = ? AND acknowledged_at IS NULL LIMIT 1")
+          .get(roomId, member.agent_id) ||
+        this.db.prepare("SELECT 1 FROM interrupt_deliveries WHERE room_id = ? AND agent_id = ? AND status = 'pending' LIMIT 1")
+          .get(roomId, member.agent_id)
+      );
+      const memberBlock = hasStickOrGuard ? "Holds stick in this room"
+        : hasPendingDelivery ? "Pending delivery in this room"
+        : null;
+
+      candidates.push({
+        room_id: roomId,
+        agent_id: member.agent_id,
+        joined_at: member.joined_at,
+        label: member.display_name || shortMemberLabel(member.agent_id),
+        harness: member.harness_name,
+        host_id: this.hostId,
+        address: ep.address,
+        worker_id: workerId,
+        generation,
+        pid: member.harness_pid,
+        process_started_at: trimmedStarted,
+        session_id: member.harness_session_id,
+        raw_session_id: rawSessionId,
+        token_hash: tokenHash,
+        owners,
+        detach_disabled_reason: roomBlock ?? memberBlock,
+        close_disabled_reason: memberBlock
+      });
+    }
+    return candidates;
+  }
+
+  /**
+   * Detach a single proven foreign-hosted managed member from `room_id` ONLY,
+   * without touching its owning room, server worker, or recording a GC departure.
+   */
+  detachForeignHostedMember(input: {
+    room_id: string;
+    agent_id: string;
+    joined_at: string;
+    host_id: string;
+    address: string;
+    token_hash: string;
+    session_id: string;
+    pid: number;
+    process_started_at: string;
+    owner_room_name: string;
+    operator_id: string;
+    process_metadata?: ProcessMetadata;
+    verify: () => void;
+  }): { room_id: string; agent_id: string; detached: true; remaining_members: number } {
+    const now = this.now();
+    return this.writeTransaction(() => {
+      input.verify();
+      this.requireRoomLifecycleOperator(input.room_id, input.operator_id, input.process_metadata);
+      const room = this.requireRoom(input.room_id);
+      if (room.archived_at) throw new ProtocolError("room_archived", "The room is archived.");
+      const phase = this.roomDown.phase(room.room_id);
+      if (phase === "closing" || phase === "stopping") throw new ProtocolError("room_closing", "The room is closing.");
+      if (this.roomMoves.retainRoom(room.room_id)) throw new ProtocolError("room_blocked", "Finish the move before detaching.");
+      this.detachForeignHostedMemberWrite(input, now);
+      return {
+        room_id: input.room_id,
+        agent_id: input.agent_id,
+        detached: true as const,
+        remaining_members: this.getMembers(input.room_id).length
+      };
+    });
+  }
+
+  /** Room-only detachment write. Caller holds server + room write transactions and verified foreign ownership. */
+  private detachForeignHostedMemberWrite(input: {
+    room_id: string;
+    agent_id: string;
+    joined_at: string;
+    host_id: string;
+    address: string;
+    token_hash: string;
+    session_id: string;
+    pid: number;
+    process_started_at: string;
+    owner_room_name: string;
+    operator_id: string;
+  }, now: Date): void {
+    const timestamp = now.toISOString();
+    const room = this.requireRoom(input.room_id);
+    const target = this.getMember(input.room_id, input.agent_id);
+    if (!target || target.joined_at !== input.joined_at || target.harness_session_id !== input.session_id) {
+      throw new ProtocolError("unknown_target", "The member changed. Open its menu again.");
+    }
+    if (room.owner === input.agent_id || room.reserved_for === input.agent_id) {
+      throw new ProtocolError("target_active", "Member holds the stick in this room.");
+    }
+    const guard = this.db.prepare(
+      `SELECT 1 FROM managed_room_guards
+       WHERE host_id = ? AND pid = ? AND process_started_at = ? AND room_id = ? AND agent_id = ? LIMIT 1`
+    ).get(input.host_id, input.pid, input.process_started_at, input.room_id, input.agent_id);
+    if (guard) {
+      throw new ProtocolError("target_active", "Member holds a guard in this room.");
+    }
+    const ep = this.getNativeWakeEndpoint(input.room_id, input.agent_id, "server");
+    const pendingDelivery = Boolean(
+      ep?.batch_id !== null || ep?.awaiting_wait === 1 || ep?.wake_pending === 1 ||
+      this.db.prepare("SELECT 1 FROM native_delivery_batches WHERE room_id = ? AND agent_id = ? AND acknowledged_at IS NULL LIMIT 1")
+        .get(input.room_id, input.agent_id) ||
+      this.db.prepare("SELECT 1 FROM interrupt_deliveries WHERE room_id = ? AND agent_id = ? AND status = 'pending' LIMIT 1")
+        .get(input.room_id, input.agent_id)
+    );
+    if (pendingDelivery) {
+      throw new ProtocolError("target_active", "Member has pending delivery in this room.");
+    }
+
+    // Delete ONLY the target-room membership & guard rows by exact PK; never stamp a departure
+    // so findWorkerGcTarget cannot stop the worker hosted by another room.
+    this.db.prepare(
+      `DELETE FROM managed_room_memberships
+       WHERE host_id = ? AND address = ? AND token_hash = ? AND room_id = ? AND agent_id = ?`
+    ).run(input.host_id, input.address, input.token_hash, input.room_id, input.agent_id);
+    this.db.prepare(
+      `DELETE FROM managed_room_guards
+       WHERE host_id = ? AND pid = ? AND process_started_at = ? AND room_id = ? AND agent_id = ?`
+    ).run(input.host_id, input.pid, input.process_started_at, input.room_id, input.agent_id);
+
+    // Revoke ONLY (target room, agent, session) so recovery/rejoin cannot resurrect it here.
+    this.db.prepare(
+      `INSERT OR REPLACE INTO revoked_room_members
+       (room_id, agent_id, harness_session_id, revoked_at, revoked_by)
+       VALUES (?, ?, ?, ?, ?)`
+    ).run(input.room_id, input.agent_id, input.session_id, timestamp, input.operator_id);
+    this.db.prepare("DELETE FROM member_credentials WHERE room_id = ? AND agent_id = ?")
+      .run(input.room_id, input.agent_id);
+    this.forgetLostMember(input.room_id, input.agent_id);
+    // Cascades target-room wake endpoint, delivery batches, interrupts, receivers, and receipts only.
+    this.db.prepare("DELETE FROM room_members WHERE room_id = ? AND agent_id = ?")
+      .run(input.room_id, input.agent_id);
+
+    this.appendEvent({
+      room_id: input.room_id,
+      turn_id: room.turn_id,
+      event_type: "kick",
+      from_agent_id: input.operator_id,
+      to_agent_id: input.agent_id,
+      handoff: null,
+      reason: `Detached from room (hosted by ${input.owner_room_name})`,
+      created_at: timestamp
+    });
+  }
+
   /** Everyone a closing room tells first, and the worker record each server-run member belongs to. */
   roomCloseAudience(roomId: string): Array<{ agent_id: string; label: string; worker_id: string | null; live: boolean }> {
     return this.getMembers(roomId).filter(member => !isObserverMember(member)).map(member => ({
@@ -12993,11 +13224,20 @@ export class TalkingStickService {
     }));
   }
 
-  /** The server-run members of the room whose process has not ended, by the name the operator reads. */
-  roomCloseRunning(roomId: string): string[] {
+  /** The server-run members of the room whose process has not ended, by agent id, label, and endpoint worker id. */
+  roomCloseRunningMembers(roomId: string): Array<{ agent_id: string; label: string; worker_id: string | null }> {
     return this.getMembers(roomId)
       .filter(member => !isObserverMember(member) && this.isManagedRoomMember(member) && !this.isGoneManagedEnrollment(member))
-      .map(member => member.display_name || shortMemberLabel(member.agent_id));
+      .map(member => ({
+        agent_id: member.agent_id,
+        label: member.display_name || shortMemberLabel(member.agent_id),
+        worker_id: /#([^#@]+)@\d+$/.exec(this.getNativeWakeEndpoint(roomId, member.agent_id, "server")?.address ?? "")?.[1] ?? null
+      }));
+  }
+
+  /** The server-run members of the room whose process has not ended, by the name the operator reads. */
+  roomCloseRunning(roomId: string): string[] {
+    return this.roomCloseRunningMembers(roomId).map(member => member.label);
   }
 
   /** Advisory read for management menus. Retirement repeats these checks in its write transaction. */
