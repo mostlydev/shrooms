@@ -36,6 +36,8 @@ class RpcError extends Error {
   }
 }
 
+class RpcTimeoutError extends RpcError {}
+
 function authenticationError(value: unknown): boolean {
   return /unauth|authentication|not logged|401|login required/i.test(JSON.stringify(value ?? {}));
 }
@@ -68,7 +70,7 @@ class Rpc {
     if (this.pending.size >= 64) return Promise.reject(new RpcError("Codex has too many pending requests.", true, undefined, false, method, "unsent"));
     const id = ++this.id;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new RpcError("Codex request is unconfirmed.", false, undefined, false, method, "uncertain")); }, timeoutMs);
+      const timer = setTimeout(() => { this.pending.delete(id); reject(new RpcTimeoutError("Codex request is unconfirmed.", false, undefined, false, method, "uncertain")); }, timeoutMs);
       this.pending.set(id, { method, resolve, reject, timer });
       this.process!.write(JSON.stringify({ id, method, params })).then(written, (error) => {
         const pending = this.pending.get(id);
@@ -355,16 +357,22 @@ class CodexHandle implements WorkerHandle {
     this.pendingNextTurnModel = model;
   }
 
-  refreshModelCatalog(): Promise<WorkerModelCatalog> {
-    return this.loadCatalog(false);
+  private get catalogRequestTimeoutMs(): number {
+    return this.options.requestTimeoutMs ?? 10_000;
   }
 
-  private async loadCatalog(authenticated: boolean): Promise<WorkerModelCatalog> {
+  refreshModelCatalog(): Promise<WorkerModelCatalog> {
+    // Idle and explicit reloads can wait longer than startup and liveness probes.
+    return this.loadCatalog(false, this.catalogRequestTimeoutMs);
+  }
+
+  private async loadCatalog(authenticated: boolean, accountTimeoutMs?: number): Promise<WorkerModelCatalog> {
     const sequence = ++this.catalogSequence;
     this.publication++;
     try {
-      if (!authenticated && await this.checkAuthentication() !== "ok") throw new CatalogFailure("account/read:auth");
+      if (!authenticated && await this.checkAuthentication(accountTimeoutMs) !== "ok") throw new CatalogFailure("account/read:auth");
     } catch (error) {
+      if (error instanceof RpcTimeoutError) throw new CatalogFailure("account/read:timeout");
       if (error instanceof RpcError) throw new CatalogFailure(`account/read:${error.phase}`, error.code);
       throw error;
     }
@@ -379,7 +387,7 @@ class CodexHandle implements WorkerHandle {
   }
 
   private async fetchModelCatalog(): Promise<WorkerModelCatalog> {
-    const timeout = this.options.requestTimeoutMs ?? 10_000;
+    const timeout = this.catalogRequestTimeoutMs;
     const models: WorkerModelOption[] = [];
     const seen = new Set<string>();
     const cursors = new Set<string>();
@@ -513,13 +521,13 @@ class CodexHandle implements WorkerHandle {
   }
 
   /** Only a ChatGPT login is eligible. A missing login waits. Other providers are refused. */
-  private async checkAuthentication(): Promise<"ok" | "missing" | "wrong"> {
+  private async checkAuthentication(timeoutMs = 2_000): Promise<"ok" | "missing" | "wrong"> {
     const epoch = this.accountEpoch;
-    let result = await this.rpc.request("account/read", { refreshToken: false }, 2_000);
+    let result = await this.rpc.request("account/read", { refreshToken: false }, timeoutMs);
     if (epoch !== this.accountEpoch) {
       if (this.initialized) throw new CatalogFailure("superseded");
       const retryEpoch = this.accountEpoch;
-      result = await this.rpc.request("account/read", { refreshToken: false }, 2_000);
+      result = await this.rpc.request("account/read", { refreshToken: false }, timeoutMs);
       if (retryEpoch !== this.accountEpoch) throw new CatalogFailure("superseded");
     }
     const account = result.account === null || result.account === undefined ? null : object(result.account);

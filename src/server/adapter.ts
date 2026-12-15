@@ -46,7 +46,7 @@ export interface WorkerModelOption {
 /** Safe to surface. Never include transport errors, model data or account details. */
 export class CatalogFailure extends Error {
   constructor(readonly stage: `${"account/read" | "model/list"}:${"unsent" | "uncertain" | "rejected"}` |
-    "account/read:auth" | "model/list:data" | "model/list:cursor" | "model/list:echo" | "model/list:cycle" |
+    "account/read:auth" | "account/read:timeout" | "model/list:data" | "model/list:cursor" | "model/list:echo" | "model/list:cycle" |
     "model/list:limit" | "publish" | "superseded", readonly rpcCode?: number) {
     super(stage === "account/read:auth" ? "Sign-in required." : "Catalog " + stage);
   }

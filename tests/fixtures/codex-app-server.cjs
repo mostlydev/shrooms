@@ -94,6 +94,23 @@ input.on("line", line => {
     return reply(m.id, { account: missing ? null : { type: "chatgpt", email: null, planType: "pro" },
       userId: missing ? null : reads === 1 ? "user-first" : "user-second", requiresOpenaiAuth: true });
   }
+  if (m.method === "account/read" && process.env.FIXTURE_CATALOG) {
+    // Hold just one read. Other RPCs, including a superseding account read, can proceed.
+    const gate = process.env.FIXTURE_CATALOG + ".account-hold";
+    if (fs.existsSync(gate)) {
+      const missing = fs.readFileSync(gate, "utf8") === "missing";
+      fs.unlinkSync(gate);
+      const timer = setInterval(() => {
+        if (!fs.existsSync(gate + ".release")) return;
+        clearInterval(timer);
+        reply(m.id, { account: missing ? null : { type: "chatgpt", email: "user@example.com", planType: "pro" },
+          requiresOpenaiAuth: true });
+        trace({ releasedAccountRead: m.id });
+      }, 10);
+      timer.unref();
+      return;
+    }
+  }
   if (accountFile && m.method === "account/read") {
     const { account } = accountState();
     return reply(m.id, { account: account ? { type: "chatgpt", id: account } : null, requiresOpenaiAuth: true });
