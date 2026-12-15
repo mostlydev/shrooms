@@ -177,6 +177,32 @@ test("synthetic stranded room with vanished folder: portal member.detach frees r
   const fx = await setupStrandedFixture({ removeScratchFolder: true });
   expect(fs.existsSync(fx.strandedDir)).toBe(false);
 
+  const origFindAll = TalkingStickService.prototype.findAllSessionMembers;
+  for (const strandedFirst of [true, false] as const) {
+    const spy = vi.spyOn(TalkingStickService.prototype, "findAllSessionMembers").mockImplementation(function (this: TalkingStickService) {
+      const rows = origFindAll.call(this);
+      return [...rows].sort((a, b) => {
+        const aRank = a.room_id === fx.strandedRoomId ? (strandedFirst ? 0 : 1) : (strandedFirst ? 1 : 0);
+        const bRank = b.room_id === fx.strandedRoomId ? (strandedFirst ? 0 : 1) : (strandedFirst ? 1 : 0);
+        return aRank - bRank;
+      });
+    });
+    try {
+      const orderedSnap = readPortalSnapshot(fx.dataDir);
+      const orderedOwner = orderedSnap.rooms.find(r => r.id === fx.ownerRoomId)!;
+      const orderedStranded = orderedSnap.rooms.find(r => r.id === fx.strandedRoomId)!;
+      expect(orderedOwner.agents.find(a => a.id === AGENT_ID)).toMatchObject({ pairing: "paired", worker_id: WORKER_ID });
+      expect(orderedStranded.agents.find(a => a.id === AGENT_ID)).toMatchObject({
+        pairing: "foreign",
+        worker_id: null,
+        hosted_by: { room_id: fx.ownerRoomId, worker_id: WORKER_ID }
+      });
+      expect(orderedStranded.agents.find(a => a.id === AGENT_ID)!.menu.find(i => i.action === "member.detach")?.enabled).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
   const snapshot = readPortalSnapshot(fx.dataDir);
   const serialized = JSON.stringify(snapshot);
   // Raw secrets and delivery token hashes must never leak into portal snapshots or action args.
@@ -184,7 +210,10 @@ test("synthetic stranded room with vanished folder: portal member.detach frees r
   expect(serialized).not.toContain(TOKEN_HASH);
 
   const stranded = snapshot.rooms.find(r => r.id === fx.strandedRoomId)!;
+  const ownerRoom = snapshot.rooms.find(r => r.id === fx.ownerRoomId)!;
   const agent = stranded.agents.find(a => a.id === AGENT_ID)!;
+  expect(agent.pairing).toBe("foreign");
+  expect(ownerRoom.agents.find(a => a.id === AGENT_ID)?.pairing).toBe("paired");
   const detachItem = agent.menu.find(item => item.action === "member.detach")!;
   expect(detachItem).toMatchObject({
     action: "member.detach",

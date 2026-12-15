@@ -618,11 +618,19 @@ async function loadTheme(options: {
     await sleep(20);
   };
   const byKey = (key: string) => findAll(roots(), node => node.attributes.get("data-key") === key)[0];
+  const openMemberDetails = async (roomId: string, agentId: string) => {
+    if (!byKey(`manage-trigger:member|${roomId}|${agentId}`)) {
+      await click(byKey("tab-members")!);
+    }
+    await click(byKey(`manage-trigger:member|${roomId}|${agentId}`)!);
+    await click(byKey(`manage-details:member|${roomId}|${agentId}`)!);
+    return findAll([dom.document.body], hasClass("object-menu"))[0]!;
+  };
   const resize = async () => {
     for (const fn of windowListeners.resize ?? []) fn();
     await sleep(10);
   };
-  return { dom, context, portal, roots, click, byKey, snapshot, pushFrame, resize, keeperReads, threadCalls, storage, replaced, windowListeners };
+  return { dom, context, portal, roots, click, byKey, openMemberDetails, snapshot, pushFrame, resize, keeperReads, threadCalls, storage, replaced, windowListeners };
 }
 
 test("a page that is given no animation frames is still drawn, once per change", async () => {
@@ -890,14 +898,15 @@ test("orrery renders needs, labels, the stick spoke, holds, queues and unknown s
   expect(badges[0]!.title).toBe("2 waiting · oldest 5m");
 
   const sheetTexts = () => findAll([dom.byId.get("sheet-body")!], () => true).map(node => node._text);
-  // Stale hold: amber ring on the orbit (no repeated text under it); the dock owns room needs.
+  // Stale hold: amber ring on the orbit (no repeated text under it); room-local Notices tab shows room needs in place.
   expect(findAll([satellites[3]!], hasClass("ring-stale"))).toHaveLength(1);
   expect(findAll([satellites[3]!], hasClass("member-doing"))).toHaveLength(0);
-  expect(byKey("room-needs")!.textContent).toBe("Needs attention (6) →");
+  expect(byKey("tab-notices")!.textContent).toBe("Notices6");
   expect(findAll([dom.byId.get("sheet-body")!], node => ["blocker.answer", "worker.resume"].includes(node.attributes.get("data-action") ?? ""))).toHaveLength(0);
-  await click(byKey("room-needs")!);
-  expect(dom.document.activeElement).toBe(byKey("need-open:blocker:room-a:b-1"));
+  await click(byKey("tab-notices")!);
+  expect(byKey("room-notice-row:blocker:room-a:b-1")).toBeDefined();
   expect(dom.byId.get("sheet")!.hidden).toBe(false);
+  await click(byKey("tab-conversation")!);
 
   // Messages from the room, labelled by harness, people by the shared client's username rule.
   const memberLabel = portal.memberLabel as (member: unknown, room: unknown) => string;
@@ -920,12 +929,14 @@ test("orrery renders needs, labels, the stick spoke, holds, queues and unknown s
   expect(dom.byId.get("compose-body")!.disabled).toBe(true);
   expect(dom.byId.get("compose-reason")!._text).toBe("Sending arrives with the next portal update.");
 
-  // Selecting the queued member opens member inspect without mutating composer; explicit Mention inserts @mention.
+  // Selecting the queued member highlights only without auto-opening member inspect or mutating composer; explicit Mention from menu inserts @mention.
   await click(satellites[2]!);
   expect(dom.byId.get("compose-body")!.value).toBe("");
-  expect(findAll([dom.byId.get("sheet-body")!], hasClass("detail"))).toHaveLength(1);
+  expect(findAll([dom.byId.get("sheet-body")!], hasClass("detail"))).toHaveLength(0);
   expect(findAll([dom.byId.get("sheet-body")!], hasClass("member-row"))).toHaveLength(0);
-  await click(byKey("member-mention:claude:1a2b9f00")!);
+  await click(byKey("tab-members")!);
+  await click(byKey("manage-trigger:member|room-a|claude:1a2b9f00")!);
+  await click(byKey("manage-mention:member|room-a|claude:1a2b9f00")!);
   expect(dom.byId.get("compose-body")!.value).toBe("@claude:1a2b9f00 ");
   assertNoFullIdsInText(roots());
 
@@ -944,9 +955,8 @@ test("orrery renders needs, labels, the stick spoke, holds, queues and unknown s
   expect(findAll([betaSatellites[1]!], hasClass("member-doing"))).toHaveLength(0);
   expect(findAll(roots(), hasClass("queued-badge"))).toHaveLength(0);
   expect(findAll([layer], node => node.tag === "line" && node.className.includes("spoke-stick"))).toHaveLength(0);
-  await click(byKey("room-needs")!);
-  expect(dom.document.activeElement).toBe(byKey("need-open:held_worker:w-grok"));
-  expect(byKey("need-open:held_worker:w-grok")!.textContent).toContain("grok · beta is missing its folder");
+  await click(byKey("tab-notices")!);
+  expect(byKey("room-notice-row:held_worker:w-grok")!.textContent).toContain("grok · beta is missing its folder");
   expect(dom.byId.get("sheet-sub")!.textContent).toBe("No keeper");
 
   // The keeper view targets the keeper directly; its rooms stay on the map, not repeated in the sheet.
@@ -1012,7 +1022,7 @@ test("orrery sends each action with the pinned arguments, only when the catalogu
 
   // A failed action keeps what was typed and says why.
   answer = { ok: false, code: "goal_not_found", message: "No such goal." };
-  await click(byKey("room-goals")!);
+  await click(byKey("tab-goals")!);
   await click(byKey("open-goal:g-1")!);
   type(byKey("field:goal:g-1")!, "Checks are green");
   const outcome = byKey("field-status:goal:g-1")!;
@@ -1135,11 +1145,10 @@ test("the paused reader recovers a missed burst and pages through ten thousand m
   expect(cursors).toContain(10062);
   await view.click(view.byKey("back")!);
   await view.click(view.byKey("room:room-a")!);
-  expect(visible().at(-1)).toBe("Row 9950");
+  // G59: Reopening a room evicts ordinary saved paused position, turns Follow back on, and lands on the newest message.
+  expect(visible().at(-1)).toBe("Row 10311");
   await view.click(view.byKey("reader-expand")!);
   expect(view.dom.byId.get("sheet")!.classList.contains("reading")).toBe(true);
-  await view.click(view.byKey("new-messages")!);
-  expect(visible().at(-1)).toBe("Row 10311");
   expect(draft.value).toBe("unfinished");
 });
 
@@ -1243,16 +1252,13 @@ test("the room sheet reveals open goals only and keeps ended workers reachable f
     act: (...args) => { requests.push(args); return { ok: true, result: {} }; } });
   await view.click(view.byKey("room:room-a")!);
   const sheet = view.dom.byId.get("sheet-body")!;
-  const headerGoals = view.dom.byId.get("sheet-goals")!;
   expect(view.dom.byId.get("sheet-title")!.title).toBe(room.path);
   expect(view.dom.byId.get("sheet-sub")!.textContent).not.toContain(room.path);
-  expect(headerGoals.textContent).toBe("1 goal");
-  expect(sheet.textContent).not.toContain("1 goal");
-  expect(headerGoals.textContent).not.toContain("open goal");
-  expect(headerGoals.textContent).not.toContain("Completed fixture goal");
-  await view.click(view.byKey("room-goals")!);
-  expect(headerGoals.textContent).toContain("Ship the sample");
-  expect(headerGoals.textContent).not.toContain("Completed fixture goal");
+  expect(view.byKey("tab-goals")!.textContent).toBe("Goals1");
+  expect(sheet.textContent).not.toContain("Completed fixture goal");
+  await view.click(view.byKey("tab-goals")!);
+  expect(sheet.textContent).toContain("Ship the sample");
+  expect(sheet.textContent).not.toContain("Completed fixture goal");
   expect(sheet.textContent).not.toContain("exited-worker");
   await view.click(view.byKey("manage-trigger:room|room-a|room-a")!);
   await view.click(view.byKey("room-worker:exited-worker")!);
@@ -2323,6 +2329,7 @@ test("the orbit plus and sheet open the same invite picker, with full access def
   const narrow = await loadTheme({ width: 800, snapshot, actions: () => [{ name: "room.invite", confirm: false }],
     act: (...args) => { requests.push(args); return { ok: true, result: {} }; } });
   await narrow.click(narrow.byKey("room:room-b")!);
+  await narrow.click(narrow.byKey("tab-members")!);
   expect(narrow.byKey("row:claude:7c7c7c7c")).toBeDefined();
   await narrow.click(narrow.byKey("invite-sheet")!);
   const mode = narrow.byKey("invite:mode")!;
@@ -2580,9 +2587,12 @@ test("narrow Orrery places the needs list before the fleet and the sheet link re
   expect(findAll([row()], node => node.tag === "button")).toHaveLength(1);
   await t.click(row());
   expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
-  await t.click(t.byKey("room-needs")!);
+  // G59: Notices tab swaps room-local notices in place without leaving the sheet; explicit Back returns to the global dock.
+  await t.click(t.byKey("tab-notices")!);
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
+  expect(t.byKey("room-notice-row:blocker:room-a:b-1")).toBeDefined();
+  await t.click(t.byKey("back")!);
   expect(t.dom.byId.get("sheet")!.hidden).toBe(true);
-  expect(t.dom.document.activeElement).toBe(row());
   expect(t.calls).toHaveLength(0);
   const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
   const narrow = /@media \(max-width: 899px\) \{([\s\S]*?)\n\}/.exec(css)?.[1] || "";
@@ -3421,12 +3431,17 @@ test("Orrery composer mirrors tt chat: @mention completion, multi-mentions, slas
   expect(box.hidden).toBe(true);
   expect(t.body.attributes.get("aria-label")).toBe("Message room alpha");
 
-  // Clicking a second member orb inspects without mutating the draft; explicit Mention appends (deduped).
+  // Clicking a second member orb highlights only without auto-opening details or mutating draft; explicit Mention from menu appends (deduped).
   await t.click(t.byKey("member:agy:1111aaaa")!);
   expect(t.body.value).toBe("@codex ");
-  await t.click(t.byKey("member-mention:agy:1111aaaa")!);
+  expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("detail"))).toHaveLength(0);
+  await t.click(t.byKey("tab-members")!);
+  await t.click(t.byKey("manage-trigger:member|room-a|agy:1111aaaa")!);
+  await t.click(t.byKey("manage-mention:member|room-a|agy:1111aaaa")!);
   expect(t.body.value).toBe("@codex @agy ");
-  await t.click(t.byKey("member-mention:agy:1111aaaa")!);
+  await t.click(t.byKey("tab-members")!);
+  await t.click(t.byKey("manage-trigger:member|room-a|agy:1111aaaa")!);
+  await t.click(t.byKey("manage-mention:member|room-a|agy:1111aaaa")!);
   expect(t.body.value).toBe("@codex @agy ");
 
   // Multi-mention + urgent sends one room.message with to_agent_ids and delivery_hint.
@@ -3702,9 +3717,9 @@ test("Orrery room sheet F2: dock and member menus copy held CLI command, open go
   expect(t.byKey("copy-remedy:member|room-a|codex:5e6f7a8b")!.title).toBe("tt server resume w-codex");
   for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
 
-  // Item 12: Open goal card under "1 open goal" drops the redundant "open" status word (keeps "reconfirm" when needed).
-  await t.click(t.byKey("room-goals")!);
-  const goalTops = () => findAll([t.dom.byId.get("sheet-goals")!], hasClass("goal-top"));
+  // Item 12: Open goal card in Goals tab drops the redundant "open" status word (keeps "reconfirm" when needed).
+  await t.click(t.byKey("tab-goals")!);
+  const goalTops = () => findAll([t.dom.byId.get("sheet-body")!], hasClass("goal-top"));
   expect(goalTops()).toHaveLength(1);
   expect(goalTops()[0]!.children.map(child => child._text)).toEqual(["g-1", "reconfirm"]);
   await t.pushFrame("room", {
@@ -5640,10 +5655,12 @@ test("Orrery member inspect displays Thread vs Last turn models, switches Codex 
   await t.click(t.byKey("room:room-a")!);
   t.type("existing draft");
 
-  // Clicking Codex orb inspects model without mutating composer draft.
+  // Clicking Codex orb highlights only; opening explicit Details inspects model without mutating composer draft.
   await t.click(t.byKey("member:codex:5e6f7a8b")!);
   expect(t.body.value).toBe("existing draft");
-  const detailText = findAll([t.dom.byId.get("sheet-body")!], hasClass("detail"))
+  expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("detail"))).toHaveLength(0);
+  const codexMenu = await t.openMemberDetails("room-a", "codex:5e6f7a8b");
+  const detailText = findAll([codexMenu], hasClass("detail"))
     .flatMap(n => findAll([n], () => true).map(c => c._text)).join(" ");
   expect(detailText).toContain("gpt-6.3-astra");
   expect(detailText).toContain("observed");
@@ -5668,7 +5685,7 @@ test("Orrery member inspect displays Thread vs Last turn models, switches Codex 
   modeSelect.value = "restart_fresh";
   t.fire(modeSelect, "change", {});
   await sleep(10);
-  const warnings = findAll([t.dom.byId.get("sheet-body")!], hasClass("model-warning"));
+  const warnings = findAll([codexMenu], hasClass("model-warning"));
   expect(warnings).toHaveLength(1);
   expect(warnings[0]!._text).toContain("brand-new conversation");
   const countBefore = t.calls.length;
@@ -5683,9 +5700,9 @@ test("Orrery member inspect displays Thread vs Last turn models, switches Codex 
   await t.answer({ ok: true, result: { worker_id: "w-codex", mode: "restart_fresh" }, request_id: "m-2" });
 
   // External session shows honest unsupported reason and zero model select dropdowns.
-  await t.click(t.byKey("member:claude:1a2b9f00")!);
+  const extMenu = await t.openMemberDetails("room-a", "claude:1a2b9f00");
   expect(t.byKey("member-model:claude:1a2b9f00:model")).toBeUndefined();
-  const extText = findAll([t.dom.byId.get("sheet-body")!], hasClass("detail"))
+  const extText = findAll([extMenu], hasClass("detail"))
     .flatMap(n => findAll([n], () => true).map(c => c._text)).join(" ");
   expect(extText).toContain("External session — shrooms cannot inspect or switch its model.");
 });
@@ -5730,7 +5747,7 @@ test("Orrery pins worker fence, choice, mode, and default during model confirmat
 
   const t = await themeWithActions({ snapshot, actions: () => [...FULL_CATALOGUE(), { name: "worker.set_model", confirm: false }] });
   await t.click(t.byKey("room:room-a")!);
-  await t.click(t.byKey("member:codex:5e6f7a8b")!);
+  const pinMenu = await t.openMemberDetails("room-a", "codex:5e6f7a8b");
 
   // 1. Replace generation/fence while confirming restart_fresh -> invalidates confirmation with ZERO dispatch until reselected.
   const modelSelect = t.byKey("member-model:codex:5e6f7a8b:model")!;
@@ -5751,7 +5768,7 @@ test("Orrery pins worker fence, choice, mode, and default during model confirmat
   expect(t.byKey("member-model:codex:5e6f7a8b:confirm")).toBeUndefined();
   expect(t.byKey("member-model:codex:5e6f7a8b:apply")!.disabled).toBe(true);
   expect(t.byKey("member-model:codex:5e6f7a8b:model")!.value).toBe("");
-  const errTexts = findAll([t.dom.byId.get("sheet-body")!], hasClass("model-error")).map(n => n._text).join(" ");
+  const errTexts = findAll([pinMenu], hasClass("model-error")).map(n => n._text).join(" ");
   expect(errTexts).toContain("changed");
   // Even clicking the previously captured stale confirm node must dispatch zero actions.
   await t.click(staleConfirmBtn);
@@ -5884,12 +5901,12 @@ test("Orrery supports managed Claude workers and keepers, keeps exact [1m] speci
 
   const t = await themeWithActions({ snapshot, actions: () => [...FULL_CATALOGUE(), { name: "worker.set_model", confirm: false }] });
   await t.click(t.byKey("room:room-a")!);
-  await t.click(t.byKey("member:claude:1a2b9f00")!);
+  const claudeMenu = await t.openMemberDetails("room-a", "claude:1a2b9f00");
 
   // With configured: null and thread: claude-opus-5-5, initial select chooses Harness default (never infers "opus").
   const sel = t.byKey("member-model:claude:1a2b9f00:model")!;
   expect(sel.value).toBe("__shrooms_default__");
-  const preview = findAll([t.dom.byId.get("sheet-body")!], hasClass("model-preview"))[0]!;
+  const preview = findAll([claudeMenu], hasClass("model-preview"))[0]!;
   expect(preview._text).toBe("Changes the thread now · same session · no restart");
 
   // Select "sonnet" + restart_same_session, enter confirm, then drift sonnet's resolved_model on re-render -> invalidates with ZERO dispatch!
@@ -5932,14 +5949,14 @@ test("Orrery supports managed Claude workers and keepers, keeps exact [1m] speci
     options: { confirmed: false }
   }]);
   await t.answer({ ok: true, result: { worker_id: "w-claude", mode: "next_turn", applies_immediately: true }, request_id: "cl-ui-1" });
-  const noteText = findAll([t.dom.byId.get("sheet-body")!], hasClass("model-note")).map(n => n._text).join(" ");
+  const noteText = findAll([claudeMenu], hasClass("model-note")).map(n => n._text).join(" ");
   expect(noteText).toContain("Switching thread now");
 
   // Pending banner for live Claude uses immediate wording rather than "(next turn)".
   await t.pushFrame("room", roomWithClaude(makeClaudeModel({
     change: { request_id: "q-now", revision: 1, mode: "next_turn", requested_model: "sonnet", target_model: "sonnet", previous_model: null, status: "queued", error: null }
   })));
-  const statusText = findAll([t.dom.byId.get("sheet-body")!], hasClass("model-status-text")).map(n => n._text).join(" ");
+  const statusText = findAll([claudeMenu], hasClass("model-status-text")).map(n => n._text).join(" ");
   expect(statusText).toBe("Pending: sonnet (applying now)");
 
   // Alias-aware Revert: when a failed change has previous_model "sonnet" (resolved claude-sonnet-5-5)
@@ -6054,9 +6071,9 @@ test("the compact count reveals all actions and the room link expands it", async
   expect(toggle.attributes.get("aria-expanded")).toBe("true");
   await t.click(toggle);
   await t.click(t.byKey("room:room-a")!);
-  await t.click(t.byKey("room-needs")!);
-  expect(rows.hidden).toBe(false);
-  expect(t.dom.document.activeElement).toBe(t.byKey("need-open:blocker:room-a:b-1"));
+  await t.click(t.byKey("tab-notices")!);
+  expect(rows.hidden).toBe(true);
+  expect(t.byKey("room-notice-row:blocker:room-a:b-1")).toBeDefined();
   expect(t.calls).toHaveLength(0);
 });
 
@@ -6097,7 +6114,7 @@ test("cap seats inspect a specific member without editing the room draft, includ
   expect(seat.attributes.get("aria-label")).toContain("claude 1a2b9");
   await t.click(seat);
   expect(t.body.value).toBe("Unsent");
-  expect(t.dom.document.activeElement).toBe(t.byKey("member-mention:claude:1a2b9f00"));
+  expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("detail"))).toHaveLength(0);
   await t.click(t.byKey("tab-members")!);
   expect(t.byKey("row:claude:1a2b9f00")!.attributes.get("aria-pressed")).toBe("true");
   await t.click(t.byKey("tab-conversation")!);
@@ -6162,7 +6179,7 @@ test("Orrery respects explicit applies timing field, enforces per-choice applies
 
   const t = await themeWithActions({ snapshot, actions: () => [...FULL_CATALOGUE(), { name: "worker.set_model", confirm: false }] });
   await t.click(t.byKey("room:room-a")!);
-  await t.click(t.byKey("member:opencode:1a2b9f00")!);
+  await t.openMemberDetails("room-a", "opencode:1a2b9f00");
 
   // 1. Explicit applies="now" drives "Apply now" even with a non-"Now" label.
   const modelSel = t.byKey("member-model:opencode:1a2b9f00:model")!;
@@ -6276,8 +6293,8 @@ test("Orrery discloses pinned ACP defaults for Grok and Antigravity, renders com
   t.type("Keep ACP draft");
 
   // 1. Grok card: pinned default disclosed in both dropdown and applying banner, immediate "Apply now" timing, honest Last turn.
-  await t.click(t.byKey("member:grok:1111aaaa")!);
-  const detailTextGrok = t.dom.byId.get("sheet-body")!.textContent;
+  const grokMenu = await t.openMemberDetails("room-a", "grok:1111aaaa");
+  const detailTextGrok = grokMenu.textContent;
   expect(detailTextGrok).toContain("Applying: default (grok-4.7 · pinned) (applying now)");
   expect(detailTextGrok).toContain("Changes the thread now · same session · no restart");
   expect(detailTextGrok).toContain("none observed yet");
@@ -6290,7 +6307,7 @@ test("Orrery discloses pinned ACP defaults for Grok and Antigravity, renders com
   grokSelect.value = "__shrooms_default__";
   t.fire(grokSelect, "change", {});
   await sleep(10);
-  expect(t.dom.byId.get("sheet-body")!.textContent).toContain("Pins this session to grok-4.7");
+  expect(grokMenu.textContent).toContain("Pins this session to grok-4.7");
   const grokModeSel = t.byKey("member-model:grok:1111aaaa:mode")!;
   grokModeSel.value = "restart_fresh";
   t.fire(grokModeSel, "change", {});
@@ -6298,12 +6315,12 @@ test("Orrery discloses pinned ACP defaults for Grok and Antigravity, renders com
   const freshGrokSelect = t.byKey("member-model:grok:1111aaaa:model")!;
   expect(freshGrokSelect.children.map((o: any) => o._text)).toContain("Harness default (new session default)");
   expect(freshGrokSelect.children.map((o: any) => o._text)).not.toContain("Harness default (grok-4.7 · pinned)");
-  const freshText = t.dom.byId.get("sheet-body")!.textContent;
+  const freshText = grokMenu.textContent;
   expect(freshText).toContain("Uses the new session's harness default without pinning grok-4.7");
   // Open confirmation and verify fresh reset disclosure persists at confirm step without pinning X.
   await t.click(t.byKey("member-model:grok:1111aaaa:apply")!);
   expect(t.byKey("member-model:grok:1111aaaa:confirm")!._text).toBe("Confirm new session");
-  expect(t.dom.byId.get("sheet-body")!.textContent).toContain("Uses the new session's harness default without pinning grok-4.7");
+  expect(grokMenu.textContent).toContain("Uses the new session's harness default without pinning grok-4.7");
   await t.click(t.byKey("member-model:grok:1111aaaa:cancel-confirm")!);
 
   // 1c. When session/new omits currentModelId on fresh reset (applied_evidence: "config_cleared"), Orrery distinguishes "Configuration cleared; thread model unknown." from "Applied to thread".
@@ -6328,12 +6345,12 @@ test("Orrery discloses pinned ACP defaults for Grok and Antigravity, renders com
       }
     })
   });
-  const clearedText = t.dom.byId.get("sheet-body")!.textContent;
+  const clearedText = grokMenu.textContent;
   expect(clearedText).toContain("Configuration cleared; thread model unknown.");
   expect(clearedText).not.toContain("Applied to thread:");
 
   // 2. Resumed Antigravity card (default_model: null): hides default option, shows compound model+thinking label, dispatches exact id.
-  await t.click(t.byKey("member:agy:2222bbbb")!);
+  await t.openMemberDetails("room-a", "agy:2222bbbb");
   const agySelect = t.byKey("member-model:agy:2222bbbb:model")!;
   const agyLabels = agySelect.children.map((o: any) => o._text);
   expect(agyLabels.some((l: string) => l.includes("Harness default"))).toBe(false);
@@ -6907,7 +6924,9 @@ test("G47 slash parity verifies /help, /bottom, /invite, /restore, /kick, keeper
   expect(t.dom.byId.get("sheet-title")!.textContent).toBe("solo");
   expect(t.byKey("member-mention:claude:22222222")).toBeUndefined();
   await t.click(t.byKey("seat:room-solo:claude:22222222")!);
-  expect(t.byKey("member-mention:claude:22222222")).toBeDefined();
+  expect(t.byKey("member-mention:claude:22222222")).toBeUndefined();
+  await t.click(t.byKey("tab-members")!);
+  expect(t.byKey("row:claude:22222222")!.attributes.get("aria-pressed")).toBe("true");
   expect(t.calls).toHaveLength(0);
 
   // Open room-a (starts on Conversation tab, ui.showRoster = false).
@@ -7179,7 +7198,9 @@ test("G47 slash parity verifies /help, /bottom, /invite, /restore, /kick, keeper
   expect(phoneT.dom.byId.get("sheet-title")!.textContent).toBe("solo");
   expect(phoneT.byKey("member-mention:claude:22222222")).toBeUndefined();
   await phoneT.click(phoneT.byKey("seat:room-solo:claude:22222222")!);
-  expect(phoneT.byKey("member-mention:claude:22222222")).toBeDefined();
+  expect(phoneT.byKey("member-mention:claude:22222222")).toBeUndefined();
+  await phoneT.click(phoneT.byKey("tab-members")!);
+  expect(phoneT.byKey("row:claude:22222222")!.attributes.get("aria-pressed")).toBe("true");
   await phoneT.click(phoneT.byKey("room:room-a")!);
   phoneT.type("/kick claude");
   await phoneT.submit();
@@ -9129,15 +9150,18 @@ test("G47 sheet header hover stability: room header keeps keeper-link, narrow Ex
   restoreSub();
   restoreAct();
 
-  // managementTrigger does not register a key when wireManagement declines (member menu becomes empty).
+  // Member ellipsis stays available for Details and Mention even when server lifecycle menu becomes empty.
   await t.click(t.byKey("tab-members")!);
   const memberTriggerKey = "manage-trigger:member|room-east|claude:1";
   const memberTrigger = t.byKey(memberTriggerKey)!;
   expect(memberTrigger).toBeDefined();
   memberTrigger.focus();
   await t.pushFrame("room", makeRoomSnap({ memberMenu: [] }).rooms[0]);
-  expect(t.byKey(memberTriggerKey)).toBeUndefined();
-  expect(t.dom.document.activeElement === null || t.dom.document.activeElement === memberTrigger).toBe(true);
+  expect(t.byKey(memberTriggerKey)).toBeDefined();
+  await t.click(t.byKey(memberTriggerKey)!);
+  expect(t.byKey("manage-details:member|room-east|claude:1")).toBeDefined();
+  expect(t.byKey("manage-mention:member|room-east|claude:1")).toBeDefined();
+  await t.click(t.byKey(memberTriggerKey)!);
 
   // Room going down mounts room-down-note without detaching keeper-link or room ellipsis.
   await t.pushFrame("room", makeRoomSnap({ roomDown: true, memberMenu: [] }).rooms[0]);
@@ -9475,15 +9499,17 @@ test("G54.1 Focus seats replace outside activity captions with static glyphs + e
   expect(t.byKey("focus-model:worker:w-open")!._text).toBe("Model pending");
   expect(t.byKey("focus-model:worker:w-open")!.className).toContain("is-pending");
 
-  // Tap/click on member orb opens full detail ("Using a tool") WITHOUT opening model popover or mutating composer.
+  // Tap/click on member orb highlights only WITHOUT opening detail, model popover, or mutating composer; explicit Details shows full info.
   const compose = t.dom.byId.get("compose-body")!;
   compose.value = "keep my draft";
   await t.click(agyOrb);
   const popOf = (rootsList: ReturnType<typeof t.roots>) => findAll(rootsList, hasClass("model-popover"))[0]!;
   expect(popOf(t.roots()).hidden).toBe(true);
   expect(compose.value).toBe("keep my draft");
-  expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("detail"))[0]!.textContent).toContain("Using a tool");
-  expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("model-box"))[0]!.textContent).toContain("Effort: high");
+  expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("detail"))).toHaveLength(0);
+  const agyMenu = await t.openMemberDetails("room-g54", "agy:1111aaaa");
+  expect(findAll([agyMenu], hasClass("detail"))[0]!.textContent).toContain("Using a tool");
+  expect(findAll([agyMenu], hasClass("model-box"))[0]!.textContent).toContain("Effort: high");
 
   // Live SSE update transitions activity glyph, elapsed age from real since, model/effort, and keeps composer draft intact.
   const updatedRoom = {
@@ -10047,13 +10073,14 @@ test("G54.1 discriminating click-time guards, bidirectional draft key, alias-onl
     expect(t.byKey("focus-model:worker:w-c")!.textContent).toContain("unknown");
     expect(t.byKey("focus-model:worker:w-c")!.textContent).not.toContain("high");
 
-    // (a) Members tab at narrow 390px: working member shows tool line in .row-state (no .row-note), held member keeps hold in .row-note.
+    // (a) Members tab at narrow 390px: working member shows tool line and held member shows hold once in .row-state (no duplicated .row-note).
     await t.click(t.byKey("tab-members")!);
     const workingRow = t.byKey("row:claude:b1")!;
     expect(findAll([workingRow], hasClass("row-state")).map(n => n.textContent).join(" ")).toContain("Using a tool");
     expect(findAll([workingRow], hasClass("row-note"))).toHaveLength(0);
     const heldRow = t.byKey("row:grok:c1")!;
-    expect(findAll([heldRow], hasClass("row-note"))[0]!.textContent).toContain("auth_required");
+    expect(findAll([heldRow], hasClass("row-state")).map(n => n.textContent).join(" ")).toContain("auth_required");
+    expect(findAll([heldRow], hasClass("row-note"))).toHaveLength(0);
     await t.click(t.byKey("tab-conversation")!);
 
     // 1. Detached choice after reopening the SAME worker with UNCHANGED fence & choice (isolates isMountedModelPopoverControl).
@@ -10191,8 +10218,7 @@ test("G54.1 discriminating click-time guards, bidirectional draft key, alias-onl
     if (t.byKey("model-pop:w-ca:cancel-confirm")) await t.click(t.byKey("model-pop:w-ca:cancel-confirm")!);
     await t.click(t.byKey("model-pop:w-ca:choice:shared-restart")!);
     expect(t.byKey("model-pop:w-ca:confirm")).toBeDefined();
-    await t.click(t.byKey("tab-members")!);
-    await t.click(t.byKey("row:codex:ca")!);
+    await t.openMemberDetails("room-disc-confirm", "codex:ca");
     expect(t.byKey("member-model:codex:ca:confirm")).toBeDefined();
     // Cancel in detail block -> verify popover cleared, then stage in detail block -> verify popover sees it (sheet -> popover).
     await t.click(t.byKey("member-model:codex:ca:cancel-confirm")!);
@@ -11260,4 +11286,427 @@ test("G54.3 + G55 adversarial guards: Settings picker target loss/pre-paint drif
   await t.click(t.byKey("portal-toast:undo")!);
   await sleep(20);
   expect(calls).toEqual([]);
+});
+
+test("G59 PR-A: compact 2-row room panel with 4 stable tabs, highlight-only clicks, truthful unlinked workers, and Auto-Follow on open/reopen/A-B-A/tab return", async () => {
+  const base = fixtureSnapshot();
+  const roomA = {
+    ...base.rooms[0]!,
+    agents: [
+      { ...base.rooms[0]!.agents[0]!, pairing: "paired" },
+      { ...base.rooms[0]!.agents[1]!, worker_id: null, pairing: "external", model: { supported: false, unsupported_reason: "External session" } },
+      { ...base.rooms[0]!.agents[2]!, state: "lost", worker_id: null, pairing: "unlinked", model: { supported: false, unsupported_reason: "Worker link unavailable" } }
+    ],
+    management_workers: [
+      { id: "w-ended-a", harness: "codex", desired: "running", actual_state: "ended", running: false, hold_reason: null, status_label: "Ended (configured to run)", menu: [] },
+      { id: "w-wait-a", harness: "grok", desired: "running", actual_state: "starting", running: true, hold_reason: null, status_label: "Waiting to join", menu: [] }
+    ]
+  };
+  const roomEmpty = {
+    ...base.rooms[1]!,
+    id: "room-zero",
+    name: "zero",
+    agents: [],
+    goals: [],
+    management_workers: [],
+    counts: { agents: 0, working: 0, held: 0, stale: 0, folder_missing: 0, lost: 0, open_goals: 0, open_blockers: 0 }
+  };
+  const snap = {
+    ...base,
+    rooms: [roomA, roomEmpty],
+    needs: base.needs.filter(n => n.room_id === "room-a"),
+    shared_goals: [{ id: "SG1", set: "release", title: "Ship G59", status: "open", rooms: ["room-a"], closed_goals: 1, total_goals: 2, done_when: "Verified" }]
+  };
+
+  const makeMsg = (seq: number, body: string) => ({
+    ...fixtureMessages()[0]!,
+    seq,
+    body
+  });
+  let releaseInitialHistory = () => {};
+  let historyCalls = 0;
+  const t = await loadTheme({
+    snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>,
+    actions: () => FULL_CATALOGUE(),
+    roomHistory: async () => {
+      historyCalls++;
+      if (historyCalls === 1) {
+        await new Promise<void>(resolve => { releaseInitialHistory = resolve; });
+      }
+      const messages = Array.from({ length: 60 }, (_, i) => makeMsg(i + 1, `Alpha ${i + 1}`));
+      return { api: 1, room_id: "room-a", messages, has_more: false };
+    }
+  });
+
+  // 1. Zero-count room still renders all 4 stable tabs (Chat, Members, Goals, Notices) with zero accordion / room-needs.
+  await t.click(t.byKey("room:room-zero")!);
+  expect(t.byKey("tab-conversation")!.textContent).toBe("Chat");
+  expect(t.byKey("tab-members")!.textContent).toBe("Members0");
+  expect(t.byKey("tab-goals")!.textContent).toBe("Goals0");
+  expect(t.byKey("tab-notices")!.textContent).toBe("Notices0");
+  expect(t.byKey("room-goals")).toBeUndefined();
+  expect(t.byKey("room-needs")).toBeUndefined();
+  await t.click(t.byKey("tab-goals")!);
+  expect(t.dom.byId.get("sheet-body")!.textContent).toContain("No open goals");
+  await t.click(t.byKey("tab-notices")!);
+  expect(t.dom.byId.get("sheet-body")!.textContent).toContain("No active notices");
+
+  // 2. Room A: stable 4 tabs with useful counts; explicit pause during initial late history load WINS.
+  await t.click(t.byKey("room:room-a")!);
+  expect(historyCalls).toBe(1);
+  expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
+  await t.click(t.byKey("reader-follow")!);
+  expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+  releaseInitialHistory();
+  await sleep(30);
+  // Pause MUST hold after late history completes AND across a new arrival.
+  expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+  await t.pushFrame("message", { room_id: "room-a", message: makeMsg(61, "Alpha 61") });
+  expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+  // Same-room reopen restores Auto-Follow and jumps to newest.
+  await t.click(t.byKey("room:room-a")!);
+  expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
+  expect(t.byKey("tab-members")!.textContent).toBe("Members3");
+  expect(t.byKey("tab-goals")!.textContent).toBe("Goals2");
+  expect(t.byKey("tab-notices")!.textContent).toContain("Notices");
+
+  // Draft, scroll, and expanded reading state preserved across highlight-only clicks and deselect.
+  const compose = t.dom.byId.get("compose-body")!;
+  compose.value = "keep draft";
+  for (const fn of compose.listeners.input ?? []) fn({});
+  await t.click(t.byKey("reader-expand")!);
+  expect(t.byKey("reader-expand")!.textContent).toBe("Restore");
+  expect(t.dom.byId.get("sheet")!.classList.contains("reading")).toBe(true);
+  const sheetBody = t.dom.byId.get("sheet-body")!;
+  sheetBody.scrollTop = 48;
+  await t.click(t.byKey("member:claude:1a2b9f00")!);
+  expect(t.byKey("reader-expand")!.textContent).toBe("Restore");
+  expect(t.dom.byId.get("sheet")!.classList.contains("reading")).toBe(true);
+  expect(compose.value).toBe("keep draft");
+  expect(sheetBody.scrollTop).toBe(48);
+  expect(findAll([sheetBody], hasClass("detail"))).toHaveLength(0);
+  // Deselecting preserves expanded state, scroll, and draft too.
+  await t.click(t.byKey("member:claude:1a2b9f00")!);
+  expect(t.byKey("reader-expand")!.textContent).toBe("Restore");
+  expect(t.dom.byId.get("sheet")!.classList.contains("reading")).toBe(true);
+  expect(compose.value).toBe("keep draft");
+  expect(sheetBody.scrollTop).toBe(48);
+  // Select once more so orb selection carries over into Members tab check below.
+  await t.click(t.byKey("member:claude:1a2b9f00")!);
+  expect(t.byKey("reader-expand")!.textContent).toBe("Restore");
+  expect(findAll([sheetBody], hasClass("detail"))).toHaveLength(0);
+
+  // Goals tab swaps in place and renders BOTH shared and local open goals.
+  await t.click(t.byKey("tab-goals")!);
+  expect(t.dom.byId.get("sheet-body")!.textContent).toContain("Ship G59");
+  expect(t.dom.byId.get("sheet-body")!.textContent).toContain("Ship the sample");
+
+  // Notices tab swaps in place without jumping to global dock.
+  const globalDockRows = t.dom.byId.get("needs-list")!;
+  await t.click(t.byKey("tab-notices")!);
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
+  expect(globalDockRows.hidden).toBe(true);
+  expect(t.byKey("room-notice-row:blocker:room-a:b-1")).toBeDefined();
+
+  // 3. Members tab: highlight-only row click (orb selection carries over, clicking toggles cleanly), explicit Details (with working close button), truthful unlinked workers, no inferred External.
+  await t.click(t.byKey("tab-members")!);
+  expect(t.byKey("row:claude:1a2b9f00")!.attributes.get("aria-pressed")).toBe("true");
+  await t.click(t.byKey("row:claude:1a2b9f00")!);
+  expect(t.byKey("row:claude:1a2b9f00")!.attributes.get("aria-pressed")).toBe("false");
+  await t.click(t.byKey("row:claude:1a2b9f00")!);
+  expect(t.byKey("row:claude:1a2b9f00")!.attributes.get("aria-pressed")).toBe("true");
+  expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("detail"))).toHaveLength(0);
+  const membersText = t.dom.byId.get("sheet-body")!.textContent;
+  expect(membersText).toContain("Unlinked workers");
+  expect(membersText).toContain("Ended (configured to run)");
+  expect(membersText).toContain("Waiting to join");
+  // Lost unlinked member says "Unlinked" (never "External"); proven external says "External".
+  const lostLine = t.byKey("row:claude:1a2b9f00")!.parentNode!;
+  expect(lostLine.textContent).toContain("Unlinked");
+  expect(lostLine.textContent).not.toContain("External");
+  const extLine = t.byKey("row:claude:1a2b3c4d")!.parentNode!;
+  expect(extLine.textContent).toContain("External");
+
+  // Explicit Details opens inside object-menu and its close button hides details cleanly.
+  const menu = await t.openMemberDetails("room-a", "claude:1a2b9f00");
+  expect(findAll([menu], hasClass("detail"))).toHaveLength(1);
+  await t.click(t.byKey("member-close:claude:1a2b9f00")!);
+  expect(findAll([menu], hasClass("detail"))).toHaveLength(0);
+  // Close menu with Escape.
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
+  await sleep(10);
+
+  // 4. Auto-Follow on Members -> Chat return and A -> B -> A reopen; draft stays intact.
+  await t.click(t.byKey("tab-conversation")!);
+  const visibleMsgs = () => findAll([t.byKey("room-messages")!], hasClass("msg-body")).map(n => n.textContent);
+  expect(visibleMsgs().at(-1)).toBe("Alpha 61");
+  // Pause via reader-follow, then switch to Members -> Chat -> Auto-Follow restores and pins newest!
+  await t.click(t.byKey("reader-follow")!);
+  expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+  await t.click(t.byKey("tab-members")!);
+  await t.click(t.byKey("tab-conversation")!);
+  expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
+  expect(visibleMsgs().at(-1)).toBe("Alpha 61");
+
+  // Pause again, switch A -> B -> A -> Auto-Follow restores and draft stays intact.
+  await t.click(t.byKey("reader-follow")!);
+  expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+  await t.click(t.byKey("room:room-zero")!);
+  await t.click(t.byKey("room:room-a")!);
+  expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
+  expect(visibleMsgs().at(-1)).toBe("Alpha 61");
+  expect(compose.value).toBe("keep draft");
+});
+
+test("G59 PR-A: stale room history fencing (both orders + retry), rAF pin/scroll guards, and targeted Back restore", async () => {
+  const base = fixtureSnapshot();
+  const roomA = base.rooms[0]!;
+  const roomB = {
+    ...roomA,
+    id: "room-b",
+    name: "beta",
+    path: "/work/beta",
+    agents: [],
+    workers: [],
+    counts: { agents: 0, open_blockers: 1, open_goals: 0 }
+  };
+  const makeMsg = (seq: number, body: string) => ({ ...fixtureMessages()[0]!, seq, body });
+  const batchA = Array.from({ length: 60 }, (_, i) => makeMsg(i + 1, `Alpha ${i + 1}`));
+
+  // 1. Order A: hold FIRST roomHistory for room-a, open A -> B -> A, let second A succeed, then reject first A.
+  // Stale first rejection MUST NOT show "History incomplete · Retry" on the successful reopened room-a.
+  {
+    let rejectFirstA = (_err: Error) => {};
+    let callsA = 0;
+    const snap = { ...base, rooms: [roomA, roomB], needs: [] };
+    const t = await loadTheme({
+      snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>,
+      roomHistory: async () => {
+        callsA++;
+        if (callsA === 1) {
+          return await new Promise<ReturnType<typeof fixtureMessages> extends never ? never : { api: number; room_id: string; messages: ReturnType<typeof fixtureMessages>; has_more: boolean }>((_, reject) => {
+            rejectFirstA = reject;
+          });
+        }
+        return { api: 1, room_id: "room-a", messages: batchA, has_more: false };
+      }
+    });
+    await t.click(t.byKey("room:room-a")!);
+    expect(callsA).toBe(1);
+    await t.click(t.byKey("room:room-b")!);
+    await t.click(t.byKey("room:room-a")!);
+    await sleep(30);
+    expect(callsA).toBe(2);
+    expect(t.byKey("reader-retry")).toBeUndefined();
+    const visible = () => findAll([t.byKey("room-messages")!], hasClass("msg-body")).map(n => n.textContent);
+    expect(visible().at(-1)).toBe("Alpha 60");
+    // Now reject stale call 1: retry banner must NOT appear.
+    rejectFirstA(new Error("stale first load failed"));
+    await sleep(30);
+    expect(t.byKey("reader-retry")).toBeUndefined();
+    expect(visible().at(-1)).toBe("Alpha 60");
+  }
+
+  // 2. Order B + Retry: hold FIRST roomHistory for room-a, open A -> B -> A, reject second A, resolve first A (must stay failed),
+  // then click Retry (call 3 succeeds and clears the error).
+  {
+    let resolveFirstA = (_val: { api: number; room_id: string; messages: ReturnType<typeof fixtureMessages>; has_more: boolean }) => {};
+    let callsA = 0;
+    const snap = { ...base, rooms: [roomA, roomB], needs: [] };
+    const t = await loadTheme({
+      snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>,
+      roomHistory: async () => {
+        callsA++;
+        if (callsA === 1) {
+          return await new Promise<{ api: number; room_id: string; messages: ReturnType<typeof fixtureMessages>; has_more: boolean }>(resolve => {
+            resolveFirstA = resolve;
+          });
+        }
+        if (callsA === 2) {
+          throw new Error("reopen load failed");
+        }
+        return { api: 1, room_id: "room-a", messages: batchA, has_more: false };
+      }
+    });
+    await t.click(t.byKey("room:room-a")!);
+    expect(callsA).toBe(1);
+    await t.click(t.byKey("room:room-b")!);
+    await t.click(t.byKey("room:room-a")!);
+    await sleep(30);
+    expect(callsA).toBe(2);
+    expect(t.byKey("reader-retry")).toBeDefined();
+    // Stale first resolution MUST NOT clear the newer failure or hide Retry.
+    resolveFirstA({ api: 1, room_id: "room-a", messages: batchA.slice(0, 5), has_more: false });
+    await sleep(30);
+    expect(t.byKey("reader-retry")).toBeDefined();
+    // Explicit Retry triggers call 3 and clears the error.
+    await t.click(t.byKey("reader-retry")!);
+    await sleep(30);
+    expect(callsA).toBe(3);
+    expect(t.byKey("reader-retry")).toBeUndefined();
+  }
+
+  // 3. N06 (paused before late history settles under rAF), rAF pin guards (F05 / F05b),
+  //    pinning scroll guard both directions (F06), and targeted Back paused restore (F07 + same-room N05).
+  {
+    const rafQueue: Array<() => void> = [];
+    const flushRaf = () => {
+      while (rafQueue.length) rafQueue.shift()!();
+    };
+    let releaseHeldA = () => {};
+    let heldCalls = 0;
+    const needA = {
+      id: "blocker:room-a:b-a",
+      kind: "blocker" as const,
+      room_id: "room-a",
+      room_name: "alpha",
+      subject_id: "B-A",
+      summary: "Check alpha",
+      actions: []
+    };
+    const needB = {
+      id: "blocker:room-b:b-z",
+      kind: "blocker" as const,
+      room_id: "room-b",
+      room_name: "beta",
+      subject_id: "B-Z",
+      summary: "Check beta",
+      actions: []
+    };
+    const snap = { ...base, rooms: [roomA, roomB], needs: [needA, needB] };
+    const t = await loadTheme({
+      snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>,
+      roomHistory: async () => {
+        heldCalls++;
+        if (heldCalls === 1) {
+          await new Promise<void>(resolve => { releaseHeldA = resolve; });
+        }
+        return { api: 1, room_id: "room-a", messages: batchA, has_more: false };
+      },
+      globals: {
+        requestAnimationFrame: (fn: () => void) => { rafQueue.push(fn); return rafQueue.length; },
+        cancelAnimationFrame: () => {}
+      }
+    });
+    flushRaf();
+    // N06: open room-a with history held and deferred rAF, explicitly pause BEFORE history settles.
+    // Because rAF defers onChange's render, loadRoomHistory's .then() runs while thread.paused === true and thread.end is still 0.
+    // Dropping !ui.roomThread.paused would set thread.jump = true and unpause the thread on flushRaf().
+    await t.click(t.byKey("room:room-a")!);
+    expect(heldCalls).toBe(1);
+    flushRaf();
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
+    await t.click(t.byKey("reader-follow")!);
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+    releaseHeldA();
+    await sleep(30);
+    flushRaf();
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+
+    // Flush initial load render so messages are mounted, then trigger a clean Members -> Chat pin rAF.
+    await t.click(t.byKey("tab-members")!);
+    flushRaf();
+    await t.click(t.byKey("tab-conversation")!);
+    // Before rAF fires, thread.pinning is true and scrollTop === initial scrollHeight (3500).
+    // Simulate layout growth (scrollHeight grows 3500 -> 4200, scrollTop stays 3500 -> NOT an upward scroll).
+    const msgNodeA = t.byKey("room-messages")!;
+    msgNodeA.clientHeight = 200;
+    const initialPinnedTop = msgNodeA.scrollTop;
+    expect(initialPinnedTop).toBeGreaterThan(0);
+    Object.defineProperty(msgNodeA, "scrollHeight", { value: initialPinnedTop + 700, configurable: true });
+    for (const fn of msgNodeA.listeners.scroll ?? []) fn({});
+    // Must stay Following (F06) and rAF pins scrollTop to the grown scrollHeight.
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
+    flushRaf();
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
+    expect(msgNodeA.scrollTop).toBe(initialPinnedTop + 700);
+
+    // Direction B: upward user scroll BEFORE rAF fires MUST pause and win over rAF.
+    await t.click(t.byKey("tab-members")!);
+    flushRaf();
+    await t.click(t.byKey("tab-conversation")!);
+    const msgNodeB = t.byKey("room-messages")!;
+    msgNodeB.clientHeight = 200;
+    msgNodeB.scrollTop = 120; // User scrolls UP sharply (< initial scrollHeight - 2)
+    for (const fn of msgNodeB.listeners.scroll ?? []) fn({});
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+    flushRaf();
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+    expect(msgNodeB.scrollTop).toBe(120);
+
+    // F05 (tab switch): capture a pin rAF callback, switch away to Members before it runs, and verify firing the stale rAF does not mutate scrollTop.
+    await t.click(t.byKey("tab-members")!);
+    flushRaf();
+    await t.click(t.byKey("tab-conversation")!);
+    const staleNodeTab = t.byKey("room-messages")!;
+    staleNodeTab.clientHeight = 200;
+    staleNodeTab.scrollTop = 50;
+    const staleTabCallbacks = rafQueue.splice(0);
+    expect(staleTabCallbacks.length).toBeGreaterThan(0);
+    await t.click(t.byKey("tab-members")!);
+    for (const cb of staleTabCallbacks) cb();
+    expect(staleNodeTab.scrollTop).toBe(50);
+
+    // F05b (thread/node identity across A -> B -> A on chat tab): capture a pin rAF callback on room-a chat,
+    // reopen A -> B -> A so ui.roomId === "room-a" and ui.roomTab === "chat" again, then fire the stale rAF.
+    // ui.roomThread !== thread || thread.node !== node MUST block mutating the stale node.
+    await t.click(t.byKey("tab-conversation")!);
+    const staleNodeReopen = t.byKey("room-messages")!;
+    staleNodeReopen.clientHeight = 200;
+    staleNodeReopen.scrollTop = 55;
+    const staleReopenCallbacks = rafQueue.splice(0);
+    expect(staleReopenCallbacks.length).toBeGreaterThan(0);
+    await t.click(t.byKey("room:room-b")!);
+    flushRaf();
+    await t.click(t.byKey("room:room-a")!);
+    flushRaf();
+    for (const cb of staleReopenCallbacks) cb();
+    expect(staleNodeReopen.scrollTop).toBe(55);
+
+    // F07: targeted visitNeeds to a different room (room-b) then returnFromNeeds via attention-back MUST restore room-a's paused scroll anchor (140).
+    const pausedNode = t.byKey("room-messages")!;
+    pausedNode.clientHeight = 200;
+    pausedNode.scrollTop = 140;
+    for (const fn of pausedNode.listeners.scroll ?? []) fn({});
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+    await t.click(t.byKey("attention:room-b")!);
+    flushRaf();
+    expect(t.dom.byId.get("sheet-title")!.textContent).toBe("beta");
+    await t.click(t.dom.byId.get("attention-back")!);
+    flushRaf();
+    expect(t.dom.byId.get("sheet-title")!.textContent).toBe("alpha");
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+    expect(t.byKey("room-messages")!.scrollTop).toBe(140);
+
+    // N05: same-room visitNeeds (room-a -> attention:room-a):
+    // (a) paused at 140 -> Follow during visit -> attention-back restores 140 paused.
+    // (b) Following -> Pause during visit -> attention-back bumps roomOpenEpoch and restores Following.
+    const sameRoomNode = t.byKey("room-messages")!;
+    sameRoomNode.clientHeight = 200;
+    sameRoomNode.scrollTop = 140;
+    for (const fn of sameRoomNode.listeners.scroll ?? []) fn({});
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+    await t.click(t.byKey("attention:room-a")!);
+    flushRaf();
+    await t.click(t.byKey("reader-follow")!);
+    flushRaf();
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
+    await t.click(t.dom.byId.get("attention-back")!);
+    flushRaf();
+    expect(t.dom.byId.get("sheet-title")!.textContent).toBe("alpha");
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+    expect(t.byKey("room-messages")!.scrollTop).toBe(140);
+    // (b) Start Following -> same-room visitNeeds -> pause during visit -> attention-back restores Following.
+    await t.click(t.byKey("reader-follow")!);
+    flushRaf();
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
+    await t.click(t.byKey("attention:room-a")!);
+    flushRaf();
+    await t.click(t.byKey("reader-follow")!);
+    flushRaf();
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+    await t.click(t.dom.byId.get("attention-back")!);
+    flushRaf();
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
+  }
 });

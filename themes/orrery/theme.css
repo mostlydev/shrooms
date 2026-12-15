@@ -4627,3 +4627,180 @@ body.is-placing-patch .orbit-group {
   .settings-table td { padding: 6px 8px; }
   .settings-cell-btn { max-width: 132px; font-size: 11.5px; }
 }
+
+/* G59 PR-A: Compact two-row room panel, stable tabs, one pane, highlight-only roster */
+.sheet.is-room-chat .sheet-head {
+  padding: 10px 14px 8px;
+  gap: 8px;
+  align-items: center;
+  min-height: 52px;
+  flex: none;
+}
+.sheet.is-room-chat .sheet-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+}
+.sheet.is-room-chat #sheet-goals { display: none; }
+.sheet.is-room-chat .sheet-body {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+  min-height: 0;
+  flex: 1;
+}
+.sheet.is-room-chat .room-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 14px;
+  height: 39px;
+  padding: 0 14px;
+  margin: 0;
+  border-bottom: 1px solid var(--glass-edge);
+  flex: none;
+  background: transparent;
+}
+.sheet.is-room-chat .room-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 100%;
+  padding: 0 2px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 13px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.sheet.is-room-chat .room-tab:hover {
+  color: var(--text);
+  background: transparent;
+}
+.sheet.is-room-chat .room-tab.is-active,
+.sheet.is-room-chat .room-tab[aria-pressed="true"] {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+}
+.sheet.is-room-chat .room-tab-count {
+  font-size: 12px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.sheet.is-room-chat .room-tab.has-dot::after {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--blocker, #ffb974);
+  margin-left: 2px;
+}
+.sheet.is-room-chat .room-pane {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 8px 14px 14px;
+}
+.sheet.is-room-chat .room-thread {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 6px 14px 0;
+}
+.room-members-pane .management-member {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 6px;
+  border-bottom: 1px solid var(--glass-edge);
+  border-left: 2px solid transparent;
+}
+.room-members-pane .management-member.is-selected {
+  background: var(--accent-soft);
+  border-left-color: var(--accent);
+}
+.room-members-pane .member-row {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 4px;
+  border: 0;
+  background: transparent;
+}
+.room-members-pane .row-name-col {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  gap: 1px;
+}
+.room-members-pane .row-name-col .row-name,
+.room-members-pane .row-name-col .row-state {
+  max-width: 100%;
+}
+.room-members-pane .member-row-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.row-model-unavail {
+  font-size: 12px;
+  color: var(--text-3);
+  white-space: nowrap;
+  padding: 0 4px;
+}
+.unlinked-workers-label {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--text-3);
+  padding: 14px 6px 4px;
+}
+.room-members-pane .management-member.is-unlinked-worker {
+  color: var(--text-2);
+}
+.room-notices-pane .room-notices-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.room-goals-pane .room-goal-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.management-quick-row {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+@media (max-width: 560px) {
+  .sheet.is-room-chat .room-tabs {
+    gap: 8px;
+    justify-content: space-between;
+    padding: 0 10px;
+  }
+  .sheet.is-room-chat .room-tab { font-size: 12.5px; }
+  .room-members-pane .management-member {
+    flex-wrap: wrap;
+    padding: 8px 4px;
+  }
+  .room-members-pane .member-row-tools {
+    width: 100%;
+    padding-left: 26px;
+    justify-content: flex-end;
+  }
+}
