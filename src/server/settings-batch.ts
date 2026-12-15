@@ -313,7 +313,7 @@ export function admitSettingsBatch<Role>(store: ServerStore, env: () => ModelEnv
     }
     for (const role of roles) {
       rows.push({ item_key: "role:" + role.room_id, kind: "role", worker_id: null, room_id: role.room_id, confirmation: null,
-        payload_json: JSON.stringify(role), status: "applying", timing: null, error: null });
+        payload_json: JSON.stringify(role), status: "queued", timing: null, error: null });
     }
     store.db.prepare(`INSERT INTO settings_batches (operation_id, actor, payload_hash, status, total_targets, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)`).run(operationId, actor, payloadHash,
@@ -327,6 +327,13 @@ export function admitSettingsBatch<Role>(store: ServerStore, env: () => ModelEnv
       queued: rows.filter(r => r.status === "queued").length });
     return { operation_id: operationId, roles, replay: false };
   });
+}
+
+/** Reserves one room's role edit right before dispatch (queued -> applying). Never dispatches twice. */
+export function claimRoleItem(store: ServerStore, operationId: string, roomId: string, at: string): boolean {
+  const res = store.db.prepare(`UPDATE settings_batch_items SET status = 'applying', updated_at = ?
+    WHERE operation_id = ? AND item_key = ? AND status = 'queued'`).run(at, operationId, "role:" + roomId);
+  return res.changes === 1;
 }
 
 /** Records the outcome of one room's role edit. Only an applying item moves, so a replay cannot rewrite it. */
@@ -389,10 +396,16 @@ function project(store: BatchReader, batch: BatchRow, rows: ItemRow[], now: numb
         }
       }
       if (status !== row.status || error !== row.error) changed.push({ ...row, status, error });
-    } else if (row.kind === "role" && status === "applying" && now - Date.parse(row.updated_at) > ROLE_OUTCOME_GRACE_MS) {
-      // The portal stopped before recording this room. Report it uncertain; never apply it again.
-      status = "uncertain";
-      error = "The outcome of this role change is unknown. Check the room's roles before changing them again.";
+    } else if (row.kind === "role" && (status === "applying" || status === "queued") && now - Date.parse(row.updated_at) > ROLE_OUTCOME_GRACE_MS) {
+      if (status === "applying") {
+        // The portal stopped after dispatching this room, before recording its result. Report uncertain; never replay.
+        status = "uncertain";
+        error = "The outcome of this role change is unknown. Check the room's roles before changing them again.";
+      } else {
+        // The portal stopped before dispatching this room. Report not applied; never replay automatically.
+        status = "failed";
+        error = "The portal stopped before applying this room's roles.";
+      }
       changed.push({ ...row, status, error });
     }
     return { item_key: row.item_key, kind: row.kind, worker_id: row.worker_id, room_id: row.room_id,

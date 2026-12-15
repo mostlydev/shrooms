@@ -15,6 +15,7 @@ import { serverPaths } from "../src/server/run.js";
 import {
   admitSettingsBatch,
   batchReader,
+  claimRoleItem,
   previewModelBatch,
   recentSettingsBatches,
   recordRoleResult,
@@ -224,18 +225,29 @@ describe("durable settings batches", () => {
     expect(store.db.prepare("SELECT COUNT(*) AS n FROM settings_batches").get()).toEqual({ n: 0 });
   });
 
-  it("records each role room once and reports a room the portal never finished as unknown, not retried", () => {
+  it("reserves each role room once via queued->applying CAS, reports dispatched-unrecorded as uncertain and never-reached as failed without replay", () => {
     const { store } = fleet(0);
-    const roles = [{ room_id: "a", expected_version: 1, changes: [] }, { room_id: "b", expected_version: 2, changes: [] }];
+    const roles = [
+      { room_id: "a", expected_version: 1, changes: [] },
+      { room_id: "b", expected_version: 2, changes: [] },
+      { room_id: "c", expected_version: 3, changes: [] }
+    ];
     const admitted = admitSettingsBatch(store, () => { throw new Error("no model rows, no census"); }, { items: [], role_batches: roles },
       "op-roles", OPERATOR, AT);
-    expect(admitted.roles.map(r => r.room_id)).toEqual(["a", "b"]);
+    expect(admitted.roles.map(r => r.room_id)).toEqual(["a", "b", "c"]);
+    expect(claimRoleItem(store, "op-roles", "a", AT)).toBe(true);
+    expect(claimRoleItem(store, "op-roles", "a", AT)).toBe(false);
     recordRoleResult(store, "op-roles", "a", "applied", null, AT);
     recordRoleResult(store, "op-roles", "a", "failed", "late", AT);
-    expect(settingsBatchStatus(store, "op-roles", AT).items.map(i => [i.room_id, i.status])).toEqual([["a", "applied"], ["b", "applying"]]);
+    expect(claimRoleItem(store, "op-roles", "b", AT)).toBe(true);
+    // Room c stays queued (never reached before crash).
+    expect(settingsBatchStatus(store, "op-roles", AT).items.map(i => [i.room_id, i.status])).toEqual([
+      ["a", "applied"], ["b", "applying"], ["c", "queued"]
+    ]);
     const status = settingsBatchStatus(store, "op-roles", "2026-12-15T12:10:00.000Z");
-    expect(status.items[1]).toMatchObject({ status: "uncertain", error: expect.stringMatching(/unknown/) });
-    expect(status.counts.uncertain).toBe(1);
+    expect(status.items[1]).toMatchObject({ room_id: "b", status: "uncertain", error: expect.stringMatching(/unknown/) });
+    expect(status.items[2]).toMatchObject({ room_id: "c", status: "failed", error: expect.stringMatching(/stopped before applying/) });
+    expect(status.counts).toMatchObject({ applied: 1, uncertain: 1, failed: 1 });
     expect(admitSettingsBatch(store, () => { throw new Error("unused"); }, { items: [], role_batches: roles }, "op-roles", OPERATOR, AT))
       .toMatchObject({ roles: [], replay: true });
   });

@@ -13650,12 +13650,25 @@ test("G54 real unstubbed Portal.act + reserveAction: first Settings Apply reache
   const base = fixtureSnapshot();
   const mkCat = (workerId: string, fence: string) => ({
     worker_id: workerId, fence, supported: true, configured: "m1", thread: "m1", thread_source: "observed" as const, default_model: "m1",
-    choices: [{ id: "m1", label: "M1", applies_live: true }, { id: "m2", label: "M2", applies_live: true }],
+    choices: [
+      { id: "m1", label: "M1", applies_live: true },
+      { id: "m2", label: "M2", applies_live: true },
+      { id: "m3", label: "M3", applies_live: true }
+    ],
     catalog: { digest: `dig-${fence}`, timing: "when_idle" as const, refresh_status: "fresh" as const, refresh_mode: "live" as const }
   });
   const m1 = mkCat("w-1", "f-1");
   const rooms = [
-    { id: "r1", name: "Room 1", path: "/tmp/r1", state: "idle", agents: [{ id: "codex:c1", harness: "codex", state: "idle", worker_id: "w-1", model: m1 }], roles: { version: 1, palette: [], room_defaults: {}, user_defaults: {}, bundled_defaults: {}, members: {} } }
+    {
+      id: "r1", name: "Room 1", path: "/tmp/r1", state: "idle",
+      agents: [{ id: "codex:c1", harness: "codex", state: "idle", worker_id: "w-1", model: m1 }],
+      roles: {
+        version: 1,
+        palette: [{ id: "implementer", label: "Implementer", description: "" }, { id: "reviewer", label: "Reviewer", description: "" }],
+        room_defaults: {}, user_defaults: {}, bundled_defaults: {},
+        members: { "codex:c1": { assigned: null, effective: [], source: "none", inherited: [], inherited_source: "none", joined_at: "2026-12-15T10:00:00Z" } }
+      }
+    }
   ];
   const workers = [{ id: "w-1", harness: "codex", state: "idle", cwd: "/tmp/r1", model: m1 }];
 
@@ -13710,7 +13723,14 @@ test("G54 real unstubbed Portal.act + reserveAction: first Settings Apply reache
         applyPosts.push({ request_id: body.request_id, args: body.args, signal: init.signal });
         if (applyPostMode === "drop") throw new Error("socket reset");
         if (applyPostMode === "hang") {
-          return await new Promise((resolve) => { resolveHungApply = resolve; });
+          return await new Promise((resolve, reject) => {
+            resolveHungApply = resolve;
+            init.signal?.addEventListener("abort", () => {
+              const err = new Error("Aborted");
+              err.name = "AbortError";
+              reject(err);
+            });
+          });
         }
         return {
           ok: true, status: 200,
@@ -13775,11 +13795,14 @@ test("G54 real unstubbed Portal.act + reserveAction: first Settings Apply reache
   expect(applyPosts[1]!.request_id).toBe(firstOpId);
   expect(t.byKey("settings:reconcile-batch")).toBeUndefined();
 
-  // 4. Never-settling Apply response hits 15s deadline -> aborts signal, clears Applying, fences Apply, preserves opId,
-  //    then SSE settings_batches proves admission (clearing uncertainty with 0 extra POSTs) and late HTTP response is ignored!
+  // 4. Never-settling Apply hits 15s deadline -> while uncertain, user edits model to M3 + role to Reviewer ->
+  //    original M2+Implementer SSE receipt MUST NOT revert newer M3/Reviewer drafts!
   applyPostMode = "hang";
   await t.click(t.byKey("settings:cell:room:r1:agent:codex:c1:model")!);
   await t.click(t.byKey("settings-pop:model:m2")!);
+  await t.click(t.byKey("settings:cell:room:r1:agent:codex:c1:roles")!);
+  await t.click(t.byKey("settings-pop:role:implementer")!);
+  await t.click(t.byKey("settings-pop:done")!);
   await sleep(30);
   await t.click(t.byKey("settings:apply")!);
   await sleep(20);
@@ -13801,24 +13824,64 @@ test("G54 real unstubbed Portal.act + reserveAction: first Settings Apply reache
   expect(t.byKey("settings:apply")!.disabled).toBe(true);
   expect(t.byKey("settings:reconcile-batch")).toBeDefined();
 
-  // SSE proves admission despite the missing HTTP reply -> automatically reconciles with ZERO extra POSTs!
+  // Stage newer M3 model + newer Reviewer role while original M2+Implementer batch is uncertain!
+  await t.click(t.byKey("settings:cell:room:r1:agent:codex:c1:model")!);
+  await t.click(t.byKey("settings-pop:model:m3")!);
+  await t.click(t.byKey("settings:cell:room:r1:agent:codex:c1:roles")!);
+  await t.click(t.byKey("settings-pop:role:implementer")!); // uncheck implementer
+  await t.click(t.byKey("settings-pop:role:reviewer")!); // check reviewer
+  await t.click(t.byKey("settings-pop:done")!);
+  await sleep(30);
+  expect(t.byKey("settings:cell:room:r1:agent:codex:c1:model")!.textContent).toContain("M3");
+  expect(t.byKey("settings:cell:room:r1:agent:codex:c1:roles")!.textContent).toContain("Reviewer");
+
+  // Original M2+Implementer SSE receipt proves admission -> clears uncertainty, MUST preserve newer M3 & Reviewer drafts!
   const sseBatch = {
     operation_id: hungOpId, status: "active", created_at: "2026-12-15T19:01:00Z", updated_at: "2026-12-15T19:01:01Z",
-    counts: { total: 1, queued: 1, waiting_busy: 0, applying: 0, applied: 0, failed: 0, drifted: 0, blocked: 0, conflict: 0, superseded: 0 },
-    items: [{ item_key: "model:w-1", kind: "model", worker_id: "w-1", room_id: null, confirmation: "conf-w-1", status: "queued", worker_state: "idle", timing: "when_idle", target_model: "m2", target_effort: null, error: null, updated_at: "2026-12-15T19:01:01Z" }]
+    counts: { total: 2, queued: 1, waiting_busy: 0, applying: 0, applied: 1, failed: 0, drifted: 0, blocked: 0, conflict: 0, superseded: 0, uncertain: 0 },
+    items: [
+      { item_key: "model:w-1", kind: "model", worker_id: "w-1", room_id: null, confirmation: "conf-w-1", status: "queued", worker_state: "idle", timing: "when_idle", target_model: "m2", target_effort: null, error: null, updated_at: "2026-12-15T19:01:01Z" },
+      { item_key: "role:r1", kind: "role", worker_id: null, room_id: "r1", confirmation: null, status: "applied", worker_state: null, timing: null, target_model: null, target_effort: null, error: null, updated_at: "2026-12-15T19:01:01Z" }
+    ]
   };
   await t.pushFrame("settings_batches", [sseBatch]);
   await sleep(20);
   expect(t.byKey("settings:reconcile-batch")).toBeUndefined();
+  expect(t.byKey("settings:cell:room:r1:agent:codex:c1:model")!.textContent).toContain("M3");
+  expect(t.byKey("settings:cell:room:r1:agent:codex:c1:roles")!.textContent).toContain("Reviewer");
   expect(applyPosts).toHaveLength(3);
 
   // Late hung HTTP response arrives AFTER SSE reconciliation -> ignored cleanly with zero regression!
   resolveHungApply({ ok: false, status: 500, json: async () => { throw new Error("truncated"); } });
   await sleep(20);
   expect(t.byKey("settings:reconcile-batch")).toBeUndefined();
-  expect(applyPosts).toHaveLength(3);
+  expect(t.byKey("settings:cell:room:r1:agent:codex:c1:model")!.textContent).toContain("M3");
 
-  // 5. Distinct server-reported uncertain role outcome is surfaced clearly in #settings-batch-bar and NEVER auto-replayed!
+  // 5. SSE-first proof BEFORE the 15s deadline aborts the still-pending HTTP waiter immediately and clears Portal.busyReason()!
+  applyPostMode = "hang";
+  timers.clear();
+  await t.click(t.byKey("settings:apply")!); // submits M3 + Reviewer
+  await sleep(20);
+  expect(applyPosts).toHaveLength(4);
+  const sseFirstOpId = applyPosts[3]!.request_id;
+  expect(applyPosts[3]!.signal?.aborted).toBe(false);
+  expect((t.portal.busyReason as () => string)()).toContain("Wait for the current action");
+  const sseFirstBatch = {
+    operation_id: sseFirstOpId, status: "active", created_at: "2026-12-15T19:01:30Z", updated_at: "2026-12-15T19:01:31Z",
+    counts: { total: 2, queued: 1, waiting_busy: 0, applying: 0, applied: 1, failed: 0, drifted: 0, blocked: 0, conflict: 0, superseded: 0, uncertain: 0 },
+    items: [
+      { item_key: "model:w-1", kind: "model", worker_id: "w-1", room_id: null, confirmation: "conf-w-1", status: "queued", worker_state: "idle", timing: "when_idle", target_model: "m3", target_effort: null, error: null, updated_at: "2026-12-15T19:01:31Z" },
+      { item_key: "role:r1", kind: "role", worker_id: null, room_id: "r1", confirmation: null, status: "applied", worker_state: null, timing: null, target_model: null, target_effort: null, error: null, updated_at: "2026-12-15T19:01:31Z" }
+    ]
+  };
+  // Push SSE receipt BEFORE firing the 15s timer!
+  await t.pushFrame("settings_batches", [sseFirstBatch]);
+  await sleep(25);
+  expect(applyPosts[3]!.signal?.aborted).toBe(true);
+  expect((t.portal.busyReason as () => string)()).toBe("");
+  expect(t.byKey("settings:reconcile-batch")).toBeUndefined();
+
+  // 6. Distinct server-reported uncertain role outcome is surfaced clearly in #settings-batch-bar and NEVER auto-replayed!
   const uncertainRoleBatch = {
     operation_id: "op-role-uncertain", status: "complete", created_at: "2026-12-15T19:02:00Z", updated_at: "2026-12-15T19:04:01Z",
     counts: { total: 1, queued: 0, waiting_busy: 0, applying: 0, applied: 0, failed: 0, drifted: 0, blocked: 0, conflict: 0, superseded: 0, uncertain: 1 },
@@ -13827,5 +13890,5 @@ test("G54 real unstubbed Portal.act + reserveAction: first Settings Apply reache
   await t.pushFrame("settings_batches", [uncertainRoleBatch]);
   await sleep(20);
   expect(t.byKey("settings:batch-bar")!.textContent).toContain("1 uncertain (check before retrying)");
-  expect(applyPosts).toHaveLength(3); // ZERO automatic replay!
+  expect(applyPosts).toHaveLength(4); // ZERO automatic replay!
 });

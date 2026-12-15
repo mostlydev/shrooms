@@ -14,6 +14,7 @@ import {
 import { inspectServerState } from "../server/root.js";
 import {
   admitSettingsBatch,
+  claimRoleItem,
   previewModelBatch,
   recordRoleResult,
   settingsBatchStatus,
@@ -368,6 +369,7 @@ export async function applyPortalModelBatch(
         normalizeItems: (_context, env) => normalizeBatchKeeperInboxes(commands, store, env, input.items ?? [])
       });
     for (const role of admitted.roles) {
+      if (!claimRoleItem(store, operationId, role.room_id, now().toISOString())) continue;
       try {
         // Keep wake flushes off the admission response path so role outcomes persist immediately.
         await applyPortalRoomRoles(commands, dataDir, operator, [role], { deferWakes: true });

@@ -12147,7 +12147,12 @@
     if (!receipt || !receipt.operation_id) return;
     if (st && st.activeBatchSubmission && st.activeBatchSubmission.operationId === receipt.operation_id) {
       settingsClearTimeout(st.activeBatchSubmission.timerId);
+      var activeCtrl = st.activeBatchSubmission.abortCtrl;
       st.activeBatchSubmission = null;
+      // Abort the still-pending HTTP waiter when SSE proves admission first so Portal.act releases session.inFlight.
+      if (activeCtrl && typeof activeCtrl.abort === "function") {
+        try { activeCtrl.abort(); } catch (_e) { /* ignore */ }
+      }
     }
     if (typeof Portal.dismissRetry === "function") Portal.dismissRetry(receipt.operation_id);
     ui.settingsBatches.set(receipt.operation_id, receipt);
@@ -12170,15 +12175,56 @@
       if (it.kind === "model" && it.worker_id) {
         var p = planByWorker.get(it.worker_id);
         if (!p) return;
-        var rowIds = p.dirtyRows.map(function (r) { return r.rowId; });
+        var frozenRows = Array.isArray(p.frozenRowIntents)
+          ? p.frozenRowIntents
+          : list(p.dirtyRows).map(function (r) {
+            return {
+              rowId: r.rowId,
+              model: p.edit ? p.edit.model : undefined,
+              effort: p.edit ? p.edit.effort : undefined,
+              baseWorkerId: p.workerId,
+              baseKeeperInbox: str(r.keeperInbox)
+            };
+          });
+        var matchingRowIds = [];
+        var allRowsStillMatch = true;
+        if (st && st.drafts) {
+          frozenRows.forEach(function (fr) {
+            var d = st.drafts.get(fr.rowId);
+            if (!d) { allRowsStillMatch = false; return; }
+            var sameIntent = d.model === fr.model &&
+              d.effort === fr.effort &&
+              d.baseWorkerId === fr.baseWorkerId &&
+              d.baseKeeperInbox === fr.baseKeeperInbox;
+            if (sameIntent) matchingRowIds.push(fr.rowId);
+            else allRowsStillMatch = false;
+          });
+        }
         if (SETTINGS_ADMITTED_BATCH_STATUSES[str(it.status)]) {
           admittedModels += 1;
-          if (st) clearWorkerModelDrafts(st, it.worker_id, rowIds);
+          if (st && st.drafts) {
+            // Clear ONLY rows whose current draft still matches the frozen submitted intent; preserve newer drafts!
+            matchingRowIds.forEach(function (rid) {
+              var d = st.drafts.get(rid);
+              if (!d) return;
+              d.model = undefined;
+              d.effort = undefined;
+              d.preview = null;
+              d.applyError = "";
+              d.modelDrifted = false;
+              d.modelDriftReason = "";
+            });
+            var prevEntry = st.workerPreviews.get(it.worker_id);
+            if (allRowsStillMatch && prevEntry && prevEntry.key === p.key) {
+              cancelWorkerPreviewEntry(prevEntry);
+              st.workerPreviews.delete(it.worker_id);
+            }
+          }
         } else {
           isolatedIssues += 1;
           var errMsg = str(it.error) || ("Target " + str(it.status || "failed") + " — review and retry.");
-          if (st) {
-            rowIds.forEach(function (rid) {
+          if (st && st.drafts) {
+            matchingRowIds.forEach(function (rid) {
               var d = st.drafts.get(rid);
               if (!d) return;
               d.preview = null;
@@ -12189,7 +12235,7 @@
               }
             });
             var entry = st.workerPreviews.get(it.worker_id);
-            if (entry) {
+            if (allRowsStillMatch && entry && entry.key === p.key) {
               entry.status = it.status === "conflict" ? "conflict"
                 : it.status === "drifted" ? "drifted"
                 : it.status === "blocked" ? "blocked"
@@ -12202,31 +12248,56 @@
       } else if (it.kind === "role" && it.room_id) {
         var rb = roleByRoom.get(it.room_id);
         if (!rb) return;
+        var frozenRoles = Array.isArray(rb.frozenRoleItems)
+          ? rb.frozenRoleItems
+          : list(rb.rows).map(function (item) {
+            return {
+              rowId: item.row.rowId,
+              kind: item.kind,
+              roles: item.draft.roles === null ? null : item.draft.roles.slice(),
+              roomDefault: item.draft.roomDefault === null ? null : item.draft.roomDefault.slice()
+            };
+          });
         if (it.status === "applied" || it.status === "already_applied") {
-          admittedRoles += rb.rows.length;
-          if (st) {
-            rb.rows.forEach(function (item) {
-              if (item.kind === "agent") {
-                item.draft.baseAssignedRoles = item.draft.roles === null ? null : item.draft.roles.slice();
-                item.draft.rolesTouched = false;
+          admittedRoles += frozenRoles.length;
+          if (st && st.drafts) {
+            frozenRoles.forEach(function (fr) {
+              var d = st.drafts.get(fr.rowId);
+              if (!d) return;
+              if (fr.kind === "agent") {
+                d.baseAssignedRoles = fr.roles === null ? null : fr.roles.slice();
+                if (sameRoleSelection(d.roles, fr.roles)) {
+                  d.rolesTouched = false;
+                  d.roleDrifted = false;
+                  d.roleDriftReason = "";
+                  d.applyError = "";
+                }
               } else {
-                item.draft.baseRoomDefaultRoles = item.draft.roomDefault === null ? null : item.draft.roomDefault.slice();
-                item.draft.roomDefaultTouched = false;
+                d.baseRoomDefaultRoles = fr.roomDefault === null ? null : fr.roomDefault.slice();
+                if (sameRoleSelection(d.roomDefault, fr.roomDefault)) {
+                  d.roomDefaultTouched = false;
+                  d.roleDrifted = false;
+                  d.roleDriftReason = "";
+                  d.applyError = "";
+                }
               }
-              item.draft.roleDrifted = false;
-              item.draft.roleDriftReason = "";
-              item.draft.applyError = "";
             });
           }
         } else {
           isolatedIssues += 1;
           var rMsg = str(it.error) || "Role update failed.";
-          if (st) {
-            rb.rows.forEach(function (item) {
-              item.draft.applyError = rMsg;
+          if (st && st.drafts) {
+            frozenRoles.forEach(function (fr) {
+              var d = st.drafts.get(fr.rowId);
+              if (!d) return;
+              var stillSame = fr.kind === "agent"
+                ? sameRoleSelection(d.roles, fr.roles)
+                : sameRoleSelection(d.roomDefault, fr.roomDefault);
+              if (!stillSame) return;
+              d.applyError = rMsg;
               if (it.status === "drifted") {
-                item.draft.roleDrifted = true;
-                item.draft.roleDriftReason = rMsg;
+                d.roleDrifted = true;
+                d.roleDriftReason = rMsg;
               }
             });
           }
@@ -12492,9 +12563,33 @@
     // Durable one-click batch admission path for live model + role changes (never includes restarts).
     if (!restartsOnly && analysis.useLiveBatchOnly && actionAvailable("models.batch_apply")) {
       st.confirmRestart = null;
-      var frozenLivePlans = analysis.readyLiveWorkerPlans.slice();
+      var frozenLivePlans = analysis.readyLiveWorkerPlans.map(function (plan) {
+        return Object.assign({}, plan, {
+          frozenRowIntents: plan.dirtyRows.map(function (r) {
+            var d = st.drafts.get(r.rowId);
+            return {
+              rowId: r.rowId,
+              model: d ? d.model : undefined,
+              effort: d ? d.effort : undefined,
+              baseWorkerId: d ? d.baseWorkerId : null,
+              baseKeeperInbox: d ? d.baseKeeperInbox : ""
+            };
+          })
+        });
+      });
       var frozenBatchRoles = analysis.readyRoleRooms.size > 0
-        ? Array.from(analysis.readyRoleRooms.values())
+        ? Array.from(analysis.readyRoleRooms.values()).map(function (b) {
+          return Object.assign({}, b, {
+            frozenRoleItems: b.rows.map(function (item) {
+              return {
+                rowId: item.row.rowId,
+                kind: item.kind,
+                roles: item.draft.roles === null ? null : item.draft.roles.slice(),
+                roomDefault: item.draft.roomDefault === null ? null : item.draft.roomDefault.slice()
+              };
+            })
+          });
+        })
         : [];
       var liveGroupsNow = buildLiveSettingsSnapshot();
       var validLivePlans = [];
