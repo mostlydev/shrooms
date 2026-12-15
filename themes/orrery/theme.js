@@ -1521,6 +1521,7 @@
   var sheetTitle = byId("sheet-title");
   var sheetSub = byId("sheet-sub");
   var sheetBody = byId("sheet-body");
+  var roomBadgesEl = byId("room-badges");
   var sheetGoals = byId("sheet-goals");
   var sheetActions = byId("sheet-actions");
   var sheetClose = byId("sheet-close");
@@ -1580,7 +1581,10 @@
     portalRestart: { pending: false, launch: null, note: "", confirm: null },
     portalUpdate: { pending: false, note: "", confirm: null, dismissedFailure: null },
     roomId: null,
-    roomTab: "chat",
+    roomPanel: null,
+    selectedGoalKey: null,
+    goalListScroll: 0,
+    goalCriteriaOpen: new Set(),
     roomOpenEpoch: 0,
     keeperAlias: null,
     memberId: null,
@@ -2964,7 +2968,10 @@
     ui.startRoomPanelEl = null;
     ui.roomId = roomId;
     ui.roomOpenEpoch = (ui.roomOpenEpoch || 0) + 1;
-    ui.roomTab = "chat";
+    ui.roomPanel = null;
+    ui.selectedGoalKey = null;
+    ui.goalListScroll = 0;
+    ui.goalCriteriaOpen.clear();
     ui.showRoster = false;
     // G59: fresh open or reopen evicts ordinary saved pause/page and starts Following at newest.
     readingPositions.delete(roomId);
@@ -3040,7 +3047,7 @@
       if (ui.messageLoadSeq.get(roomId) !== reqSeq) return;
       ui.messagesLoaded.add(roomId);
       ui.messageErrors.delete(roomId);
-      if (ui.roomId === roomId && ui.roomTab === "chat" &&
+      if (ui.roomId === roomId &&
           ui.roomThread && ui.roomThread.roomId === roomId &&
           !ui.roomThread.paused && !ui.roomThread.end) {
         ui.roomThread.jump = true;
@@ -3435,6 +3442,11 @@
     });
     var returnAlias = ui.keeperAlias === alias ? alias : null;
     ui.roomId = null;
+    ui.roomPanel = null;
+    ui.selectedGoalKey = null;
+    ui.goalListScroll = 0;
+    ui.goalCriteriaOpen.clear();
+    ui.showRoster = false;
     ui.keeperAlias = null;
     ui.memberId = null;
     ui.showMap = false;
@@ -3735,6 +3747,11 @@
       ? Boolean(exitState.preserveExplicitCamera)
       : Boolean(ui.framingOverride);
     ui.roomId = null;
+    ui.roomPanel = null;
+    ui.selectedGoalKey = null;
+    ui.goalListScroll = 0;
+    ui.goalCriteriaOpen.clear();
+    ui.showRoster = false;
     ui.keeperAlias = null;
     ui.memberId = null;
     ui.showMap = false;
@@ -3841,11 +3858,12 @@
     if (!room) return;
     var agent = list(room.agents).find(function (entry) { return entry.id === memberId; });
     if (!agent || typeof Portal.addLeadingMention !== "function") return;
-    if (ui.roomTab !== "chat") {
-      ui.roomTab = "chat";
+    if (ui.roomPanel) {
+      ui.roomPanel = null;
+      ui.selectedGoalKey = null;
       ui.showRoster = false;
-      ui.roomOpenEpoch = (ui.roomOpenEpoch || 0) + 1;
-      readingPositions.delete(room.id);
+      ui.inviteRoom = null;
+      ui.inviteOpener = null;
     }
     var view = composeView();
     var draftKey = view ? composeDraftKey(view) : null;
@@ -4769,7 +4787,8 @@
       members.type = "button";
       members.addEventListener("click", function () {
         openRoom(target.room);
-        ui.roomTab = "members";
+        ui.roomPanel = "members";
+        ui.selectedGoalKey = null;
         ui.showRoster = true;
         render();
         focusKey("tab-members");
@@ -5478,7 +5497,7 @@
     if (!targets || ui.visit) return;
     ui.visit = {
       target: roomId, ids: new Set(targets.map(function (n) { return n.id; })),
-      room: ui.roomId, roomTab: ui.roomTab, keeper: ui.keeperAlias, member: ui.memberId, map: ui.showMap, roster: ui.showRoster,
+      room: ui.roomId, roomPanel: ui.roomPanel, keeper: ui.keeperAlias, member: ui.memberId, map: ui.showMap, roster: ui.showRoster,
       inbox: ui.keeperAlias ? keeperInbox(ui.keeperAlias) : null, key: key, y: root.scrollY || 0, page: body.scrollTop, edge: edges.scrollLeft,
       dock: needsList.scrollTop, sheet: sheetBody.scrollTop,
       reading: ui.reading, tools: ui.roomThread?.tools?.scrollTop, position: threadPosition(ui.roomThread),
@@ -5506,8 +5525,9 @@
     ui.keeperAlias = data.keepers.has(saved.keeper) && keeperInbox(saved.keeper) === saved.inbox ? saved.keeper : null;
     ui.memberId = saved.member;
     ui.showMap = saved.map;
-    ui.roomTab = saved.roomTab || (saved.roster ? "members" : "chat");
-    ui.showRoster = ui.roomTab === "members";
+    ui.roomPanel = saved.roomPanel || (saved.roster ? "members" : null);
+    ui.selectedGoalKey = null;
+    ui.showRoster = ui.roomPanel === "members";
     ui.field = null;
     ui.reading = saved.reading;
     ui.returnPosition = saved.position;
@@ -5706,7 +5726,7 @@
     needsToggle.setAttribute("aria-label", canFold ? (ui.showNeeds ? "Collapse attention items" : "Expand attention items") : heading);
     keep(needsToggle, "needs-toggle");
     dockEl.classList.toggle("is-folded", needsList.hidden);
-    dockEl.classList.toggle("is-answering", Boolean(ui.dockAnswer));
+    dockEl.classList.toggle("is-answering", dockAnswering);
     dockEl.classList.toggle("is-visit", Boolean(visit));
     keep(needsHeading, "needs-heading");
     needsList.textContent = "";
@@ -5989,7 +6009,8 @@
         if (!more) {
           selectMember(agent.id);
         } else {
-          ui.roomTab = "members";
+          ui.roomPanel = "members";
+          ui.selectedGoalKey = null;
           ui.showRoster = true;
           render();
           focusKey("tab-members");
@@ -12805,149 +12826,321 @@
     return section;
   }
 
-  function roomOpenGoalCount(room) {
-    var goals = list(room.goals).filter(function (goal) { return goal.status === "open"; });
-    var shared = list(data.shared_goals).filter(function (goal) {
-      return goal && goal.status === "open" && list(goal.rooms).indexOf(room.id) >= 0;
+  function roomNoticesSplit(room) {
+    var actionable = [];
+    var informational = [];
+    if (!room) return { actionable: actionable, informational: informational };
+    list(data.needs).forEach(function (need) {
+      if (!need || need.room_id !== room.id) return;
+      if (need.informational) informational.push(need);
+      else actionable.push(need);
     });
-    return goals.length + shared.length;
+    return { actionable: actionable, informational: informational };
   }
 
-  function goalsTabBlock(room) {
-    var goals = list(room.goals).filter(function (goal) { return goal.status === "open"; });
-    var shared = list(data.shared_goals).filter(function (goal) {
-      return goal && goal.status === "open" && list(goal.rooms).indexOf(room.id) >= 0;
+  function roomAllOpenGoals(room) {
+    if (!room) return [];
+    var items = [];
+    list(data.shared_goals).forEach(function (goal) {
+      if (goal && goal.status === "open" && list(goal.rooms).indexOf(room.id) >= 0) {
+        items.push({ key: "shared:" + str(goal.id), kind: "shared", goal: goal });
+      }
     });
-    var section = el("section", "s-block room-goals-pane");
-    var cards = el("div", "room-goal-cards");
-    cards.id = "room-goal-cards";
-    if (goals.length === 0 && shared.length === 0) {
-      section.appendChild(emptyNote("No open goals in this room."));
-      return section;
+    list(room.goals).forEach(function (goal) {
+      if (goal && goal.status === "open") {
+        items.push({ key: "local:" + str(goal.id), kind: "local", goal: goal });
+      }
+    });
+    return items;
+  }
+
+  function roomOpenGoalCount(room) {
+    return roomAllOpenGoals(room).length;
+  }
+
+  function badgeKeyForPanel(panel) {
+    if (panel === "goals") return "tab-goals";
+    if (panel === "needs") return "tab-notices";
+    if (panel === "members") return "tab-members";
+    return null;
+  }
+
+  function hideRoomPanel(restoreFocus) {
+    var prev = ui.roomPanel;
+    if (!prev) return false;
+    ui.roomPanel = null;
+    ui.selectedGoalKey = null;
+    ui.showRoster = false;
+    ui.field = null;
+    ui.inviteRoom = null;
+    ui.inviteOpener = null;
+    if (ui.dockAnswer && ui.dockAnswer.surface === "notices" && ui.roomId && ui.dockAnswer.roomId === ui.roomId && !ui.visit) {
+      ui.dockAnswer = null;
     }
-    shared.forEach(function (goal) {
-      var card = el("div", "goal is-shared");
-      var top = el("div", "goal-top");
-      top.appendChild(el("span", null, "Shared goal" + (goal.set ? " · " + goal.set : "")));
-      if (typeof goal.total_goals === "number") top.appendChild(el("span", null, (goal.closed_goals || 0) + "/" + goal.total_goals + " closed"));
-      card.appendChild(top);
-      card.appendChild(el("p", "goal-body", str(goal.title)));
-      if (goal.done_when) card.appendChild(el("p", "goal-done", "Done when: " + goal.done_when));
-      cards.appendChild(card);
+    render();
+    if (restoreFocus) {
+      var targetKey = badgeKeyForPanel(prev);
+      if (targetKey) focusKey(targetKey);
+    }
+    return true;
+  }
+
+  function toggleRoomPanel(panel) {
+    if (ui.roomPanel === panel) {
+      hideRoomPanel(true);
+      return;
+    }
+    if (panel !== "needs" && ui.dockAnswer && ui.dockAnswer.surface === "notices" && ui.roomId && ui.dockAnswer.roomId === ui.roomId && !ui.visit) {
+      ui.dockAnswer = null;
+    }
+    ui.roomPanel = panel;
+    ui.selectedGoalKey = null;
+    ui.goalListScroll = 0;
+    ui.field = null;
+    ui.inviteRoom = null;
+    ui.inviteOpener = null;
+    ui.showRoster = panel === "members";
+    render();
+    var targetKey = badgeKeyForPanel(panel);
+    if (targetKey) focusKey(targetKey);
+  }
+
+  function backToGoalList() {
+    var prevKey = ui.selectedGoalKey;
+    if (!prevKey) return false;
+    ui.selectedGoalKey = null;
+    ui.field = null;
+    render();
+    if (ui.roomFlyListEl) ui.roomFlyListEl.scrollTop = ui.goalListScroll || 0;
+    if (!focusKey("goal-row:" + prevKey)) focusKey("tab-goals");
+    return true;
+  }
+
+  function svgBadgeIcon(kind) {
+    var d = kind === "goals"
+      ? "M5 21V4m0 1Q10 1 13 5T21 4V14Q17 17 13 14T5 14"
+      : kind === "needs"
+        ? "M3 17h18l-2-3v-4a7 7 0 0 0-14 0v4zM10 20q2 3 4 0"
+        : kind === "members"
+          ? "M3 20v-2a6 5 0 0 1 12 0v2M5 7a4 4 0 1 0 8 0 4 4 0 0 0-8 0M16 4q6 4 0 8M17 14q5 1 4 6"
+          : kind === "right"
+            ? "M9 6l6 6-6 6"
+            : kind === "back"
+              ? "M10 6l-6 6 6 6M4 12h16"
+              : "M5 15l7-7 7 7";
+    var svg = svgEl("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" });
+    svg.appendChild(svgEl("path", { d: d }));
+    return svg;
+  }
+
+  function renderGoalDetail(room, entry) {
+    var wrap = el("div", "room-goal-detail");
+    var goal = entry.goal;
+    var meta = el("div", "room-goal-detail-meta");
+    if (entry.kind === "shared") {
+      meta.appendChild(el("span", "gid is-shared", "Shared" + (goal.set ? " · " + goal.set : "")));
+      if (typeof goal.total_goals === "number") {
+        meta.appendChild(el("span", null, (goal.closed_goals || 0) + "/" + goal.total_goals + " closed"));
+      }
+    } else {
+      meta.appendChild(el("span", "gid", str(goal.id)));
+      if (goal.needs_reconfirm) meta.appendChild(el("span", null, "reconfirm"));
+    }
+    wrap.appendChild(meta);
+    wrap.appendChild(el("h3", "room-goal-detail-title", str(goal.title)));
+    if (goal.done_when) {
+      var details = doc.createElement("details");
+      details.className = "goal-criteria";
+      var criteriaKey = room.id + "|" + entry.key;
+      if (ui.goalCriteriaOpen.has(criteriaKey)) details.open = true;
+      var summary = el("summary", null, "Done when");
+      keep(summary, "goal-criteria:" + entry.key);
+      details.appendChild(summary);
+      details.appendChild(el("p", "goal-criteria-body", str(goal.done_when)));
+      details.addEventListener("toggle", function () {
+        if (details.open) ui.goalCriteriaOpen.add(criteriaKey);
+        else ui.goalCriteriaOpen.delete(criteriaKey);
+      });
+      wrap.appendChild(details);
+    }
+    if (entry.kind === "local") {
+      goalActions(room, goal, wrap);
+    }
+    return wrap;
+  }
+
+  function buildGoalsFly(room, subhead, listEl) {
+    var all = roomAllOpenGoals(room);
+    if (!all.length) {
+      ui.selectedGoalKey = null;
+      listEl.appendChild(emptyNote("No open goals in this room."));
+      return;
+    }
+    var selected = ui.selectedGoalKey
+      ? all.find(function (entry) { return entry.key === ui.selectedGoalKey; }) || null
+      : null;
+    if (ui.selectedGoalKey && !selected) {
+      ui.selectedGoalKey = null;
+    }
+    var activeEntry = selected || (all.length === 1 ? all[0] : null);
+    if (activeEntry) {
+      if (all.length > 1) {
+        subhead.hidden = false;
+        var back = el("button", "room-fly-back");
+        back.type = "button";
+        back.appendChild(svgBadgeIcon("back"));
+        back.appendChild(el("span", null, "All goals"));
+        keep(back, "goal-back");
+        back.addEventListener("click", function () { backToGoalList(); });
+        subhead.appendChild(back);
+      }
+      listEl.appendChild(renderGoalDetail(room, activeEntry));
+      return;
+    }
+    all.forEach(function (entry) {
+      var row = el("button", "room-goal-row");
+      row.type = "button";
+      keep(row, "goal-row:" + entry.key);
+      if (entry.kind === "shared") {
+        row.appendChild(el("span", "gid is-shared", "Shared"));
+        row.appendChild(el("span", "goal-row-title", str(entry.goal.title)));
+        if (typeof entry.goal.total_goals === "number") {
+          row.appendChild(el("span", "goal-row-meta", (entry.goal.closed_goals || 0) + "/" + entry.goal.total_goals));
+        }
+      } else {
+        row.appendChild(el("span", "gid", str(entry.goal.id)));
+        row.appendChild(el("span", "goal-row-title", str(entry.goal.title)));
+        if (entry.goal.needs_reconfirm) row.appendChild(el("span", "goal-row-meta", "reconfirm"));
+      }
+      var chev = svgBadgeIcon("right");
+      chev.setAttribute("class", "goal-row-chevron");
+      row.appendChild(chev);
+      row.addEventListener("click", function () {
+        ui.goalListScroll = listEl.scrollTop || 0;
+        ui.selectedGoalKey = entry.key;
+        ui.field = null;
+        render();
+        if (!focusKey("goal-back")) focusKey("goal-criteria:" + entry.key);
+      });
+      listEl.appendChild(row);
     });
-    goals.forEach(function (goal) {
-      var card = el("div", "goal");
-      var top = el("div", "goal-top");
-      top.appendChild(el("span", null, str(goal.id)));
-      if (goal.needs_reconfirm) top.appendChild(el("span", null, "reconfirm"));
-      card.appendChild(top);
-      card.appendChild(el("p", "goal-body", str(goal.title)));
-      if (goal.done_when) card.appendChild(el("p", "goal-done", "Done when: " + goal.done_when));
-      goalActions(room, goal, card);
-      cards.appendChild(card);
+  }
+
+  function renderNoticeItem(room, need, index) {
+    var kind = NEED_KINDS[need.kind] || UNKNOWN_NEED;
+    var item = el("li", "need is-" + kind.cls + (need.informational ? " is-informational" : ""));
+    item.setAttribute("data-need", String(index));
+    keep(item, "room-notice-row:" + need.id);
+    var blocker = dockBlocker(need, room);
+    var summary = Portal.needText(need, data);
+    if (blocker) item.appendChild(blockerMetaLine(room, blocker, false));
+    var row = el("div", "need-summary");
+    var glyph = svgEl("svg", { "class": "need-glyph", "viewBox": "0 0 16 16", "role": "img", "aria-label": kind.tag });
+    glyph.appendChild(svgEl("path", { d: kind.path }));
+    row.appendChild(glyph);
+    var caption = el("span", "need-caption");
+    var heldCommand = splitHeldDeliveryCommand(need, summary);
+    if (blocker) {
+      caption.appendChild(el("span", "need-text need-headline", str(blocker.title) || summary));
+    } else if (heldCommand) {
+      if (heldCommand.before) caption.appendChild(el("span", "need-text", heldCommand.before));
+      var commandChip = el("code", "need-cmd", heldCommand.command);
+      commandChip.title = heldCommand.command;
+      caption.appendChild(commandChip);
+      if (heldCommand.after) caption.appendChild(el("span", "need-text", heldCommand.after));
+    } else {
+      caption.appendChild(el("span", "need-text", summary));
+    }
+    row.appendChild(caption);
+    item.appendChild(row);
+    var heldWorker = need.kind === "held_worker" ? data.workers.get(need.subject_id) || null : null;
+    if (heldWorker && str(heldWorker.remedy)) item.title = str(heldWorker.remedy);
+    var fieldKey = blocker ? need.id : null;
+    var answering = blocker && ui.dockAnswer?.key === fieldKey && ui.dockAnswer.surface === "notices" && actionAvailable("blocker.answer");
+    var confirming = ui.dockConfirm && ui.dockConfirm.needId === need.id ? ui.dockConfirm : null;
+    var actions = el("span", "need-actions");
+    var destructive = [];
+    list(need.actions).forEach(function (name, actionIndex) {
+      if (typeof name !== "string" || (name === "blocker.answer" && answering)) return;
+      if (confirming && confirming.action === name) return;
+      var field = null;
+      if (blocker && name === "blocker.answer") {
+        field = function () {
+          ui.dockConfirm = null;
+          ui.dockAnswer = { key: fieldKey, roomId: room.id, needId: need.id, surface: "notices" };
+          render();
+          focusKey("field:" + fieldKey);
+        };
+      }
+      if (need.subject_id && name === "goal.close") {
+        field = function () {
+          ui.roomPanel = "goals";
+          ui.selectedGoalKey = "local:" + need.subject_id;
+          ui.showRoster = false;
+          openField("goal", room.id, need.subject_id);
+        };
+      }
+      var args = needArgs(need, name);
+      var button;
+      if (name === "worker.ack_reminder" && args && actionAvailable(name) && !retryFor(name, args)) {
+        button = el("button", "pill-btn" + (actionIndex === 0 ? " is-primary" : ""), actionLabel(name));
+        button.type = "button";
+        button.setAttribute("data-action", name);
+        showIntent(button, name, args, actionLabel(name));
+        button.addEventListener("click", function () {
+          if (button.disabled) return;
+          ui.dockAnswer = null;
+          ui.dockConfirm = { needId: need.id, action: name, args: args };
+          render();
+          focusKey("need-confirm:" + need.id);
+        });
+      } else {
+        var holdReason = need.hold && need.hold.reason;
+        var afterSignIn = name === "worker.resume" && (holdReason === "auth_required" || holdReason === "wrong_auth_mode");
+        button = actionButton(name, args, actionIndex === 0 && !DESTRUCTIVE_MENU_ACTIONS[name], field, afterSignIn ? "Resume after signing in" : null);
+      }
+      keep(button, name === "blocker.answer" && fieldKey ? "room-notice-open-" + fieldKey : "room-notice-action:" + need.id + ":" + name);
+      if (DESTRUCTIVE_MENU_ACTIONS[name]) {
+        button.classList.add("is-destructive");
+        destructive.push(button);
+      } else actions.appendChild(button);
     });
-    section.appendChild(cards);
-    return section;
+    destructive.forEach(function (button) { actions.appendChild(button); });
+    if (actions.children.length) item.appendChild(actions);
+    if (confirming) item.appendChild(dockConfirmBox(need, confirming));
+    if (blocker) {
+      var detail = dockBlockerBody(fieldKey, blocker, summary);
+      if (detail) item.appendChild(detail);
+      if (answering) item.appendChild(blockerAnswerBox(fieldKey, room.id, blocker.id, "notices"));
+    }
+    return item;
   }
 
   function noticesTabBlock(room) {
-    var roomNeeds = attentionByRoom().get(room.id) || [];
+    var split = roomNoticesSplit(room);
     var section = el("section", "s-block room-notices-pane");
-    if (!roomNeeds.length) {
+    if (!split.actionable.length && !split.informational.length) {
       section.appendChild(emptyNote("No active notices in this room."));
       return section;
     }
-    var listEl = el("ol", "needs-list room-notices-list");
-    roomNeeds.forEach(function (need, index) {
-      if (!need) return;
-      var kind = NEED_KINDS[need.kind] || UNKNOWN_NEED;
-      var item = el("li", "need is-" + kind.cls + (need.informational ? " is-informational" : ""));
-      item.setAttribute("data-need", String(index));
-      keep(item, "room-notice-row:" + need.id);
-      var blocker = dockBlocker(need, room);
-      var summary = Portal.needText(need, data);
-      if (blocker) item.appendChild(blockerMetaLine(room, blocker, false));
-      var row = el("div", "need-summary");
-      var glyph = svgEl("svg", { "class": "need-glyph", "viewBox": "0 0 16 16", "role": "img", "aria-label": kind.tag });
-      glyph.appendChild(svgEl("path", { d: kind.path }));
-      row.appendChild(glyph);
-      var caption = el("span", "need-caption");
-      var heldCommand = splitHeldDeliveryCommand(need, summary);
-      if (blocker) {
-        caption.appendChild(el("span", "need-text need-headline", str(blocker.title) || summary));
-      } else if (heldCommand) {
-        if (heldCommand.before) caption.appendChild(el("span", "need-text", heldCommand.before));
-        var commandChip = el("code", "need-cmd", heldCommand.command);
-        commandChip.title = heldCommand.command;
-        caption.appendChild(commandChip);
-        if (heldCommand.after) caption.appendChild(el("span", "need-text", heldCommand.after));
-      } else {
-        caption.appendChild(el("span", "need-text", summary));
-      }
-      row.appendChild(caption);
-      item.appendChild(row);
-      var heldWorker = need.kind === "held_worker" ? data.workers.get(need.subject_id) || null : null;
-      if (heldWorker && str(heldWorker.remedy)) item.title = str(heldWorker.remedy);
-      var fieldKey = blocker ? need.id : null;
-      var answering = blocker && ui.dockAnswer?.key === fieldKey && ui.dockAnswer.surface === "notices" && actionAvailable("blocker.answer");
-      var confirming = ui.dockConfirm && ui.dockConfirm.needId === need.id ? ui.dockConfirm : null;
-      var actions = el("span", "need-actions");
-      var destructive = [];
-      list(need.actions).forEach(function (name, actionIndex) {
-        if (typeof name !== "string" || (name === "blocker.answer" && answering)) return;
-        if (confirming && confirming.action === name) return;
-        var field = null;
-        if (blocker && name === "blocker.answer") {
-          field = function () {
-            ui.dockConfirm = null;
-            ui.dockAnswer = { key: fieldKey, roomId: room.id, needId: need.id, surface: "notices" };
-            render();
-            focusKey("field:" + fieldKey);
-          };
-        }
-        if (need.subject_id && name === "goal.close") {
-          field = function () {
-            ui.roomTab = "goals";
-            ui.showRoster = false;
-            openField("goal", room.id, need.subject_id);
-          };
-        }
-        var args = needArgs(need, name);
-        var button;
-        if (name === "worker.ack_reminder" && args && actionAvailable(name) && !retryFor(name, args)) {
-          button = el("button", "pill-btn" + (actionIndex === 0 ? " is-primary" : ""), actionLabel(name));
-          button.type = "button";
-          button.setAttribute("data-action", name);
-          showIntent(button, name, args, actionLabel(name));
-          button.addEventListener("click", function () {
-            if (button.disabled) return;
-            ui.dockAnswer = null;
-            ui.dockConfirm = { needId: need.id, action: name, args: args };
-            render();
-            focusKey("need-confirm:" + need.id);
-          });
-        } else {
-          var holdReason = need.hold && need.hold.reason;
-          var afterSignIn = name === "worker.resume" && (holdReason === "auth_required" || holdReason === "wrong_auth_mode");
-          button = actionButton(name, args, actionIndex === 0 && !DESTRUCTIVE_MENU_ACTIONS[name], field, afterSignIn ? "Resume after signing in" : null);
-        }
-        keep(button, name === "blocker.answer" && fieldKey ? "room-notice-open-" + fieldKey : "room-notice-action:" + need.id + ":" + name);
-        if (DESTRUCTIVE_MENU_ACTIONS[name]) {
-          button.classList.add("is-destructive");
-          destructive.push(button);
-        } else actions.appendChild(button);
+    var idx = 0;
+    if (split.actionable.length) {
+      var actList = el("ol", "needs-list room-notices-list");
+      split.actionable.forEach(function (need) {
+        if (need) actList.appendChild(renderNoticeItem(room, need, idx++));
       });
-      destructive.forEach(function (button) { actions.appendChild(button); });
-      if (actions.children.length) item.appendChild(actions);
-      if (confirming) item.appendChild(dockConfirmBox(need, confirming));
-      if (blocker) {
-        var detail = dockBlockerBody(fieldKey, blocker, summary);
-        if (detail) item.appendChild(detail);
-        if (answering) item.appendChild(blockerAnswerBox(fieldKey, room.id, blocker.id, "notices"));
+      section.appendChild(actList);
+    }
+    if (split.informational.length) {
+      if (split.actionable.length) {
+        section.appendChild(el("div", "room-fly-section-label", "Informational"));
       }
-      listEl.appendChild(item);
-    });
-    section.appendChild(listEl);
+      var infoList = el("ol", "needs-list room-notices-list is-informational-list");
+      split.informational.forEach(function (need) {
+        if (need) infoList.appendChild(renderNoticeItem(room, need, idx++));
+      });
+      section.appendChild(infoList);
+    }
     return section;
   }
 
@@ -12956,7 +13149,7 @@
     var fieldKey = "goal:" + goal.id;
     var actions = el("div", "alert-actions");
     if (goal.needs_reconfirm) actions.appendChild(actionButton("goal.confirm", goalConfirmArgs(room.id, goal.id), true));
-    var close = actionButton("goal.close", null, false, function () { openField("goal", room.id, goal.id); });
+    var close = actionButton("goal.close", null, false, function () { openField("goal", room.id, goal.id); }, "Resolve…");
     keep(close, "open-" + fieldKey);
     actions.appendChild(close);
     card.appendChild(actions);
@@ -13253,6 +13446,10 @@
   function threadPosition(thread) {
     if (!thread || !thread.node || thread.jump || atThreadEnd(thread.node)) return { pinned: true };
     var node = thread.node;
+    // Narrowing the sheet wraps messages. Widening it can also clamp scrollTop
+    // down even as the viewport shrinks. Reflow alone must not pause Follow.
+    if (thread.roomId && !thread.paused && !thread.end && !thread.pageTop &&
+        (node.clientWidth !== thread.readerWidth || node.scrollTop >= thread.scroll - 2)) return { pinned: true };
     var top = node.getBoundingClientRect?.().top;
     var anchor = typeof top === "number" ? Array.from(node.children).find(function (row) {
       return row.hasAttribute?.("data-message-seq") && row.getBoundingClientRect().bottom > top;
@@ -13323,13 +13520,6 @@
       });
     }
     thread.node = node;
-    var pill = readerButton("", "new-messages", jump);
-    pill.setAttribute("title", "Jump to latest and resume following");
-    pill.className = "reader-button new-messages";
-    var follow = readerButton("", "reader-follow", function () {
-      if (thread.end || thread.paused || !atThreadEnd(node)) jump();
-      else { thread.paused = true; thread.end = thread.last; update(); }
-    });
     function showPage(seq) {
       if (thread !== ui.roomThread) return;
       thread.end = seq;
@@ -13361,16 +13551,101 @@
       showPage(all[Math.min(all.length, stop + 50) - 1].seq);
     });
     newer.disabled = stop >= all.length;
-    bar.appendChild(pill);
-    bar.appendChild(follow);
-    bar.appendChild(older);
-    bar.appendChild(newer);
-    bar.appendChild(readerButton(ui.reading === view ? "Restore" : "Expand", "reader-expand", function () {
-      ui.reading = ui.reading === view ? null : view;
-      render();
-      focusKey("reader-expand");
-    }));
-    wrapper.appendChild(bar);
+    var pill, follow, expandBtn, roomHeaderControls = null;
+    if (room) {
+      var actStore = sheetHeaderState.actionNodes;
+      var nextScope = "room:" + room.id;
+      if (sheetHeaderState.scope !== nextScope) {
+        clearSheetHeaderState();
+        sheetHeaderState.scope = nextScope;
+      }
+      var pillEntry = actStore.get("room-new-messages");
+      if (!pillEntry) {
+        var pillBtn = el("button", "reader-button new-messages sheet-follow-btn", "");
+        pillBtn.type = "button";
+        pillBtn.setAttribute("title", "Jump to latest and resume following");
+        pillEntry = { node: pillBtn, onClick: null };
+        pillBtn.addEventListener("click", function () {
+          if (!isMountedHeaderControl(actStore, "room-new-messages", pillBtn, nextScope)) return;
+          if (pillEntry.onClick) pillEntry.onClick();
+        });
+        actStore.set("room-new-messages", pillEntry);
+      }
+      pillEntry.onClick = jump;
+      pill = pillEntry.node;
+      keep(pill, "new-messages");
+
+      var followEntry = actStore.get("room-reader-follow");
+      if (!followEntry) {
+        var followBtn = el("button", "reader-button sheet-follow-btn", "");
+        followBtn.type = "button";
+        followEntry = { node: followBtn, onClick: null };
+        followBtn.addEventListener("click", function () {
+          if (!isMountedHeaderControl(actStore, "room-reader-follow", followBtn, nextScope)) return;
+          if (followEntry.onClick) followEntry.onClick();
+        });
+        actStore.set("room-reader-follow", followEntry);
+      }
+      followEntry.onClick = function () {
+        if (thread.end || thread.paused || !atThreadEnd(node)) jump();
+        else { thread.paused = true; thread.end = thread.last; update(); }
+      };
+      follow = followEntry.node;
+      keep(follow, "reader-follow");
+
+      var expandEntry = actStore.get("room-reader-expand");
+      if (!expandEntry) {
+        var expBtn = el("button", "reader-button", "Expand");
+        expBtn.type = "button";
+        expandEntry = { node: expBtn, onClick: null };
+        expBtn.addEventListener("click", function () {
+          if (!isMountedHeaderControl(actStore, "room-reader-expand", expBtn, nextScope)) return;
+          if (expandEntry.onClick) expandEntry.onClick();
+        });
+        actStore.set("room-reader-expand", expandEntry);
+      }
+      expandEntry.onClick = function () {
+        ui.reading = ui.reading === view ? null : view;
+        render();
+        focusKey("reader-expand");
+      };
+      expandBtn = expandEntry.node;
+      setNodeTextIfChanged(expandBtn, ui.reading === view ? "Restore" : "Expand");
+      keep(expandBtn, "reader-expand");
+
+      roomHeaderControls = [pill, follow, expandBtn];
+      var topPager = el("div", "room-thread-pager");
+      topPager.hidden = older.disabled && !thread.error;
+      topPager.appendChild(older);
+      if (node.firstChild) node.insertBefore(topPager, node.firstChild);
+      else node.appendChild(topPager);
+      var botPager = el("div", "room-thread-pager");
+      botPager.hidden = newer.disabled;
+      botPager.appendChild(newer);
+      node.appendChild(botPager);
+      node.addEventListener("pointerdown", function () {
+        if (ui.roomPanel) hideRoomPanel(false);
+      });
+    } else {
+      pill = readerButton("", "new-messages", jump);
+      pill.setAttribute("title", "Jump to latest and resume following");
+      pill.className = "reader-button new-messages";
+      follow = readerButton("", "reader-follow", function () {
+        if (thread.end || thread.paused || !atThreadEnd(node)) jump();
+        else { thread.paused = true; thread.end = thread.last; update(); }
+      });
+      expandBtn = readerButton(ui.reading === view ? "Restore" : "Expand", "reader-expand", function () {
+        ui.reading = ui.reading === view ? null : view;
+        render();
+        focusKey("reader-expand");
+      });
+      bar.appendChild(pill);
+      bar.appendChild(follow);
+      bar.appendChild(older);
+      bar.appendChild(newer);
+      bar.appendChild(expandBtn);
+      wrapper.appendChild(bar);
+    }
     if (portal.historyFailed?.(kind, id) || (room ? ui.messageErrors.has(id) : ui.keeperThreadState === "failed")) {
       wrapper.appendChild(readerButton("History incomplete · Retry", "reader-retry", async function () {
         if (room) {
@@ -13389,14 +13664,14 @@
 
     function update() {
       var paused = Boolean(thread.paused || thread.end);
-      follow.textContent = paused ? "Paused" : "Following";
-      follow.setAttribute("aria-label", paused ? "Resume at latest message" : "Pause live following");
-      follow.setAttribute("aria-pressed", paused ? "false" : "true");
+      setNodeTextIfChanged(follow, paused ? (room ? "↓ Latest" : "Paused") : "Following");
+      setNodeAttrIfChanged(follow, "aria-label", paused ? "Resume at latest message" : "Pause live following");
+      setNodeAttrIfChanged(follow, "aria-pressed", paused ? "false" : "true");
       follow.classList.toggle("paused", paused);
       if (!paused) thread.seen = newest;
       pill.hidden = newest <= thread.seen;
       follow.hidden = !pill.hidden;
-      if (!pill.hidden) pill.textContent = all.filter(function (row) { return row.seq > thread.seen; }).length + " new ↓";
+      if (!pill.hidden) setNodeTextIfChanged(pill, all.filter(function (row) { return row.seq > thread.seen; }).length + " new ↓");
     }
     function jump() {
       thread.jump = true;
@@ -13426,10 +13701,11 @@
       if (room && !thread.paused && !thread.end && typeof root.requestAnimationFrame === "function") {
         var pinRoomId = room.id;
         root.requestAnimationFrame(function () {
-          if (ui.roomId !== pinRoomId || ui.roomTab !== "chat") return;
+          if (ui.roomId !== pinRoomId) return;
           if (ui.roomThread !== thread || thread.node !== node || thread.paused || thread.end || !thread.pinning) return;
           node.scrollTop = node.scrollHeight || 0;
           thread.scroll = node.scrollTop;
+          thread.readerWidth = node.clientWidth;
           thread.pinning = false;
           update();
         });
@@ -13443,8 +13719,10 @@
         : position.seq ? 0 : position.top;
     }
     thread.scroll = node.scrollTop;
+    thread.readerWidth = node.clientWidth;
     thread.jump = thread.pageTop = false;
     update();
+    return roomHeaderControls;
   }
 
   // Keeper conversation. An older shared client has no keeper threads; the view then keeps a quiet placeholder.
@@ -14466,7 +14744,8 @@
   var sheetHeaderState = {
     scope: null,
     subNodes: new Map(),
-    actionNodes: new Map()
+    actionNodes: new Map(),
+    badgeNodes: new Map()
   };
 
   function clearHeaderEntry(entry) {
@@ -14501,11 +14780,14 @@
   function clearSheetHeaderState() {
     sheetHeaderState.subNodes.forEach(clearHeaderEntry);
     sheetHeaderState.actionNodes.forEach(clearHeaderEntry);
+    sheetHeaderState.badgeNodes.forEach(clearHeaderEntry);
     sheetHeaderState.subNodes.clear();
     sheetHeaderState.actionNodes.clear();
+    sheetHeaderState.badgeNodes.clear();
     sheetHeaderState.scope = null;
     if (sheetSub) sheetSub.textContent = "";
     if (sheetActions) sheetActions.textContent = "";
+    if (roomBadgesEl) roomBadgesEl.textContent = "";
   }
 
   function reconcileChildren(parent, desired) {
@@ -14644,7 +14926,7 @@
     return existing;
   }
 
-  function renderRoomHeader(room, narrow) {
+  function renderRoomHeader(room, narrow, threadControls) {
     var nextScope = "room:" + room.id;
     if (sheetHeaderState.scope !== nextScope) {
       clearSheetHeaderState();
@@ -14654,6 +14936,8 @@
     var actStore = sheetHeaderState.actionNodes;
     var desiredSub = [];
     var activeSubKeys = new Set();
+    var sameKeeper = Boolean(room.keeper && str(room.keeper).trim().toLowerCase() === str(room.name).trim().toLowerCase());
+    sheetEl.classList.toggle("is-same-keeper", sameKeeper);
 
     if (!room.keeper) {
       var noKeeper = subStore.get("no-keeper");
@@ -14683,6 +14967,8 @@
       }
       linkEntry.ctx.roomId = room.id;
       linkEntry.ctx.alias = room.keeper;
+      linkEntry.node.className = "keeper-link" + (sameKeeper ? " is-same-identity" : "");
+      linkEntry.node.title = "Keeper · " + room.keeper;
       setNodeTextIfChanged(linkEntry.node, room.keeper);
       setNodeAttrIfChanged(linkEntry.node, "aria-label", "Open keeper " + room.keeper);
       keep(linkEntry.node, "keeper-link");
@@ -14727,32 +15013,12 @@
     reconcileChildren(sheetSub, desiredSub);
 
     var desiredActions = [];
-    if (ui.roomTab === "members" && roomInviteMenu(room)) {
-      var addBtn = actStore.get("invite-sheet");
-      if (!addBtn) {
-        var addRoomId = room.id;
-        var addScope = nextScope;
-        addBtn = el("button", "pill-btn invite-sheet-toggle", "+ Add");
-        addBtn.type = "button";
-        addBtn.setAttribute("aria-label", "Add member");
-        addBtn.setAttribute("aria-controls", "room-invite-picker");
-        addBtn.addEventListener("click", function () {
-          if (!isMountedHeaderControl(actStore, "invite-sheet", addBtn, addScope)) return;
-          var opening = ui.inviteRoom !== addRoomId;
-          ui.reading = null;
-          ui.inviteRoom = opening ? addRoomId : null;
-          ui.inviteOpener = opening ? "invite-sheet" : null;
-          render();
-          focusKey(opening ? "invite:mode" : "invite-sheet");
-        });
-        actStore.set("invite-sheet", addBtn);
-      }
-      setNodeAttrIfChanged(addBtn, "aria-expanded", ui.inviteRoom === room.id ? "true" : "false");
-      keep(addBtn, "invite-sheet");
-      desiredActions.push(addBtn);
-    } else if (actStore.has("invite-sheet")) {
+    if (actStore.has("invite-sheet")) {
       clearHeaderEntry(actStore.get("invite-sheet"));
       actStore.delete("invite-sheet");
+    }
+    if (Array.isArray(threadControls)) {
+      threadControls.forEach(function (ctrl) { if (ctrl) desiredActions.push(ctrl); });
     }
 
     if (isWorldMode()) {
@@ -14808,6 +15074,77 @@
     var menu = syncHeaderManagementTrigger(actStore, "room-menu", { kind: "room", room: room.id, id: room.id, label: room.name, sheet: true }, nextScope);
     if (menu) desiredActions.push(menu);
     reconcileChildren(sheetActions, desiredActions);
+  }
+
+  function renderRoomBadges(room) {
+    if (!roomBadgesEl) return;
+    if (!room) {
+      roomBadgesEl.hidden = true;
+      roomBadgesEl.textContent = "";
+      return;
+    }
+    var expectedScope = "room:" + room.id;
+    var badgeStore = sheetHeaderState.badgeNodes;
+    roomBadgesEl.hidden = false;
+    var goalCount = roomOpenGoalCount(room);
+    var noticesSplit = roomNoticesSplit(room);
+    var actionableCount = noticesSplit.actionable.length;
+    var infoCount = noticesSplit.informational.length;
+    var memberCount = list(room.agents).length;
+    var noticeLabel = actionableCount > 0 ? "Needs you" : "Notices";
+    var noticeCount = actionableCount > 0 ? actionableCount : infoCount;
+    var desired = [];
+
+    function syncBadge(panel, key, iconKind, label, count, warn) {
+      var entry = badgeStore.get(key);
+      if (!entry) {
+        var btn = el("button", "room-badge");
+        btn.type = "button";
+        btn.appendChild(svgBadgeIcon(iconKind));
+        var lbl = el("span", null, label);
+        var cnt = el("b", null, String(count));
+        btn.appendChild(lbl);
+        btn.appendChild(cnt);
+        btn.setAttribute("aria-controls", "room-fly");
+        entry = { node: btn, lbl: lbl, cnt: cnt };
+        btn.addEventListener("click", function () {
+          if (!isMountedHeaderControl(badgeStore, key, btn, expectedScope)) return;
+          toggleRoomPanel(panel);
+        });
+        badgeStore.set(key, entry);
+      }
+      entry.node.className = "room-badge" + (warn ? " is-warn" : "");
+      setNodeTextIfChanged(entry.lbl, label);
+      setNodeTextIfChanged(entry.cnt, String(count));
+      setNodeAttrIfChanged(entry.node, "aria-expanded", ui.roomPanel === panel ? "true" : "false");
+      keep(entry.node, key);
+      desired.push(entry.node);
+    }
+
+    syncBadge("goals", "tab-goals", "goals", "Goals", goalCount, false);
+    syncBadge("needs", "tab-notices", "needs", noticeLabel, noticeCount, actionableCount > 0);
+    syncBadge("members", "tab-members", "members", "Members", memberCount, false);
+
+    var hideEntry = badgeStore.get("room-fly-hide");
+    if (!hideEntry) {
+      var hideBtn = el("button", "room-fly-hide");
+      hideBtn.type = "button";
+      hideBtn.title = "Hide panel (Esc)";
+      hideBtn.setAttribute("aria-label", "Hide panel");
+      hideBtn.appendChild(svgBadgeIcon("hide"));
+      hideBtn.appendChild(el("span", null, "Hide"));
+      hideEntry = { node: hideBtn };
+      hideBtn.addEventListener("click", function () {
+        if (!isMountedHeaderControl(badgeStore, "room-fly-hide", hideBtn, expectedScope)) return;
+        hideRoomPanel(true);
+      });
+      badgeStore.set("room-fly-hide", hideEntry);
+    }
+    hideEntry.node.hidden = !ui.roomPanel;
+    keep(hideEntry.node, "room-fly-hide");
+    desired.push(hideEntry.node);
+
+    reconcileChildren(roomBadgesEl, desired);
   }
 
   function renderKeeperHeader(alias, keeper) {
@@ -15028,11 +15365,15 @@
     var currentThread = ui.roomThread?.view === view ? ui.roomThread : null;
     if (!currentThread) saveReadingPosition(ui.roomThread);
     var position = ui.returnPosition || threadPosition(currentThread);
-    var toolsScroll = currentThread?.tools?.scrollTop || 0;
+    var prevFlyList = currentThread ? ui.roomFlyListEl : null;
+    var prevFlyScope = currentThread ? ui.roomFlyScope : null;
+    var flyScroll = prevFlyList ? (prevFlyList.scrollTop || 0) : 0;
+    ui.roomFlyListEl = null;
+    ui.roomFlyScope = null;
     var sheetScroll = currentThread ? sheetBody.scrollTop : 0;
-    var goalScroll = currentThread ? sheetGoals.querySelector?.(".room-goal-cards")?.scrollTop || 0 : 0;
     sheetEl.hidden = !room && !alias;
     sheetEl.classList.toggle("is-room-chat", Boolean(room));
+    if (!room) sheetEl.classList.remove("is-same-keeper");
     sheetBody.textContent = "";
     sheetGoals.textContent = "";
     if (!room && !alias) clearSheetHeaderState();
@@ -15041,83 +15382,73 @@
       sheetEl.setAttribute("aria-label", "Room " + str(room.name));
       setNodeTextIfChanged(sheetTitle, str(room.name) || "room");
       var narrow = viewport().w < 900;
-      if (ui.roomTab !== "chat" && ui.roomTab !== "members" && ui.roomTab !== "goals" && ui.roomTab !== "notices") {
-        ui.roomTab = ui.showRoster ? "members" : "chat";
+      if (ui.roomPanel !== "goals" && ui.roomPanel !== "needs" && ui.roomPanel !== "members") {
+        ui.roomPanel = ui.showRoster ? "members" : null;
       }
-      ui.showRoster = ui.roomTab === "members";
-      renderRoomHeader(room, narrow);
-      var picker = renderInvitePicker(room);
-      var memberCount = list(room.agents).length;
-      var goalCount = roomOpenGoalCount(room);
-      var roomNoticeCount = (attentionByRoom().get(room.id) || []).length;
-      var tabs = el("nav", "reader-bar room-tabs");
-      tabs.setAttribute("aria-label", "Room views");
-      function addRoomTab(label, count, hasDot, key, active, run) {
-        var button = el("button", "reader-button room-tab" + (active ? " is-active" : "") + (hasDot ? " has-dot" : ""));
-        button.type = "button";
-        button.appendChild(el("span", null, label));
-        if (typeof count === "number") button.appendChild(el("small", "room-tab-count", String(count)));
-        keep(button, key);
-        button.setAttribute("aria-pressed", String(active));
-        button.addEventListener("click", function () {
-          ui.reading = null;
-          run();
-          render();
-          focusKey(key);
-        });
-        tabs.appendChild(button);
-      }
-      addRoomTab("Chat", null, false, "tab-conversation", ui.roomTab === "chat", function () {
-        var wasOther = ui.roomTab !== "chat";
-        ui.roomTab = "chat";
-        ui.showRoster = false;
-        ui.inviteRoom = null;
-        ui.inviteOpener = null;
-        if (wasOther) {
-          ui.roomOpenEpoch = (ui.roomOpenEpoch || 0) + 1;
-          readingPositions.delete(room.id);
-        }
-      });
-      addRoomTab("Members", memberCount, false, "tab-members", ui.roomTab === "members", function () {
-        ui.roomTab = "members";
-        ui.showRoster = true;
-      });
-      addRoomTab("Goals", goalCount, false, "tab-goals", ui.roomTab === "goals", function () {
-        ui.roomTab = "goals";
-        ui.showRoster = false;
-        ui.inviteRoom = null;
-        ui.inviteOpener = null;
-      });
-      addRoomTab("Notices", roomNoticeCount, roomNoticeCount > 0, "tab-notices", ui.roomTab === "notices", function () {
-        ui.roomTab = "notices";
-        ui.showRoster = false;
-        ui.inviteRoom = null;
-        ui.inviteOpener = null;
-      });
-      sheetBody.appendChild(tabs);
+      ui.showRoster = ui.roomPanel === "members";
+      if (composeForm) composeForm.hidden = false;
+      renderCompose(room, null);
+      var threadControls = renderThread(room, null, null, position);
+      renderRoomHeader(room, narrow, threadControls);
+      renderRoomBadges(room);
 
-      if (ui.roomTab === "chat") {
-        if (composeForm) composeForm.hidden = false;
-        renderCompose(room, null);
-        if (picker) sheetBody.appendChild(picker);
-        renderThread(room, null, null, position);
-      } else {
-        if (composeForm) composeForm.hidden = true;
-        var pane = el("div", "room-pane");
-        if (ui.roomTab === "members") {
-          pane.appendChild(membersBlock(room, picker));
-        } else if (ui.roomTab === "goals") {
-          pane.appendChild(goalsTabBlock(room));
-        } else if (ui.roomTab === "notices") {
-          pane.appendChild(noticesTabBlock(room));
+      if (ui.roomPanel) {
+        var fly = el("aside", "room-fly");
+        fly.id = "room-fly";
+        fly.setAttribute("aria-label", ui.roomPanel === "goals" ? "Goals" : ui.roomPanel === "needs" ? "Room notices" : "Members");
+        var subhead = el("div", "room-fly-subhead");
+        subhead.hidden = true;
+        var flyList = el("div", "room-fly-list");
+        if (ui.roomPanel === "goals") {
+          buildGoalsFly(room, subhead, flyList);
+        } else if (ui.roomPanel === "needs") {
+          flyList.appendChild(noticesTabBlock(room));
+        } else if (ui.roomPanel === "members") {
+          var picker = renderInvitePicker(room);
+          if (roomInviteMenu(room)) {
+            var mHead = el("div", "room-fly-members-head");
+            var addBtn = el("button", "pill-btn invite-sheet-toggle", "+ Add");
+            addBtn.type = "button";
+            addBtn.setAttribute("aria-label", "Add member");
+            addBtn.setAttribute("aria-controls", "room-invite-picker");
+            addBtn.setAttribute("aria-expanded", ui.inviteRoom === room.id ? "true" : "false");
+            keep(addBtn, "invite-sheet");
+            addBtn.addEventListener("click", function () {
+              var opening = ui.inviteRoom !== room.id;
+              ui.inviteRoom = opening ? room.id : null;
+              ui.inviteOpener = opening ? "invite-sheet" : null;
+              render();
+              focusKey(opening ? "invite:mode" : "invite-sheet");
+            });
+            mHead.appendChild(addBtn);
+            flyList.appendChild(mHead);
+          }
+          flyList.appendChild(membersBlock(room, picker));
         }
-        sheetBody.appendChild(pane);
-        pane.scrollTop = toolsScroll;
-        if (ui.roomThread) ui.roomThread.tools = pane;
+        fly.appendChild(subhead);
+        fly.appendChild(flyList);
+        sheetBody.appendChild(fly);
+        var nextFlyScope = room.id + "|" + ui.roomPanel + "|" + (ui.selectedGoalKey || "");
+        ui.roomFlyListEl = flyList;
+        ui.roomFlyScope = nextFlyScope;
+        flyList.scrollTop = prevFlyScope === nextFlyScope ? flyScroll : 0;
+        if (ui.roomThread) ui.roomThread.tools = flyList;
+      } else {
+        var inlinePicker = renderInvitePicker(room);
+        if (inlinePicker) {
+          var pickerFly = el("aside", "room-fly");
+          pickerFly.id = "room-fly";
+          pickerFly.setAttribute("aria-label", "Add member");
+          var pickerList = el("div", "room-fly-list");
+          pickerList.appendChild(inlinePicker);
+          pickerFly.appendChild(pickerList);
+          sheetBody.appendChild(pickerFly);
+        }
       }
       sheetBody.scrollTop = sheetScroll;
       return;
     }
+    renderRoomBadges(null);
     if (composeForm) composeForm.hidden = !alias;
     if (!alias) ui.roomThread = null;
     if (alias) {
@@ -15221,6 +15552,9 @@
     renderComposeDeliveries(view);
   }
   composeBody.addEventListener("input", composeEdited);
+  composeBody.addEventListener("focus", function () {
+    if (ui.roomPanel) hideRoomPanel(false);
+  });
   if (composeRoom) composeRoom.addEventListener("click", selectComposeRoom);
   if (composePrivate) composePrivate.addEventListener("click", selectComposePrivate);
   composeBody.addEventListener("click", function () { updateCompletions(); });
@@ -15369,6 +15703,10 @@
   function dockAnswerOwnsEscape(event) {
     var ans = ui.dockAnswer;
     if (!ans) return false;
+    if (ans.surface === "notices") {
+      var roomRow = keyed.get("room-notice-row:" + ans.needId);
+      return Boolean(roomRow && ui.roomPanel === "needs");
+    }
     if (!ui.visit && sheetOpen() && viewport().w < 900) return false;
     var row = keyed.get("need-row:" + ans.needId);
     if (!row) return false;
@@ -15381,11 +15719,17 @@
   function dismissDockAnswer() {
     var ans = ui.dockAnswer;
     if (!ans) return false;
+    var sendEntry = ui.blockerSends.get(ans.key);
+    if (sendEntry && sendEntry.status === "sending") return false;
     ui.drafts.delete(fieldDraftKey(ans.roomId, ans.key));
     ui.blockerTouched.delete(ans.key);
     ui.dockAnswer = null;
     render();
-    focusKey("open-" + ans.key);
+    if (ans.surface === "notices") {
+      if (!focusKey("room-notice-open-" + ans.key)) focusKey("tab-notices");
+    } else {
+      focusKey("open-" + ans.key);
+    }
     return true;
   }
 
@@ -15492,10 +15836,22 @@
       renderManagement();
       if (opener) focusKey(opener);
       if (typeof event.preventDefault === "function") event.preventDefault();
+      if (typeof event.stopPropagation === "function") event.stopPropagation();
+      return;
+    }
+    if (ui.inviteRoom) {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      if (typeof event.stopPropagation === "function") event.stopPropagation();
+      var inviteReturn = ui.inviteOpener || "invite-sheet";
+      ui.inviteRoom = null;
+      ui.inviteOpener = null;
+      render();
+      if (!focusKey(inviteReturn)) focusKey("invite-sheet");
       return;
     }
     if (ui.field) {
       if (typeof event.preventDefault === "function") event.preventDefault();
+      if (typeof event.stopPropagation === "function") event.stopPropagation();
       var fieldKey = ui.field;
       ui.field = null;
       render();
@@ -15504,20 +15860,45 @@
     }
     if (ui.dockConfirm) {
       if (typeof event.preventDefault === "function") event.preventDefault();
-      var confirmTarget = "need-action:" + ui.dockConfirm.needId + ":" + ui.dockConfirm.action;
+      if (typeof event.stopPropagation === "function") event.stopPropagation();
+      var confirmTarget = "room-notice-action:" + ui.dockConfirm.needId + ":" + ui.dockConfirm.action;
+      var dockTarget = "need-action:" + ui.dockConfirm.needId + ":" + ui.dockConfirm.action;
       ui.dockConfirm = null;
       render();
-      focusKey(confirmTarget);
+      if (!focusKey(confirmTarget)) focusKey(dockTarget);
       return;
     }
     if (dockAnswerOwnsEscape(event)) {
       if (typeof event.preventDefault === "function") event.preventDefault();
+      if (typeof event.stopPropagation === "function") event.stopPropagation();
       dismissDockAnswer();
       return;
     }
-    if (ui.visit) {
+    if (ui.roomId && ui.roomPanel) {
       if (typeof event.preventDefault === "function") event.preventDefault();
-      returnFromNeeds();
+      if (typeof event.stopPropagation === "function") event.stopPropagation();
+      var activeRoom = roomById(ui.roomId);
+      var allGoals = activeRoom ? roomAllOpenGoals(activeRoom) : [];
+      var detailEntry = ui.roomPanel === "goals"
+        ? (ui.selectedGoalKey
+          ? allGoals.find(function (entry) { return entry.key === ui.selectedGoalKey; }) || null
+          : (allGoals.length === 1 ? allGoals[0] : null))
+        : null;
+      var criteriaSummary = detailEntry ? keyed.get("goal-criteria:" + detailEntry.key) : null;
+      var openCriteria = criteriaSummary && criteriaSummary.parentNode && criteriaSummary.parentNode.open
+        ? criteriaSummary.parentNode
+        : null;
+      if (openCriteria) {
+        openCriteria.open = false;
+        if (activeRoom && detailEntry) ui.goalCriteriaOpen.delete(activeRoom.id + "|" + detailEntry.key);
+        if (criteriaSummary && typeof criteriaSummary.focus === "function") criteriaSummary.focus();
+        return;
+      }
+      if (ui.roomPanel === "goals" && ui.selectedGoalKey && allGoals.length > 1) {
+        backToGoalList();
+        return;
+      }
+      hideRoomPanel(true);
       return;
     }
     if (ui.trafficHoverId && !ui.trafficOpen) {
@@ -15546,21 +15927,14 @@
       }
       return;
     }
-    if (ui.inviteRoom) {
-      if (typeof event.preventDefault === "function") event.preventDefault();
-      var inviteReturn = ui.inviteOpener || "invite-sheet";
-      ui.inviteRoom = null;
-      ui.inviteOpener = null;
-      render();
-      if (!focusKey(inviteReturn)) focusKey("invite-sheet");
-      return;
-    }
     if (ui.startRoom || ((ui.archiveOpen || ui.keeperOpen) && (!ui.roomId || ui.showMap) && (!ui.keeperAlias || viewport().w >= 900))) {
       if (typeof event.preventDefault === "function") event.preventDefault();
       dismissFleetPanel(true);
       return;
     }
-    if (ui.roomId || ui.keeperAlias) {
+    // G59: bare Esc in an open room chat stays in the room (explicit Map or Close leaves).
+    // Keeper sheets still dismiss on bare Esc.
+    if (!ui.roomId && ui.keeperAlias) {
       if (typeof event.preventDefault === "function") event.preventDefault();
       closeAll();
     }

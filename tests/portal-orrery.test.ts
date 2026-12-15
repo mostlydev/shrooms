@@ -901,12 +901,12 @@ test("orrery renders needs, labels, the stick spoke, holds, queues and unknown s
   // Stale hold: amber ring on the orbit (no repeated text under it); room-local Notices tab shows room needs in place.
   expect(findAll([satellites[3]!], hasClass("ring-stale"))).toHaveLength(1);
   expect(findAll([satellites[3]!], hasClass("member-doing"))).toHaveLength(0);
-  expect(byKey("tab-notices")!.textContent).toBe("Notices6");
+  expect(byKey("tab-notices")!.textContent).toBe("Needs you6");
   expect(findAll([dom.byId.get("sheet-body")!], node => ["blocker.answer", "worker.resume"].includes(node.attributes.get("data-action") ?? ""))).toHaveLength(0);
   await click(byKey("tab-notices")!);
   expect(byKey("room-notice-row:blocker:room-a:b-1")).toBeDefined();
   expect(dom.byId.get("sheet")!.hidden).toBe(false);
-  await click(byKey("tab-conversation")!);
+  await click(byKey("room-fly-hide")!);
 
   // Messages from the room, labelled by harness, people by the shared client's username rule.
   const memberLabel = portal.memberLabel as (member: unknown, room: unknown) => string;
@@ -940,8 +940,11 @@ test("orrery renders needs, labels, the stick spoke, holds, queues and unknown s
   expect(dom.byId.get("compose-body")!.value).toBe("@claude:1a2b9f00 ");
   assertNoFullIdsInText(roots());
 
-  // Escape returns to the fleet.
+  // Bare Escape stays in the room; explicit close returns to the fleet.
   for (const fn of dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
+  await sleep(10);
+  expect(dom.document.body.className).toContain("is-focused");
+  await click(dom.byId.get("sheet-close")!);
   await sleep(10);
   expect(dom.document.body.className).not.toContain("is-focused");
   expect(dom.byId.get("focus-layer")!.hidden).toBe(true);
@@ -1206,6 +1209,20 @@ test("room chat opens at the latest, preserves reading position, and jumps on se
   await arrival(3);
   expect(thread().scrollTop).toBe(thread().scrollHeight);
   expect(pill().hidden).toBe(true);
+
+  // A narrower panel wraps existing messages without an upward scroll.
+  Object.defineProperty(thread(), "scrollHeight", { value: thread().scrollHeight + 700, configurable: true });
+  await view.resize();
+  expect(view.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
+  expect(thread().scrollTop).toBe(thread().scrollHeight);
+
+  // A width change can also clamp the previous offset before the resize handler runs.
+  Object.defineProperty(thread(), "clientWidth", { value: 390, configurable: true });
+  Object.defineProperty(thread(), "scrollHeight", { value: thread().scrollHeight + 500, configurable: true });
+  thread().scrollTop = 15;
+  await view.resize();
+  expect(view.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
+  expect(thread().scrollTop).toBe(thread().scrollHeight);
 
   thread().scrollTop = 12;
   await view.resize();
@@ -2030,9 +2047,14 @@ test("a drag survives stream frames and resizes and assigns once on drop", async
     options: { confirmed: false }
   }]);
   await t.answer({ ok: true, result: {}, request_id: "d-1" });
-  // Escape works again, which it does not during a drag.
+  // Escape dismisses room overlays again after drag (bare Escape stays in room; explicit close leaves).
   await t.click(t.byKey("room:room-a")!);
+  await t.click(t.byKey("tab-goals")!);
+  expect(t.byKey("tab-goals")!.attributes.get("aria-expanded")).toBe("true");
   for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
+  await sleep(10);
+  expect(t.byKey("tab-goals")!.attributes.get("aria-expanded")).toBe("false");
+  await t.click(t.dom.byId.get("sheet-close")!);
   await sleep(10);
   expect(t.dom.document.body.className).not.toContain("is-focused");
 });
@@ -3713,9 +3735,9 @@ test("Orrery room sheet F2: dock and member menus copy held CLI command, open go
   expect(t.byKey("copy-remedy:member|room-a|codex:5e6f7a8b")!.title).toBe("tt server resume w-codex");
   for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
 
-  // Item 12: Open goal card in Goals tab drops the redundant "open" status word (keeps "reconfirm" when needed).
+  // Item 12: Open goal detail in Goals overlay drops the redundant "open" status word (keeps "reconfirm" when needed).
   await t.click(t.byKey("tab-goals")!);
-  const goalTops = () => findAll([t.dom.byId.get("sheet-body")!], hasClass("goal-top"));
+  const goalTops = () => findAll([t.dom.byId.get("sheet-body")!], hasClass("room-goal-detail-meta"));
   expect(goalTops()).toHaveLength(1);
   expect(goalTops()[0]!.children.map(child => child._text)).toEqual(["g-1", "reconfirm"]);
   await t.pushFrame("room", {
@@ -3853,13 +3875,17 @@ test("dock blocker shows its question once while keeping distinct details, and d
   expect(t.dom.byId.get("focus-layer")!.hidden).toBe(false);
   expect(t.byKey("field:blocker:room-a:b-1")).toBeUndefined();
 
-  // When focus is inside the room sheet (outside the active dock row), Escape closes the room sheet and preserves the dock reply draft.
+  // When focus is inside the room sheet (outside the active dock row), bare Escape stays in the room and preserves the dock reply draft; explicit close exits while keeping the draft.
   await t.click(t.byKey("open-blocker:room-a:b-1")!);
   const desktopField = t.byKey("field:blocker:room-a:b-1")!;
   desktopField.value = "Keep desktop draft";
   for (const fn of desktopField.listeners.input ?? []) fn();
   t.dom.byId.get("compose-body")!.focus();
   for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", target: t.dom.byId.get("compose-body"), preventDefault() {} });
+  await sleep(10);
+  expect(t.dom.byId.get("focus-layer")!.hidden).toBe(false);
+  expect(t.byKey("field:blocker:room-a:b-1")!.value).toBe("Keep desktop draft");
+  await t.click(t.dom.byId.get("sheet-close")!);
   await sleep(10);
   expect(t.dom.byId.get("focus-layer")!.hidden).toBe(true);
   expect(t.byKey("field:blocker:room-a:b-1")!.value).toBe("Keep desktop draft");
@@ -3883,8 +3909,12 @@ test("narrow Orrery Escape from a room sheet closes the sheet without erasing a 
   expect(t.dom.byId.get("sheet-title")!._text).toBe("alpha");
   expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
 
-  // Escape from the room sheet closes the sheet and leaves the dock reply open with its draft intact.
+  // Bare Escape from the room sheet stays put without erasing the hidden dock reply draft; explicit close leaves the dock reply open with its draft intact.
   for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", target: t.byKey("sheet-close"), preventDefault() {} });
+  await sleep(10);
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
+  expect(t.byKey("field:blocker:room-a:b-1")!.value).toBe("Keep narrow draft");
+  await t.click(t.dom.byId.get("sheet-close")!);
   await sleep(10);
   expect(t.dom.byId.get("sheet")!.hidden).toBe(true);
   expect(t.byKey("field:blocker:room-a:b-1")!.value).toBe("Keep narrow draft");
@@ -6005,7 +6035,10 @@ test("an edge jump returns to the same room, draft, member and focus with Escape
   await t.click(edge);
   expect(t.dom.byId.get("sheet-title")!.textContent).toBe("beta");
   expect(t.body.value).toBe("");
+  // Bare Escape in ui.visit stays in the room; explicit Back returns to the same room, draft, member, and focus.
   for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
+  expect(t.dom.byId.get("sheet-title")!.textContent).toBe("beta");
+  await t.click(t.byKey("attention-back")!);
   expect(t.dom.byId.get("sheet-title")!.textContent).toBe("alpha");
   expect(t.body.value).toBe("Unsent note");
   expect(t.byKey("member:claude:1a2b9f00")!.attributes.get("aria-pressed")).toBe("true");
@@ -6111,7 +6144,7 @@ test("cap seats inspect a specific member without editing the room draft, includ
   expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("detail"))).toHaveLength(0);
   await t.click(t.byKey("tab-members")!);
   expect(t.byKey("row:claude:1a2b9f00")!.attributes.get("aria-pressed")).toBe("true");
-  await t.click(t.byKey("tab-conversation")!);
+  await t.click(t.byKey("room-fly-hide")!);
   expect(t.byKey("member-mention:claude:1a2b9f00")).toBeUndefined();
   const finder = t.byKey("room-find")!;
   finder.value = "room-b";
@@ -10075,7 +10108,7 @@ test("G54.1 discriminating click-time guards, bidirectional draft key, alias-onl
     const heldRow = t.byKey("row:grok:c1")!;
     expect(findAll([heldRow], hasClass("row-state")).map(n => n.textContent).join(" ")).toContain("auth_required");
     expect(findAll([heldRow], hasClass("row-note"))).toHaveLength(0);
-    await t.click(t.byKey("tab-conversation")!);
+    await t.click(t.byKey("room-fly-hide")!);
 
     // 1. Detached choice after reopening the SAME worker with UNCHANGED fence & choice (isolates isMountedModelPopoverControl).
     await t.click(t.byKey("focus-model:worker:w-a")!);
@@ -11332,12 +11365,11 @@ test("G59 PR-A: compact 2-row room panel with 4 stable tabs, highlight-only clic
     }
   });
 
-  // 1. Zero-count room still renders all 4 stable tabs (Chat, Members, Goals, Notices) with zero accordion / room-needs.
+  // 1. Zero-count room renders compact 3-badge row (Goals0, Notices0, Members0) with zero accordion / room-needs and always-mounted Chat.
   await t.click(t.byKey("room:room-zero")!);
-  expect(t.byKey("tab-conversation")!.textContent).toBe("Chat");
-  expect(t.byKey("tab-members")!.textContent).toBe("Members0");
   expect(t.byKey("tab-goals")!.textContent).toBe("Goals0");
   expect(t.byKey("tab-notices")!.textContent).toBe("Notices0");
+  expect(t.byKey("tab-members")!.textContent).toBe("Members0");
   expect(t.byKey("room-goals")).toBeUndefined();
   expect(t.byKey("room-needs")).toBeUndefined();
   await t.click(t.byKey("tab-goals")!);
@@ -11345,7 +11377,7 @@ test("G59 PR-A: compact 2-row room panel with 4 stable tabs, highlight-only clic
   await t.click(t.byKey("tab-notices")!);
   expect(t.dom.byId.get("sheet-body")!.textContent).toContain("No active notices");
 
-  // 2. Room A: stable 4 tabs with useful counts; explicit pause during initial late history load WINS.
+  // 2. Room A: stable 3-badge row with useful counts; explicit pause during initial late history load WINS.
   await t.click(t.byKey("room:room-a")!);
   expect(historyCalls).toBe(1);
   expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
@@ -11362,7 +11394,7 @@ test("G59 PR-A: compact 2-row room panel with 4 stable tabs, highlight-only clic
   expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
   expect(t.byKey("tab-members")!.textContent).toBe("Members3");
   expect(t.byKey("tab-goals")!.textContent).toBe("Goals2");
-  expect(t.byKey("tab-notices")!.textContent).toContain("Notices");
+  expect(t.byKey("tab-notices")!.textContent).toContain("Needs you");
 
   // Draft, scroll, and expanded reading state preserved across highlight-only clicks and deselect.
   const compose = t.dom.byId.get("compose-body")!;
@@ -11430,21 +11462,19 @@ test("G59 PR-A: compact 2-row room panel with 4 stable tabs, highlight-only clic
   for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
   await sleep(10);
 
-  // 4. Auto-Follow on Members -> Chat return and A -> B -> A reopen; draft stays intact.
-  await t.click(t.byKey("tab-conversation")!);
+  // 4. Overlay keeps Chat mounted (paused state preserved across overlay open/hide), while A -> B -> A reopen restores Auto-Follow and draft stays intact.
+  await t.click(t.byKey("room-fly-hide")!);
   const visibleMsgs = () => findAll([t.byKey("room-messages")!], hasClass("msg-body")).map(n => n.textContent);
   expect(visibleMsgs().at(-1)).toBe("Alpha 61");
-  // Pause via reader-follow, then switch to Members -> Chat -> Auto-Follow restores and pins newest!
+  // Pause via reader-follow, open Members overlay and Hide -> Chat stayed mounted and remains paused!
   await t.click(t.byKey("reader-follow")!);
   expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
   await t.click(t.byKey("tab-members")!);
-  await t.click(t.byKey("tab-conversation")!);
-  expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
+  await t.click(t.byKey("room-fly-hide")!);
+  expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
   expect(visibleMsgs().at(-1)).toBe("Alpha 61");
 
-  // Pause again, switch A -> B -> A -> Auto-Follow restores and draft stays intact.
-  await t.click(t.byKey("reader-follow")!);
-  expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+  // Switch A -> B -> A -> Auto-Follow restores and draft stays intact.
   await t.click(t.byKey("room:room-zero")!);
   await t.click(t.byKey("room:room-a")!);
   expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
@@ -11597,10 +11627,8 @@ test("G59 PR-A: stale room history fencing (both orders + retry), rAF pin/scroll
     flushRaf();
     expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
 
-    // Flush initial load render so messages are mounted, then trigger a clean Members -> Chat pin rAF.
-    await t.click(t.byKey("tab-members")!);
-    flushRaf();
-    await t.click(t.byKey("tab-conversation")!);
+    // Trigger a clean same-room reopen pin rAF.
+    await t.click(t.byKey("room:room-a")!);
     // Before rAF fires, thread.pinning is true and scrollTop === initial scrollHeight (3500).
     // Simulate layout growth (scrollHeight grows 3500 -> 4200, scrollTop stays 3500 -> NOT an upward scroll).
     const msgNodeA = t.byKey("room-messages")!;
@@ -11616,9 +11644,7 @@ test("G59 PR-A: stale room history fencing (both orders + retry), rAF pin/scroll
     expect(msgNodeA.scrollTop).toBe(initialPinnedTop + 700);
 
     // Direction B: upward user scroll BEFORE rAF fires MUST pause and win over rAF.
-    await t.click(t.byKey("tab-members")!);
-    flushRaf();
-    await t.click(t.byKey("tab-conversation")!);
+    await t.click(t.byKey("room:room-a")!);
     const msgNodeB = t.byKey("room-messages")!;
     msgNodeB.clientHeight = 200;
     msgNodeB.scrollTop = 120; // User scrolls UP sharply (< initial scrollHeight - 2)
@@ -11628,23 +11654,21 @@ test("G59 PR-A: stale room history fencing (both orders + retry), rAF pin/scroll
     expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
     expect(msgNodeB.scrollTop).toBe(120);
 
-    // F05 (tab switch): capture a pin rAF callback, switch away to Members before it runs, and verify firing the stale rAF does not mutate scrollTop.
-    await t.click(t.byKey("tab-members")!);
-    flushRaf();
-    await t.click(t.byKey("tab-conversation")!);
+    // F05 (room switch): capture a pin rAF callback, switch away to room-b before it runs, and verify firing the stale rAF does not mutate scrollTop.
+    await t.click(t.byKey("room:room-a")!);
     const staleNodeTab = t.byKey("room-messages")!;
     staleNodeTab.clientHeight = 200;
     staleNodeTab.scrollTop = 50;
     const staleTabCallbacks = rafQueue.splice(0);
     expect(staleTabCallbacks.length).toBeGreaterThan(0);
-    await t.click(t.byKey("tab-members")!);
+    await t.click(t.byKey("room:room-b")!);
     for (const cb of staleTabCallbacks) cb();
     expect(staleNodeTab.scrollTop).toBe(50);
 
-    // F05b (thread/node identity across A -> B -> A on chat tab): capture a pin rAF callback on room-a chat,
-    // reopen A -> B -> A so ui.roomId === "room-a" and ui.roomTab === "chat" again, then fire the stale rAF.
+    // F05b (thread/node identity across A -> B -> A): capture a pin rAF callback on room-a,
+    // reopen A -> B -> A so ui.roomId === "room-a" again, then fire the stale rAF.
     // ui.roomThread !== thread || thread.node !== node MUST block mutating the stale node.
-    await t.click(t.byKey("tab-conversation")!);
+    await t.click(t.byKey("room:room-a")!);
     const staleNodeReopen = t.byKey("room-messages")!;
     staleNodeReopen.clientHeight = 200;
     staleNodeReopen.scrollTop = 55;
@@ -11766,7 +11790,7 @@ test("G59 PR-B: dock chevron header, overdue blocker dedup without secondary Sho
   const noticeBody = findAll([t.byKey("room-notice-row:blocker:room-a:b-1")!], hasClass("need-body"))[0]!;
   expect(noticeBody._text).toContain("Third paragraph must show inline");
   expect(noticeBody._text).not.toContain(title);
-  await t.click(t.byKey("tab-conversation")!);
+  await t.click(t.byKey("room-fly-hide")!);
 
   // 3. Validation refusal NEVER clears draft.
   t.type("@nobody_exists hi");
@@ -12284,4 +12308,222 @@ test("G59 PR-B adversarial guards: unconfirmed/held/throw never fresh-retry, sta
     expect(cBar().hidden).toBe(false);
     expect(cBar().textContent).toContain("Not sent");
   }
+});
+
+test("G59 PR-C: compact badge overlay, deduplicated same-keeper name, 1/18 goals with criteria/Back/Resolve, separate info notices, multi-role + room menu, and strict 1-layer Esc", async () => {
+  const base = fixtureSnapshot();
+  const manyGoals = Array.from({ length: 18 }, (_, i) => ({
+    id: `G${i + 1}`,
+    title: `Goal item ${i + 1} with long title for ellipsis check`,
+    done_when: `Criteria line 1 for G${i + 1}.\nCriteria line 2 with full verification steps.`,
+    status: "open",
+    needs_reconfirm: i === 0,
+    shared_goal_id: null
+  }));
+  const roomSameKeeper = {
+    ...base.rooms[0]!,
+    id: "room-same",
+    name: "keeper-one",
+    keeper: "keeper-one",
+    goals: [manyGoals[0]!],
+    roles: {
+      version: 2,
+      palette: [
+        { id: "architect", label: "Architect", builtin: true },
+        { id: "reviewer", label: "Reviewer", builtin: true },
+        { id: "visual-designer", label: "Visual Designer", builtin: true }
+      ],
+      room_defaults: {},
+      user_defaults: { claude: ["architect"] },
+      bundled_defaults: {},
+      members: {
+        "claude:1a2b9f00": {
+          assigned: null,
+          effective: ["architect"],
+          source: "user",
+          inherited: ["architect"],
+          inherited_source: "user",
+          joined_at: "2026-12-15T00:00:00.000Z"
+        }
+      }
+    }
+  };
+  const roomMany = {
+    ...base.rooms[0]!,
+    id: "room-many",
+    name: "alpha",
+    keeper: "keeper-one",
+    goals: manyGoals
+  };
+  const roomInfoOnly = {
+    ...base.rooms[1]!,
+    id: "room-info",
+    name: "info-room",
+    keeper: null,
+    goals: []
+  };
+  const snap = {
+    ...base,
+    rooms: [roomSameKeeper, roomMany, roomInfoOnly],
+    needs: [
+      {
+        id: "blocker:room-many:b-act",
+        kind: "blocker",
+        room_id: "room-many",
+        subject_id: "b-act",
+        summary: "Actionable decision needed",
+        actions: ["blocker.answer"],
+        informational: false
+      },
+      {
+        id: "long_tool:room-many:i-1",
+        kind: "long_tool",
+        room_id: "room-many",
+        subject_id: "claude:1a2b9f00",
+        summary: "Build running for 8m",
+        actions: [],
+        informational: true
+      },
+      {
+        id: "long_tool:room-info:i-2",
+        kind: "long_tool",
+        room_id: "room-info",
+        subject_id: "codex:1",
+        summary: "Info notice only",
+        actions: [],
+        informational: true
+      }
+    ],
+    shared_goals: [
+      { id: "SG9", set: "release", title: "Release rollup", status: "open", rooms: ["room-many"], closed_goals: 2, total_goals: 5, done_when: "All rooms verified" }
+    ]
+  };
+  const t = await themeWithActions({ snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot> });
+
+  // 1. Same room/keeper name shows name once with accessible keeper link; 1 goal opens directly with collapsible criteria and separate Resolve….
+  await t.click(t.byKey("room:room-same")!);
+  expect(t.dom.byId.get("sheet")!.classList.contains("is-same-keeper")).toBe(true);
+  const kLink = t.byKey("keeper-link")!;
+  expect(kLink.className).toContain("is-same-identity");
+  expect(kLink.attributes.get("aria-label")).toBe("Open keeper keeper-one");
+  expect(t.byKey("tab-goals")!.textContent).toBe("Goals1");
+  expect(t.byKey("tab-notices")!.textContent).toBe("Notices0");
+  await t.click(t.byKey("tab-goals")!);
+  expect(t.byKey("goal-back")).toBeUndefined();
+  expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("room-goal-detail"))).toHaveLength(1);
+  expect(t.byKey("open-goal:G1")!.textContent).toBe("Resolve…");
+  // Room … management menu still exposes keeper assignment and Close/Delete actions.
+  await t.click(t.byKey("manage-trigger:room|room-same|room-same")!);
+  expect(t.byKey("keeper-choice")).toBeDefined();
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  // Members overlay preserves #576 multi-role popover (Visual Designer, Apply/Cancel/Esc).
+  await t.click(t.byKey("tab-members")!);
+  await t.click(t.byKey("row-role:room-same:claude:1a2b9f00")!);
+  expect(t.byKey("role-pop:claude:1a2b9f00:role:visual-designer")).toBeDefined();
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  expect(t.byKey("role-pop:claude:1a2b9f00:role:visual-designer")).toBeUndefined();
+  expect(t.byKey("tab-members")!.attributes.get("aria-expanded")).toBe("true");
+
+  // 2. Info-only room: badge reads "Notices 1" without amber warning class (never counted as a decision), and info item renders in overlay.
+  await t.click(t.byKey("room:room-info")!);
+  expect(t.dom.byId.get("sheet")!.classList.contains("is-same-keeper")).toBe(false);
+  expect(t.byKey("tab-notices")!.textContent).toBe("Notices1");
+  expect(t.byKey("tab-notices")!.className).not.toContain("is-warn");
+  await t.click(t.byKey("tab-notices")!);
+  expect(t.byKey("room-notice-row:long_tool:room-info:i-2")).toBeDefined();
+
+  // 3. 18-goal + shared goal room + mixed actionable/informational notices + ui.visit + strict 1-layer Esc + paused chat preservation.
+  await t.click(t.byKey("room:room-many")!);
+  expect(t.byKey("tab-goals")!.textContent).toBe("Goals19");
+  expect(t.byKey("tab-notices")!.textContent).toBe("Needs you1");
+  expect(t.byKey("tab-notices")!.className).toContain("is-warn");
+  await t.click(t.byKey("tab-notices")!);
+  expect(t.byKey("room-notice-row:blocker:room-many:b-act")).toBeDefined();
+  expect(t.byKey("room-notice-row:long_tool:room-many:i-1")).toBeDefined();
+  expect(t.dom.byId.get("sheet-body")!.textContent).toContain("Informational");
+  await t.click(t.byKey("room-fly-hide")!);
+
+  // Preserve paused chat & draft across Goals open -> detail -> criteria -> Resolve… -> 1-layer Esc unwind!
+  t.type("Keep chat draft intact");
+  await t.click(t.byKey("reader-follow")!);
+  expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+  await t.click(t.byKey("tab-goals")!);
+  expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("room-goal-row"))).toHaveLength(19);
+  const flyList = findAll([t.dom.byId.get("sheet-body")!], hasClass("room-fly-list"))[0]!;
+  flyList.scrollTop = 220;
+  await t.click(t.byKey("goal-row:local:G12")!);
+  expect(t.byKey("goal-back")).toBeDefined();
+  expect(t.dom.byId.get("sheet-body")!.textContent).toContain("Goal item 12");
+  // Opening goal detail starts at top (never leaks list scrollTop 220), then preserves detail scroll 62 across live SSE.
+  const detailList = findAll([t.dom.byId.get("sheet-body")!], hasClass("room-fly-list"))[0]!;
+  expect(detailList.scrollTop).toBe(0);
+  detailList.scrollTop = 62;
+  const goalsBadgeRef = t.byKey("tab-goals")!;
+  await t.pushFrame("room", roomMany);
+  expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("room-fly-list"))[0]!.scrollTop).toBe(62);
+  expect(t.byKey("tab-goals")).toBe(goalsBadgeRef);
+  // Open criteria <details> (fire toggle as browser does), then open Resolve… form.
+  const criteriaDetails = findAll([t.dom.byId.get("sheet-body")!], hasClass("goal-criteria"))[0]!;
+  (criteriaDetails as unknown as { open: boolean }).open = true;
+  for (const fn of criteriaDetails.listeners.toggle ?? []) fn({});
+  await t.click(t.byKey("open-goal:G12")!);
+  expect(t.byKey("field:goal:G12")).toBeDefined();
+  // Esc 1: closes Resolve… form only (criteria & detail stay open, zero goal.close sent).
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  expect(t.byKey("field:goal:G12")).toBeUndefined();
+  expect(t.byKey("goal-back")).toBeDefined();
+  expect(t.calls).toHaveLength(0);
+  // Esc 2: closes open <details> criteria only (detail stays open).
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  expect((findAll([t.dom.byId.get("sheet-body")!], hasClass("goal-criteria"))[0] as unknown as { open?: boolean }).open).toBe(false);
+  expect(t.byKey("goal-back")).toBeDefined();
+  // Esc 3: returns from goal detail to 19-row list and restores exact scrollTop & row focus!
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  expect(t.byKey("goal-back")).toBeUndefined();
+  expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("room-fly-list"))[0]!.scrollTop).toBe(220);
+  expect(t.dom.document.activeElement).toBe(t.byKey("goal-row:local:G12"));
+  // Esc 4: folds Goals overlay and focuses Goals badge.
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  expect(t.byKey("tab-goals")!.attributes.get("aria-expanded")).toBe("false");
+  expect(t.dom.document.activeElement).toBe(t.byKey("tab-goals"));
+  // Esc 5: bare Esc in chat stays in room, chat stays paused, draft stays intact!
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
+  expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+  expect(t.body.value).toBe("Keep chat draft intact");
+  expect(t.calls).toHaveLength(0);
+
+  // 4. Live SSE refresh where selected goal vanishes cleanly falls back to list without error or draft loss.
+  await t.click(t.byKey("tab-goals")!);
+  await t.click(t.byKey("goal-row:local:G12")!);
+  await t.pushFrame("room", { ...roomMany, goals: manyGoals.filter(g => g.id !== "G12") });
+  expect(t.byKey("goal-back")).toBeUndefined();
+  expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("room-goal-row"))).toHaveLength(18);
+  expect(t.body.value).toBe("Keep chat draft intact");
+  await t.click(t.byKey("room-fly-hide")!);
+
+  // 5. Stale badge & header follow controls captured before switching rooms cannot mutate the newly opened room;
+  //    and during an attention visit, Escape unwinds an open overlay first and exits the visit on the next Escape.
+  const staleGoalsBadge = t.byKey("tab-goals")!;
+  const staleFollowBtn = t.byKey("reader-follow")!;
+  await t.click(t.byKey("room:room-info")!);
+  for (const fn of staleGoalsBadge.listeners.click ?? []) fn({});
+  for (const fn of staleFollowBtn.listeners.click ?? []) fn({});
+  await sleep(10);
+  expect(t.byKey("tab-goals")!.attributes.get("aria-expanded")).toBe("false");
+  expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
+  // Enter attention visit to room-many from room-info, open Goals overlay, then unwind with two Escapes.
+  await t.click(t.byKey("attention:room-many")!);
+  expect(t.dom.byId.get("sheet-title")!.textContent).toBe("alpha");
+  await t.click(t.byKey("tab-goals")!);
+  expect(t.byKey("tab-goals")!.attributes.get("aria-expanded")).toBe("true");
+  // Esc A: closes Goals overlay, stays in visit.
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  expect(t.byKey("tab-goals")!.attributes.get("aria-expanded")).toBe("false");
+  expect(t.dom.byId.get("sheet-title")!.textContent).toBe("alpha");
+  // Esc B: bare Escape during visit still stays in the visited room; explicit Back returns to info-room.
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  expect(t.dom.byId.get("sheet-title")!.textContent).toBe("alpha");
+  await t.click(t.byKey("attention-back")!);
+  expect(t.dom.byId.get("sheet-title")!.textContent).toBe("info-room");
 });
