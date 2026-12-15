@@ -258,7 +258,7 @@ interface ActionClient {
     state: unknown;
   };
   actions(): Array<{ name: string; confirm: boolean }>;
-  act(name: string, args: unknown, options?: { confirmed?: boolean; requestId?: string }): Promise<ActAnswer>;
+  act(name: string, args: unknown, options?: { confirmed?: boolean; requestId?: string; signal?: AbortSignal }): Promise<ActAnswer>;
   readOffer(meta: unknown): Array<{ name: string; confirm: boolean }>;
   emptyState(): { rev: number; launch: string | null; keeper_messages: Map<string, Array<{ seq: number }>> };
   applySnapshot(state: unknown, snapshot: unknown): void;
@@ -277,7 +277,7 @@ interface ConnectedOptions {
   confirm?: (message: string) => boolean;
   token?: string | null;
   meta?: unknown;
-  onPost?: (url: string, init: { headers: Record<string, string>; body: string }) => unknown;
+  onPost?: (url: string, init: { headers: Record<string, string>; body: string; signal?: AbortSignal }) => unknown;
   /** Answers each snapshot read; the default has no rooms or keepers. */
   snapshot?: () => unknown;
   /** Answers each read of a keeper's history, at once or later. */
@@ -308,10 +308,10 @@ function connected(options: ConnectedOptions = {}) {
     crypto: { getRandomValues: (bytes: Uint8Array) => { for (let i = 0; i < bytes.length; i++) bytes[i] = (posts.length * 16 + i) % 256; return bytes; } },
     setTimeout: () => 0, URLSearchParams, TextDecoder, encodeURIComponent,
     Date: { now: () => clock.now },
-    fetch: async (url: string, init: { method?: string; headers: Record<string, string>; body?: string }) => {
+    fetch: async (url: string, init: { method?: string; headers: Record<string, string>; body?: string; signal?: AbortSignal }) => {
       if (init.method === "POST") {
         posts.push({ url, headers: init.headers, body: JSON.parse(init.body!) });
-        const answer = options.onPost?.(url, { headers: init.headers, body: init.body! });
+        const answer = options.onPost?.(url, { headers: init.headers, body: init.body!, signal: init.signal });
         if (answer instanceof Error) throw answer;
         return answer ?? json(200, { ok: true, result: { delivery_status: "queued" } });
       }
@@ -339,7 +339,7 @@ function connected(options: ConnectedOptions = {}) {
     if (reader) reader({ done: false, value: frame });
     else frames.push(frame);
   };
-  return { client: portalClient, portal, posts, gets, json, clock, feed, settle: () => new Promise(resolve => setImmediate(resolve)) };
+  return { client: portalClient, portal, posts, gets, json, clock, feed, changes, settle: () => new Promise(resolve => setImmediate(resolve)) };
 }
 
 test("offers only actions that the portal lists and the theme declared, with their confirm flag", async () => {
@@ -1504,4 +1504,57 @@ test.each(["room.start", "room.invite"])("first full-access %s asks once and con
     }
     f.portal.stop();
   }
+});
+
+test("G54 Portal.act supports AbortSignal and passes through snapshot/SSE settings_batches", async () => {
+  let seenSignal: AbortSignal | undefined;
+  let rejectFetch: ((err: Error) => void) | null = null;
+  const batch1 = { operation_id: "op-1", status: "queued", items: [] };
+  const batch2 = { operation_id: "op-1", status: "completed", items: [] };
+  const f = connected({
+    snapshot: () => ({ api: 1, launch: "launch-1", rev: 3, rooms: [], keepers: [], needs: [], workers: [], settings_batches: [batch1] }),
+    meta: {
+      ...META,
+      theme: { name: "fixture", uses: { data: ["workers"], actions: ["models.batch_preview"] } },
+      catalogue: { data: ["workers"], actions: [{ name: "models.batch_preview", confirm: false }] }
+    },
+    onPost: (_url, init) => {
+      seenSignal = (init as { signal?: AbortSignal }).signal;
+      return new Promise((_resolve, reject) => {
+        rejectFetch = reject;
+        seenSignal?.addEventListener("abort", () => {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      });
+    }
+  });
+  await f.settle();
+
+  // Pre-aborted signal returns aborted immediately without posting.
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const resPre = await f.client.act("models.batch_preview", { items: [] }, { signal: preAborted.signal });
+  expect(resPre).toMatchObject({ ok: false, code: "aborted" });
+  expect(resPre.retry).toBeUndefined();
+  expect(f.posts).toHaveLength(0);
+
+  // Mid-flight abort forwards AbortSignal to fetch and returns aborted (retry: false).
+  const ctrl = new AbortController();
+  const pending = f.client.act("models.batch_preview", { items: [] }, { signal: ctrl.signal });
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(seenSignal).toBe(ctrl.signal);
+  expect(rejectFetch).not.toBeNull();
+  ctrl.abort();
+  const resMid = await pending;
+  expect(resMid).toMatchObject({ ok: false, code: "aborted" });
+  expect(resMid.retry).toBeUndefined();
+
+  // Snapshot and incremental SSE "settings_batches" events update state.settings_batches.
+  expect((f.changes[f.changes.length - 1] as { settings_batches?: unknown[] }).settings_batches).toEqual([batch1]);
+  f.feed({ api: 1, launch: "launch-1", rev: 4, kind: "settings_batches", payload: [batch2] });
+  await f.settle();
+  expect((f.changes[f.changes.length - 1] as { settings_batches?: unknown[] }).settings_batches).toEqual([batch2]);
+  f.portal.stop();
 });

@@ -12,6 +12,16 @@ import {
   type ModelScope
 } from "../server/model-plan.js";
 import { inspectServerState } from "../server/root.js";
+import {
+  admitSettingsBatch,
+  previewModelBatch,
+  recordRoleResult,
+  settingsBatchStatus,
+  type BatchApplyInput,
+  type BatchPreviewInput,
+  type SettingsBatchStatus
+} from "../server/settings-batch.js";
+import { applyPortalRoomRoles, type PortalRoomRolesBatchItem } from "./room-roles.js";
 import { systemProcessLiveness } from "../server/run.js";
 import { parseWorkerModelCatalog, parseWorkerModelChange, ServerStore, serverDatabasePath } from "../server/state.js";
 import {
@@ -26,6 +36,7 @@ export interface PortalExpectedModelTarget {
   fence: string;
   room_id?: string;
   keeper_inbox?: string;
+  contributing_rooms?: string[];
 }
 
 export interface PortalModelEdit extends ModelEdit {
@@ -207,17 +218,14 @@ export function applyPortalModels(
   const store = new ServerStore(dbPath);
   try {
     return store.transaction(() => {
-      const env = () => modelEnvironment(dataDir, available);
-      const currentEnv = env();
+      // One membership read and one plan per apply: the plan that checks consent is the plan that writes.
+      const currentEnv = modelEnvironment(dataDir, available);
       const normalizedEdit = edit.expected
         ? { ...edit, expected: validateExpectedTarget(store, commands, currentEnv, scope, edit.expected) }
         : edit;
-      const preview = previewModels(store, currentEnv, scope, normalizedEdit);
-      if (preview.confirmation === confirmation) {
-        const eligibleIds = preview.targets.filter((t) => t.reason === null && t.timing !== null).map((t) => t.worker);
-        assertTargetedCatalogsWritable(store, eligibleIds);
-      }
-      return stripExpectedFromResult(applyModels(store, env, scope, normalizedEdit, confirmation, operator.agent_id, at));
+      return stripExpectedFromResult(applyModels(store, () => currentEnv, scope, normalizedEdit, confirmation,
+        operator.agent_id, at, { beforeWrite: (plan) => assertTargetedCatalogsWritable(store,
+          plan.targets.filter((t) => t.reason === null && t.timing !== null).map((t) => t.worker)) }));
     });
   } finally {
     store.close();
@@ -259,6 +267,128 @@ export function refreshPortalModelCatalog(
   const store = new ServerStore(dbPath);
   try {
     return requestCatalogRefresh(store, workerId, fence);
+  } finally {
+    store.close();
+  }
+}
+
+/** Model rows and role rooms the operator applies together. */
+export type PortalSettingsBatchInput = BatchApplyInput<PortalRoomRolesBatchItem>;
+
+function batchWorkerRefusal(store: ServerStore, capabilities: readonly string[], running: boolean) {
+  return (spec: WorkerSpec, workerId: string): string | null => {
+    if (running && !capabilities.includes(requiredModelCapability(spec.harness))) {
+      return modelUpgradeMessage(spec.harness);
+    }
+    const row = store.worker(workerId);
+    if (!row) return null;
+    try {
+      assertCatalogWritable(row.model_catalog_json, parseWorkerModelCatalog(row.model_catalog_json));
+    } catch (error) {
+      return error instanceof ProtocolError ? error.message : "Model catalog is not writable.";
+    }
+    return null;
+  };
+}
+
+function normalizeBatchKeeperInboxes<T extends BatchPreviewInput>(
+  commands: TalkingStickCommands,
+  store: ServerStore,
+  env: ReturnType<typeof modelEnvironment>,
+  items: readonly T[]
+): T[] {
+  if (!items.some((it) => it.edit?.expected?.keeper_inbox !== undefined)) return [...items];
+  const keepers = commands.listKeepers({ conversationTokens: true });
+  return items.map((item) => {
+    const inbox = item.edit?.expected?.keeper_inbox;
+    if (inbox === undefined) return item;
+    const row = store.worker(item.worker_id);
+    if (!row) return item;
+    const spec = JSON.parse(row.spec_json) as WorkerSpec;
+    const gen = store.latestGeneration(row.worker_id);
+    const alias = spec.keeper?.alias;
+    const keeper = alias ? keepers.find((k) => k.alias === alias) : null;
+    const member = keeper && keeper.conversation_inbox === inbox
+      ? env.members.find((m) => m.keeper && m.id === keeper.agent_id && m.harness === spec.harness &&
+          m.session === (gen?.session_id ?? null) && m.inbox)
+      : null;
+    return {
+      ...item,
+      edit: {
+        ...item.edit,
+        expected: {
+          ...item.edit.expected,
+          keeper_inbox: member?.inbox ?? "__keeper_inbox_mismatch__"
+        }
+      }
+    };
+  });
+}
+
+export function previewPortalModelBatch(
+  commands: TalkingStickCommands,
+  dataDir: string,
+  items: readonly BatchPreviewInput[]
+) {
+  const { available, running, capabilities, dbPath } = readServerAvailability(dataDir);
+  const store = new ServerStore(dbPath);
+  try {
+    return store.transaction(() => {
+      const env = modelEnvironment(dataDir, available);
+      const normalized = normalizeBatchKeeperInboxes(commands, store, env, items);
+      return previewModelBatch(store, env, normalized, batchWorkerRefusal(store, capabilities, running));
+    });
+  } finally {
+    store.close();
+  }
+}
+
+/**
+ * Admits the batch durably and returns its live status at once. Model rows queue for the server's
+ * normal idle/next-turn path; role rooms apply here, each on its own, and record their outcome.
+ */
+export async function applyPortalModelBatch(
+  commands: TalkingStickCommands,
+  dataDir: string,
+  operator: DerivedIdentity,
+  input: PortalSettingsBatchInput,
+  operationId: string,
+  now: () => Date,
+  confirmed = false
+): Promise<SettingsBatchStatus> {
+  if (!operator.agent_id.startsWith("human:")) {
+    throw new ProtocolError("operator_only", "Only the operator can apply settings from the portal.");
+  }
+  const { available, running, capabilities, dbPath } = readServerAvailability(dataDir);
+  const store = new ServerStore(dbPath);
+  try {
+    const admitted = admitSettingsBatch(store, () => modelEnvironment(dataDir, available), input, operationId,
+      operator.agent_id, now().toISOString(), batchWorkerRefusal(store, capabilities, running), {
+        confirmed,
+        normalizeItems: (_context, env) => normalizeBatchKeeperInboxes(commands, store, env, input.items ?? [])
+      });
+    for (const role of admitted.roles) {
+      try {
+        // Keep wake flushes off the admission response path so role outcomes persist immediately.
+        await applyPortalRoomRoles(commands, dataDir, operator, [role], { deferWakes: true });
+        recordRoleResult(store, operationId, role.room_id, "applied", null, now().toISOString());
+      } catch (error) {
+        const drift = error instanceof ProtocolError && error.code !== "invalid_input" && error.code !== "operator_only";
+        recordRoleResult(store, operationId, role.room_id, drift ? "drifted" : "failed",
+          error instanceof ProtocolError ? error.message : "The role change could not be applied.", now().toISOString());
+      }
+    }
+    return settingsBatchStatus(store, operationId, now().toISOString());
+  } finally {
+    store.close();
+  }
+}
+
+export function portalSettingsBatchStatus(dataDir: string, operationId: string, at: string): SettingsBatchStatus {
+  const { dbPath } = readServerAvailability(dataDir);
+  const store = new ServerStore(dbPath);
+  try {
+    return settingsBatchStatus(store, operationId, at);
   } finally {
     store.close();
   }

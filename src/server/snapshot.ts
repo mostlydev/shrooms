@@ -1,3 +1,4 @@
+import { batchReader, recentSettingsBatches, type SettingsBatchStatus } from "./settings-batch.js";
 import { RoomDownStore } from "../room-down.js";
 import { readHeldDeliveries, type HeldDelivery } from "../held-delivery.js";
 import { completedBootstrapHoldAt, heldSinceRoomDown, isDownRoomRecovery } from "./down-room-recovery.js";
@@ -437,6 +438,8 @@ export type ServerSnapshot =
       daemon: ServerDaemonStatus;
       workers: ServerWorkerStatus[];
       capabilities?: readonly string[];
+      /** Active and recently finished settings batches, so progress survives closing and reloading Settings. */
+      settings_batches?: SettingsBatchStatus[];
     };
 
 /** Why a snapshot holds no roster, or null when its roster is complete. */
@@ -476,6 +479,7 @@ export function readServerSnapshot(dataDir: string, options: {
   const paths = serverPaths(state.root.dir);
   let workers: ServerWorkerStatus[];
   let foreignWorkers: ForeignHostedWorkerRecord[] | null = null;
+  let settingsBatches: SettingsBatchStatus[] = [];
   try {
     const db = openSqlite(paths.database, { readonly: true, timeout: 25 });
     try {
@@ -487,6 +491,7 @@ export function readServerSnapshot(dataDir: string, options: {
       try {
         workers = readServerWorkers(db, Date.now(), roomDb);
         foreignWorkers = readForeignHostedWorkerRecordsFromDb(db);
+        try { settingsBatches = recentSettingsBatches(batchReader(db), Date.now()); } catch { /* Progress is optional. */ }
       }
       finally { roomDb?.close(); }
     } finally {
@@ -512,7 +517,8 @@ export function readServerSnapshot(dataDir: string, options: {
   const daemon = readServerDaemonStatus(paths.lock, liveness);
   const capabilities = daemon === "running" ? readLiveServerCapabilities(paths.lock, liveness) : [];
   return attachForeignHostedWorkers(
-    { kind: "ready", daemon, workers, ...(capabilities.length ? { capabilities } : {}) },
+    { kind: "ready", daemon, workers, ...(capabilities.length ? { capabilities } : {}),
+      ...(settingsBatches.length ? { settings_batches: settingsBatches } : {}) },
     foreignWorkers
   );
 }
