@@ -12647,4 +12647,47 @@ test("G59 PR-C adversarial guards: sole-goal SSE add/replace keeps G1 draft, res
     for (const fn of tPhone.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {}, stopPropagation() {} });
     expect(tPhone.byKey("tab-members")!.attributes.get("aria-expanded")).toBe("false");
   }
+
+  // 3. V02 (clicking open badge toggles closed), V12 (pointerdown on room thread hides overlay),
+  //    V13 (focus on compose-body hides overlay), and V01b (Hide clears notices reply box so reopening Notices has no stale reply).
+  {
+    const t = await themeWithActions();
+    await t.click(t.byKey("room:room-a")!);
+    // V02: clicking the already-open Goals badge toggles it closed.
+    await t.click(t.byKey("tab-goals")!);
+    expect(t.byKey("tab-goals")!.attributes.get("aria-expanded")).toBe("true");
+    expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("room-fly"))).toHaveLength(1);
+    await t.click(t.byKey("tab-goals")!);
+    expect(t.byKey("tab-goals")!.attributes.get("aria-expanded")).toBe("false");
+    expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("room-fly"))).toHaveLength(0);
+
+    // V12: pointerdown on room thread hides open overlay without losing chat draft.
+    t.type("Keep me during pointerdown");
+    await t.click(t.byKey("tab-members")!);
+    expect(t.byKey("tab-members")!.attributes.get("aria-expanded")).toBe("true");
+    const msgList = findAll([t.dom.byId.get("sheet-body")!], hasClass("room-messages"))[0]!;
+    for (const fn of msgList.listeners.pointerdown ?? []) fn({});
+    await sleep(10);
+    expect(t.byKey("tab-members")!.attributes.get("aria-expanded")).toBe("false");
+    expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("room-fly"))).toHaveLength(0);
+    expect(t.body.value).toBe("Keep me during pointerdown");
+
+    // V13: focusing compose-body hides open overlay.
+    await t.click(t.byKey("tab-goals")!);
+    expect(t.byKey("tab-goals")!.attributes.get("aria-expanded")).toBe("true");
+    for (const fn of t.body.listeners.focus ?? []) fn({});
+    await sleep(10);
+    expect(t.byKey("tab-goals")!.attributes.get("aria-expanded")).toBe("false");
+    expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("room-fly"))).toHaveLength(0);
+
+    // V01b: hiding Notices with an open blocker reply clears notices-scoped answer state so reopening Notices mounts no stale reply box.
+    await t.click(t.byKey("tab-notices")!);
+    const noticeRow = t.byKey("room-notice-row:blocker:room-a:b-1")!;
+    await t.click(findAll([noticeRow], n => n.attributes.get("data-action") === "blocker.answer")[0]!);
+    expect(findAll([t.byKey("room-notice-row:blocker:room-a:b-1")!], n => n.tag === "textarea")).toHaveLength(1);
+    await t.click(t.byKey("room-fly-hide")!);
+    expect(t.byKey("tab-notices")!.attributes.get("aria-expanded")).toBe("false");
+    await t.click(t.byKey("tab-notices")!);
+    expect(findAll([t.byKey("room-notice-row:blocker:room-a:b-1")!], n => n.tag === "textarea")).toHaveLength(0);
+  }
 });
