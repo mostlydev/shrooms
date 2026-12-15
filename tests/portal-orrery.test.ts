@@ -13892,3 +13892,251 @@ test("G54 real unstubbed Portal.act + reserveAction: first Settings Apply reache
   expect(t.byKey("settings:batch-bar")!.textContent).toContain("1 uncertain (check before retrying)");
   expect(applyPosts).toHaveLength(4); // ZERO automatic replay!
 });
+
+test("G54 Settings attributes proven foreign-hosted shared seats inside Settings only while preserving room ownership safety", async () => {
+  const base = fixtureSnapshot();
+  const agyModel = {
+    worker_id: "w-agy-0",
+    supported: true,
+    fence: "a".repeat(24),
+    thread: "m1",
+    thread_source: "observed",
+    configured: "m1",
+    default_model: "m1",
+    choices: [
+      { id: "m1", label: "M1", applies_live: true },
+      { id: "m2", label: "M2", applies_live: true }
+    ],
+    catalog: {
+      version: 1, digest: "cat-agy-0", fetched_at: "2026-12-15T10:00:00Z",
+      refresh_status: "fresh", refresh_error: null, timing: "when_idle"
+    }
+  };
+  const externalModel = { supported: false, unsupported_reason: "External session — manage in its terminal" };
+  const rooms = [
+    {
+      id: "r-owner", name: "owner-room", path: "/tmp/owner", state: "idle",
+      agents: [{ id: "agy:w-agy-0", harness: "antigravity", state: "working", worker_id: "w-agy-0", pairing: "paired", model: agyModel }],
+      roles: {
+        version: 1, palette: [{ id: "implementer", label: "Implementer" }, { id: "reviewer", label: "Reviewer" }],
+        room_defaults: {}, user_defaults: {}, bundled_defaults: {},
+        members: { "agy:w-agy-0": { assigned: null, effective: [], source: "none", inherited: [], inherited_source: "none", joined_at: "2026-12-15T10:00:00Z" } }
+      }
+    },
+    {
+      id: "r-foreign", name: "foreign-room", path: "/tmp/foreign", state: "idle",
+      agents: [{
+        id: "agy:w-agy-0", harness: "antigravity", state: "idle", worker_id: null, pairing: "foreign",
+        hosted_by: { room_id: "r-owner", room_name: "owner-room", worker_id: "w-agy-0" },
+        model: externalModel
+      }],
+      roles: {
+        version: 1, palette: [{ id: "implementer", label: "Implementer" }, { id: "reviewer", label: "Reviewer" }],
+        room_defaults: {}, user_defaults: {}, bundled_defaults: {},
+        members: { "agy:w-agy-0": { assigned: null, effective: [], source: "none", inherited: [], inherited_source: "none", joined_at: "2026-12-15T10:00:00Z" } }
+      }
+    },
+    {
+      id: "r-ext", name: "ext-room", path: "/tmp/ext", state: "idle",
+      agents: [{ id: "agy:ext-1", harness: "antigravity", state: "idle", worker_id: null, pairing: "external", model: externalModel }],
+      roles: {
+        version: 1, palette: [{ id: "implementer", label: "Implementer" }],
+        room_defaults: {}, user_defaults: {}, bundled_defaults: {},
+        members: { "agy:ext-1": { assigned: null, effective: [], source: "none", inherited: [], inherited_source: "none", joined_at: "2026-12-15T10:00:00Z" } }
+      }
+    }
+  ];
+  const workers = [
+    { id: "w-agy-0", harness: "antigravity", state: "busy", cwd: "/tmp/owner", model_revision: 1, model: agyModel }
+  ];
+  const previewPayloads: Array<Array<{ worker_id: string; edit: Record<string, unknown> }>> = [];
+  const t = await loadTheme({
+    snapshot: { ...base, rev: 1, needs: [], rooms, keepers: [], workers, sets: [], shared_goals: [], settings_batches: [] } as unknown as ReturnType<typeof fixtureSnapshot>,
+    globals: { AbortController },
+    actions: () => [
+      { name: "models.batch_preview", confirm: false },
+      { name: "models.batch_apply", confirm: false },
+      { name: "models.batch_status", confirm: false },
+      { name: "room.set_roles", confirm: false }
+    ],
+    act: async (name, rawArgs) => {
+      const args = (rawArgs ?? {}) as Record<string, unknown>;
+      if (name === "models.batch_preview") {
+        const items = args.items as Array<{ worker_id: string; edit: Record<string, unknown> }>;
+        previewPayloads.push(items);
+        return {
+          ok: true,
+          result: {
+            items: items.map((it) => ({
+              worker_id: it.worker_id, status: "ready", state: "busy", timing: "when_idle",
+              confirmation: "conf-shared-0", reason: null, restart_required: false
+            }))
+          }
+        };
+      }
+      return { ok: true, result: {} };
+    }
+  });
+
+  // Outside Settings: foreign-room still shows pairing="foreign" ("Hosted in owner-room") with no direct model button.
+  await t.click(t.byKey("room:r-foreign")!);
+  await sleep(10);
+  expect(t.byKey("focus-model:worker:w-agy-0")).toBeUndefined();
+
+  // Open Settings: proven foreign-hosted row attributes to w-agy-0 ("Shared · 2"); unproven external stays External!
+  await t.click(t.byKey("settings-gear")!);
+  const gridText = t.dom.document.body.textContent ?? "";
+  expect(gridText).toContain("2 managed · 1 external");
+  expect(gridText.match(/Shared · 2/g)?.length).toBe(2);
+  expect(t.byKey("settings:cell:room:r-owner:agent:agy:w-agy-0:model")).toBeTruthy();
+  expect(t.byKey("settings:cell:room:r-foreign:agent:agy:w-agy-0:model")).toBeTruthy();
+  expect(t.byKey("settings:cell:room:r-ext:agent:agy:ext-1:model")).toBeUndefined();
+
+  // Group edit stages both rows -> collapses to 1 unique worker target with owner room_id + both contributing_rooms!
+  await t.click(t.byKey("settings:cell:antigravity:group:model")!);
+  await t.click(t.byKey("settings-pop:model:m2")!);
+  await sleep(25);
+  expect(previewPayloads).toHaveLength(1);
+  expect(previewPayloads[0]).toHaveLength(1);
+  expect(previewPayloads[0]![0]).toMatchObject({
+    worker_id: "w-agy-0",
+    edit: {
+      model: "m2",
+      expected: {
+        worker_id: "w-agy-0",
+        room_id: "r-owner",
+        contributing_rooms: ["r-foreign", "r-owner"]
+      }
+    }
+  });
+  expect(t.byKey("settings:bottom")!.textContent).toContain("2 rows (1 target)");
+  expect(t.byKey("settings:apply")!.textContent).toBe("Apply to 1");
+
+  // Roles remain room-local: editing role on foreign-room does not alter owner-room.
+  await t.click(t.byKey("settings:cell:room:r-foreign:agent:agy:w-agy-0:roles")!);
+  await t.click(t.byKey("settings-pop:role:implementer")!);
+  await t.click(t.byKey("settings-pop:done")!);
+  await sleep(15);
+  expect(t.byKey("settings:cell:room:r-foreign:agent:agy:w-agy-0:roles")!.textContent).toContain("Implementer");
+  expect(t.byKey("settings:cell:room:r-owner:agent:agy:w-agy-0:roles")!.textContent).not.toContain("Implementer");
+});
+
+test("G54 Settings tracks active durable submission across reopen and reconciles SSE while Settings is closed", async () => {
+  const base = fixtureSnapshot();
+  const workerModel = {
+    worker_id: "w-sub-1",
+    supported: true,
+    fence: "b".repeat(24),
+    thread: "m1",
+    thread_source: "observed",
+    configured: "m1",
+    default_model: "m1",
+    choices: [
+      { id: "m1", label: "M1", applies_live: true },
+      { id: "m2", label: "M2", applies_live: true }
+    ],
+    catalog: {
+      version: 1, digest: "cat-sub-1", fetched_at: "2026-12-15T10:00:00Z",
+      refresh_status: "fresh", refresh_error: null, timing: "when_idle"
+    }
+  };
+  const snapshot = {
+    ...base,
+    rev: 1,
+    needs: [],
+    rooms: [{
+      id: "r1", name: "room-one", path: "/tmp/r1", state: "idle",
+      agents: [{ id: "codex:c1", harness: "codex", state: "idle", worker_id: "w-sub-1", model: workerModel }],
+      roles: {
+        version: 1, palette: [], room_defaults: {}, user_defaults: {}, bundled_defaults: {},
+        members: { "codex:c1": { assigned: null, effective: [], source: "none", inherited: [], inherited_source: "none", joined_at: "2026-12-15T10:00:00Z" } }
+      }
+    }],
+    keepers: [],
+    workers: [{ id: "w-sub-1", harness: "codex", state: "idle", cwd: "/tmp/r1", model_revision: 1, model: workerModel }],
+    sets: [],
+    shared_goals: [],
+    settings_batches: []
+  };
+
+  let applySignal: AbortSignal | undefined;
+  let applyOpId = "";
+  let randByte = 5;
+  const t = await loadTheme({
+    snapshot: snapshot as unknown as ReturnType<typeof fixtureSnapshot>,
+    globals: {
+      AbortController,
+      crypto: {
+        getRandomValues: (bytes: Uint8Array) => {
+          for (let i = 0; i < bytes.length; i += 1) bytes[i] = (randByte++ * 19 + i) & 0xff;
+          return bytes;
+        }
+      }
+    },
+    metaActions: [
+      { name: "models.batch_preview", confirm: false },
+      { name: "models.batch_apply", confirm: false },
+      { name: "models.batch_status", confirm: false }
+    ],
+    onActionPost: async (name, body, init) => {
+      if (name === "models.batch_preview") {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            ok: true,
+            result: {
+              items: [{ worker_id: "w-sub-1", status: "ready", state: "idle", timing: "when_idle", confirmation: "conf-sub-1", reason: null, restart_required: false }]
+            }
+          })
+        };
+      }
+      if (name === "models.batch_apply") {
+        applyOpId = body.request_id;
+        applySignal = init.signal;
+        return await new Promise((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => {
+            const err = new Error("Aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        });
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, result: {} }) };
+    }
+  });
+
+  await t.click(t.byKey("settings-gear")!);
+  await t.click(t.byKey("settings:cell:room:r1:agent:codex:c1:model")!);
+  await t.click(t.byKey("settings-pop:model:m2")!);
+  await sleep(25);
+  await t.click(t.byKey("settings:apply")!);
+  await sleep(20);
+  expect(applyOpId).toBeTruthy();
+  expect(t.byKey("settings:close")!.disabled).toBe(true);
+
+  // Re-invoking Settings gear while submission is still in flight preserves the active batch indicator and Apply fence.
+  await t.click(t.byKey("settings-gear")!);
+  await sleep(15);
+  expect(t.byKey("settings:batch-bar")!.hidden).toBe(false);
+  expect(t.byKey("settings:batch-bar")!.textContent).toContain("Submitting settings batch (1)");
+  expect(t.byKey("settings:apply")!.disabled).toBe(true);
+
+  // Close the reopened dialog (now not st.applying) and push SSE while Settings is CLOSED -> aborts HTTP waiter & caches receipt!
+  await t.click(t.byKey("settings:close")!);
+  await sleep(15);
+  expect(t.byKey("settings-gear")!.getAttribute("aria-expanded")).toBe("false");
+  await t.pushFrame("settings_batches", [{
+    operation_id: applyOpId, status: "active", created_at: "2026-12-15T20:00:00Z", updated_at: "2026-12-15T20:00:01Z",
+    counts: { total: 1, queued: 1, waiting_busy: 0, applying: 0, applied: 0, failed: 0, drifted: 0, blocked: 0, conflict: 0, superseded: 0, uncertain: 0 },
+    items: [{ item_key: "model:w-sub-1", kind: "model", worker_id: "w-sub-1", room_id: null, confirmation: "conf-sub-1", status: "queued", worker_state: "idle", timing: "when_idle", target_model: "m2", target_effort: null, error: null, updated_at: "2026-12-15T20:00:01Z" }]
+  }]);
+  await sleep(25);
+  expect(applySignal?.aborted).toBe(true);
+  expect((t.portal.busyReason as () => string)()).toBe("");
+
+  // Reopening Settings immediately shows the admitted background progress bar!
+  await t.click(t.byKey("settings-gear")!);
+  await sleep(15);
+  expect(t.byKey("settings:batch-bar")!.hidden).toBe(false);
+  expect(t.byKey("settings:batch-bar")!.textContent).toContain("Applying in background (1): 1 queued");
+});

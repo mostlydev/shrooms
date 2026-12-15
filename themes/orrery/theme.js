@@ -1573,6 +1573,7 @@
     settingsBatchExpanded: false,
     settingsBatchDismissed: new Set(),
     settingsBatchUncertain: null,
+    settingsActiveSubmission: null,
     settingsOpSeq: 0,
     keeperOpen: false,
     keeperPanelEl: null,
@@ -10086,6 +10087,24 @@
         var group = ensureGroup(hk);
         var wid = workerIdOfAgent(agent);
         var model = agent.model || null;
+        var isForeignShared = false;
+        var hostedByRoomName = "";
+        var hostedWorker = null;
+        // Settings-only attribution: when portal-model proves a foreign-hosted seat belongs to a
+        // specific live worker (exact host/PID/start/session/delivery-token proof), show it as a
+        // shared membership of that worker inside Settings while keeping room ownership/menus intact.
+        if (!wid && agent.pairing === "foreign" && agent.hosted_by && typeof agent.hosted_by.worker_id === "string") {
+          var hostedWid = agent.hosted_by.worker_id.trim();
+          var candidateWorker = hostedWid && data.workers instanceof Map ? data.workers.get(hostedWid) : null;
+          if (candidateWorker && candidateWorker.model && candidateWorker.model.supported &&
+              candidateWorker.model.fence && canonicalHarnessKey(candidateWorker.harness) === hk) {
+            wid = hostedWid;
+            model = candidateWorker.model;
+            hostedWorker = candidateWorker;
+            isForeignShared = true;
+            hostedByRoomName = str(agent.hosted_by.room_name);
+          }
+        }
         var mRole = room.roles && room.roles.members ? room.roles.members[agent.id] : null;
         var roomDef = room.roles && room.roles.room_defaults && Object.prototype.hasOwnProperty.call(room.roles.room_defaults, hk)
           ? room.roles.room_defaults[hk]
@@ -10103,10 +10122,12 @@
           agentId: agent.id,
           agentLabel: Portal.memberLabel(agent, room),
           workerId: wid || null,
+          isForeignShared: isForeignShared,
+          hostedByRoomName: hostedByRoomName,
           keeperAlias: null,
           keeperInbox: "",
           isExternal: isExternal,
-          stateText: isExternal ? "External" : agentState(agent),
+          stateText: isExternal ? "External" : (isForeignShared && hostedWorker && hostedWorker.state ? str(hostedWorker.state) : agentState(agent)),
           modelSnapshot: model,
           catalogDigest: catalogDigestOf(model),
           workerFence: model && model.fence ? str(model.fence) : "",
@@ -10728,7 +10749,7 @@
     var workerPlanById = new Map();
     dirtyWorkers.forEach(function (dirtyRows, wid) {
       var allRows = (workerRowsAll.get(wid) || dirtyRows).slice().sort(function (a, b) { return a.rowId.localeCompare(b.rowId); });
-      var primaryRow = allRows[0];
+      var primaryRow = allRows.find(function (r) { return !r.isForeignShared; }) || allRows[0];
       var sharedCount = allRows.length;
       var label = sharedCount > 1
         ? (primaryRow.roomName + " (+" + (sharedCount - 1) + " shared)")
@@ -12145,13 +12166,22 @@
 
   function applyDurableBatchReceipt(st, receipt, modelPlans, roleBatch) {
     if (!receipt || !receipt.operation_id) return;
-    if (st && st.activeBatchSubmission && st.activeBatchSubmission.operationId === receipt.operation_id) {
-      settingsClearTimeout(st.activeBatchSubmission.timerId);
-      var activeCtrl = st.activeBatchSubmission.abortCtrl;
-      st.activeBatchSubmission = null;
+    var activeSub = ui.settingsActiveSubmission;
+    if (activeSub && activeSub.operationId === receipt.operation_id) {
+      settingsClearTimeout(activeSub.timerId);
+      var activeCtrl = activeSub.abortCtrl;
+      ui.settingsActiveSubmission = null;
+      if (st && st.activeBatchSubmission === activeSub) st.activeBatchSubmission = null;
       // Abort the still-pending HTTP waiter when SSE proves admission first so Portal.act releases session.inFlight.
       if (activeCtrl && typeof activeCtrl.abort === "function") {
         try { activeCtrl.abort(); } catch (_e) { /* ignore */ }
+      }
+    } else if (st && st.activeBatchSubmission && st.activeBatchSubmission.operationId === receipt.operation_id) {
+      settingsClearTimeout(st.activeBatchSubmission.timerId);
+      var stCtrl = st.activeBatchSubmission.abortCtrl;
+      st.activeBatchSubmission = null;
+      if (stCtrl && typeof stCtrl.abort === "function") {
+        try { stCtrl.abort(); } catch (_e) { /* ignore */ }
       }
     }
     if (typeof Portal.dismissRetry === "function") Portal.dismissRetry(receipt.operation_id);
@@ -12321,6 +12351,8 @@
           : "Batch recorded.";
       }
       renderSettingsGrid();
+    } else if (ui.settingsOpen) {
+      renderSettingsGrid();
     }
     if (totalAdmitted > 0) {
       showPortalToast(plural(totalAdmitted, "change queued", "changes queued"));
@@ -12372,8 +12404,8 @@
         return true;
       }
     }
-    if (st && st.activeBatchSubmission) {
-      var sub = st.activeBatchSubmission;
+    var sub = ui.settingsActiveSubmission || (st && st.activeBatchSubmission);
+    if (sub) {
       var activeMatch = streamBatches.find(function (b) { return b && b.operation_id === sub.operationId; });
       if (activeMatch) {
         applyDurableBatchReceipt(st, activeMatch, sub.modelPlans, sub.roleBatch);
@@ -12390,9 +12422,11 @@
       operationId: operationId,
       modelPlans: modelPlans,
       roleBatch: roleBatch,
+      total: modelPlans.length + roleBatch.length,
       abortCtrl: abortCtrl,
       timerId: null
     };
+    ui.settingsActiveSubmission = sub;
     if (st && ui.settingsState === st) {
       st.applying = true;
       st.inFlightBatchWorkers = new Set(modelPlans.map(function (p) { return p.workerId; }));
@@ -12402,6 +12436,7 @@
     }
 
     var markBatchUncertain = function (msg) {
+      if (ui.settingsActiveSubmission === sub) ui.settingsActiveSubmission = null;
       if (ui.settingsBatches.has(operationId)) return;
       ui.settingsBatchUncertain = {
         operationId: operationId,
@@ -12416,6 +12451,8 @@
         st.inFlightBatchWorkers = null;
         st.applyProgress = { done: 0, total: 0 };
         st.applyError = msg;
+        renderSettingsGrid();
+      } else if (ui.settingsOpen) {
         renderSettingsGrid();
       }
     };
@@ -12441,6 +12478,7 @@
         settingsClearTimeout(sub.timerId);
         sub.timerId = null;
       }
+      if (ui.settingsActiveSubmission === sub) ui.settingsActiveSubmission = null;
       if (st && st.activeBatchSubmission === sub) st.activeBatchSubmission = null;
 
       // Late reply after SSE or batch_status already reconciled this operationId: merge only if fresher.
@@ -12485,6 +12523,7 @@
         settingsClearTimeout(sub.timerId);
         sub.timerId = null;
       }
+      if (ui.settingsActiveSubmission === sub) ui.settingsActiveSubmission = null;
       if (st && st.activeBatchSubmission === sub) st.activeBatchSubmission = null;
       if (ui.settingsBatches.has(operationId)) return;
       if (wasTimedOut && ui.settingsBatchUncertain && ui.settingsBatchUncertain.operationId === operationId) return;
@@ -12539,7 +12578,14 @@
   function applySettingsGrid(forceRestartsOnly) {
     var st = ui.settingsState;
     if (!ui.settingsOpen || !st || st.applying) return;
-    // Fence overlapping fresh Apply whenever an uncertain batch awaits reconciliation.
+    // Fence overlapping fresh Apply whenever a batch submission is in flight or awaits reconciliation.
+    if (ui.settingsActiveSubmission) {
+      if (!reconcileUncertainBatchFromStream(st)) {
+        st.applyError = "A settings batch submission is already in flight.";
+        renderSettingsGrid();
+      }
+      return;
+    }
     if (ui.settingsBatchUncertain) {
       if (!reconcileUncertainBatchFromStream(st)) {
         st.applyError = "Reconcile the uncertain batch before applying again.";
@@ -13000,6 +13046,7 @@
     bar.appendChild(el("div", "grow"));
     var closeBtn = el("button", "icon-btn", "✕");
     closeBtn.type = "button";
+    closeBtn.disabled = Boolean(st.applying);
     closeBtn.setAttribute("aria-label", "Close settings");
     keep(closeBtn, "settings:close");
     closeBtn.addEventListener("click", requestCloseSettingsGrid);
@@ -13033,12 +13080,19 @@
     // Persistent durable batch progress bar (survives closing/reopening Settings and full reload).
     var batches = allSettingsBatches();
     var uncertainBatch = ui.settingsBatchUncertain;
-    var showBatchBar = Boolean(uncertainBatch || batches.length > 0);
+    var activeSub = ui.settingsActiveSubmission;
+    var showActiveSub = Boolean(activeSub && !batches.some(function (b) { return b.operation_id === activeSub.operationId; }));
+    var showBatchBar = Boolean(uncertainBatch || showActiveSub || batches.length > 0);
     var batchEl = el("div", "settings-batch-bar" + (uncertainBatch ? " is-warn" : ""));
     batchEl.id = "settings-batch-bar";
     batchEl.hidden = !showBatchBar;
     keep(batchEl, "settings:batch-bar");
     if (showBatchBar) {
+      if (showActiveSub) {
+        var sHead = el("div", "settings-batch-head");
+        sHead.appendChild(el("span", "grow", "Submitting settings batch (" + activeSub.total + ")…"));
+        batchEl.appendChild(sHead);
+      }
       if (uncertainBatch) {
         var uHead = el("div", "settings-batch-head");
         uHead.appendChild(el("span", "grow", "Submission uncertain (" + uncertainBatch.operationId + "): " + (uncertainBatch.error || "check status before retrying.")));
@@ -13250,8 +13304,14 @@
           tdRoom.appendChild(el("span", null, r.roomName));
           if (sharedCount > 1) {
             var sTag = el("span", "settings-shared-tag", "Shared · " + sharedCount);
-            sTag.title = "Shared session across " + sharedCount + " rooms (model edits apply once to the session; roles stay room-local).";
+            sTag.title = r.isForeignShared && r.hostedByRoomName
+              ? ("Hosted in " + r.hostedByRoomName + " — shared session across " + sharedCount + " rooms (model edits apply once to the session; roles stay room-local).")
+              : ("Shared session across " + sharedCount + " rooms (model edits apply once to the session; roles stay room-local).");
             tdRoom.appendChild(sTag);
+          } else if (r.isForeignShared && r.hostedByRoomName) {
+            var hTag = el("span", "settings-shared-tag", "Hosted in " + r.hostedByRoomName);
+            hTag.title = "Worker hosted in " + r.hostedByRoomName + " (model edits apply to the shared session; roles stay room-local).";
+            tdRoom.appendChild(hTag);
           }
           tr.appendChild(tdRoom);
 
@@ -13471,7 +13531,7 @@
     } else if (changedCount > 0) {
       var parts = [];
       if (totalUnique !== changedCount && totalUnique > 0) {
-        parts.push(changedCount + " rows (" + totalUnique + " targets)");
+        parts.push(plural(changedCount, "row", "rows") + " (" + plural(totalUnique, "target", "targets") + ")");
       }
       if (readyCount > 0) {
         parts.push(readyCount + " ready" + (analysis.queueableCount > 0 ? " (" + analysis.queueableCount + " on idle)" : ""));
@@ -13531,11 +13591,14 @@
       applyLabel = "Apply";
     }
     var batchUncertainActive = Boolean(ui.settingsBatchUncertain);
+    var batchSubmittingActive = Boolean(ui.settingsActiveSubmission);
     var applyBtn = el("button", "pill-btn settings-apply-btn", applyLabel);
     applyBtn.type = "button";
-    applyBtn.disabled = st.applying || readyCount === 0 || batchUncertainActive;
-    if (applyBtn.disabled && (changedCount > 0 || batchUncertainActive)) {
-      applyBtn.title = batchUncertainActive ? "Reconcile the uncertain batch before applying again." : summaryMsg;
+    applyBtn.disabled = st.applying || readyCount === 0 || batchUncertainActive || batchSubmittingActive;
+    if (applyBtn.disabled && (changedCount > 0 || batchUncertainActive || batchSubmittingActive)) {
+      applyBtn.title = batchUncertainActive
+        ? "Reconcile the uncertain batch before applying again."
+        : (batchSubmittingActive ? "A settings batch submission is already in flight." : summaryMsg);
     }
     keep(applyBtn, "settings:apply");
     applyBtn.addEventListener("click", function () { applySettingsGrid(false); });
@@ -13545,7 +13608,7 @@
         ? ("Confirm restart (" + restartCount + ")")
         : ("Restart " + restartCount + " separately"));
       restBtn.type = "button";
-      restBtn.disabled = st.applying || batchUncertainActive;
+      restBtn.disabled = st.applying || batchUncertainActive || batchSubmittingActive;
       keep(restBtn, "settings:apply-restarts");
       restBtn.addEventListener("click", function () { applySettingsGrid(true); });
       bottom.appendChild(restBtn);
@@ -18992,6 +19055,7 @@
     onChange: function (next) {
       data = next;
       ui.loaded = true;
+      reconcileUncertainBatchFromStream(ui.settingsState);
       scheduleRender();
     },
     onStatus: function (status) {
