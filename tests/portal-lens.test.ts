@@ -1389,12 +1389,19 @@ test("lens model controls gate on catalogue capabilities, use stable identity an
     };
   });
   harness.setActions([{ name: "models.preview", confirm: false }]);
-  // Stage effort first (slow preview), then stage gpt-beta (fast preview); stale slow preview must be discarded!
+  // Stage effort first (slow preview), then stage gpt-beta (where effort is not writable):
+  // incompatible staged effort must be PRESERVED (never silently dropped!) until operator clicks Drop effort edit.
   harness.selectValue("model|effort|member:r1:codex:a1", "high");
   harness.selectValue("model|select|member:r1:codex:a1", "gpt-beta");
   await harness.flush();
-  // Resolve stale first preview after second completed:
+  expect(String(harness.ids.page!.textContent)).toContain("Staged effort (high) is not supported for the selected model");
+  expect(harness.byFocus("model|drop-effort|member:r1:codex:a1")).not.toBeNull();
+  // Resolve stale first preview while conflict is active: stale slow preview must be discarded!
   resolveSlowPreview!({ ok: true, result: { confirmation: "9999999999999999", targets: [{ worker: "w-codex-1", reason: null, timing: "when_idle" }] } });
+  await harness.flush();
+  expect(String(harness.ids.page!.textContent)).not.toContain("Preview ready");
+  // Explicitly drop the incompatible effort edit -> triggers fresh preview for gpt-beta alone!
+  expect(harness.clickFocus("model|drop-effort|member:r1:codex:a1")).toBe(true);
   await harness.flush();
   expect(String(harness.ids.page!.textContent)).toContain("Preview ready · Next turn");
   // Effort select is omitted when gpt-beta marks effort writable: false!
@@ -1803,7 +1810,8 @@ test("lens blocks stale apply click without intervening render, blocks stale gro
   harness.emitChange();
   await harness.flush();
   expect(harness.byFocus("model|apply|all")!.disabled).toBe(true);
-  expect(String(harness.ids.page!.textContent)).toContain("refresh preview before applying");
+  expect(harness.byFocus("model|refresh-preview|all")).toBeNull();
+  expect(String(harness.ids.page!.textContent)).toContain("discard and stage anew");
 });
 
 test("lens model controls integrate end-to-end with real PortalActions, buildPortalSnapshot, and theme.json", async () => {
@@ -1932,4 +1940,270 @@ test("lens model controls integrate end-to-end with real PortalActions, buildPor
     service.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("lens pins displayed membership/identity/fence/digest at activation, rejects detached controls, missing keeper inbox, newcomer join, and worker replacement", async () => {
+  const m1 = makeWorkerModel({ worker_id: "w-1", fence: "111111111111111111111111" });
+  const m2 = makeWorkerModel({ worker_id: "w-2", fence: "222222222222222222222222" });
+  const m3 = makeWorkerModel({ worker_id: "w-3", fence: "333333333333333333333333" });
+  const keeperNoInboxModel = makeWorkerModel({ worker_id: "w-k-noinbox", fence: "444444444444444444444444" });
+
+  const harness = createLensModelHarness({
+    rooms: [{
+      id: "r1",
+      name: "alpha",
+      state: "open",
+      agents: [
+        { id: "codex:1", harness: "codex", state: "idle", worker_id: "w-1", model: m1 },
+        { id: "codex:2", harness: "codex", state: "idle", worker_id: "w-2", model: m2 }
+      ]
+    }],
+    keepers: [{
+      alias: "unwired",
+      harness: "claude",
+      inbox: "",
+      server: { worker_id: "w-k-noinbox", state: "idle" },
+      model: keeperNoInboxModel
+    }],
+    act: async (name, args) => {
+      if (name === "models.preview") {
+        const worker = (args.scope as { worker: string }).worker;
+        return { ok: true, result: { confirmation: "cccccccccccccccc", targets: [{ worker, reason: null, timing: "next_turn" }] } };
+      }
+      return { ok: true, result: { id: "cccccccccccccccc", results: [{ worker: (args.scope as { worker: string }).worker, status: "queued", error: null }] } };
+    }
+  });
+
+  (harness.ids.models!.listeners as { click: () => void }).click();
+
+  // 1. Missing keeper inbox is blocked with zero previews.
+  expect(harness.byFocus("model|select|keeper:unwired:")).toBeNull();
+  expect(String(harness.ids.page!.textContent)).toContain("Keeper inbox unavailable");
+
+  // 2. New compatible worker joins BEFORE group select change fires -> rejected with zero previews!
+  const staleGroupModelSelect = harness.byFocus("model|group|select|codex")!;
+  const staleGroupEffortSelect = harness.byFocus("model|group|effort|codex")!;
+  const r1 = harness.state.rooms.get("r1") as { agents: Array<Record<string, unknown>> };
+  r1.agents.push({ id: "codex:3", harness: "codex", state: "idle", worker_id: "w-3", model: m3 });
+  staleGroupModelSelect.value = "gpt-beta";
+  (staleGroupModelSelect.listeners as { change: () => void }).change();
+  await harness.flush();
+  expect(harness.calls).toHaveLength(0);
+  expect(String(harness.ids.page!.textContent)).toContain("Displayed group sessions changed");
+
+  // 3. Detached control from a prior render (old effort select) is rejected with zero previews!
+  staleGroupEffortSelect.value = "high";
+  (staleGroupEffortSelect.listeners as { change: () => void }).change();
+  await harness.flush();
+  expect(harness.calls).toHaveLength(0);
+
+  // 4. Single-row fence/worker replacement BEFORE change fires -> rejected with zero previews!
+  const rowSelect = harness.byFocus("model|select|member:r1:codex:1")!;
+  m1.fence = "111111111111111111111115"; // fence drifted before change
+  rowSelect.value = "gpt-beta";
+  (rowSelect.listeners as { change: () => void }).change();
+  await harness.flush();
+  expect(harness.calls).toHaveLength(0);
+  expect(String(harness.ids.page!.textContent)).toContain("Displayed session changed");
+
+  // 5. Stage group edit on current 3 members, then a 4th joins -> group confirmation is invalidated!
+  harness.selectValue("model|group|select|codex", "gpt-beta");
+  await harness.flush();
+  expect(harness.byFocus("model|apply|all")!.textContent).toBe("Apply to 3");
+  const m4 = makeWorkerModel({ worker_id: "w-4", fence: "555555555555555555555555" });
+  r1.agents.push({ id: "codex:4", harness: "codex", state: "idle", worker_id: "w-4", model: m4 });
+  harness.emitChange();
+  await harness.flush();
+  expect(harness.byFocus("model|apply|all")!.disabled).toBe(true);
+  expect(String(harness.ids.page!.textContent)).toContain("Harness group membership changed");
+
+  // Deliberate Refresh preview refreshes ONLY the 3 originally staged workers (never stages newcomer w-4!).
+  const beforeRef = harness.calls.length;
+  expect(harness.clickFocus("model|refresh-preview|all")).toBe(true);
+  await harness.flush();
+  const refWorkers = harness.calls.slice(beforeRef).map(c => (c.args.scope as { worker: string }).worker);
+  expect(refWorkers).toEqual(["w-1", "w-2", "w-3"]);
+  expect(harness.byFocus("model|apply|all")!.textContent).toBe("Apply to 3");
+
+  // 6. Replacement under the SAME agent.id MUST NOT inherit the old staged edit via Refresh preview!
+  r1.agents[0] = {
+    id: "codex:1",
+    harness: "codex",
+    state: "idle",
+    worker_id: "w-1-replacement",
+    model: makeWorkerModel({ worker_id: "w-1-replacement", fence: "666666666666666666666666" })
+  };
+  harness.emitChange();
+  await harness.flush();
+  expect(String(harness.ids.page!.textContent)).toContain("Worker or session was replaced");
+  expect(harness.byFocus("model|refresh-preview|member:r1:codex:1")).toBeNull();
+  const beforeReplaceRef = harness.calls.length;
+  // Refreshing all still skips replaced codex:1 (zero previews for w-1-replacement) and keeps Apply blocked!
+  if (harness.byFocus("model|refresh-preview|all")) {
+    harness.clickFocus("model|refresh-preview|all");
+    await harness.flush();
+  }
+  const replaceRefWorkers = harness.calls.slice(beforeReplaceRef).map(c => (c.args.scope as { worker: string }).worker);
+  expect(replaceRefWorkers).not.toContain("w-1-replacement");
+  expect(harness.byFocus("model|apply|all")!.disabled).toBe(true);
+});
+
+test("lens fences late Check status across sequential applies, clears outcome on replacement, and rejects unknown apply status", async () => {
+  const m1 = makeWorkerModel({ worker_id: "w-1", fence: "111111111111111111111111" });
+  let applySeq = 0;
+  let resultACalls = 0;
+  let holdCheckA: ((value: unknown) => void) | null = null;
+  let unknownApplyStatus = false;
+
+  const harness = createLensModelHarness({
+    rooms: [{
+      id: "r1",
+      name: "alpha",
+      state: "open",
+      agents: [{ id: "codex:1", harness: "codex", state: "idle", worker_id: "w-1", model: m1 }]
+    }],
+    act: async (name, args) => {
+      if (name === "models.preview") {
+        const conf = applySeq === 0 ? "aaaaaaaaaaaaaaaa" : "bbbbbbbbbbbbbbbb";
+        return { ok: true, result: { confirmation: conf, targets: [{ worker: "w-1", reason: null, timing: "next_turn" }] } };
+      }
+      if (name === "models.apply") {
+        applySeq += 1;
+        const id = String(args.confirmation);
+        if (unknownApplyStatus) {
+          return { ok: true, result: { id, results: [{ worker: "w-1", status: "unrecognized_state", error: null }] } };
+        }
+        return { ok: true, result: { id, results: [{ worker: "w-1", status: "queued", error: null }] } };
+      }
+      if (name === "models.result") {
+        const conf = String(args.confirmation);
+        if (conf === "aaaaaaaaaaaaaaaa") {
+          resultACalls += 1;
+          if (resultACalls === 1) {
+            return { ok: true, result: { id: conf, results: [{ worker: "w-1", status: "queued", error: null }] } };
+          }
+          return new Promise(resolve => { holdCheckA = resolve; });
+        }
+        return { ok: true, result: { id: conf, results: [{ worker: "w-1", status: "queued", error: null }] } };
+      }
+      return { ok: true };
+    }
+  });
+
+  // 1. Apply A (receipt aaaaaaaaaaaaaaaa -> queued), then hold manual Check status on A.
+  (harness.ids.models!.listeners as { click: () => void }).click();
+  harness.selectValue("model|select|member:r1:codex:1", "gpt-beta");
+  await harness.flush();
+  expect(harness.clickFocus("model|apply|all")).toBe(true);
+  await harness.flush();
+  expect(String(harness.ids.page!.textContent)).toContain("Queued (next turn)");
+
+  expect(harness.clickFocus("model|check|member:r1:codex:1")).toBe(true);
+  await harness.flush();
+  expect(holdCheckA).not.toBeNull();
+
+  // Now stage and apply B (receipt bbbbbbbbbbbbbbbb -> queued) on the SAME worker while A's check is held!
+  harness.selectValue("model|effort|member:r1:codex:1", "high");
+  await harness.flush();
+  expect(harness.clickFocus("model|apply|all")).toBe(true);
+  await harness.flush();
+  expect(String(harness.ids.page!.textContent)).toContain("Queued (next turn)");
+
+  // Release A's late Check status as superseded! It MUST be dropped and MUST NOT taint B!
+  (holdCheckA as unknown as (value: unknown) => void)({
+    ok: true,
+    result: { id: "aaaaaaaaaaaaaaaa", results: [{ worker: "w-1", status: "superseded", error: null }] }
+  });
+  await harness.flush();
+  const afterLateA = String(harness.ids.page!.textContent);
+  expect(afterLateA).toContain("Queued (next turn)");
+  expect(afterLateA).not.toContain("superseded");
+  expect(afterLateA).not.toContain("Superseded");
+
+  // 2. Replace worker under same agent ID -> prior outcome B MUST be cleared immediately!
+  const r1 = harness.state.rooms.get("r1") as { agents: Array<Record<string, unknown>> };
+  r1.agents[0] = {
+    id: "codex:1",
+    harness: "codex",
+    state: "idle",
+    worker_id: "w-1-new",
+    model: makeWorkerModel({ worker_id: "w-1-new", fence: "777777777777777777777777" })
+  };
+  harness.emitChange();
+  await harness.flush();
+  expect(harness.byFocus("model|check|member:r1:codex:1")).toBeNull();
+  expect(String(harness.ids.page!.textContent)).not.toContain("Queued (next turn)");
+
+  // 3. Unknown apply status MUST NOT clear the staged draft!
+  unknownApplyStatus = true;
+  harness.setAct(async (name, args) => {
+    if (name === "models.preview") {
+      return { ok: true, result: { confirmation: "dddddddddddddddd", targets: [{ worker: "w-1-new", reason: null, timing: "next_turn" }] } };
+    }
+    return { ok: true, result: { id: String(args.confirmation), results: [{ worker: "w-1-new", status: "unrecognized_state", error: null }] } };
+  });
+  harness.selectValue("model|select|member:r1:codex:1", "gpt-beta");
+  await harness.flush();
+  expect(harness.clickFocus("model|apply|all")).toBe(true);
+  await harness.flush();
+  expect(String(harness.ids.page!.textContent)).toContain("Unconfirmed model apply status");
+  expect(harness.byFocus("model|select|member:r1:codex:1")!.value).toBe("gpt-beta");
+});
+
+test("lens preserves incompatible staged effort on group model change until explicitly dropped", async () => {
+  const m1 = makeWorkerModel({
+    worker_id: "w-1",
+    fence: "111111111111111111111111",
+    choices: [
+      { id: "gpt-alpha", label: "Alpha", applies_live: true, settings: [{ id: "effort", label: "Effort", writable: true, values: [{ id: "low", label: "Low" }, { id: "high", label: "High" }] }] },
+      { id: "gpt-no-effort", label: "No Effort", applies_live: true }
+    ]
+  });
+  const m2 = makeWorkerModel({
+    worker_id: "w-2",
+    fence: "222222222222222222222222",
+    choices: [
+      { id: "gpt-alpha", label: "Alpha", applies_live: true, settings: [{ id: "effort", label: "Effort", writable: true, values: [{ id: "low", label: "Low" }, { id: "high", label: "High" }] }] },
+      { id: "gpt-no-effort", label: "No Effort", applies_live: true }
+    ]
+  });
+
+  const harness = createLensModelHarness({
+    rooms: [{
+      id: "r1",
+      name: "alpha",
+      state: "open",
+      agents: [
+        { id: "codex:1", harness: "codex", state: "idle", worker_id: "w-1", model: m1 },
+        { id: "codex:2", harness: "codex", state: "idle", worker_id: "w-2", model: m2 }
+      ]
+    }],
+    act: async (name, args) => {
+      if (name === "models.preview") {
+        const worker = (args.scope as { worker: string }).worker;
+        return { ok: true, result: { confirmation: `${worker}-conf-12345678`, targets: [{ worker, reason: null, timing: "next_turn" }] } };
+      }
+      return { ok: true, result: { id: String(args.confirmation), results: [{ worker: (args.scope as { worker: string }).worker, status: "applied", error: null }] } };
+    }
+  });
+
+  (harness.ids.models!.listeners as { click: () => void }).click();
+  // Stage effort=high on w-1, then change group model to gpt-no-effort:
+  harness.selectValue("model|effort|member:r1:codex:1", "high");
+  await harness.flush();
+  const previewsBeforeGroup = harness.calls.length;
+  harness.selectValue("model|group|select|codex", "gpt-no-effort");
+  await harness.flush();
+  // w-1 preserves effort=high with explicit conflict + Drop effort edit; w-2 previews cleanly; group Apply is blocked!
+  const groupPreviews = harness.calls.slice(previewsBeforeGroup).map(c => (c.args.scope as { worker: string }).worker);
+  expect(groupPreviews).toEqual(["w-2"]);
+  expect(String(harness.ids.page!.textContent)).toContain("Staged effort (high) is not supported for the selected model");
+  expect(harness.byFocus("model|drop-effort|member:r1:codex:1")).not.toBeNull();
+  expect(harness.byFocus("model|apply|all")!.disabled).toBe(true);
+
+  // Clicking Drop effort edit resolves the conflict, previews w-1, and enables Apply to 2!
+  expect(harness.clickFocus("model|drop-effort|member:r1:codex:1")).toBe(true);
+  await harness.flush();
+  expect(harness.byFocus("model|apply|all")!.disabled).toBe(false);
+  expect(harness.byFocus("model|apply|all")!.textContent).toBe("Apply to 2");
 });
