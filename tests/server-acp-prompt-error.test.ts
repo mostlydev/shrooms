@@ -572,19 +572,28 @@ describe("Daemon, persistence, CLI/chat/portal, and reconnect behavior for ACP p
 
   test("preserves stronger holds (bootstrap_failed and existing protocol_error), guards 129-turn eviction/delayed pre-start/duplicates/out-of-order, keeps bootstrap_failed live probe_gone, and stops auth_required from draining", async () => {
     const env = await makeEnv();
-    // 1. Uncorrelated fabricated turn_completed with provider_exhausted MUST NOT hold or persist!
+    // 1. Uncorrelated fabricated turn_completed (with or without turn_started and no journal row) MUST NOT hold or persist!
     env.handle.emit({
       type: "turn_completed",
       native_turn_id: "fabricated-turn",
       outcome: "error",
       error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32603 }
     });
+    env.handle.emit({ type: "turn_started", native_turn_id: "absent" });
+    env.handle.emit({
+      type: "turn_completed",
+      native_turn_id: "absent",
+      outcome: "error",
+      error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32603 }
+    });
     await settle(20);
     expect(env.store.worker("w-grok")!.hold_reason).toBeNull();
     expect(env.store.latestGeneration("w-grok")!.last_turn_error_json).toBeNull();
+    // Clean up non-ACP turn_started("absent") with a normal success completion so worker returns idle.
+    env.handle.emit({ type: "turn_completed", native_turn_id: "absent", outcome: "success" });
 
-    // 2. Eviction guard: first prompt fails (429), then 129 successful turns evict it from the 128-entry seen ring,
-    //    then a synthetic late provider_exhausted for the first ID MUST be ignored (no hold, no completeTurn/outcome clobber)!
+    // 2. Eviction guard & stale prior start+rejection: first prompt fails (429), then 129 successful turns evict it from the 128-entry seen ring,
+    //    then both a direct late completion AND a stale turn_started(first)+rejection MUST be ignored (no hold, no completeTurn/outcome clobber)!
     env.handle.submit = async () => "written";
     const first = await env.server.submit("w-grok", "first turn", "start_turn", "room");
     env.handle.emit({ type: "input", input_id: first.input_id, outcome: "uncertain", native_turn_id: first.input_id });
@@ -605,10 +614,64 @@ describe("Daemon, persistence, CLI/chat/portal, and reconnect behavior for ACP p
       outcome: "error",
       error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32603 }
     });
+    env.handle.emit({ type: "turn_started", native_turn_id: first.input_id, input_id: first.input_id });
+    env.handle.emit({
+      type: "turn_completed",
+      native_turn_id: first.input_id,
+      outcome: "error",
+      error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32603 }
+    });
+    env.handle.emit({ type: "turn_completed", native_turn_id: first.input_id, outcome: "success" });
     await settle(20);
     expect(env.store.worker("w-grok")!.hold_reason).toBeNull();
     expect(env.store.latestGeneration("w-grok")!.last_turn_outcome).toBe("success");
     expect((env.store.db.prepare("SELECT state FROM inputs WHERE input_id = ?").get(first.input_id) as { state: string }).state).toBe("uncertain");
+
+    // 2b. Overlapping refused start B (rejected synchronously OR while A rejects during B's await) MUST preserve A's dispatch proof!
+    {
+      const envOverlapA = await makeEnv();
+      let calls = 0;
+      envOverlapA.handle.submit = async () => (++calls === 1 ? "written" : "rejected");
+      const a = await envOverlapA.server.submit("w-grok", "prompt A", "start_turn", "room");
+      expect(a.outcome).toBe("written");
+      const b = await envOverlapA.server.submit("w-grok", "prompt B refused", "start_turn", "room");
+      expect(b.outcome).toBe("rejected");
+      envOverlapA.handle.emit({ type: "input", input_id: a.input_id, outcome: "uncertain", native_turn_id: a.input_id });
+      envOverlapA.handle.emit({
+        type: "turn_completed",
+        native_turn_id: a.input_id,
+        outcome: "error",
+        error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32603 }
+      });
+      await until(() => envOverlapA.store.worker("w-grok")?.hold_reason === "provider_exhausted");
+      expect(envOverlapA.store.latestGeneration("w-grok")!.state).not.toBe("idle");
+    }
+    {
+      const envOverlapAwait = await makeEnv();
+      let calls = 0;
+      let releaseB!: () => void;
+      envOverlapAwait.handle.submit = async () => {
+        if (++calls === 1) return "written";
+        await new Promise<void>((resolve) => { releaseB = resolve; });
+        return "rejected";
+      };
+      const a = await envOverlapAwait.server.submit("w-grok", "prompt A", "start_turn", "room");
+      expect(a.outcome).toBe("written");
+      const bPromise = envOverlapAwait.server.submit("w-grok", "prompt B awaiting", "start_turn", "room");
+      await until(() => typeof releaseB === "function");
+      // A rejects with provider_exhausted WHILE B is still awaiting handle.submit!
+      envOverlapAwait.handle.emit({ type: "input", input_id: a.input_id, outcome: "uncertain", native_turn_id: a.input_id });
+      envOverlapAwait.handle.emit({
+        type: "turn_completed",
+        native_turn_id: a.input_id,
+        outcome: "error",
+        error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32603 }
+      });
+      releaseB();
+      expect((await bPromise).outcome).toBe("rejected");
+      await until(() => envOverlapAwait.store.worker("w-grok")?.hold_reason === "provider_exhausted");
+      expect(envOverlapAwait.store.latestGeneration("w-grok")!.state).not.toBe("idle");
+    }
 
     // 3. Delayed prior pre-start rejection arriving while the NEXT prompt awaits turn_started MUST be ignored!
     const prior = await env.server.submit("w-grok", "prior prompt", "start_turn", "room");

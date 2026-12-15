@@ -279,8 +279,8 @@ export class Server {
   }>();
   /** Completed native turn ids per worker generation, so duplicate completions never consume newer claims. */
   private completedTurns = new Map<string, Set<string>>();
-  /** Most recently dispatched start_turn prompt per live worker, consumed on turn_started/turn_completed or generation end. */
-  private pendingPrompt = new Map<string, { handle: WorkerHandle; generation: number; inputId: string }>();
+  /** Live dispatched start_turn prompts per worker, keyed by inputId, kept across turn_started until completion or replacement. */
+  private inFlightPrompts = new Map<string, Map<string, { handle: WorkerHandle; generation: number; inputId: string; nativeTurnId: string | null }>>();
   /** Workers currently executing an in-flight live set_model control request. */
   private modelSwitching = new Set<string>();
 
@@ -2371,10 +2371,15 @@ export class Server {
         turn.markProgress(at);
         if (turn !== observed) this.startTurnLog(workerId, handle, turn.startedAt);
         this.activeTurn.set(workerId, event.native_turn_id);
-        const pending = this.pendingPrompt.get(workerId);
-        if (pending && pending.handle === handle && pending.generation === generation &&
-            (pending.inputId === event.input_id || pending.inputId === event.native_turn_id)) {
-          this.pendingPrompt.delete(workerId);
+        const prompts = this.inFlightPrompts.get(workerId);
+        if (prompts) {
+          for (const entry of prompts.values()) {
+            if (entry.handle === handle && entry.generation === generation &&
+                (entry.inputId === event.input_id || entry.inputId === event.native_turn_id)) {
+              entry.nativeTurnId = event.native_turn_id;
+              break;
+            }
+          }
         }
         this.reportedState.set(workerId, "busy");
         this.stateVersion.set(workerId, (this.stateVersion.get(workerId) ?? 0) + 1);
@@ -2423,16 +2428,36 @@ export class Server {
         if (seen.has(event.native_turn_id)) break;
         const active = this.activeTurn.get(workerId);
         if (active && active !== event.native_turn_id) break;
-        const pending = this.pendingPrompt.get(workerId);
-        const matchesPending = Boolean(
-          !active && pending && pending.handle === handle && pending.generation === generation &&
-          pending.inputId === event.native_turn_id
-        );
-        const matchesCurrentPrompt = active === event.native_turn_id || matchesPending;
-        // Structured ACP prompt errors must strictly match the current in-flight prompt or active turn
-        // (never an evicted historical journal row or a delayed prior pre-start rejection).
-        if (event.error && !matchesCurrentPrompt) break;
-        if (!active && pending && !matchesPending) {
+        const prompts = this.inFlightPrompts.get(workerId);
+        let matchedPrompt: { handle: WorkerHandle; generation: number; inputId: string; nativeTurnId: string | null } | null = null;
+        if (prompts) {
+          for (const entry of prompts.values()) {
+            if (entry.handle !== handle || entry.generation !== generation) continue;
+            if (active) {
+              if (entry.nativeTurnId === event.native_turn_id || (entry.nativeTurnId === null && entry.inputId === event.native_turn_id)) {
+                matchedPrompt = entry;
+                break;
+              }
+            } else if (entry.inputId === event.native_turn_id || entry.nativeTurnId === event.native_turn_id) {
+              matchedPrompt = entry;
+              break;
+            }
+          }
+        }
+        const matchedJournalRow = matchedPrompt
+          ? this.store.db.prepare<[string, number, string, string], { input_id: string }>(
+            `SELECT input_id FROM inputs
+             WHERE worker_id = ? AND generation = ? AND input_id = ?
+               AND (native_turn_id IS NULL OR native_turn_id = ?)
+               AND state NOT IN ('completed', 'rejected')
+             LIMIT 1`
+          ).get(workerId, generation, matchedPrompt.inputId, event.native_turn_id)
+          : null;
+        const hasPromptProof = Boolean(matchedPrompt && matchedJournalRow);
+        // Structured ACP prompt errors must strictly match BOTH a live dispatched prompt identity
+        // (kept across turn_started until completion) AND its consistent non-completed journal row.
+        if (event.error && !hasPromptProof) break;
+        if (!active && prompts && prompts.size > 0 && !matchedPrompt) {
           const priorRow = this.store.db.prepare<[string, number, string, string], { state: string }>(
             `SELECT state FROM inputs
              WHERE worker_id = ? AND generation = ? AND (native_turn_id = ? OR input_id = ?)
@@ -2442,7 +2467,10 @@ export class Server {
         }
         seen.add(event.native_turn_id);
         if (seen.size > 128) seen.delete(seen.values().next().value!);
-        if (matchesPending) this.pendingPrompt.delete(workerId);
+        if (matchedPrompt && prompts) {
+          prompts.delete(matchedPrompt.inputId);
+          if (prompts.size === 0) this.inFlightPrompts.delete(workerId);
+        }
         this.store.completeTurn(workerId, generation, event.native_turn_id, event.outcome, at);
         const checkBootstrap = () => {
           if (this.store.db.prepare(`SELECT 1 FROM inputs
@@ -2452,7 +2480,7 @@ export class Server {
             this.store.hold(workerId, "bootstrap_failed", at);
           }
         };
-        const sanitizedError = event.outcome === "error" && event.error && matchesCurrentPrompt
+        const sanitizedError = event.outcome === "error" && event.error && hasPromptProof
           ? parseTurnErrorInfo({ ...event.error, at })
           : null;
         this.activeTurn.delete(workerId);
@@ -2462,7 +2490,7 @@ export class Server {
         this.turnLogs.delete(workerId);
         this.turnObservation.delete(workerId);
         this.onFreshTurnCompletedForModel(workerId, generation, event.native_turn_id, event.outcome, at);
-        if (matchesCurrentPrompt || !event.error) {
+        if (hasPromptProof || !event.error) {
           this.store.recordTurnOutcome(workerId, generation, event.outcome, sanitizedError);
         }
         if (sanitizedError) {
@@ -2628,7 +2656,7 @@ export class Server {
     if (beforeExit && exit.reason !== "stopped") this.requestMembershipStop(beforeExit, handle);
     this.handles.delete(workerId);
     this.activeTurn.delete(workerId);
-    this.pendingPrompt.delete(workerId);
+    this.inFlightPrompts.delete(workerId);
     this.enrolmentInput.delete(workerId);
     this.turnObservation.delete(workerId);
     this.turnModelEvidence.delete(workerId);
@@ -2783,7 +2811,7 @@ export class Server {
       let outcome: InputOutcome;
       const claimedModelChange = !busy ? this.prepareNextTurnModel(workerId, handle) : null;
       if (!busy) {
-        this.pendingPrompt.set(workerId, { handle, generation: handle.generation, inputId: input.input_id });
+        this.trackInFlightPrompt(workerId, handle, handle.generation, input.input_id);
       }
       this.promptWriting.add(workerId);
       try {
@@ -2794,12 +2822,8 @@ export class Server {
         handle.setNextTurnModel?.(null);
         this.promptWriting.delete(workerId);
       }
-      if (outcome === "rejected") {
-        const currentPending = this.pendingPrompt.get(workerId);
-        if (currentPending && currentPending.handle === handle && currentPending.generation === handle.generation &&
-            currentPending.inputId === input.input_id) {
-          this.pendingPrompt.delete(workerId);
-        }
+      if (!busy) {
+        this.settleInFlightPrompt(workerId, handle, handle.generation, input.input_id, outcome);
       }
       if (claimedModelChange) {
         this.reconcileSubmittedModelChange(workerId, handle.generation, claimedModelChange.request_id, outcome);
@@ -2942,6 +2966,37 @@ export class Server {
     return this.dispatchInput(handle, workerId, inputId, text, mode);
   }
 
+  private trackInFlightPrompt(workerId: string, handle: WorkerHandle, generation: number, inputId: string): void {
+    let prompts = this.inFlightPrompts.get(workerId);
+    if (!prompts) {
+      prompts = new Map();
+      this.inFlightPrompts.set(workerId, prompts);
+    }
+    prompts.set(inputId, { handle, generation, inputId, nativeTurnId: null });
+  }
+
+  private settleInFlightPrompt(
+    workerId: string,
+    handle: WorkerHandle,
+    generation: number,
+    inputId: string,
+    outcome: InputOutcome
+  ): void {
+    const prompts = this.inFlightPrompts.get(workerId);
+    if (!prompts) return;
+    if (outcome === "rejected") {
+      prompts.delete(inputId);
+      if (prompts.size === 0) this.inFlightPrompts.delete(workerId);
+      return;
+    }
+    for (const [id, entry] of prompts) {
+      if (id !== inputId && entry.handle === handle && entry.generation === generation) {
+        prompts.delete(id);
+      }
+    }
+    if (prompts.size === 0) this.inFlightPrompts.delete(workerId);
+  }
+
   private async dispatchInput(handle: WorkerHandle, workerId: string, inputId: string, text: string, mode: InputMode): Promise<{ input_id: string; outcome: InputOutcome }> {
     const generation = handle.generation;
     // Serialize with any in-flight live control write (e.g. Claude set_model) so
@@ -2982,7 +3037,7 @@ export class Server {
     let outcome: InputOutcome;
     const claimedModelChange = mode === "start_turn" ? this.prepareNextTurnModel(workerId, handle) : null;
     if (mode === "start_turn") {
-      this.pendingPrompt.set(workerId, { handle, generation, inputId });
+      this.trackInFlightPrompt(workerId, handle, generation, inputId);
     }
     this.promptWriting.add(workerId);
     try {
@@ -2993,11 +3048,8 @@ export class Server {
       handle.setNextTurnModel?.(null);
       this.promptWriting.delete(workerId);
     }
-    if (outcome === "rejected") {
-      const currentPending = this.pendingPrompt.get(workerId);
-      if (currentPending && currentPending.handle === handle && currentPending.generation === generation && currentPending.inputId === inputId) {
-        this.pendingPrompt.delete(workerId);
-      }
+    if (mode === "start_turn") {
+      this.settleInFlightPrompt(workerId, handle, generation, inputId, outcome);
     }
     if (claimedModelChange) {
       this.reconcileSubmittedModelChange(workerId, generation, claimedModelChange.request_id, outcome);
