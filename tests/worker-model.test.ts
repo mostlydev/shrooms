@@ -2875,7 +2875,7 @@ test("model plan retry excludes otherwise eligible workers outside the failed se
   expect(store.worker("except")?.model_revision).toBe(0);
 });
 
-async function codexPlanProbe(effort?: string) {
+async function codexPlanProbe(effort?: string, requestTimeoutMs?: number) {
   const { dataDir, roomDir, serverRoot, store } = makeRoot();
   const trace = path.join(roomDir, "probe.jsonl");
   const gate = path.join(roomDir, "complete");
@@ -2890,7 +2890,7 @@ async function codexPlanProbe(effort?: string) {
     { name: "FIXTURE_TRACE", from: "literal", value: trace },
     { name: "FIXTURE_START_GATE", from: "literal", value: gate }
   ] }), OPERATOR, at);
-  const server = () => new Server({ store, adapters: { codex: new CodexAdapter({ command: process.execPath, argsPrefix: [FIXTURE] }) },
+  const server = () => new Server({ store, adapters: { codex: new CodexAdapter({ requestTimeoutMs, command: process.execPath, argsPrefix: [FIXTURE] }) },
     dataDir, stateDir: serverRoot.dir, processLiveness: systemProcessLiveness() });
   let daemon = server();
   cleanups.push(() => daemon.shutdown());
@@ -3474,3 +3474,115 @@ test("Codex sign-in wait survives overdue ticks and the recovery probe owns the 
   expect(count("model/list")).toBe(1);
   expect(count("turn/start")).toBe(0);
 });
+
+test.each(["idle", "explicit"])("Codex %s reload accepts a verified account after the probe deadline", async mode => {
+  const { store, daemon, trace, catalogFile } = await codexPlanProbe();
+  const { requestCatalogRefresh } = await import("../src/server/worker-model.js");
+  const read = () => readServerWorkers(store.db)[0]!.model;
+  const gate = catalogFile + ".account-hold";
+  const lists = () => readTraceJsonl(trace).filter(m => m.method === "model/list").length;
+  const before = lists();
+  fs.writeFileSync(gate, "ok");
+  fs.writeFileSync(catalogFile, JSON.stringify([{ model: "after-reload" }]));
+  if (mode === "idle") {
+    store.db.exec("UPDATE workers SET model_catalog_json=json_set(model_catalog_json,'$.fetched_at','2020-01-01T00:00:00Z')");
+  } else {
+    requestCatalogRefresh(store, "probe", read().fence!);
+  }
+  await daemon.tick();
+  await waitFor(() => !fs.existsSync(gate));
+  await new Promise(resolve => setTimeout(resolve, 2_250));
+  await daemon.tick();
+  expect(read().catalog?.refresh_status).not.toBe("failed");
+  expect(lists()).toBe(before);
+  fs.writeFileSync(gate + ".release", "");
+  await waitFor(() => read().choices[0]?.id === "after-reload");
+  expect(read().catalog?.refresh_status).toBe("fresh");
+  expect(lists()).toBe(before + 1);
+  const accounts = readTraceJsonl(trace).filter(m => m.method === "account/read");
+  expect(accounts).toHaveLength(2);
+  expect(accounts[1]!.params).toEqual({ refreshToken: false });
+}, 15_000);
+
+test("Codex reload timeout keeps stale choices, ignores late auth and waits for an explicit reload", async () => {
+  const { store, daemon, catalogFile, trace } = await codexPlanProbe(undefined, 500);
+  const { requestCatalogRefresh } = await import("../src/server/worker-model.js");
+  const read = () => readServerWorkers(store.db)[0]!.model;
+  const before = read();
+  const gate = catalogFile + ".account-hold";
+  fs.writeFileSync(gate, "missing");
+  requestCatalogRefresh(store, "probe", before.fence!);
+  await daemon.tick();
+  await waitFor(() => read().catalog?.refresh_status === "failed");
+  const failed = read();
+  expect(failed.catalog?.refresh_error).toBe("Reload failed [account/read:timeout]. Showing last known catalog.");
+  expect(failed.choices).toEqual(before.choices);
+  expect(failed.catalog?.digest).toBe(before.catalog?.digest);
+  expect(previewModels(store, planEnv, { worker: "probe" }, { effort: "high" }).confirmation).toBeNull();
+  fs.writeFileSync(gate + ".release", "");
+  await waitFor(() => readTraceJsonl(trace).some(m => m.releasedAccountRead));
+  await daemon.tick();
+  expect(read().catalog).toEqual(failed.catalog);
+  expect(readTraceJsonl(trace).filter(m => m.method === "account/read")).toHaveLength(2);
+  expect(store.latestGeneration("probe")?.state).toBe("idle");
+  requestCatalogRefresh(store, "probe", failed.fence!);
+  await daemon.tick();
+  await waitFor(() => read().catalog?.refresh_status === "fresh");
+  expect(readTraceJsonl(trace).filter(m => m.method === "account/read")).toHaveLength(3);
+});
+
+test("an account update during reload invalidates a delayed auth response before it can publish", async () => {
+  const { handle, catalogs, set, file, list, count } = await accountProbe();
+  const gate = file + ".account-hold";
+  fs.writeFileSync(gate, "missing");
+  const pending = handle.refreshModelCatalog!();
+  await waitFor(() => !fs.existsSync(gate));
+  set("second", "notify");
+  list("beta");
+  expect(await handle.probe()).toBe("alive");
+  await waitFor(() => catalogs.at(-1)?.models[0]?.id === "beta");
+  expect(catalogs.at(-1)?.account_binding).not.toBe(catalogs[0]!.account_binding);
+  fs.writeFileSync(gate + ".release", "");
+  await expect(pending).rejects.toThrow(/superseded/);
+  expect(catalogs.at(-1)?.models[0]?.id).toBe("beta");
+  expect(count("model/list")).toBe(2);
+});
+
+test.each(["startup", "probe"])("Codex %s keeps the two-second account deadline", async phase => {
+  const { roomDir } = makeRoot();
+  const trace = path.join(roomDir, "requests");
+  const file = path.join(roomDir, "catalog");
+  const gate = file + ".account-hold";
+  const adapter = new CodexAdapter({ command: process.execPath, argsPrefix: [FIXTURE] });
+  const start = async () => {
+    const handle = await adapter.start(codexSpec("probe", roomDir, { env: [
+      { name: "FIXTURE_MODE", from: "literal", value: "no-auth" },
+      { name: "FIXTURE_CATALOG", from: "literal", value: file },
+      { name: "FIXTURE_TRACE", from: "literal", value: trace }
+    ] }), 1, () => {});
+    cleanups.push(() => handle.stop(200));
+    return handle;
+  };
+  const handle = phase === "probe" ? await start() : undefined;
+  fs.writeFileSync(gate, "ok");
+  // Release a valid reply well after the probe deadline but inside the reload window.
+  const result = (handle ? handle.probe() : start()).catch(error => error);
+  await waitFor(() => !fs.existsSync(gate));
+  await new Promise(resolve => setTimeout(resolve, 2_450));
+  fs.writeFileSync(gate + ".release", "");
+  if (handle) {
+    expect(await result).toBe("unknown");
+    await waitFor(() => readTraceJsonl(trace).some(m => m.releasedAccountRead));
+  } else {
+    expect(await result).toMatchObject({ kind: "start_timeout", rpc: { method: "account/read", phase: "uncertain" } });
+  }
+  expect(readTraceJsonl(trace).some(m => m.method === "model/list")).toBe(false);
+}, 15_000);
+
+test("Codex model/list retains the longer catalog deadline", async () => {
+  const { catalogs, release } = await accountProbe(true);
+  await new Promise(resolve => setTimeout(resolve, 2_450));
+  release();
+  await waitFor(() => catalogs.length > 0);
+  expect(catalogs[0]?.models[0]?.id).toBe("held-model");
+}, 15_000);
