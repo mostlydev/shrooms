@@ -1,5 +1,6 @@
 export const DEFAULT_TOOL_NOTICE_MS = 30 * 60_000;
 export const DEFAULT_QUEUE_NOTICE_MS = 15 * 60_000;
+export const DEFAULT_MODEL_SILENCE_NOTICE_MS = 5 * 60_000;
 
 export interface WorkerAttentionNotice {
   worker_id: string;
@@ -10,10 +11,12 @@ export interface WorkerAttentionNotice {
   pid: number;
   process_started_at: string;
   key: string;
-  kind: "long_tool" | "queued_input";
+  kind: "long_tool" | "queued_input" | "model_silence";
   started_at: string;
   age_ms: number;
   count?: number;
+  /** Optional sanitized outcome when operator-opted auto-interrupt ran for model_silence. */
+  auto_interrupt_outcome?: "interrupted" | "unconfirmed" | "unsupported";
   /** Optional harness title, restricted to the designated keeper's delivery. */
   title?: string;
 }
@@ -51,6 +54,18 @@ export function queuedInputOverdue(
 ): boolean {
   if (!oldestQueuedAt || !lastProgressAt || thresholdMs === null || thresholdMs === undefined) return false;
   return ageMs(oldestQueuedAt, now) >= thresholdMs && ageMs(lastProgressAt, now) >= thresholdMs;
+}
+
+/** A busy worker's model phase needs silence attention only when no tool or permission is active and genuine progress has been silent for the threshold. */
+export function modelSilenceOverdue(
+  turnStartedAt: string | null | undefined,
+  lastProgressAt: string | null | undefined,
+  phase: string | null | undefined,
+  thresholdMs: number | null | undefined,
+  now: number
+): boolean {
+  if (phase !== "model" || !turnStartedAt || !lastProgressAt || thresholdMs === null || thresholdMs === undefined) return false;
+  return ageMs(lastProgressAt, now) >= thresholdMs;
 }
 
 export function durationLabel(ms: number): string {

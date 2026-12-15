@@ -113,7 +113,7 @@ interface PortalAgent {
 
 interface PortalNeed {
   id: string;
-  kind: "blocker" | "held_worker" | "reconfirm" | "lost_agent" | "long_tool" | "queued_input" | "held_delivery";
+  kind: "blocker" | "held_worker" | "reconfirm" | "lost_agent" | "long_tool" | "model_silence" | "queued_input" | "held_delivery";
   room_id: string | null;
   subject_id: string;
   summary: string;
@@ -614,7 +614,21 @@ function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[], now: Date, arc
   }
   for (const worker of workers) {
     if (worker.room_id && archived.has(worker.room_id)) continue;
-    for (const [kind, at] of [["long_tool", worker.long_tool_at], ["queued_input", worker.overdue_queue_at]] as const) {
+    const workerRoom = rooms.find(entry => entry.id === worker.room_id);
+    if (worker.model_silence_at && workerRoom?.state !== "down") {
+      const age = durationLabel(ageMs(worker.model_silence_at, now.getTime()));
+      const queuedSuffix = worker.queued_inputs ? ` with ${worker.queued_inputs} waiting` : "";
+      attention.push({
+        id: `model_silence:${worker.worker_id}`,
+        kind: "model_silence",
+        room_id: worker.room_id,
+        subject_id: worker.worker_id,
+        summary: `${worker.worker_id} has had no model activity for ${age}${queuedSuffix}. Check tt server turn ${worker.worker_id} or run tt server interrupt ${worker.worker_id} --or-restart.`,
+        actions: ["worker.restart"],
+        informational: false
+      });
+    }
+    for (const [kind, at] of [["long_tool", worker.long_tool_at], ["queued_input", worker.model_silence_at ? undefined : worker.overdue_queue_at]] as const) {
       if (!at) continue;
       const age = durationLabel(ageMs(at, now.getTime()));
       const summary = kind === "long_tool" ? `${worker.worker_id} has run a tool for ${age}` :
@@ -834,6 +848,8 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
             : DOWN_ROOM_WORKER_REASON
           : routedWorker?.remedy ?? worker.start_remedy ?? null,
         generation_state: worker.generation?.state ?? null, queued_inputs: worker.queued_inputs,
+        ...(worker.auto_interrupt_stalled ? { auto_interrupt_stalled: true as const } : {}),
+        ...(worker.model_silence_at ? { model_silence_at: worker.model_silence_at } : {}),
         ...(worker.model ? { model: worker.model } : {})
       };
     }),

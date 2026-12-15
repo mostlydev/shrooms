@@ -13,7 +13,7 @@ import { modelEnvironment } from "./model-members.js";
 import { modelDigest, roomBinding } from "./model-plan.js";
 import { catalogBindingDigest, modelProviderPrefix, unsupportedModelVariant } from "./worker-model.js";
 import type { IntakeAnswer, IntakeMessage } from "./intake.js";
-import { ageMs, DEFAULT_QUEUE_NOTICE_MS, DEFAULT_TOOL_NOTICE_MS, longToolOverdue, queuedInputOverdue, type WorkerAttentionNotice } from "./worker-attention.js";
+import { ageMs, DEFAULT_MODEL_SILENCE_NOTICE_MS, DEFAULT_QUEUE_NOTICE_MS, DEFAULT_TOOL_NOTICE_MS, longToolOverdue, modelSilenceOverdue, queuedInputOverdue, type WorkerAttentionNotice } from "./worker-attention.js";
 import {
   DEFAULT_ROOM_IDLE_CHECK_MS,
   DEFAULT_ROOM_IDLE_GRACE_MS,
@@ -116,6 +116,7 @@ export interface ServerOptions {
    */
   toolNoticeMs?: number;
   queueNoticeMs?: number;
+  modelSilenceNoticeMs?: number;
   roomIdleCheckIntervalMs?: number;
   roomIdleGraceMs?: number;
   bootDigest?: boolean;
@@ -234,9 +235,11 @@ export class Server {
   private readonly enrolmentInput = new Map<string, { handle: WorkerHandle; inputId: string }>();
   private readonly toolNoticeMs: number;
   private readonly queueNoticeMs: number;
+  private readonly modelSilenceNoticeMs: number;
   private readonly roomIdleCheckIntervalMs: number;
   private readonly roomIdleGraceMs: number;
   private readonly queueEpisodes = new Map<string, { generation: number; key: string }>();
+  private readonly stallEpisodes = new Map<string, { generation: number; startedAt: string; key: string; attemptedInterrupt: boolean }>();
   private readonly activeTurn = new Map<string, string>();
   private readonly catalogLoading = new WeakSet<WorkerHandle>();
   private readonly catalogRetry = new WeakMap<WorkerHandle, number>();
@@ -306,6 +309,7 @@ export class Server {
     this.retryJitter = options.retryJitter ?? Math.random;
     this.toolNoticeMs = options.toolNoticeMs ?? DEFAULT_TOOL_NOTICE_MS;
     this.queueNoticeMs = options.queueNoticeMs ?? DEFAULT_QUEUE_NOTICE_MS;
+    this.modelSilenceNoticeMs = options.modelSilenceNoticeMs ?? DEFAULT_MODEL_SILENCE_NOTICE_MS;
     this.roomIdleCheckIntervalMs = Math.max(1, options.roomIdleCheckIntervalMs ?? DEFAULT_ROOM_IDLE_CHECK_MS);
     this.roomIdleGraceMs = Math.max(1, options.roomIdleGraceMs ?? DEFAULT_ROOM_IDLE_GRACE_MS);
     this.bootDigestPending = options.bootDigest ?? false;
@@ -1104,7 +1108,95 @@ export class Server {
     return reminded;
   }
 
-  /** Report overdue work only. Delivery keys dedupe a tool or contiguous queue episode. */
+  private isBootstrapTurnRunning(workerId: string, generation: number, nativeId: string | null): boolean {
+    const enrolled = this.enrolmentInput.get(workerId);
+    if (enrolled && enrolled.handle === this.handles.get(workerId)) {
+      const row = this.store.input(enrolled.inputId);
+      if (row && row.generation === generation && row.source === "bootstrap" &&
+          (row.state === "dispatching" || row.state === "written" || row.state === "queued" || row.state === "accepted")) {
+        return true;
+      }
+    }
+    return Boolean(this.store.db.prepare<[string, number, string | null, string | null], { ok: number }>(
+      `SELECT 1 AS ok FROM inputs
+       WHERE worker_id = ? AND generation = ? AND source = 'bootstrap'
+         AND (state IN ('dispatching', 'written', 'queued', 'accepted')
+              OR (? IS NOT NULL AND native_turn_id = ? AND state != 'completed'))
+       LIMIT 1`
+    ).get(workerId, generation, nativeId, nativeId));
+  }
+
+  private waitingInputsForNotice(
+    workerId: string,
+    generation: number,
+    handle: WorkerHandle,
+    bridge: RoomBridge
+  ): { count: number; oldest_at: string | null } {
+    const queue = this.store.waitingWorkerInputs(workerId, generation);
+    if (queue.count && queue.count <= 128 && bridge.outstandingWork) {
+      const token = this.deliveryTokens.get(workerId);
+      if (token?.generation === generation) {
+        const rows = this.store.db.prepare<[string, number], { waiting: string }>(`SELECT
+          ${WAITING_JOURNAL} waiting
+          FROM inputs WHERE worker_id=? AND generation=? AND (${WAITING_INPUT_FILTER})`).get(workerId, generation);
+        const work = bridge.outstandingWork({ worker_id: workerId, generation, session_id: handle.sessionId(),
+          delivery_token_hash: hashToken(token.token), queued_inputs: queue.count, oldest_queued_at: queue.oldest_at,
+          waiting: rows?.waiting ?? null });
+        queue.count = work.outstanding_inputs;
+        queue.oldest_at = work.oldest_outstanding_at;
+      }
+    }
+    return queue;
+  }
+
+  private checkStallAutoInterruptFence(
+    workerId: string,
+    handle: WorkerHandle,
+    expectedVersion: number,
+    expectedStartedAt: string,
+    expectedSessionId: string
+  ): { spec: WorkerSpec; turn: TurnObservation; nativeId: string } | null {
+    if (this.shuttingDown || this.handles.get(workerId) !== handle) return null;
+    if (this.stopping.has(workerId) || this.interrupting.has(workerId) || this.controlInFlight.has(workerId) ||
+        this.modelSwitching.has(workerId) || this.promptWriting.has(workerId) ||
+        this.blockedControlHandles.has(handle) || this.probeUnknown.has(workerId) ||
+        handle.pendingControlWrite?.()) {
+      return null;
+    }
+    if (this.store.hasActiveControlRequest(workerId)) return null;
+    const worker = this.store.worker(workerId);
+    if (!worker || worker.desired !== "running" || worker.desired_version !== expectedVersion ||
+        worker.hold_reason || worker.restart_next) return null;
+    const modelChange = parseWorkerModelChange(worker.model_change_json);
+    if (modelChange && (modelChange.status === "queued" || modelChange.status === "applying")) return null;
+    const spec = JSON.parse(worker.spec_json) as WorkerSpec;
+    if (spec.keeper || spec.auto_interrupt_stalled !== true) return null;
+    if (!this.adapters[spec.harness]?.capabilities().interrupt) return null;
+    if (this.reportedState.get(workerId) !== "busy") return null;
+    const sessionId = handle.sessionId();
+    if (!sessionId || sessionId !== expectedSessionId) return null;
+    const turn = this.turnObservation.get(workerId);
+    if (!turn || turn.startedAt !== expectedStartedAt || turn.phase !== "model") return null;
+    const nativeId = turn.nativeId ?? this.activeTurn.get(workerId) ?? null;
+    if (!nativeId) return null;
+    if (!modelSilenceOverdue(turn.startedAt, turn.lastProgressAt, turn.phase, this.modelSilenceNoticeMs, this.now().getTime())) {
+      return null;
+    }
+    if (this.isBootstrapTurnRunning(workerId, handle.generation, nativeId)) return null;
+    if (this.bridge?.workerAttentionRoomSafe) {
+      const safe = this.bridge.workerAttentionRoomSafe({
+        cwd: spec.cwd,
+        harness: spec.harness,
+        session_id: sessionId,
+        pid: handle.pid,
+        process_started_at: handle.processStartedAt
+      });
+      if (!safe) return null;
+    }
+    return { spec, turn, nativeId };
+  }
+
+  /** Report overdue work and model silence (with opt-in bounded interrupt only). Delivery keys dedupe per exact turn or contiguous queue episode. */
   async noticeWorkerAttention(): Promise<void> {
     const bridge = this.bridge;
     if (this.shuttingDown || !bridge?.noticeAttention) return;
@@ -1114,9 +1206,11 @@ export class Server {
       const worker = this.store.worker(workerId);
       if (!worker || worker.desired !== "running" || worker.hold_reason || worker.restart_next ||
           this.stopping.has(workerId) || this.probeUnknown.has(workerId)) continue;
-      const busy = this.reportedState.get(workerId) === "busy" || this.reportedState.get(workerId) === "awaiting_approval";
+      const reported = this.reportedState.get(workerId);
+      const busy = reported === "busy" || reported === "awaiting_approval";
       const generation = handle.generation;
-      const { cwd, harness } = JSON.parse(worker.spec_json) as WorkerSpec;
+      const spec = JSON.parse(worker.spec_json) as WorkerSpec;
+      const { cwd, harness } = spec;
       const deliver = (notice: Omit<WorkerAttentionNotice, "worker_id" | "generation" | "cwd" | "harness" | "session_id" | "pid" | "process_started_at">) => {
         foundAttention = true;
         bridge.noticeAttention!({ worker_id: workerId, generation, cwd,
@@ -1135,7 +1229,119 @@ export class Server {
           });
         }
       }
+      const existingStall = this.stallEpisodes.get(workerId);
+      let stallRecordedThisTurn = Boolean(
+        turn && existingStall && existingStall.generation === generation && existingStall.startedAt === turn.startedAt
+      );
+      if (existingStall && !stallRecordedThisTurn) {
+        this.stallEpisodes.delete(workerId);
+      }
+      const currentlyModelSilent = Boolean(
+        reported === "busy" && turn && !spec.keeper &&
+        !this.isBootstrapTurnRunning(workerId, generation, turn.nativeId) &&
+        modelSilenceOverdue(turn.startedAt, turn.lastProgressAt, turn.phase, this.modelSilenceNoticeMs, now)
+      );
+      let emittedStallNotice = false;
+      if (currentlyModelSilent && turn && !stallRecordedThisTurn &&
+          !this.interrupting.has(workerId) && !this.controlInFlight.has(workerId) &&
+          !this.modelSwitching.has(workerId) && !this.promptWriting.has(workerId)) {
+        const stallKey = hashToken(JSON.stringify([generation, turn.startedAt]));
+        const sessionId = handle.sessionId();
+        const safeRoom = bridge.workerAttentionRoomSafe
+          ? bridge.workerAttentionRoomSafe({ cwd, harness, session_id: sessionId, pid: handle.pid, process_started_at: handle.processStartedAt })
+          : { room_id: "" };
+        if (safeRoom) {
+          const silentMs = ageMs(turn.lastProgressAt, now);
+          const interruptSupported = Boolean(this.adapters[harness]?.capabilities().interrupt);
+          const canOptInInterrupt = Boolean(
+            spec.auto_interrupt_stalled === true &&
+            interruptSupported &&
+            sessionId &&
+            (turn.nativeId ?? this.activeTurn.get(workerId)) &&
+            !this.blockedControlHandles.has(handle)
+          );
+          if (canOptInInterrupt) {
+            const expectedVersion = worker.desired_version;
+            const expectedStartedAt = turn.startedAt;
+            this.stallEpisodes.set(workerId, { generation, startedAt: expectedStartedAt, key: stallKey, attemptedInterrupt: true });
+            const beforeProbe = this.checkStallAutoInterruptFence(workerId, handle, expectedVersion, expectedStartedAt, sessionId!);
+            if (!beforeProbe) {
+              this.stallEpisodes.delete(workerId);
+            } else {
+              const liveness = await bounded(handle.probe(), PROBE_TIMEOUT_MS).catch(() => "unknown" as const) ?? "unknown";
+              const afterProbe = liveness === "alive"
+                ? this.checkStallAutoInterruptFence(workerId, handle, expectedVersion, expectedStartedAt, sessionId!)
+                : null;
+              if (!afterProbe) {
+                this.stallEpisodes.delete(workerId);
+              } else {
+                stallRecordedThisTurn = true;
+                emittedStallNotice = true;
+                this.interrupting.add(workerId);
+                let outcome: InterruptOutcome = "unconfirmed";
+                let interruptError: string | null = null;
+                try {
+                  const result = await this.performInterrupt(workerId, handle, afterProbe.nativeId);
+                  outcome = result.outcome;
+                  interruptError = result.error;
+                } finally {
+                  this.interrupting.delete(workerId);
+                }
+                const postSilentMs = ageMs(afterProbe.turn.lastProgressAt, this.now().getTime());
+                this.store.audit(this.at(), "server", "worker_stall_interrupt", workerId, {
+                  generation,
+                  native_turn_id: afterProbe.nativeId,
+                  silent_ms: postSilentMs,
+                  outcome,
+                  ...(interruptError ? { error: interruptError } : {})
+                });
+                if (outcome === "interrupted") {
+                  for (const approval of this.store.pendingApprovals()) {
+                    if (approval.worker_id === workerId && approval.generation === generation) {
+                      this.store.settleApproval(approval.approval_id, "denied", "server", this.at());
+                    }
+                  }
+                  if (!this.shuttingDown && this.handles.get(workerId) === handle) this.drain(workerId);
+                }
+                if (outcome !== "not_busy") {
+                  const queueNow = this.waitingInputsForNotice(workerId, generation, handle, bridge);
+                  deliver({
+                    kind: "model_silence",
+                    key: stallKey,
+                    started_at: afterProbe.turn.lastProgressAt,
+                    age_ms: postSilentMs,
+                    ...(queueNow.count ? { count: queueNow.count } : {}),
+                    auto_interrupt_outcome: outcome
+                  });
+                }
+              }
+            }
+          } else {
+            stallRecordedThisTurn = true;
+            emittedStallNotice = true;
+            this.stallEpisodes.set(workerId, { generation, startedAt: turn.startedAt, key: stallKey, attemptedInterrupt: false });
+            const queueNow = this.waitingInputsForNotice(workerId, generation, handle, bridge);
+            const unsupportedOptIn = Boolean(spec.auto_interrupt_stalled === true && !interruptSupported);
+            this.store.audit(this.at(), "server", "worker_stall_notice", workerId, {
+              generation,
+              silent_ms: silentMs,
+              queued_inputs: queueNow.count,
+              auto_interrupt: false,
+              ...(unsupportedOptIn ? { outcome: "unsupported" } : {})
+            });
+            deliver({
+              kind: "model_silence",
+              key: stallKey,
+              started_at: turn.lastProgressAt,
+              age_ms: silentMs,
+              ...(queueNow.count ? { count: queueNow.count } : {}),
+              ...(unsupportedOptIn ? { auto_interrupt_outcome: "unsupported" as const } : {})
+            });
+          }
+        }
+      }
       if (!busy && !this.queueEpisodes.has(workerId)) continue;
+      if (emittedStallNotice || (currentlyModelSilent && stallRecordedThisTurn)) continue;
       const queue = this.store.waitingWorkerInputs(workerId, generation);
       // Consult receipts only when a raw queue would actually generate a notice.
       if (turn && queue.count && queue.count <= 128 && bridge.outstandingWork &&
@@ -2428,6 +2634,7 @@ export class Server {
         this.logTurn(workerId, "turn_completed", at, { text: event.outcome });
         this.turnLogs.delete(workerId);
         this.turnObservation.delete(workerId);
+        this.stallEpisodes.delete(workerId);
         this.onFreshTurnCompletedForModel(workerId, generation, event.native_turn_id, event.outcome, at);
         report("idle", { last_model_activity_at: at, last_progress_at: null, turn_started_at: null, turn_phase: null, tool_started_at: null });
         checkBootstrap();
@@ -2576,6 +2783,7 @@ export class Server {
     this.turnModelEvidence.delete(workerId);
     this.completedTurns.delete(`${workerId}\u0000${handle.generation}`);
     this.queueEpisodes.delete(workerId);
+    this.stallEpisodes.delete(workerId);
     this.turnLogs.delete(workerId);
     this.denying.delete(`${workerId}\u0000${handle.generation}`);
     this.failInFlightModelChange(workerId, handle.generation, "Worker exited before confirming the requested model change.");

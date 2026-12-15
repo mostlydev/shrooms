@@ -679,6 +679,25 @@ export class ServerStore {
     });
   }
 
+  /** Explicit operator opt-in toggle for bounded auto-interrupt on model silence (room workers only). */
+  setWorkerAutoInterruptStalled(workerId: string, enabled: boolean, actor: string, at: string): WorkerRow {
+    return this.transaction(() => {
+      const before = this.worker(workerId);
+      if (!before) throw new Error(`No worker named ${workerId}.`);
+      const spec = JSON.parse(before.spec_json) as WorkerSpec;
+      if (spec.keeper) {
+        throw new Error(`Keeper worker ${workerId} does not support stall auto-interrupt.`);
+      }
+      const nextSpec: WorkerSpec = { ...spec };
+      if (enabled) nextSpec.auto_interrupt_stalled = true;
+      else delete nextSpec.auto_interrupt_stalled;
+      this.db.prepare("UPDATE workers SET spec_json = ?, desired_version = desired_version + 1 WHERE worker_id = ?")
+        .run(JSON.stringify(nextSpec), workerId);
+      this.audit(at, actor, "worker_stall_policy", workerId, { auto_interrupt_stalled: enabled });
+      return this.worker(workerId)!;
+    });
+  }
+
   /** A control change: bumps the version so any in-flight action on the old one loses. */
   /**
    * A stop or pause that lands on an unfinished restart cancels it in the same
@@ -1284,6 +1303,12 @@ export class ServerStore {
     return this.db.prepare<[], ControlRequestRow>(
       "SELECT * FROM control_requests WHERE state = 'pending' ORDER BY created_at, rowid"
     ).all();
+  }
+
+  hasActiveControlRequest(workerId: string): boolean {
+    return Boolean(this.db.prepare<[string], { ok: number }>(
+      "SELECT 1 AS ok FROM control_requests WHERE worker_id = ? AND state IN ('pending', 'running') LIMIT 1"
+    ).get(workerId));
   }
 
   claimControlRequest(requestId: string, at: string): boolean {

@@ -18,7 +18,7 @@ export { holdRemedy };
 // its state, and the command that unblocks it. Read-only: chat never starts,
 // resumes or restarts a worker.
 
-import { waitingLabel } from "../server/worker-attention.js";
+import { ageMs, durationLabel, waitingLabel } from "../server/worker-attention.js";
 
 const GENERATION_LABELS: Record<GenerationState, string> = {
   starting: "starting",
@@ -68,6 +68,7 @@ export interface HeadlessWorker {
   start_error?: string;
   pin_unavailable?: true;
   unrestricted?: boolean;
+  auto_interrupt_stalled?: true;
   busy_since: string | null;
   turn?: WorkerTurnStatus;
   queue_unknown?: boolean;
@@ -75,6 +76,7 @@ export interface HeadlessWorker {
   waiting_steers?: number;
   oldest_queued_at?: string | null;
   long_tool_at?: string;
+  model_silence_at?: string;
   overdue_queue_at?: string;
   /** Idle with an unacknowledged delivery, so newer room work is held back from it. */
   held_delivery?: NonNullable<ServerWorkerStatus["held_delivery"]>;
@@ -432,6 +434,7 @@ export function routeHeadlessWorkers(snapshot: ServerSnapshot, lookups: Headless
           DOWN_ROOM_WORKER_REASON } :
         worker.start_remedy && (!worker.stale_reason || worker.pin_unavailable) ? { remedy: worker.start_remedy } : {}),
       unrestricted: worker.unrestricted,
+      ...(worker.auto_interrupt_stalled ? { auto_interrupt_stalled: true as const } : {}),
       busy_since: busy && worker.generation?.ended_at === null
         ? worker.generation.turn?.started_at ?? worker.generation.last_model_activity_at : null,
       ...(busy && worker.generation?.turn ? { turn: worker.generation.turn } : {}),
@@ -440,6 +443,7 @@ export function routeHeadlessWorkers(snapshot: ServerSnapshot, lookups: Headless
       waiting_steers: worker.waiting_steers,
       oldest_queued_at: worker.outstanding_inputs === undefined ? worker.oldest_queued_at ?? null : worker.oldest_outstanding_at ?? null,
       ...(busy && worker.long_tool_at ? { long_tool_at: worker.long_tool_at } : {}),
+      ...(busy && worker.model_silence_at ? { model_silence_at: worker.model_silence_at } : {}),
       ...(busy && worker.overdue_queue_at ? { overdue_queue_at: worker.overdue_queue_at } : {}),
       ...(worker.held_delivery ? { held_delivery: worker.held_delivery } : {}),
       denied_requests: worker.denied_requests,
@@ -533,6 +537,8 @@ export function headlessWhoLines(
     const where = worker.agent_id ? `joined as ${nameOf(worker.agent_id)}` : "not joined";
     const extras = [
       worker.turn ? (now ? formatWorkerTurn(now, worker.turn) : worker.turn.phase) : "",
+      worker.model_silence_at ? `model silent${now ? ` ${durationLabel(ageMs(worker.model_silence_at, now.getTime()))}` : ""}` : "",
+      worker.auto_interrupt_stalled ? "auto-interrupt" : "",
       worker.folder_missing && worker.held ? "folder missing" : "",
       worker.stale_reason ? `stale: ${staleLabel(worker.stale_reason, worker.hold_boot_count)}` : "",
       worker.unrestricted ? "unrestricted" : "",

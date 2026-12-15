@@ -11,6 +11,7 @@ const BOOLEAN_FLAGS = new Set([
   "reset-effort",
   "archived",
   "asked-operator",
+  "auto-interrupt-stalled",
   "choose",
   "cancel",
   "copy",

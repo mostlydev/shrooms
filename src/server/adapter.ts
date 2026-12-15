@@ -130,6 +130,8 @@ export interface WorkerSpec {
    */
   expected_resolved_model?: string | null;
   permissions: WorkerPermissions;
+  /** Explicit operator opt-in: attempt at most one bounded interrupt on model silence >= threshold (default false). */
+  auto_interrupt_stalled?: boolean;
   /** Resume this native session; a worker that cannot resume is held, never restarted fresh. */
   resume_session_id?: string;
   env: EnvReference[];

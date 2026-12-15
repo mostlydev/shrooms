@@ -491,6 +491,8 @@ describe("daemon, snapshot, and portal worker-attention parity", () => {
 
     await f.server.submit(f.worker_id, "long active turn", "start_turn", "operator");
     f.getHandle().emit({ type: "turn_started", native_turn_id: "turn-q" });
+    // Keep the worker in an active tool (<30m long_tool) so 5m model_silence does not pre-empt queued_input.
+    f.getHandle().emit({ type: "activity", native_turn_id: "turn-q", kind: "tool_started", activity_id: "tool-q", detail: { tool: "Bash" } });
 
     const queuedAt = f.at();
     f.store.journalInput({
@@ -508,8 +510,9 @@ describe("daemon, snapshot, and portal worker-attention parity", () => {
       f.getHandle().emit({
         type: "activity",
         native_turn_id: "turn-q",
-        kind: "text",
-        detail: { text: `working step ${i}` }
+        kind: "tool_output",
+        activity_id: "tool-q",
+        detail: { tool: "Bash", text: `working step ${i}` }
       });
       await f.server.noticeWorkerAttention();
     }
@@ -534,7 +537,7 @@ describe("daemon, snapshot, and portal worker-attention parity", () => {
     // A brief burst of progress clears overdue_queue_at in snapshots, and going silent
     // again for the same unbroken queue episode does NOT spam a second notice.
     f.advance(1 * MINUTES);
-    f.getHandle().emit({ type: "activity", native_turn_id: "turn-q", kind: "text", detail: { text: "resumed" } });
+    f.getHandle().emit({ type: "activity", native_turn_id: "turn-q", kind: "tool_output", activity_id: "tool-q", detail: { tool: "Bash", text: "resumed" } });
     expect(f.view().workers[0].overdue_queue_at).toBeUndefined();
     f.advance(16 * MINUTES);
     await f.server.noticeWorkerAttention();

@@ -17,7 +17,7 @@ import { resolveBindSocketPath } from "./socket-path.js";
 // The server daemon: one per data directory, in the foreground. launchd
 // keeps it running when installed; tt server run starts it by hand.
 
-import { DEFAULT_QUEUE_NOTICE_MS, DEFAULT_TOOL_NOTICE_MS, noticeThreshold } from "./worker-attention.js";
+import { DEFAULT_MODEL_SILENCE_NOTICE_MS, DEFAULT_QUEUE_NOTICE_MS, DEFAULT_TOOL_NOTICE_MS, noticeThreshold } from "./worker-attention.js";
 
 export const TICK_INTERVAL_MS = 30_000;
 
@@ -161,6 +161,7 @@ export async function runServer(options: RunServerOptions): Promise<void> {
     const server = new Server({ store, adapters: options.adapters, processLiveness: liveness, requestTick,
       toolNoticeMs: noticeThreshold(env.TT_SERVER_LONG_TOOL_MS, DEFAULT_TOOL_NOTICE_MS),
       queueNoticeMs: noticeThreshold(env.TT_SERVER_QUEUED_INPUT_MS, DEFAULT_QUEUE_NOTICE_MS),
+      modelSilenceNoticeMs: noticeThreshold(env.TT_SERVER_MODEL_SILENCE_MS, DEFAULT_MODEL_SILENCE_NOTICE_MS),
       bridge: createRoomBridge(service, { dataDir: options.dataDir }), socketPath: resolvedSocket.socketPath,
       priorSocketPaths, dataDir: options.dataDir, bootstrap: true, bootDigest: true,
       stateDir: workerStateDirectory(root), guardInspector: createSystemProcessInspector({ cacheTtlMs: 0 }) });

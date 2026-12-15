@@ -63,7 +63,7 @@ import { RoomNavigator, type NavigatorRoom, type NavigatorSet } from "./room-nav
 import { readServerSnapshot, type ServerSnapshot } from "../server/snapshot.js";
 import { serverRootFor } from "../server/root.js";
 import { serverPaths } from "../server/run.js";
-import { formatInterruptOutcome, formatSteerOutcome, requestWorkerInterrupt, requestWorkerSteer } from "./server-commands.js";
+import { formatInterruptOutcome, formatSteerOutcome, requestWorkerInterrupt, requestWorkerSteer, setWorkerStallInterrupt } from "./server-commands.js";
 import { readSeatSnapshot, seatHarnessLabel } from "../seat-census.js";
 import { readSetStatus, renderSetStatusText, setStatusReader } from "./set-status.js";
 import { refreshSetPanelView, renderSetPanel, setPanelKey, setPanelText, type SetPanel } from "./set-panel.js";
@@ -2411,7 +2411,7 @@ export async function runChatSession(
       ...(here.length ? ["Headless workers here (tt server):",
         ...headlessWhoLines(here, (id) => nameOf(id), new Date()).map((line) => `  ${sanitizeChatText(line)}`),
         "  In a shell, use tt server turn <worker> or tt server watch <worker> (operator or keeper).",
-        "  Steer with /worker steer <worker> [--interrupt] <text>.",
+        "  Steer with /worker steer <worker> [--interrupt] <text>; opt-in stall interrupt with /worker stall-interrupt <worker> on|off.",
         ...(hasBusy ? ["  Interrupt a busy worker with /worker interrupt <worker> [reason], or Esc on an empty draft."] : [])] : []),
       ...(elsewhere ? [`${elsewhere} headless blocked in other rooms · /rooms`] : []),
       ...(headless.notice ? [sanitizeChatText(headless.notice)] : []),
@@ -3318,8 +3318,40 @@ export async function runChatSession(
           return;
         }
         const tokens = args.trim() ? args.trim().split(/\s+/) : [];
+        if (tokens[0] === "stall-interrupt") {
+          const workerId = tokens[1];
+          const mode = tokens[2]?.toLowerCase();
+          if (tokens.length !== 3 || !workerId || (mode !== "on" && mode !== "off")) {
+            print("Usage: /worker stall-interrupt <worker> on|off");
+            return;
+          }
+          refreshHeadless(true);
+          if (!headlessInRoom(joined).some((worker) => worker.worker_id === workerId)) {
+            print(`No headless worker named ${sanitizeChatText(workerId)} in this room. Check /who or /rooms.`);
+            return;
+          }
+          try {
+            const enabled = mode === "on";
+            const result = setWorkerStallInterrupt({
+              dataDir: resolveDataDir(),
+              workerId,
+              enabled,
+              actor: selfId,
+              isOperator: selfId.startsWith("human:")
+            });
+            print(enabled
+              ? `${sanitizeChatText(result.worker)}: opt-in bounded stall auto-interrupt enabled (cancels stalled model turn once; never auto-restarts).`
+              : `${sanitizeChatText(result.worker)}: stall auto-interrupt disabled (model silence notifies only).`);
+            refreshHeadless(true);
+            redraw();
+          } catch (error) {
+            print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`);
+            redraw();
+          }
+          return;
+        }
         if (tokens[0] !== "interrupt" || tokens.length < 2) {
-          print("Usage: /worker interrupt <worker> [--or-restart] [reason] or /worker steer <worker> [--interrupt] <text>");
+          print("Usage: /worker interrupt <worker> [--or-restart] [reason], /worker steer <worker> [--interrupt] <text>, or /worker stall-interrupt <worker> on|off");
           return;
         }
         const workerId = tokens[1]!;

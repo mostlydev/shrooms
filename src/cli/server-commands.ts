@@ -42,7 +42,7 @@ import { parseWorkerModelCatalog, parseWorkerModelChange, ServerStore, type Cont
 import { findWorkerGcTarget, listReleasedManagedGuards, sharedHostBlocks } from "../server/membership-gc.js";
 import { keeperServerBackupPath, resolveDatabasePath } from "../db.js";
 import { openSqlite } from "../sqlite.js";
-import { waitingLabel } from "../server/worker-attention.js";
+import { ageMs, durationLabel, waitingLabel } from "../server/worker-attention.js";
 import { handleServerTurnCommand } from "./server-turn-commands.js";
 import { formatWorkerTurn } from "./worker-turn-format.js";
 import { folderMissing, hasUnrestrictedPermissions, readRoomPresence, readServerDaemonStatus, readServerWorkers, withRoomStaleness,
@@ -66,10 +66,11 @@ export const SERVER_USAGE = [
   "tt server status | gc --dry-run",
   "tt server turn <worker> [--json] | watch <worker> [--since N] [--json]",
   "tt server add <worker> --harness claude|codex|grok|agy|opencode --cwd PATH [--model M] [--restricted | --permission-mode default|plan|bypassPermissions]",
-  "  [--sandbox read-only|workspace-write|danger-full-access --approval on-request|untrusted|never] [--env NAME[=literal:VALUE]]",
+  "  [--sandbox read-only|workspace-write|danger-full-access --approval on-request|untrusted|never] [--auto-interrupt-stalled] [--env NAME[=literal:VALUE]]",
   "  Headless workers bypass tool prompts by default. Use --restricted for standard harness permissions.",
   "tt server pause|resume|stop|remove <worker>",
   "tt server restart <worker> [--fresh]",
+  "tt server stall-interrupt <worker> on|off [--json]",
   "tt server models <worker>|--harness H [--model M | --reset-model] [--effort E | --reset-effort] [--except IDs] [--retry ID] [--confirm ID]",
   "tt server models <worker> --refresh-catalog",
   "tt server models --result ID",
@@ -88,7 +89,7 @@ export const RESTRICTED_WORKER_NOTE =
   "Restricted: anything this harness would ask about is refused, not prompted. It can only do what its own settings already allow.";
 
 const WORKER_ID = /^[a-z0-9][a-z0-9._-]{0,47}$/;
-const KNOWN_ACTIONS = new Set(["status", "approvals", "logs", "gc", "add", "pause", "resume", "stop", "restart", "model", "models", "interrupt", "steer", "remove",
+const KNOWN_ACTIONS = new Set(["status", "approvals", "logs", "gc", "add", "pause", "resume", "stop", "restart", "stall-interrupt", "model", "models", "interrupt", "steer", "remove",
   "run", "install", "uninstall", "migrate", "watch", "turn"]);
 const ALLOWED_OPTIONS: Record<string, ReadonlySet<string>> = {
   status: new Set(["json", "text", "agent"]),
@@ -97,12 +98,13 @@ const ALLOWED_OPTIONS: Record<string, ReadonlySet<string>> = {
   turn: new Set(["json", "text"]),
   logs: new Set(["json", "text", "agent", "lines"]),
   gc: new Set(["json", "text", "agent", "dry-run"]),
-  add: new Set(["json", "text", "harness", "cwd", "model", "restricted", "permission-mode", "sandbox", "approval", "env", "resume"]),
+  add: new Set(["json", "text", "harness", "cwd", "model", "restricted", "permission-mode", "sandbox", "approval", "env", "resume", "auto-interrupt-stalled"]),
   pause: new Set(["json", "text"]),
   resume: new Set(["json", "text"]),
   stop: new Set(["json", "text"]),
   remove: new Set(["json", "text"]),
   restart: new Set(["json", "text", "fresh"]),
+  "stall-interrupt": new Set(["json", "text"]),
   models: new Set(["refresh-catalog", "json", "text", "model", "effort", "reset-model", "reset-effort", "harness", "confirm", "result", "except", "retry"]),
   model: new Set(["json", "text", "default", "cancel", "mode", "yes", "fence"]),
   interrupt: new Set(["json", "text", "reason", "or-restart"]),
@@ -180,6 +182,31 @@ function authorizeWorkerControl(
       live_generation: options.liveGeneration
     });
   });
+}
+
+export function setWorkerStallInterrupt(input: {
+  dataDir: string;
+  workerId: string;
+  enabled: boolean;
+  actor: string;
+  isOperator: boolean;
+}): { worker: string; auto_interrupt_stalled: boolean; desired_version: number } {
+  if (!input.isOperator) {
+    throw new ProtocolError("operator_only", "Only the operator can change stall auto-interrupt settings.");
+  }
+  const state = inspectServerState(input.dataDir);
+  if (state.kind === "none") fail(`No worker named ${input.workerId}.`);
+  if (state.kind === "legacy" || state.kind === "migrating") {
+    fail(`Server state in ${state.root.dataDir} must move to ${state.root.dir} first: run \`tt server migrate\`.`);
+  }
+  if (state.kind === "rename_required") fail("Run `tt server install` to migrate the old worker state.");
+  const store = openStore(state.root.dir);
+  try {
+    const row = store.setWorkerAutoInterruptStalled(input.workerId, input.enabled, input.actor, new Date().toISOString());
+    return { worker: row.worker_id, auto_interrupt_stalled: input.enabled, desired_version: row.desired_version };
+  } finally {
+    store.close();
+  }
 }
 
 export async function requestWorkerInterrupt(input: {
@@ -879,7 +906,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
   const previous = action === "install" ? readInstalledLaunchAgent(options.homeDir, true) : null;
   const renameInstall = action === "install" && (state.kind === "rename_required" || Boolean(previous));
   if (readOnly && action !== "install" && state.kind === "rename_required") fail("Run `tt server install` to migrate the old worker state.");
-  const root = readOnly || renameInstall || action === "migrate" || action === "uninstall" || action === "interrupt" || action === "steer" ? state.root : prepareServerRoot(dataDir);
+  const root = readOnly || renameInstall || action === "migrate" || action === "uninstall" || action === "interrupt" || action === "steer" || action === "stall-interrupt" ? state.root : prepareServerRoot(dataDir);
   const paths = serverPaths(root.dir);
 
   if (turnRead) {
@@ -932,6 +959,26 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
       pollMs: options.interruptPollMs
     });
     printResult(parsed, result, () => formatInterruptOutcome(result));
+    return;
+  }
+  if (action === "stall-interrupt") {
+    if (hasOption(parsed, "agent")) fail("Change the server (stall-interrupt) does not accept --agent.");
+    if (parsed.positionals.length !== 3) fail("Usage: tt server stall-interrupt <worker> on|off");
+    const resolved = resolveCliIdentity(parsed, { ...process.env, TT_HARNESS_EXPORT: "1" });
+    const workerId = workerArg(parsed);
+    const mode = parsed.positionals[2]?.trim().toLowerCase();
+    if (mode !== "on" && mode !== "off") fail("Usage: tt server stall-interrupt <worker> on|off");
+    const enabled = mode === "on";
+    const result = setWorkerStallInterrupt({
+      dataDir,
+      workerId,
+      enabled,
+      actor: resolved.identity.agent_id,
+      isOperator: resolved.source === "human_cli_default"
+    });
+    printResult(parsed, result, () => enabled
+      ? `${result.worker}: opt-in bounded stall auto-interrupt enabled (cancels stalled model turn once; never auto-restarts).`
+      : `${result.worker}: stall auto-interrupt disabled (model silence notifies only).`);
     return;
   }
   if (action === "gc") {
@@ -1135,9 +1182,11 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
       const socketPath = resolveLiveServerSocket(paths, liveness);
       const daemon = readServerDaemonStatus(paths.lock, liveness);
       const workers: typeof status.workers = daemon === "running" ? status.workers : status.workers.map(w => {
-        if (!w.generation?.turn) return w;
-        const { turn: _turn, ...generation } = w.generation;
-        return { ...w, generation };
+        if (!w.generation?.turn && !w.model_silence_at) return w;
+        const { model_silence_at: _silence, ...rest } = w;
+        if (!rest.generation?.turn) return rest;
+        const { turn: _turn, ...generation } = rest.generation;
+        return { ...rest, generation };
       });
       const update = readUpdateStatus(dataDir, { liveness });
       const result = action === "approvals" ? { recent_requests: status.recent_requests }
@@ -1154,6 +1203,8 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
           `${w.stale_reason && w.stale_reason !== "folder_missing" ? ` · stale: ${staleLabel(w.stale_reason, w.hold_boot_count)}` : w.stale ? " · stale" : ""}` +
           `${w.restart_pending ? " · restart pending" : ""}` +
           `${w.generation?.turn ? ` · ${formatWorkerTurn(now, w.generation.turn)}` : ""}` +
+          `${w.model_silence_at ? ` · model silent ${durationLabel(ageMs(w.model_silence_at, now.getTime()))}` : ""}` +
+          `${w.auto_interrupt_stalled ? " · auto-interrupt" : ""}` +
           `${w.unrestricted ? " · unrestricted" : ""}${!w.down_room_id && !isAuthHold(w.hold_reason) && w.start_remedy ? ` · ${[w.start_error, w.start_remedy].filter(Boolean).join(" ")}` : ""}` +
           `${w.queued_inputs ? ` · ${waitingLabel(w.queued_inputs, w.oldest_queued_at, now)}` : ""}` +
           `${w.waiting_steers ? ` · ${w.waiting_steers} steer waiting` : ""}` +
@@ -1199,16 +1250,20 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
       if (process.env.PATH && !env.some(ref => ref.name === "PATH")) {
         env.push({ name: "PATH", from: "literal", value: process.env.PATH });
       }
+      const autoInterruptStalled = hasOption(parsed, "auto-interrupt-stalled");
       const spec: WorkerSpec = { worker_id: workerId, harness, cwd, permissions: parsePermissions(parsed, harness),
         ...(model ? { model } : {}),
+        ...(autoInterruptStalled ? { auto_interrupt_stalled: true } : {}),
         env };
       preflightWorkerExecutable(spec);
       const unrestricted = hasUnrestrictedPermissions(spec.permissions);
       if (unrestricted) await confirmCliHeadlessAccess(dataDir, hasOption(parsed, "json"));
       const row = store.addWorker(spec, actor, now());
       printResult(parsed, { status: "added", worker: row.worker_id, desired: row.desired,
+        ...(autoInterruptStalled ? { auto_interrupt_stalled: true } : {}),
         ...(unrestricted ? { unrestricted: true } : {}) },
         () => `Added ${row.worker_id}; the server starts it on its next tick.` +
+          (autoInterruptStalled ? " Opt-in bounded stall auto-interrupt is enabled (never auto-restarts)." : "") +
           (unrestricted ? " It auto-approves tools with your account's access." : ` ${RESTRICTED_WORKER_NOTE}`));
       return;
     }

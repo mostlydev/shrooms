@@ -12,6 +12,7 @@ import { workerStateDirectory, type ServerRoot } from "../server/root.js";
 import { serverPaths, systemProcessLiveness } from "../server/run.js";
 import type { ControlRequestRow } from "../server/state.js";
 import { readServerDaemonStatus, readServerWorkers } from "../server/snapshot.js";
+import { ageMs, durationLabel } from "../server/worker-attention.js";
 import { lastTurnTool, readTurnLog, workerTurnLogPath, type TurnLogEvent } from "../server/turn-log.js";
 import { resolveCliIdentity } from "./identity.js";
 import { printResult, shouldUseJson } from "./output.js";
@@ -105,8 +106,11 @@ export async function handleServerTurnCommand(parsed: ParsedCommand, root: Serve
           }))
         : [];
       const now = new Date();
+      const modelSilenceAt = running && active ? snapshot.model_silence_at ?? null : null;
       const result = {
         worker_id: worker,
+        auto_interrupt_stalled: Boolean(snapshot.auto_interrupt_stalled),
+        model_silence_at: modelSilenceAt,
         turn: active ? { ...active, age_ms: Math.max(0, now.getTime() - Date.parse(active.started_at)),
           last_event_age_ms: Math.max(0, now.getTime() - Date.parse(active.last_event_at)) } : null,
         last_tool: lastTool,
@@ -117,7 +121,7 @@ export async function handleServerTurnCommand(parsed: ParsedCommand, root: Serve
           ? await sampleWorkerProcesses(snapshot.generation.pid, snapshot.generation_process_started_at, check) : null
       };
       printResult(parsed, result, () => [
-        `${worker} · ${active ? formatWorkerTurn(now, active) : "no active turn"}`,
+        `${worker} · ${active ? formatWorkerTurn(now, active) : "no active turn"}${modelSilenceAt ? ` · model silent ${durationLabel(ageMs(modelSilenceAt, now.getTime()))}` : ""}${snapshot.auto_interrupt_stalled ? " · auto-interrupt" : ""}`,
         lastTool ? `Last tool: ${displayText(lastTool)}` : "No tool recorded.",
         `${snapshot.queued_inputs} queued${snapshot.waiting_steers ? ` · ${snapshot.waiting_steers} steer waiting` : ""}`,
         ...steerReceipts.map(row => `Steer ${displayText(row.request_id, 80)} · ${row.status ?? "unknown"}` +
