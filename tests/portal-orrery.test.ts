@@ -12976,8 +12976,20 @@ test("G54 bulk Settings 56-row / 52-edit / 50-worker repro & fix: bounded dedupe
   await t.click(t.byKey("settings:cell:codex:group:model")!);
   await t.click(t.byKey("settings-pop:model:codex-m2")!);
 
+  const waitUntil = async (predicate: () => boolean, label: string, timeoutMs = 5000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${label}`);
+      await sleep(15);
+    }
+  };
+
   // Wait for fast previews to settle while w-claude-19 stays hung and w-codex-18 errored.
-  await sleep(160);
+  await waitUntil(
+    () => previewCalls.length === 50 && (t.byKey("settings:bottom")?.textContent ?? "").includes("48 ready"),
+    "48 ready previews"
+  );
+  await sleep(25);
 
   // 1. Concurrency strictly bounded (<= 6) and deduplicated to 50 unique workers (NOT 101 calls, NOT 52 duplicate calls!).
   expect(maxConcurrentPreviews).toBeLessThanOrEqual(6);
@@ -13009,7 +13021,11 @@ test("G54 bulk Settings 56-row / 52-edit / 50-worker repro & fix: bounded dedupe
   // 4. One-click Apply applies ONLY the 47 ready model workers (deduped, bounded <= 6) + 1 room-local role,
   //    preserving drafts for w-claude-19 (checking), w-codex-18 (failed), and w-agy-1 (conflicted)!
   await t.click(t.byKey("settings:apply")!);
-  await sleep(140);
+  await waitUntil(
+    () => !(t.byKey("settings:apply")?.textContent ?? "").startsWith("Applying") && applyCalls.length >= 47 && roleCalls.length >= 1,
+    "47 ready model applies + 1 role apply"
+  );
+  await sleep(25);
   expect(maxConcurrentApplies).toBeLessThanOrEqual(6);
   expect(applyCalls).toHaveLength(47);
   expect(new Set(applyCalls.map(c => c.worker)).size).toBe(47);
@@ -13029,11 +13045,18 @@ test("G54 bulk Settings 56-row / 52-edit / 50-worker repro & fix: bounded dedupe
   releaseHungPreview();
   await t.click(t.byKey("settings:cell:room:room-agy-14:agent:antigravity:a14:model")!);
   await t.click(t.byKey("settings-pop:model:antigravity-m2")!);
-  await sleep(80);
+  await waitUntil(
+    () => t.byKey("settings:apply")?.disabled === false && (t.byKey("settings:apply")?.textContent ?? "").includes("3"),
+    "remaining 3 previews ready"
+  );
   expect(t.byKey("settings:apply")!.disabled).toBe(false);
   expect(t.byKey("settings:apply")!.textContent).toContain("3");
   await t.click(t.byKey("settings:apply")!);
-  await sleep(80);
+  await waitUntil(
+    () => shade.hidden === true && applyCalls.length >= 50,
+    "final 3 applies and modal close"
+  );
+  await sleep(25);
   expect(applyCalls).toHaveLength(50);
   expect(new Set(applyCalls.map(c => c.worker)).size).toBe(50);
   expect(shade.hidden).toBe(true);
