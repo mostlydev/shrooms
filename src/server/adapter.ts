@@ -43,6 +43,19 @@ export interface WorkerModelOption {
   applies_live?: boolean;
 }
 
+/** Safe to surface. Never include transport errors, model data or account details. */
+export class CatalogFailure extends Error {
+  constructor(readonly stage: `${"account/read" | "model/list"}:${"unsent" | "uncertain" | "rejected"}` |
+    "account/read:auth" | "model/list:data" | "model/list:cursor" | "model/list:echo" | "model/list:cycle" |
+    "model/list:limit" | "publish" | "superseded", readonly rpcCode?: number) {
+    super(stage === "account/read:auth" ? "Sign-in required." : "Catalog " + stage);
+  }
+
+  get diagnostic(): string {
+    return Number.isSafeInteger(this.rpcCode) ? this.stage + ":" + this.rpcCode : this.stage;
+  }
+}
+
 /** Live model catalog and effective default observed from a harness without prompting. */
 export interface WorkerModelCatalog {
   capabilities?: CatalogCapabilities;
@@ -345,6 +358,8 @@ export interface WorkerHandle {
   >;
   /** Reads the harness's live model catalog and effective default without prompting or restarting. */
   refreshModelCatalog?(): Promise<WorkerModelCatalog>;
+  /** Only a still-current catalog may be saved after a transient store failure. */
+  catalogRevision?(): number;
   /** Stdin EOF, then the process group, then SIGKILL after the grace. */
   stop(graceMs: number): Promise<void>;
 }

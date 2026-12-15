@@ -2911,7 +2911,7 @@ async function codexPlanProbe(effort?: string) {
     await daemon.tick();
     await daemon.tick();
   };
-  return { store, daemon, queue, restart, gate, trace, at, catalogFile };
+  return { store, daemon, queue, restart, gate, trace, at, catalogFile, serverRoot };
 }
 
 test("Codex sends the confirmed effort on resume and the original pin on start", async () => {
@@ -3011,9 +3011,10 @@ test("runtime catalogs: same Codex process reloads new IDs, refuses stale plans 
   expect(() => requestCatalogRefresh(store, "probe", before.fence!)).toThrow(/changed/);
   expect(() => applyModels(store, () => planEnv, scope, old.edit, old.confirmation!, OPERATOR, at)).toThrow(/changed/);
   const current = read();
-  for (const failure of [null, "loop", "malformed"]) {
+  for (const [failure, stage] of [[null, "rejected:-32601"], ["loop", "echo"], ["cycle", "cycle"],
+    ["limit", "limit"], ["bad-cursor", "cursor"], ["malformed", "data"]] as const) {
     await reload(failure, "failed");
-    expect(read().catalog?.refresh_error).toBeTruthy();
+    expect(read().catalog?.refresh_error).toBe("Reload failed [model/list:" + stage + "]. Showing last known catalog.");
     expect(read().choices).toEqual(current.choices);
     expect(pick()).toEqual([]);
     expect(read().modes.find(m => m.mode === "next_turn")).toMatchObject({ enabled: false, reason: expect.stringContaining("stale") });
@@ -3173,7 +3174,7 @@ async function accountProbe(holdInitial = false) {
   const count = (method: string) => readTraceJsonl(trace).filter(m => m.method === method).length;
   await waitFor(() => holdInitial ? count("model/list") === 1 : catalogs.length === 1);
   const release = () => fs.writeFileSync(file + ".release", "");
-  return { handle, catalogs, set, list, release, count };
+  return { handle, catalogs, set, list, release, count, file };
 }
 
 test("runtime catalogs: account notification invalidates options and late discovery cannot replace the new catalog", async () => {
@@ -3209,7 +3210,8 @@ test("runtime catalogs: a silent account switch on idle reload supersedes an out
   expect(fresh.models.map(m => m.id)).toEqual(["beta"]);
   set(null);
   await expect(handle.refreshModelCatalog!()).rejects.toThrow(/Sign-in required/);
-  expect(catalogs.at(-1)).toMatchObject({ refresh_status: "stale", models: [] });
+  expect(catalogs.at(-2)).toMatchObject({ refresh_status: "stale", models: [] });
+  expect(catalogs.at(-1)).toMatchObject({ refresh_status: "pending", models: [] });
   expect(count("model/list")).toBe(3);
 });
 
@@ -3294,4 +3296,141 @@ test("runtime catalogs: unsupported controls stay out of the picker and confirma
   applyModels(store, () => env, scope, edit, id, OPERATOR, at);
   expect(() => applyModels(store, () => env, scope, { ...edit, expected: { ...edit.expected, room_id: "b" } },
     id, OPERATOR, at)).toThrow(/different request/);
+});
+
+test("Codex catalog delivery: a listener throw cannot replace a fetched catalog with an empty failure", async () => {
+  const { handle, catalogs, release } = await accountProbe(true);
+  const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+  try {
+    handle.onEvent(event => {
+      if (event.type === "model" && event.catalog?.models.length) throw new Error("private listener payload");
+    });
+    release();
+    await waitFor(() => catalogs.length > 0);
+    await handle.probe();
+    expect(catalogs.map(c => c.models.length)).toEqual([1]);
+    expect(warning).toHaveBeenCalledWith("Codex catalog delivery failed [publish].");
+  } finally { warning.mockRestore(); }
+});
+
+test("Codex discovery distinguishes invalid data, paging, RPC rejection and missing login without raw responses", async () => {
+  const { handle, catalogs, set, file } = await accountProbe();
+  for (const [value, stage] of [["malformed", "model/list:data"], ["loop", "model/list:echo"],
+    ["cycle", "model/list:cycle"], ["limit", "model/list:limit"], ["bad-cursor", "model/list:cursor"],
+    [null, "model/list:rejected:-32601"]] as const) {
+    fs.writeFileSync(file, JSON.stringify(value));
+    set("first", "notify");
+    const before = catalogs.length;
+    await handle.probe();
+    await waitFor(() => catalogs.length >= before + 2);
+    expect(catalogs.at(-1)?.refresh_error).toBe("Model discovery failed [" + stage + "].");
+  }
+  set(null, "notify");
+  await handle.probe();
+  await waitFor(() => catalogs.at(-1)?.refresh_status === "pending");
+  expect(catalogs.at(-1)?.refresh_error).toBe("Waiting for sign-in [account/read:auth].");
+});
+
+test("Codex catalog delivery retries a busy SQLite save without another model/list", async () => {
+  const { store, daemon, trace, catalogFile, serverRoot } = await codexPlanProbe();
+  const second = new ServerStore(serverPaths(serverRoot.dir).database);
+  store.db.exec("PRAGMA busy_timeout=5");
+  const saves = store.updateWorkerModelCatalog.bind(store);
+  const attempts: string[] = [];
+  const spy = vi.spyOn(store, "updateWorkerModelCatalog").mockImplementation((id, catalog) => {
+    if (catalog.models[0]?.id !== "fresh") return saves(id, catalog);
+    attempts.push(id);
+    if (attempts.length !== 1) return saves(id, catalog);
+    second.db.exec("BEGIN IMMEDIATE");
+    try { saves(id, catalog); } finally { second.db.exec("ROLLBACK"); }
+  });
+  try {
+    const { requestCatalogRefresh } = await import("../src/server/worker-model.js");
+    const read = () => readServerWorkers(store.db)[0]!.model;
+    fs.writeFileSync(catalogFile, JSON.stringify([{ model: "fresh" }]));
+    requestCatalogRefresh(store, "probe", read().fence!);
+    const lists = () => readTraceJsonl(trace).filter(m => m.method === "model/list").length;
+    const before = lists();
+    await daemon.tick();
+    await waitFor(() => read().catalog?.refresh_status !== "pending");
+    expect(read().catalog?.refresh_status).toBe("fresh");
+    expect(attempts).toEqual(["probe", "probe"]);
+    expect(lists()).toBe(before + 1);
+  } finally { spy.mockRestore(); second.close(); }
+});
+
+test.each(["routing-before", "routing-crossed", "routing-during", "routing-transient"])(
+  "Codex %s binds discovery to a verified account, recovering on the next authenticated probe", async mode => {
+    const { roomDir } = makeRoot();
+    const trace = path.join(roomDir, "rpc");
+    const adapter = new CodexAdapter({ command: process.execPath, argsPrefix: [FIXTURE] });
+    const handle = await adapter.start(codexSpec("probe", roomDir, { env: [
+      { name: "FIXTURE_MODE", from: "literal", value: mode },
+      { name: "FIXTURE_TRACE", from: "literal", value: trace }
+    ] }), 1, () => {});
+    cleanups.push(() => handle.stop(200));
+    const catalogs: WorkerModelCatalog[] = [];
+    handle.onEvent(e => { if (e.type === "model" && e.catalog) catalogs.push(e.catalog); });
+    const calls = () => readTraceJsonl(trace).map(m => m.method).filter(m => m === "account/read" || m === "model/list");
+    if (mode === "routing-transient") {
+      await waitFor(() => catalogs.some(c => !!c.refresh_error?.includes("account/read:auth")));
+      expect(catalogs.at(-1)).toMatchObject({ refresh_status: "pending", models: [] });
+      await handle.probe();
+    }
+    await waitFor(() => catalogs.some(c => !!c.models.length));
+    await handle.probe();
+    const during = mode === "routing-during" || mode === "routing-transient";
+    expect(calls()).toEqual(["account/read", ...(mode === "routing-crossed" ? ["account/read"] : []),
+      "model/list", ...(during ? ["account/read", ...(mode === "routing-transient" ? ["account/read"] : []), "model/list"] : [])]);
+    const valid = catalogs.filter(c => c.models.length);
+    expect(valid).toHaveLength(1);
+    expect(valid[0]?.account_binding).toMatch(/^[a-f0-9]{64}$/);
+    expect(valid[0]?.models[0]?.id).toBe(during ? "list-2" : "list-1");
+    expect(JSON.stringify(catalogs)).not.toContain("user-");
+    if (mode === "routing-before") {
+      const next = await handle.refreshModelCatalog!();
+      expect(next.account_binding).not.toBe(valid[0]!.account_binding);
+      expect(catalogs.at(-2)).toMatchObject({ models: [], refresh_status: "stale" });
+    }
+  });
+
+test("Codex scheduled reload with no saved choices reports the stage and no cache", async () => {
+  const { store, daemon, catalogFile } = await codexPlanProbe();
+  fs.writeFileSync(catalogFile, JSON.stringify("malformed"));
+  store.updateWorkerModelCatalog("probe", { models: [], default_model: null,
+    fetched_at: new Date(0).toISOString(), refresh_status: "failed" });
+  await daemon.tick();
+  const read = () => readServerWorkers(store.db)[0]!.model;
+  await waitFor(() => !!read().catalog?.refresh_error);
+  expect(read().catalog?.refresh_error).toBe("Reload failed [model/list:data]. No cached catalog available.");
+  expect(read().choices).toEqual([]);
+});
+
+test.each(["generation", "newer list", "exhausted"])("Codex busy retry is fenced and bounded: %s", async scenario => {
+  const { store, daemon, catalogFile } = await codexPlanProbe();
+  const handle = (daemon as unknown as { handles: Map<string, import("../src/server/adapter.js").WorkerHandle> }).handles.get("probe")!;
+  const save = store.updateWorkerModelCatalog.bind(store);
+  let attempts = 0;
+  const spy = vi.spyOn(store, "updateWorkerModelCatalog").mockImplementation((id, catalog) => {
+    if (catalog.models[0]?.id !== "blocked") return save(id, catalog);
+    attempts++;
+    throw Object.assign(new Error("private sqlite payload"), { code: "SQLITE_BUSY" });
+  });
+  const warn = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+  try {
+    fs.writeFileSync(catalogFile, JSON.stringify([{ model: "blocked" }]));
+    await handle.refreshModelCatalog!();
+    if (scenario === "generation") {
+      store.endGeneration("probe", handle.generation, new Date().toISOString(), {});
+    } else if (scenario === "newer list") {
+      fs.writeFileSync(catalogFile, JSON.stringify([{ model: "new" }]));
+      await handle.refreshModelCatalog!();
+    }
+    await new Promise(resolve => setTimeout(resolve, 250));
+    expect(attempts).toBe(scenario === "exhausted" ? 2 : 1);
+    expect(warn).toHaveBeenCalledWith("Model catalog save deferred [persist:busy].");
+    if (scenario === "exhausted") expect(warn).toHaveBeenCalledWith("Model catalog save failed [persist:retry].");
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("private sqlite payload");
+    if (scenario === "newer list") expect(readServerWorkers(store.db)[0]!.model.choices[0]?.id).toBe("new");
+  } finally { spy.mockRestore(); warn.mockRestore(); }
 });

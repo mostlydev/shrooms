@@ -8,6 +8,7 @@ let activeModel = process.env.FIXTURE_INITIAL_MODEL || (fixtureModels ? fixtureM
 let turn = null, counter = 0, approval = false, unloaded = false;
 // "two-approvals" raises requests 1 and 2 together; each reply resolves only its own.
 const pendingPair = new Set();
+let reads = 0, lists = 0;
 const accountFile = process.env.FIXTURE_ACCOUNT;
 const accountState = () => JSON.parse(fs.readFileSync(accountFile, "utf8"));
 const output = value => process.stdout.write(JSON.stringify(value) + "\n");
@@ -33,6 +34,7 @@ input.on("line", line => {
     return;
   }
   if (m.method === "initialize") {
+    if (mode === "routing-before") notify("account/updated", { reason: "workspaceRoutingReady" });
     if (mode === "hang-init") return;
     if (mode === "overflow") return process.stdout.write("x".repeat(300000) + "\n");
     if (mode === "malformed") return process.stdout.write("not-json\n");
@@ -85,6 +87,13 @@ input.on("line", line => {
     if (action === "notify") notify("account/updated", {});
     if (action === "unload") unloaded = true;
   }
+  if (m.method === "account/read" && mode?.startsWith("routing-")) {
+    reads++;
+    if (mode === "routing-crossed" && reads === 1) notify("account/updated", { reason: "workspaceRoutingReady" });
+    const missing = mode === "routing-transient" && reads === 2;
+    return reply(m.id, { account: missing ? null : { type: "chatgpt", email: null, planType: "pro" },
+      userId: missing ? null : reads === 1 ? "user-first" : "user-second", requiresOpenaiAuth: true });
+  }
   if (accountFile && m.method === "account/read") {
     const { account } = accountState();
     return reply(m.id, { account: account ? { type: "chatgpt", id: account } : null, requiresOpenaiAuth: true });
@@ -93,6 +102,13 @@ input.on("line", line => {
     : { account: mode === "no-auth" ? null : mode === "api-key" ? { type: "apiKey" } : mode === "unknown-account" ? { type: "somethingElse" }
       : { type: "chatgpt", email: "user@example.com", planType: "pro" }, requiresOpenaiAuth: true });
   if (m.method === "model/list") {
+    if (mode?.startsWith("routing-")) {
+      lists++;
+      if (lists === 1 && ["routing-during", "routing-transient"].includes(mode)) {
+        notify("account/updated", { reason: "workspaceRoutingReady" });
+      }
+      return reply(m.id, { data: [{ model: "list-" + lists }], nextCursor: null });
+    }
     if (process.env.FIXTURE_CATALOG && fs.existsSync(process.env.FIXTURE_CATALOG)) {
       const replacement = JSON.parse(fs.readFileSync(process.env.FIXTURE_CATALOG, "utf8"));
       if (replacement === "malformed") return reply(m.id, { data: {}, nextCursor: null });
@@ -105,6 +121,9 @@ input.on("line", line => {
         gate.unref();
         return;
       }
+      if (replacement === "cycle") return reply(m.id, { data: [{ model: "partial" }], nextCursor: m.params.cursor === "a" ? "b" : "a" });
+      if (replacement === "limit") return reply(m.id, { data: [{ model: "partial" }], nextCursor: String(++lists) });
+      if (replacement === "bad-cursor") return reply(m.id, { data: [{ model: "partial" }], nextCursor: 7 });
       if (replacement === "loop") return reply(m.id, { data: [], nextCursor: "cursor" });
       fixtureModels = replacement;
     }
