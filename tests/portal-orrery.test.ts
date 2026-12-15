@@ -11318,21 +11318,20 @@ test("G59 PR-A: compact 2-row room panel with 4 stable tabs, highlight-only clic
     shared_goals: [{ id: "SG1", set: "release", title: "Ship G59", status: "open", rooms: ["room-a"], closed_goals: 1, total_goals: 2, done_when: "Verified" }]
   };
 
-  let releaseLateHistory = () => {};
-  let historyCalls = 0;
   const makeMsg = (seq: number, body: string) => ({
     ...fixtureMessages()[0]!,
     seq,
     body
   });
+  let releaseInitialHistory = () => {};
+  let historyCalls = 0;
   const t = await loadTheme({
     snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>,
     actions: () => FULL_CATALOGUE(),
     roomHistory: async () => {
       historyCalls++;
-      if (historyCalls === 2) {
-        // Delayed history on reopen so we can test explicit pause-wins during late history.
-        await new Promise<void>(resolve => { releaseLateHistory = resolve; });
+      if (historyCalls === 1) {
+        await new Promise<void>(resolve => { releaseInitialHistory = resolve; });
       }
       const messages = Array.from({ length: 60 }, (_, i) => makeMsg(i + 1, `Alpha ${i + 1}`));
       return { api: 1, room_id: "room-a", messages, has_more: false };
@@ -11352,8 +11351,21 @@ test("G59 PR-A: compact 2-row room panel with 4 stable tabs, highlight-only clic
   await t.click(t.byKey("tab-notices")!);
   expect(t.dom.byId.get("sheet-body")!.textContent).toContain("No active notices");
 
-  // 2. Room A: stable 4 tabs with useful counts; shared + local goals in Goals tab; room-local needs in Notices tab without leaving sheet.
+  // 2. Room A: stable 4 tabs with useful counts; explicit pause during initial late history load WINS.
   await t.click(t.byKey("room:room-a")!);
+  expect(historyCalls).toBe(1);
+  expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
+  await t.click(t.byKey("reader-follow")!);
+  expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+  releaseInitialHistory();
+  await sleep(30);
+  // Pause MUST hold after late history completes AND across a new arrival.
+  expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+  await t.pushFrame("message", { room_id: "room-a", message: makeMsg(61, "Alpha 61") });
+  expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+  // Same-room reopen restores Auto-Follow and jumps to newest.
+  await t.click(t.byKey("room:room-a")!);
+  expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
   expect(t.byKey("tab-members")!.textContent).toBe("Members3");
   expect(t.byKey("tab-goals")!.textContent).toBe("Goals2");
   expect(t.byKey("tab-notices")!.textContent).toContain("Notices");
@@ -11424,35 +11436,204 @@ test("G59 PR-A: compact 2-row room panel with 4 stable tabs, highlight-only clic
   for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
   await sleep(10);
 
-  // 4. Auto-Follow on Members -> Chat return and A -> B -> A reopen; explicit scroll-up/pause during late history load WINS.
+  // 4. Auto-Follow on Members -> Chat return and A -> B -> A reopen; draft stays intact.
   await t.click(t.byKey("tab-conversation")!);
   const visibleMsgs = () => findAll([t.byKey("room-messages")!], hasClass("msg-body")).map(n => n.textContent);
-  expect(visibleMsgs().at(-1)).toBe("Alpha 60");
+  expect(visibleMsgs().at(-1)).toBe("Alpha 61");
   // Pause via reader-follow, then switch to Members -> Chat -> Auto-Follow restores and pins newest!
   await t.click(t.byKey("reader-follow")!);
   expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
   await t.click(t.byKey("tab-members")!);
   await t.click(t.byKey("tab-conversation")!);
   expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
-  expect(visibleMsgs().at(-1)).toBe("Alpha 60");
+  expect(visibleMsgs().at(-1)).toBe("Alpha 61");
 
-  // Pause again, switch A -> B -> A (triggers delayed history #3). Explicitly pause BEFORE late history settles -> pause MUST WIN!
+  // Pause again, switch A -> B -> A -> Auto-Follow restores and draft stays intact.
   await t.click(t.byKey("reader-follow")!);
+  expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
   await t.click(t.byKey("room:room-zero")!);
-  // Reopen room A (historyCalls === 3 stays pending).
-  const reopenPromise = t.click(t.byKey("room:room-a")!);
-  await sleep(10);
-  // User explicitly scrolls up / pauses while late history is still loading.
-  const followBtn = t.byKey("reader-follow")!;
-  expect(followBtn.attributes.get("aria-pressed")).toBe("true");
-  await t.click(followBtn);
-  expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
-  releaseLateHistory();
-  await reopenPromise;
-  await sleep(30);
-  // Pause MUST still hold after late history completes AND across a new arrival!
-  expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
-  await t.pushFrame("message", { room_id: "room-a", message: makeMsg(61, "Alpha 61") });
-  expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+  await t.click(t.byKey("room:room-a")!);
+  expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
+  expect(visibleMsgs().at(-1)).toBe("Alpha 61");
   expect(compose.value).toBe("keep draft");
+});
+
+test("G59 PR-A: stale room history fencing (both orders + retry), rAF pin/scroll guards, and targeted Back restore", async () => {
+  const base = fixtureSnapshot();
+  const roomA = base.rooms[0]!;
+  const roomB = {
+    ...roomA,
+    id: "room-b",
+    name: "beta",
+    path: "/work/beta",
+    agents: [],
+    workers: [],
+    counts: { agents: 0, open_blockers: 1, open_goals: 0 }
+  };
+  const makeMsg = (seq: number, body: string) => ({ ...fixtureMessages()[0]!, seq, body });
+  const batchA = Array.from({ length: 60 }, (_, i) => makeMsg(i + 1, `Alpha ${i + 1}`));
+
+  // 1. Order A: hold FIRST roomHistory for room-a, open A -> B -> A, let second A succeed, then reject first A.
+  // Stale first rejection MUST NOT show "History incomplete · Retry" on the successful reopened room-a.
+  {
+    let rejectFirstA = (_err: Error) => {};
+    let callsA = 0;
+    const snap = { ...base, rooms: [roomA, roomB], needs: [] };
+    const t = await loadTheme({
+      snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>,
+      roomHistory: async () => {
+        callsA++;
+        if (callsA === 1) {
+          return await new Promise<ReturnType<typeof fixtureMessages> extends never ? never : { api: number; room_id: string; messages: ReturnType<typeof fixtureMessages>; has_more: boolean }>((_, reject) => {
+            rejectFirstA = reject;
+          });
+        }
+        return { api: 1, room_id: "room-a", messages: batchA, has_more: false };
+      }
+    });
+    await t.click(t.byKey("room:room-a")!);
+    expect(callsA).toBe(1);
+    await t.click(t.byKey("room:room-b")!);
+    await t.click(t.byKey("room:room-a")!);
+    await sleep(30);
+    expect(callsA).toBe(2);
+    expect(t.byKey("reader-retry")).toBeUndefined();
+    const visible = () => findAll([t.byKey("room-messages")!], hasClass("msg-body")).map(n => n.textContent);
+    expect(visible().at(-1)).toBe("Alpha 60");
+    // Now reject stale call 1: retry banner must NOT appear.
+    rejectFirstA(new Error("stale first load failed"));
+    await sleep(30);
+    expect(t.byKey("reader-retry")).toBeUndefined();
+    expect(visible().at(-1)).toBe("Alpha 60");
+  }
+
+  // 2. Order B + Retry: hold FIRST roomHistory for room-a, open A -> B -> A, reject second A, resolve first A (must stay failed),
+  // then click Retry (call 3 succeeds and clears the error).
+  {
+    let resolveFirstA = (_val: { api: number; room_id: string; messages: ReturnType<typeof fixtureMessages>; has_more: boolean }) => {};
+    let callsA = 0;
+    const snap = { ...base, rooms: [roomA, roomB], needs: [] };
+    const t = await loadTheme({
+      snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>,
+      roomHistory: async () => {
+        callsA++;
+        if (callsA === 1) {
+          return await new Promise<{ api: number; room_id: string; messages: ReturnType<typeof fixtureMessages>; has_more: boolean }>(resolve => {
+            resolveFirstA = resolve;
+          });
+        }
+        if (callsA === 2) {
+          throw new Error("reopen load failed");
+        }
+        return { api: 1, room_id: "room-a", messages: batchA, has_more: false };
+      }
+    });
+    await t.click(t.byKey("room:room-a")!);
+    expect(callsA).toBe(1);
+    await t.click(t.byKey("room:room-b")!);
+    await t.click(t.byKey("room:room-a")!);
+    await sleep(30);
+    expect(callsA).toBe(2);
+    expect(t.byKey("reader-retry")).toBeDefined();
+    // Stale first resolution MUST NOT clear the newer failure or hide Retry.
+    resolveFirstA({ api: 1, room_id: "room-a", messages: batchA.slice(0, 5), has_more: false });
+    await sleep(30);
+    expect(t.byKey("reader-retry")).toBeDefined();
+    // Explicit Retry triggers call 3 and clears the error.
+    await t.click(t.byKey("reader-retry")!);
+    await sleep(30);
+    expect(callsA).toBe(3);
+    expect(t.byKey("reader-retry")).toBeUndefined();
+  }
+
+  // 3. rAF pin guard (F05), pinning scroll guard both directions (F06), and targeted Back paused restore (F07).
+  {
+    const rafQueue: Array<() => void> = [];
+    const flushRaf = () => {
+      while (rafQueue.length) rafQueue.shift()!();
+    };
+    const needB = {
+      id: "blocker:room-b:b-z",
+      kind: "blocker" as const,
+      room_id: "room-b",
+      room_name: "beta",
+      subject_id: "B-Z",
+      summary: "Check beta",
+      actions: []
+    };
+    const snap = { ...base, rooms: [roomA, roomB], needs: [needB] };
+    const t = await loadTheme({
+      snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>,
+      roomHistory: async () => ({ api: 1, room_id: "room-a", messages: batchA, has_more: false }),
+      globals: {
+        requestAnimationFrame: (fn: () => void) => { rafQueue.push(fn); return rafQueue.length; },
+        cancelAnimationFrame: () => {}
+      }
+    });
+    flushRaf();
+    await t.click(t.byKey("room:room-a")!);
+    await sleep(30);
+    // Flush initial load render so messages are mounted, then trigger a clean Members -> Chat pin rAF.
+    flushRaf();
+    await t.click(t.byKey("tab-members")!);
+    flushRaf();
+    await t.click(t.byKey("tab-conversation")!);
+    // Before rAF fires, thread.pinning is true and scrollTop === initial scrollHeight (3500).
+    // Simulate layout growth (scrollHeight grows 3500 -> 4200, scrollTop stays 3500 -> NOT an upward scroll).
+    const msgNodeA = t.byKey("room-messages")!;
+    msgNodeA.clientHeight = 200;
+    const initialPinnedTop = msgNodeA.scrollTop;
+    expect(initialPinnedTop).toBeGreaterThan(0);
+    Object.defineProperty(msgNodeA, "scrollHeight", { value: initialPinnedTop + 700, configurable: true });
+    for (const fn of msgNodeA.listeners.scroll ?? []) fn({});
+    // Must stay Following (F06) and rAF pins scrollTop to the grown scrollHeight.
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
+    flushRaf();
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
+    expect(msgNodeA.scrollTop).toBe(initialPinnedTop + 700);
+
+    // Direction B: upward user scroll BEFORE rAF fires MUST pause and win over rAF.
+    await t.click(t.byKey("tab-members")!);
+    flushRaf();
+    await t.click(t.byKey("tab-conversation")!);
+    const msgNodeB = t.byKey("room-messages")!;
+    msgNodeB.clientHeight = 200;
+    msgNodeB.scrollTop = 120; // User scrolls UP sharply (< initial scrollHeight - 2)
+    for (const fn of msgNodeB.listeners.scroll ?? []) fn({});
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+    flushRaf();
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+    expect(msgNodeB.scrollTop).toBe(120);
+
+    // F05: capture a pin rAF callback, switch away to Members before it runs, and verify firing the stale rAF does not mutate scrollTop.
+    await t.click(t.byKey("tab-members")!);
+    flushRaf();
+    await t.click(t.byKey("tab-conversation")!);
+    const staleNode = t.byKey("room-messages")!;
+    staleNode.clientHeight = 200;
+    staleNode.scrollTop = 50;
+    const staleCallbacks = rafQueue.splice(0);
+    expect(staleCallbacks.length).toBeGreaterThan(0);
+    await t.click(t.byKey("tab-members")!);
+    for (const cb of staleCallbacks) cb();
+    expect(staleNode.scrollTop).toBe(50);
+
+    // F07: targeted visitNeeds to room-b then returnFromNeeds via attention-back MUST restore room-a's paused scroll anchor (140).
+    await t.click(t.byKey("tab-conversation")!);
+    flushRaf();
+    const pausedNode = t.byKey("room-messages")!;
+    pausedNode.clientHeight = 200;
+    pausedNode.scrollTop = 140;
+    for (const fn of pausedNode.listeners.scroll ?? []) fn({});
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+    // Click map-alert badge for room-b (triggers visitNeeds -> opens room-b), then click attention-back (returnFromNeeds).
+    await t.click(t.byKey("attention:room-b")!);
+    flushRaf();
+    expect(t.dom.byId.get("sheet-title")!.textContent).toBe("beta");
+    await t.click(t.dom.byId.get("attention-back")!);
+    flushRaf();
+    expect(t.dom.byId.get("sheet-title")!.textContent).toBe("alpha");
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+    expect(t.byKey("room-messages")!.scrollTop).toBe(140);
+  }
 });

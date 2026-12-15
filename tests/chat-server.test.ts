@@ -282,6 +282,94 @@ describe("headless routing lookup batching and caching", () => {
     expect(headlessBusyMembers(view.workers).get("claude:1")).toMatchObject({ label: "working", since: "2026-12-07T10:00:00.000Z" });
   });
 
+  test("routeHeadlessWorkers resolves owner-room membership across multiple joined rooms in both orders and refuses ambiguous or foreign-only matches", () => {
+    const ownerMember = {
+      room_id: "r-owner",
+      canonical_path: "/repo/owner",
+      agent_id: "claude:owner1",
+      harness_name: "claude",
+      harness_session_id: "harness:s-multi",
+      harness_pid: 401,
+      harness_process_started_at: "t401"
+    };
+    const ownerDuplicate = {
+      ...ownerMember,
+      agent_id: "claude:owner2"
+    };
+    const foreignMember = {
+      room_id: "r-foreign",
+      canonical_path: "/repo/foreign",
+      agent_id: "claude:foreign1",
+      harness_name: "claude",
+      harness_session_id: "harness:s-multi",
+      harness_pid: 401,
+      harness_process_started_at: "t401"
+    };
+    const foreignMemberTwo = {
+      room_id: "r-foreign-2",
+      canonical_path: "/repo/foreign-2",
+      agent_id: "claude:foreign2",
+      harness_name: "claude",
+      harness_session_id: "harness:s-multi",
+      harness_pid: 401,
+      harness_process_started_at: "t401"
+    };
+    const multiWorker = worker({
+      worker_id: "w-multi",
+      harness: "claude",
+      cwd: "/repo/owner",
+      generation: { generation: 1, state: "idle", pid: 401, session_id: "s-multi", started_at: "t", ended_at: null, last_model_activity_at: null },
+      generation_process_started_at: "t401"
+    });
+    const runWith = (members: typeof ownerMember[], routed: { room_path: string; room_id: string | null } = { room_path: "/repo/owner", room_id: "r-owner" }) =>
+      routeHeadlessWorkers({ kind: "ready", daemon: "running", workers: [multiWorker] }, {
+        allSessionMembers: () => members,
+        membersForSession: () => [],
+        aliveMembersInRoom: (roomId) => new Set(members.filter((m) => m.room_id === roomId).map((m) => m.agent_id)),
+        memberAlive: () => true,
+        roomForPath: () => routed
+      });
+
+    // Positive: both membership orders select the cwd owner room's unique member with stale_reason null (roomOpen true).
+    for (const ordered of [[foreignMember, ownerMember], [ownerMember, foreignMember]]) {
+      const view = runWith(ordered);
+      expect(view.workers[0]).toMatchObject({
+        worker_id: "w-multi",
+        agent_id: "claude:owner1",
+        room_id: "r-owner",
+        room_path: "/repo/owner",
+        stale_reason: null
+      });
+    }
+    // Even if path lookup did not return room_id yet, matching canonical_path in owner room sets roomOpen = true (no room_not_open staleness).
+    const canonicalPathView = runWith([foreignMember, ownerMember], { room_path: "/repo/owner", room_id: null });
+    expect(canonicalPathView.workers[0]).toMatchObject({
+      worker_id: "w-multi",
+      agent_id: "claude:owner1",
+      room_id: "r-owner",
+      room_path: "/repo/owner",
+      stale_reason: null
+    });
+
+    // Negative 1 (C01): two live matches both inside the owner room -> refuse ambiguous pairing (agent_id === null).
+    const twoInOwner = runWith([ownerMember, ownerDuplicate]);
+    expect(twoInOwner.workers[0]).toMatchObject({
+      worker_id: "w-multi",
+      agent_id: null,
+      room_id: "r-owner",
+      room_path: "/repo/owner"
+    });
+
+    // Negative 2 (C02): multiple matches with neither inside the owner room -> refuse pairing (agent_id === null).
+    const neitherInOwner = runWith([foreignMember, foreignMemberTwo]);
+    expect(neitherInOwner.workers[0]).toMatchObject({
+      worker_id: "w-multi",
+      agent_id: null,
+      room_id: "r-owner",
+      room_path: "/repo/owner"
+    });
+  });
+
   test("createHeadlessLookups runs one read-only getRoomState per room, caches git resolution, and uses longer TTL for stopped workers", () => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "chat-server-perf-")));
     const dataDir = path.join(root, "data");

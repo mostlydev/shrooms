@@ -1631,6 +1631,7 @@
     drafts: new Map(),
     messageErrors: new Map(),
     messagesLoaded: new Set(),
+    messageLoadSeq: new Map(),
     openGoals: new Set(),
     roomThread: null,
     startRoom: null,
@@ -2959,7 +2960,6 @@
     ui.showRoster = false;
     // G59: fresh open or reopen evicts ordinary saved pause/page and starts Following at newest.
     readingPositions.delete(roomId);
-    ui.roomThread = null;
     // G50: Focus by default on all viewports, with Map one click away.
     ui.showMap = false;
     ui.framingOverride = false;
@@ -3020,21 +3020,29 @@
     }
 
     if (!ui.messagesLoaded.has(roomId)) {
-      var loadEpoch = ui.roomOpenEpoch;
-      portal.loadMessages(roomId).then(function () {
-        ui.messagesLoaded.add(roomId);
-        ui.messageErrors.delete(roomId);
-        if (ui.roomId === roomId && ui.roomOpenEpoch === loadEpoch && ui.roomTab === "chat" &&
-            ui.roomThread && ui.roomThread.roomId === roomId && ui.roomThread.openEpoch === loadEpoch &&
-            !ui.roomThread.paused && !ui.roomThread.end) {
-          ui.roomThread.jump = true;
-        }
-        scheduleRender();
-      }).catch(function (error) {
-        ui.messageErrors.set(roomId, str(error && error.message) || "unknown error");
-        scheduleRender();
-      });
+      loadRoomHistory(roomId);
     }
+  }
+
+  function loadRoomHistory(roomId) {
+    if (!portal || typeof portal.loadMessages !== "function") return Promise.resolve();
+    var reqSeq = (ui.messageLoadSeq.get(roomId) || 0) + 1;
+    ui.messageLoadSeq.set(roomId, reqSeq);
+    return Promise.resolve(portal.loadMessages(roomId)).then(function () {
+      if (ui.messageLoadSeq.get(roomId) !== reqSeq) return;
+      ui.messagesLoaded.add(roomId);
+      ui.messageErrors.delete(roomId);
+      if (ui.roomId === roomId && ui.roomTab === "chat" &&
+          ui.roomThread && ui.roomThread.roomId === roomId &&
+          !ui.roomThread.paused && !ui.roomThread.end) {
+        ui.roomThread.jump = true;
+      }
+      scheduleRender();
+    }).catch(function (error) {
+      if (ui.messageLoadSeq.get(roomId) !== reqSeq) return;
+      ui.messageErrors.set(roomId, str(error && error.message) || "unknown error");
+      scheduleRender();
+    });
   }
 
   function toggleRoomMapMode() {
@@ -3830,7 +3838,6 @@
       ui.showRoster = false;
       ui.roomOpenEpoch = (ui.roomOpenEpoch || 0) + 1;
       readingPositions.delete(room.id);
-      ui.roomThread = null;
     }
     var view = composeView();
     var draftKey = view ? composeDraftKey(view) : null;
@@ -4967,15 +4974,8 @@
       if (restoredDraft && targetMatched) {
         ui.drafts.set(composeDraftKey("room:" + handoff.roomId), restoredDraft);
       }
-      if (!ui.messagesLoaded.has(handoff.roomId) && portal && typeof portal.loadMessages === "function") {
-        portal.loadMessages(handoff.roomId).then(function () {
-          ui.messagesLoaded.add(handoff.roomId);
-          ui.messageErrors.delete(handoff.roomId);
-          scheduleRender();
-        }).catch(function (error) {
-          ui.messageErrors.set(handoff.roomId, str(error && error.message) || "unknown error");
-          scheduleRender();
-        });
+      if (!ui.messagesLoaded.has(handoff.roomId)) {
+        loadRoomHistory(handoff.roomId);
       }
       return;
     }
@@ -5494,6 +5494,7 @@
     ui.inviteRoom = null;
     ui.inviteOpener = null;
     ui.roomId = roomById(saved.room) ? saved.room : null;
+    if (ui.roomId) ui.roomOpenEpoch = (ui.roomOpenEpoch || 0) + 1;
     ui.keeperAlias = data.keepers.has(saved.keeper) && keeperInbox(saved.keeper) === saved.inbox ? saved.keeper : null;
     ui.memberId = saved.member;
     ui.showMap = saved.map;
@@ -13097,9 +13098,13 @@
     wrapper.appendChild(bar);
     if (portal.historyFailed?.(kind, id) || (room ? ui.messageErrors.has(id) : ui.keeperThreadState === "failed")) {
       wrapper.appendChild(readerButton("History incomplete · Retry", "reader-retry", async function () {
+        if (room) {
+          await loadRoomHistory(id);
+          return;
+        }
         try {
-          if (room) { await portal.loadMessages(id); ui.messageErrors.delete(id); ui.messagesLoaded.add(id); }
-          else { await portal.loadKeeperMessages(id); if (thread === ui.roomThread) ui.keeperThreadState = "loaded"; }
+          await portal.loadKeeperMessages(id);
+          if (thread === ui.roomThread) ui.keeperThreadState = "loaded";
         } catch (error) { /* Keep retry available. */ }
         scheduleRender();
       }));
@@ -13145,9 +13150,8 @@
       thread.scroll = node.scrollTop;
       if (room && !thread.paused && !thread.end && typeof root.requestAnimationFrame === "function") {
         var pinRoomId = room.id;
-        var pinEpoch = currentEpoch;
         root.requestAnimationFrame(function () {
-          if (ui.roomId !== pinRoomId || ui.roomOpenEpoch !== pinEpoch || ui.roomTab !== "chat") return;
+          if (ui.roomId !== pinRoomId || ui.roomTab !== "chat") return;
           if (ui.roomThread !== thread || thread.node !== node || thread.paused || thread.end || !thread.pinning) return;
           node.scrollTop = node.scrollHeight || 0;
           thread.scroll = node.scrollTop;
@@ -14576,7 +14580,6 @@
         if (wasOther) {
           ui.roomOpenEpoch = (ui.roomOpenEpoch || 0) + 1;
           readingPositions.delete(room.id);
-          ui.roomThread = null;
         }
       });
       addRoomTab("Members", memberCount, false, "tab-members", ui.roomTab === "members", function () {
