@@ -10305,11 +10305,14 @@
     if (queuedTotal > 0) {
       parts.push(queuedTotal + " queued" + (c.waiting_busy > 0 ? " (" + c.waiting_busy + " waiting busy)" : ""));
     }
-    var issueCount = c.failed + c.drifted + c.blocked + c.conflict + c.superseded + (c.uncertain || 0);
+    var uncertainCount = c.uncertain || 0;
+    if (uncertainCount > 0) parts.push(uncertainCount + " uncertain (check before retrying)");
+    var issueCount = c.failed + c.drifted + c.blocked + c.conflict + c.superseded;
     if (issueCount > 0) parts.push(issueCount + " need attention");
+    var totalIssues = issueCount + uncertainCount;
     var prefix = active > 0
       ? "Applying in background"
-      : (issueCount > 0 ? "Batch finished with issues" : "Batch complete");
+      : (totalIssues > 0 ? "Batch finished with issues" : "Batch complete");
     return prefix + " (" + c.total + "): " + (parts.length ? parts.join(" · ") : batch.status);
   }
 
@@ -12992,7 +12995,10 @@
           list(latest.items).forEach(function (it) {
             var label = it.kind === "role" ? ("Room " + str(it.room_id)) : str(it.worker_id || it.item_key);
             var stLabel = (str(it.status) === "waiting_busy" || (str(it.status) === "queued" && str(it.worker_state) === "busy"))
-              ? "waiting (busy)" : str(it.status);
+              ? "waiting (busy)"
+              : str(it.status) === "uncertain"
+                ? "uncertain (check before retrying)"
+                : str(it.status);
             var line = label + " — " + stLabel + (it.target_model ? " (" + it.target_model + ")" : "") + (it.error ? ": " + it.error : "");
             bList.appendChild(el("li", null, line));
           });

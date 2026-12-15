@@ -493,7 +493,30 @@ const MIGRATIONS: Array<{ id: number; up: string }> = [{
     updated_at TEXT NOT NULL,
     PRIMARY KEY (operation_id, item_key)
   );
-  CREATE INDEX settings_batches_updated ON settings_batches(updated_at);`
+  CREATE INDEX settings_batches_updated ON settings_batches(updated_at);
+  CREATE INDEX settings_batch_items_tracking ON settings_batch_items(worker_id, confirmation) WHERE kind = 'model';
+  CREATE TRIGGER settings_batch_item_outcome AFTER UPDATE OF model_change_json ON workers
+  WHEN OLD.model_change_json IS NOT NULL
+  BEGIN
+    UPDATE settings_batch_items SET
+      status = CASE
+        WHEN json_extract(NEW.model_change_json, '$.request_id') IS confirmation
+          THEN CASE json_extract(NEW.model_change_json, '$.status')
+            WHEN 'applied' THEN 'applied' WHEN 'failed' THEN 'failed' WHEN 'applying' THEN 'applying' ELSE status END
+        ELSE CASE json_extract(OLD.model_change_json, '$.status')
+          WHEN 'applied' THEN 'applied' WHEN 'failed' THEN 'failed' ELSE 'superseded' END
+      END,
+      error = CASE
+        WHEN json_extract(NEW.model_change_json, '$.request_id') IS confirmation
+          THEN json_extract(NEW.model_change_json, '$.error')
+        WHEN json_extract(OLD.model_change_json, '$.status') IN ('applied', 'failed')
+          THEN json_extract(OLD.model_change_json, '$.error')
+        ELSE 'Another change replaced this one.'
+      END,
+      updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+    WHERE kind = 'model' AND worker_id = NEW.worker_id AND status IN ('queued', 'waiting_busy', 'applying')
+      AND confirmation = json_extract(OLD.model_change_json, '$.request_id');
+  END;`
 }];
 
 export function serverDatabasePath(dataDir: string): string {
@@ -904,45 +927,14 @@ export class ServerStore {
       .run(JSON.stringify(catalog), workerId);
   }
 
-  private persistTerminalBatchOutcome(workerId: string, change: WorkerModelChangeState | null): void {
-    if (!change?.request_id || (change.status !== "applied" && change.status !== "failed")) return;
-    const at = change.updated_at || new Date().toISOString();
-    const err = change.status === "failed" ? (change.error ?? null) : null;
-    const touched = this.db.prepare(
-      `SELECT operation_id FROM settings_batch_items
-       WHERE kind = 'model' AND worker_id = ? AND confirmation = ? AND status IN ('queued', 'waiting_busy', 'applying')`
-    ).all(workerId, change.request_id) as Array<{ operation_id: string }>;
-    if (!touched.length) return;
-    this.db.prepare(
-      `UPDATE settings_batch_items SET status = ?, error = ?, updated_at = ?
-       WHERE kind = 'model' AND worker_id = ? AND confirmation = ? AND status IN ('queued', 'waiting_busy', 'applying')`
-    ).run(change.status, err, at, workerId, change.request_id);
-    for (const { operation_id } of touched) {
-      const remaining = this.db.prepare(
-        `SELECT 1 FROM settings_batch_items WHERE operation_id = ? AND status IN ('queued', 'waiting_busy', 'applying') LIMIT 1`
-      ).get(operation_id);
-      if (!remaining) {
-        this.db.prepare("UPDATE settings_batches SET status = 'complete', updated_at = ? WHERE operation_id = ?").run(at, operation_id);
-      }
-    }
-  }
-
   updateWorkerModelChange(workerId: string, change: WorkerModelChangeState | null, nextSpec?: WorkerSpec): void {
-    this.transaction(() => {
-      const existing = this.worker(workerId);
-      const previous = parseWorkerModelChange(existing?.model_change_json);
-      if (previous && previous.request_id !== change?.request_id) {
-        this.persistTerminalBatchOutcome(workerId, previous);
-      }
-      if (nextSpec) {
-        this.db.prepare("UPDATE workers SET spec_json = ?, model_change_json = ?, model_revision = model_revision + 1 WHERE worker_id = ?")
-          .run(JSON.stringify(nextSpec), change ? JSON.stringify(change) : null, workerId);
-      } else {
-        this.db.prepare("UPDATE workers SET model_change_json = ?, model_revision = model_revision + 1 WHERE worker_id = ?")
-          .run(change ? JSON.stringify(change) : null, workerId);
-      }
-      this.persistTerminalBatchOutcome(workerId, change);
-    });
+    if (nextSpec) {
+      this.db.prepare("UPDATE workers SET spec_json = ?, model_change_json = ?, model_revision = model_revision + 1 WHERE worker_id = ?")
+        .run(JSON.stringify(nextSpec), change ? JSON.stringify(change) : null, workerId);
+    } else {
+      this.db.prepare("UPDATE workers SET model_change_json = ?, model_revision = model_revision + 1 WHERE worker_id = ?")
+        .run(change ? JSON.stringify(change) : null, workerId);
+    }
   }
 
   /**

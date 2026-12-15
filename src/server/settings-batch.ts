@@ -50,7 +50,7 @@ export interface BatchPreviewItem {
 }
 
 export type BatchItemStatus = "queued" | "waiting_busy" | "applying" | "applied" | "failed" | "drifted" | "blocked"
-  | "conflict" | "superseded";
+  | "conflict" | "superseded" | "uncertain";
 const ACTIVE_ITEM: ReadonlySet<string> = new Set(["queued", "waiting_busy", "applying"]);
 export interface SettingsBatchItem {
   item_key: string;
@@ -338,7 +338,7 @@ export function recordRoleResult(store: ServerStore, operationId: string, roomId
 
 function emptyCounts(): SettingsBatchStatus["counts"] {
   return { total: 0, queued: 0, waiting_busy: 0, applying: 0, applied: 0, failed: 0, drifted: 0, blocked: 0, conflict: 0,
-    superseded: 0 };
+    superseded: 0, uncertain: 0 };
 }
 
 /** Projects each model item from its worker's live change; the worker's change record is the single source of truth. */
@@ -390,9 +390,9 @@ function project(store: BatchReader, batch: BatchRow, rows: ItemRow[], now: numb
       }
       if (status !== row.status || error !== row.error) changed.push({ ...row, status, error });
     } else if (row.kind === "role" && status === "applying" && now - Date.parse(row.updated_at) > ROLE_OUTCOME_GRACE_MS) {
-      // The portal stopped before recording this room. Report it unknown; never apply it again.
-      status = "failed";
-      error = "The outcome of this role change is unknown. Check the room's roles.";
+      // The portal stopped before recording this room. Report it uncertain; never apply it again.
+      status = "uncertain";
+      error = "The outcome of this role change is unknown. Check the room's roles before changing them again.";
       changed.push({ ...row, status, error });
     }
     return { item_key: row.item_key, kind: row.kind, worker_id: row.worker_id, room_id: row.room_id,
@@ -440,5 +440,11 @@ export function recentSettingsBatches(store: BatchReader, now: number): Settings
   if (!table) return [];
   const batches = store.db.prepare(`SELECT * FROM settings_batches WHERE status = 'active' OR updated_at >= ?
     ORDER BY created_at DESC, operation_id LIMIT ?`).all(since, RECENT_BATCH_LIMIT) as BatchRow[];
-  return batches.map(batch => project(store, batch, itemRows(store.db, batch.operation_id), now).status);
+  return batches
+    .map(batch => project(store, batch, itemRows(store.db, batch.operation_id), now).status)
+    .filter(status => {
+      if (status.status === "active") return true;
+      const latestAt = status.items.reduce((max, item) => (item.updated_at > max ? item.updated_at : max), status.updated_at);
+      return latestAt >= since;
+    });
 }

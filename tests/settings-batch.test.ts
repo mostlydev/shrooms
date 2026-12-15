@@ -234,7 +234,8 @@ describe("durable settings batches", () => {
     recordRoleResult(store, "op-roles", "a", "failed", "late", AT);
     expect(settingsBatchStatus(store, "op-roles", AT).items.map(i => [i.room_id, i.status])).toEqual([["a", "applied"], ["b", "applying"]]);
     const status = settingsBatchStatus(store, "op-roles", "2026-12-15T12:10:00.000Z");
-    expect(status.items[1]).toMatchObject({ status: "failed", error: expect.stringMatching(/unknown/) });
+    expect(status.items[1]).toMatchObject({ status: "uncertain", error: expect.stringMatching(/unknown/) });
+    expect(status.counts.uncertain).toBe(1);
     expect(admitSettingsBatch(store, () => { throw new Error("unused"); }, { items: [], role_batches: roles }, "op-roles", OPERATOR, AT))
       .toMatchObject({ roles: [], replay: true });
   });

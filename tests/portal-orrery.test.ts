@@ -13817,4 +13817,15 @@ test("G54 real unstubbed Portal.act + reserveAction: first Settings Apply reache
   await sleep(20);
   expect(t.byKey("settings:reconcile-batch")).toBeUndefined();
   expect(applyPosts).toHaveLength(3);
+
+  // 5. Distinct server-reported uncertain role outcome is surfaced clearly in #settings-batch-bar and NEVER auto-replayed!
+  const uncertainRoleBatch = {
+    operation_id: "op-role-uncertain", status: "complete", created_at: "2026-12-15T19:02:00Z", updated_at: "2026-12-15T19:04:01Z",
+    counts: { total: 1, queued: 0, waiting_busy: 0, applying: 0, applied: 0, failed: 0, drifted: 0, blocked: 0, conflict: 0, superseded: 0, uncertain: 1 },
+    items: [{ item_key: "role:r1", kind: "role", worker_id: null, room_id: "r1", confirmation: null, status: "uncertain", worker_state: null, timing: null, target_model: null, target_effort: null, error: "The outcome of this role change is unknown. Check the room's roles before changing them again.", updated_at: "2026-12-15T19:04:01Z" }]
+  };
+  await t.pushFrame("settings_batches", [uncertainRoleBatch]);
+  await sleep(20);
+  expect(t.byKey("settings:batch-bar")!.textContent).toContain("1 uncertain (check before retrying)");
+  expect(applyPosts).toHaveLength(3); // ZERO automatic replay!
 });
