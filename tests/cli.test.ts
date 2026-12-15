@@ -1,4 +1,5 @@
 import { execFileSync, spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -269,6 +270,14 @@ describe("JSON error output", () => {
       error: "cli_error",
       message: "Unknown command: unknown. Run tt --help for the commands."
     });
+  });
+
+  test("waiting on a CLI child that already closed returns its exit at once", async () => {
+    const processState = spawnCliProcess(["unknown", "--json"]);
+    await once(processState.child, "close");
+    // A missed "close" would otherwise hang until the timeout.
+    expect(await waitForProcessClose(processState.child, 50)).toEqual({ code: 1, signal: null });
+    await expect(waitForFirstStdoutLine(processState, 50)).rejects.toThrow(/closed before stdout line/);
   });
 });
 
@@ -1066,7 +1075,7 @@ describe("tt turn commands", () => {
       const duplicate = spawnCliProcess([
         "wait", "--claim", project, "--timeout", "5s", "--agent", "human:receiver", "--json"
       ]);
-      const duplicateClose = await waitForProcessClose(duplicate.child, 3_000);
+      const duplicateClose = await waitForProcessClose(duplicate.child);
       expect(duplicateClose.code).toBe(1);
       expect(duplicate.stderr()).toContain("duplicate_listener");
 
@@ -4714,7 +4723,7 @@ console.log("Queued message " + ids[idx] + " for thread ${threadId}.");
         }
         await delay(20);
       }
-      // Start the bounded close wait only after the handler is installed so slow startup never trips its 3s timer.
+      // Start the bounded close wait only after the handler is installed so slow startup never trips its timer.
       const started = Date.now();
       closed = waitForProcessClose(waiter.child);
       waiter.child.kill("SIGINT");
@@ -4993,6 +5002,14 @@ function parseJsonLines(output: string): any[] {
     .map((line) => JSON.parse(line));
 }
 
+// tsx startup under parallel macOS CI load can take several seconds per child.
+const CLI_PROCESS_TIMEOUT_MS = 15_000;
+
+// A child's "close" fires once; remember it so a later wait never misses it.
+const closedChildren = new WeakMap<ChildProcessWithoutNullStreams, { code: number | null; signal: NodeJS.Signals | null }>();
+// Full output of each spawned child, for timeout errors.
+const childOutput = new WeakMap<ChildProcessWithoutNullStreams, { stdout: () => string; stderr: () => string }>();
+
 interface SpawnedCliProcess {
   child: ChildProcessWithoutNullStreams;
   stdout: () => string;
@@ -5051,7 +5068,11 @@ function spawnCliProcess(
   child.stderr.on("data", (chunk: string) => {
     stderr += chunk;
   });
+  child.once("close", (code: number | null, signal: NodeJS.Signals | null) => {
+    closedChildren.set(child, { code, signal });
+  });
   child.stdin.end(stdin);
+  childOutput.set(child, { stdout: () => stdout, stderr: () => stderr });
   return {
     child,
     stdout: () => stdout,
@@ -5114,11 +5135,14 @@ async function runCliProcess(
 
 async function waitForFirstStdoutLine(
   processState: SpawnedCliProcess,
-  timeoutMs = 3000
+  timeoutMs = CLI_PROCESS_TIMEOUT_MS
 ): Promise<string> {
   const existing = firstLine(processState.stdout());
   if (existing) {
     return existing;
+  }
+  if (closedChildren.has(processState.child)) {
+    throw new Error(`CLI process closed before stdout line. stderr=${processState.stderr()}`);
   }
 
   return new Promise((resolve, reject) => {
@@ -5160,11 +5184,14 @@ async function waitForFirstStdoutLine(
 async function waitForStdoutLines(
   processState: SpawnedCliProcess,
   count: number,
-  timeoutMs = 3000
+  timeoutMs = CLI_PROCESS_TIMEOUT_MS
 ): Promise<string[]> {
   const existing = stdoutLines(processState.stdout());
   if (existing.length >= count) {
     return existing.slice(0, count);
+  }
+  if (closedChildren.has(processState.child)) {
+    throw new Error(`CLI process closed before ${count} stdout lines. stderr=${processState.stderr()}`);
   }
 
   return new Promise((resolve, reject) => {
@@ -5205,13 +5232,21 @@ async function waitForStdoutLines(
 
 async function waitForProcessClose(
   child: ChildProcessWithoutNullStreams,
-  timeoutMs = 3000
+  timeoutMs = CLI_PROCESS_TIMEOUT_MS
 ): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
+  const alreadyClosed = closedChildren.get(child);
+  if (alreadyClosed) return alreadyClosed;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
+      // Read before the SIGKILL so the error shows what the child was doing.
+      const exit = `exitCode=${child.exitCode} signalCode=${child.signalCode}`;
+      const output = childOutput.get(child);
       cleanup();
       child.kill("SIGKILL");
-      reject(new Error("Timed out waiting for CLI process to exit."));
+      reject(new Error(
+        `Timed out after ${timeoutMs}ms waiting for CLI process to exit (${exit}). ` +
+        `stdout=${output?.stdout().slice(-2000) ?? ""} stderr=${output?.stderr().slice(-2000) ?? ""}`
+      ));
     }, timeoutMs);
     const onClose = (code: number | null, signal: NodeJS.Signals | null) => {
       cleanup();

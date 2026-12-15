@@ -36,9 +36,29 @@ function setup() {
     delete (env as NodeJS.ProcessEnv)[key];
   }
   const run = promisify(execFile);
+  // A failed assertion can leave a CLI child running; stop and await it before the scratch root is removed.
+  const running = new Set<{ child: ReturnType<typeof run>["child"]; settled: Promise<void>; stopped: boolean }>();
+  cleanup.push(async () => {
+    for (const entry of running) {
+      entry.stopped = true;
+      if (entry.child.exitCode === null && entry.child.signalCode === null) entry.child.kill("SIGKILL");
+      await entry.settled;
+    }
+  });
   const cli = async (...args: string[]) => {
-    const { stdout } = await run(process.execPath, [path.join(process.cwd(), "dist/cli.js"), ...args], { cwd: project, env });
-    return JSON.parse(stdout);
+    const pending = run(process.execPath, [path.join(process.cwd(), "dist/cli.js"), ...args], { cwd: project, env });
+    const entry = { child: pending.child, settled: pending.then(() => {}, () => {}), stopped: false };
+    running.add(entry);
+    try {
+      const { stdout } = await pending;
+      return JSON.parse(stdout);
+    } catch (error) {
+      // Stopped by cleanup after the test already failed: settle quietly, not as an unhandled rejection.
+      if (entry.stopped) return undefined;
+      throw error;
+    } finally {
+      running.delete(entry);
+    }
   };
   return { root, dataDir, project, room, service, env, cli };
 }
@@ -200,7 +220,8 @@ test.skipIf(process.platform === "win32")("compiled shutdown requests a park and
     harness_host_id: os.hostname(), harness_process_started_at: processStart, session_kind: "harness_cli"
   } });
   const pending = cli("room", "down", "--timeout", "4s", "--agent", OPERATOR, "--json");
-  await expect.poll(() => service.getRoomDown(room)?.phase).toBe("closing");
+  // The CLI child starts cold; under parallel CI load it can take well over the default 1s poll.
+  await expect.poll(() => service.getRoomDown(room)?.phase, { timeout: 10_000 }).toBe("closing");
   const attempt = service.getRoomDown(room)!;
   const wait = await cli("wait", "--park", "--timeout", "0ms", "--agent", WORKER, "--json");
   expect(wait.events).toMatchObject([{ event_type: "down_requested" }]);
