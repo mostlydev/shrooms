@@ -12216,4 +12216,72 @@ test("G59 PR-B adversarial guards: unconfirmed/held/throw never fresh-retry, sta
     await t.click(t.byKey("blocker-restore:blocker:room-a:b-1")!);
     expect(t.byKey("field:blocker:room-a:b-1")!.value).toBe("Important reply");
   }
+
+  // 8. P05 (blocker definitive-refusal auto-restore into empty field), P14a/P14b (retry:true with NO request_id -> Check conversation, no Retry),
+  //    P04 (blocker Restore occupied guard including whitespace), and P09 (composer auto-restore refuses to overwrite "  " whitespace draft).
+  {
+    const t = await themeWithActions();
+    // 8a. P05: blocker definitive refusal into empty field auto-restores reply and removes chip.
+    await t.click(t.byKey("open-blocker:room-a:b-1")!);
+    const bField = t.byKey("field:blocker:room-a:b-1")!;
+    bField.value = "Definitive reply";
+    for (const fn of bField.listeners.input ?? []) fn({});
+    await t.click(t.byKey("field-send:blocker:room-a:b-1")!);
+    expect(t.byKey("field:blocker:room-a:b-1")!.value).toBe("");
+    await t.answer({ ok: false, code: "room_down", message: "Room is down" });
+    expect(t.byKey("field:blocker:room-a:b-1")!.value).toBe("Definitive reply");
+    expect(t.byKey("blocker-delivery:blocker:room-a:b-1")).toBeUndefined();
+
+    // 8b. P14a + P04: blocker retry:true with NO request_id -> Check conversation, no Retry; occupied/whitespace Restore disabled and blocked.
+    await t.click(t.byKey("field-send:blocker:room-a:b-1")!);
+    await t.answer({ ok: false, code: "unreachable", message: "Lost link", retry: true });
+    const bChip = t.byKey("blocker-delivery:blocker:room-a:b-1")!;
+    expect(bChip.textContent).toContain("Check conversation");
+    expect(bChip.textContent).not.toContain("Not sent");
+    expect(t.byKey("blocker-retry:blocker:room-a:b-1")).toBeUndefined();
+    const bFieldOccupied = t.byKey("field:blocker:room-a:b-1")!;
+    bFieldOccupied.value = "newer blocker text";
+    for (const fn of bFieldOccupied.listeners.input ?? []) fn({});
+    const bRestoreOccupied = t.byKey("blocker-restore:blocker:room-a:b-1")!;
+    expect(bRestoreOccupied.disabled).toBe(true);
+    for (const fn of bRestoreOccupied.listeners.click ?? []) fn({});
+    await sleep(10);
+    expect(t.byKey("field:blocker:room-a:b-1")!.value).toBe("newer blocker text");
+    expect(t.byKey("blocker-delivery:blocker:room-a:b-1")).toBeDefined();
+    // Whitespace-only blocker draft also blocks Restore.
+    bFieldOccupied.value = "   ";
+    for (const fn of bFieldOccupied.listeners.input ?? []) fn({});
+    expect(t.byKey("blocker-restore:blocker:room-a:b-1")!.disabled).toBe(true);
+    for (const fn of t.byKey("blocker-restore:blocker:room-a:b-1")!.listeners.click ?? []) fn({});
+    await sleep(10);
+    expect(t.byKey("field:blocker:room-a:b-1")!.value).toBe("   ");
+    // Clearing blocker field enables Restore and recovers "Definitive reply".
+    bFieldOccupied.value = "";
+    for (const fn of bFieldOccupied.listeners.input ?? []) fn({});
+    expect(t.byKey("blocker-restore:blocker:room-a:b-1")!.disabled).toBe(false);
+    await t.click(t.byKey("blocker-restore:blocker:room-a:b-1")!);
+    expect(t.byKey("field:blocker:room-a:b-1")!.value).toBe("Definitive reply");
+    expect(t.byKey("blocker-delivery:blocker:room-a:b-1")).toBeUndefined();
+    await t.click(t.byKey("field-cancel:blocker:room-a:b-1")!);
+
+    // 8c. P14b: composer retry:true with NO request_id -> Check conversation, no Retry.
+    await t.click(t.byKey("room:room-a")!);
+    t.type("No reqId compose");
+    await t.submit();
+    await t.answer({ ok: false, code: "unreachable", message: "Lost link", retry: true });
+    const cBar = () => t.dom.byId.get("compose-deliveries")!;
+    expect(cBar().textContent).toContain("Check conversation");
+    expect(cBar().textContent).not.toContain("Not sent");
+    expect(findAll([cBar()], n => n.tag === "button" && (n._text === "Retry" || n._text === "Try again"))).toHaveLength(0);
+    await t.click(findAll([cBar()], n => n.tag === "button" && n._text === "Dismiss")[0]!);
+
+    // 8d. P09: composer auto-restore after definitive refusal MUST NOT overwrite a "  " whitespace-only draft typed while in flight.
+    t.type("Will fail cleanly");
+    await t.submit();
+    t.type("  ");
+    await t.answer({ ok: false, code: "room_down", message: "Room is down", request_id: "p09-1" });
+    expect(t.body.value).toBe("  ");
+    expect(cBar().hidden).toBe(false);
+    expect(cBar().textContent).toContain("Not sent");
+  }
 });
