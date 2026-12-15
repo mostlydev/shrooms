@@ -1305,6 +1305,21 @@ const migrations: Migration[] = [
       CREATE INDEX keeper_blocker_checks_token ON keeper_blocker_checks (token);
       CREATE INDEX keeper_blocker_checks_inbox ON keeper_blocker_checks (inbox_id, status, acknowledged_at);
       CREATE INDEX keeper_blocker_checks_room ON keeper_blocker_checks (room_id, blocker_id, status);`
+  }, {
+    id: 68,
+    name: "keeper_notice_reviews",
+    up: `CREATE TABLE keeper_notice_reviews (
+      event_seq INTEGER PRIMARY KEY REFERENCES keeper_deliveries(event_seq) ON DELETE CASCADE,
+      inbox_id TEXT NOT NULL,
+      agent_id TEXT NOT NULL,
+      harness_session_id TEXT NOT NULL,
+      host_id TEXT NOT NULL,
+      transport TEXT NOT NULL,
+      attempted_at TEXT,
+      error TEXT,
+      fingerprint TEXT NOT NULL,
+      reviewed_at TEXT NOT NULL
+    );`
   }
 ];
 

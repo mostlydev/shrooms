@@ -4337,6 +4337,8 @@ describe("/keeper list and the /keeper set picker", () => {
       input.write("/keeper inbox\r");
       await until(() => state.out.includes("tt keeper inbox --json"));
       expect(state.out).toContain("Only the registered keeper");
+      input.write("/keeper notice 42\r");
+      await until(() => state.out.includes("Run tt keeper notice 42 there"));
       input.write("/keeper list\r");
       await until(() => state.out.includes("To remove a stale inbox"));
       expect(state.out).toContain("alpha · codex:alpha · codex/codex_queue · live · no ack yet · keeps nothing");

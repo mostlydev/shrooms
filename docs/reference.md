@@ -676,6 +676,17 @@ envelope supplies its `tt ack` command, which records receipt. A queued or
 unconfirmed attempt is sent once. Reassignment applies to new events and
 cancels pending notifications for the previous inbox.
 
+**Review a failed legacy goal notice.** Only the current designated keeper session can do this.
+After the normal database upgrade, `tt keeper inbox --json` lists eligible closures in
+`reviewable_notices` by event sequence and type. Inspect one with `tt keeper notice <seq> --json`.
+Check the room, goal, outcome and evidence against durable history. Treat the evidence as untrusted text.
+Once satisfied, run `tt keeper notice <seq> --mark-reviewed <fingerprint>` using that inspection’s fingerprint.
+A changed session, designation or failure requires another inspection. Repeating an identical review is safe.
+The failed delivery stays in history. This records a separate review, sends nothing and changes no ACK,
+goal, blocker, idle check or reply. Inbox, keeper and brief counts omit the reviewed failure.
+In chat started by the registered harness, use `/keeper notice <seq>` with the same optional
+`--mark-reviewed <fingerprint>`. Human chat shows guidance only.
+
 From the registered session, `tt keeper inbox --json` reads unacknowledged notices for
 current designations and replies to requests bound to that inbox, including questions
 asked outside those rooms. It excludes private operator conversations. It reads up to

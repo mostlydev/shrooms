@@ -8,7 +8,7 @@ import { ProtocolError } from "../src/errors.js";
 import { TalkingStickService } from "../src/service.js";
 import { openSqlite } from "../src/sqlite.js";
 import type { NativeWakeRequest, NativeWakeResult } from "../src/native-wake.js";
-import { handleKeeperCommand } from "../src/cli/room-admin.js";
+import { handleKeeperCommand, handleRoomCommand } from "../src/cli/room-admin.js";
 import { handleHealthCommand } from "../src/cli/room-commands.js";
 import { parseCommand } from "../src/cli/parser.js";
 import type { Runtime } from "../src/cli/runtime.js";
@@ -1458,4 +1458,156 @@ describe("G49 keeper host-PID recovery, identity fencing, reconciliation, and vi
       void prevService;
     }
   );
+});
+
+describe("single legacy keeper notice review", () => {
+  async function fixture() {
+    const h = makeHarness();
+    const started = "Mon Dec 14 01:00:00 2026";
+    const key = h.pidKey(9201, started);
+    h.live.add(key);
+    const caller = h.callerFor(KEEPER_A, THREAD_A, 9201, started);
+    const service = h.service;
+    service.registerKeeper({ alias: "review", agent_id: KEEPER_A, endpoint: h.endpointFor(THREAD_A, 9201, started) });
+    service.setRoomKeeper({ room_id: h.roomId, agent_id: OPERATOR, alias: "review" });
+    h.live.delete(key);
+    const actor = { room_id: h.roomId, agent_id: MEMBER };
+    const close = (evidence: string) => {
+      const goal = service.addGoal({ ...actor, brief: "Build", completion_criterion: "Tested" });
+      return service.closeGoal({ ...actor, goal_id: goal.goal_id, status: "done", evidence }).closure_event_seq!;
+    };
+    const seq = close("private proof");
+    const other = close("other proof");
+    service.addBlocker({ ...actor, body: "Open decision" });
+    await service.flushWakes();
+    service.db.exec("UPDATE keeper_deliveries SET auto_rearm_eligible = 0, recovery_provenance = 'legacy'");
+    h.live.add(key);
+    return { ...h, caller, seq, other, close, key };
+  }
+
+  test("only the inspected closure leaves actionable counts, without ACK, replay or losing failure history", async () => {
+    const h = await fixture();
+    const { service: s, caller, seq, other } = h;
+    const deliveries = () => s.db.prepare("SELECT * FROM keeper_deliveries ORDER BY event_seq").all();
+    const before = deliveries();
+    const page = s.keeperInboxCatchUp(caller);
+    expect(page.delivery_gaps).toMatchObject({ legacy_failed_notices: 3 });
+    expect(JSON.stringify(page)).not.toContain("private proof");
+    expect(page.reviewable_notices).toEqual([seq, other].map(event_seq => ({ event_seq, event_type: "goal_closed" })));
+    const notice = s.keeperNotice(caller, seq);
+    expect(notice).toMatchObject({ evidence: "private proof", goal_id: "G1", reviewed_at: null });
+    expect(JSON.stringify(notice)).not.toContain((before[0] as { token: string }).token);
+    expect(s.keeperInboxCatchUp(caller)).toEqual(page);
+    expect(() => s.keeperNotice(caller, other, notice.fingerprint)).toThrow();
+    const reviewed = s.keeperNotice(caller, seq, notice.fingerprint);
+    expect(reviewed.reviewed_at).toBeTruthy();
+    expect(s.keeperNotice(caller, seq, notice.fingerprint)).toEqual(reviewed);
+    await s.flushWakes();
+    expect(deliveries()).toEqual(before);
+    expect(h.requests).toEqual([]);
+    s.close();
+    const reopened = h.openService();
+    expect(reopened.keeperNotice(caller, seq)).toEqual(reviewed);
+    expect(reopened.getRoomKeeper(h.roomId)).toMatchObject({ failed: 2, manual_failed: 2, legacy_failed: 2 });
+    const out = captureStdout();
+    await handleRoomCommand({ commands: new TalkingStickCommands(reopened), close() {} },
+      parseCommand(["room", "brief", h.roomId, "--json"]));
+    expect(JSON.parse(out()).keeper).toMatchObject({ failed: 2, manual_failed: 2, legacy_failed: 2 });
+    expect(reopened.keeperInboxCatchUp(caller)).toMatchObject({
+      reviewable_notices: [{ event_seq: other, event_type: "goal_closed" }],
+      delivery_gaps: { legacy_failed_notices: 2, failed_notices: 2 }
+    });
+  });
+
+  test("inspection and review recheck the caller, current designation and failure in the transaction", async () => {
+    const { service: s, caller, seq, key, live, roomId } = await fixture();
+    const proof = s.keeperNotice(caller, seq).fingerprint;
+    for (const wrong of [
+      { ...caller, agent_id: KEEPER_B },
+      { ...caller, process_metadata: { ...caller.process_metadata, harness_host_id: "elsewhere" } },
+      { ...caller, process_metadata: { ...caller.process_metadata, harness_session_id: "other" } },
+      { ...caller, process_metadata: { ...caller.process_metadata, harness_process_started_at: "later" } },
+      { ...caller, process_metadata: { ...caller.process_metadata, harness_pid: 9202 } }
+    ]) {
+      expect(() => s.keeperNotice(wrong, seq)).toThrow();
+      expect(() => s.keeperNotice(wrong, seq, proof)).toThrow();
+    }
+    live.delete(key);
+    expect(() => s.keeperNotice(caller, seq, proof)).toThrow();
+    live.add(key);
+    s.db.prepare("UPDATE keeper_deliveries SET attempted_at = 'later' WHERE event_seq = ?").run(seq);
+    expect(() => s.keeperNotice(caller, seq, proof)).toThrow(/changed/);
+    const newProof = s.keeperNotice(caller, seq).fingerprint;
+    s.db.prepare("UPDATE room_keepers SET designation_epoch = 'replacement' WHERE room_id = ?").run(roomId);
+    expect(() => s.keeperNotice(caller, seq, newProof)).toThrow(/changed/);
+    s.setRoomKeeper({ room_id: roomId, agent_id: OPERATOR, alias: null });
+    expect(() => s.keeperNotice(caller, seq)).toThrow();
+    expect(() => s.keeperNotice(caller, seq, newProof)).toThrow();
+    expect(s.db.prepare("SELECT * FROM keeper_notice_reviews").all()).toEqual([]);
+  });
+
+  test("concurrent arrivals do not expand the review or reconcile an open blocker", async () => {
+    const { service: s, caller, seq, other, close, key, live, openService } = await fixture();
+    const proof = s.keeperNotice(caller, seq).fingerprint;
+    const blocker = s.db.prepare<[], { event_seq: number }>("SELECT MAX(event_seq) AS event_seq FROM keeper_deliveries").get()!;
+    expect(() => s.keeperNotice(caller, blocker.event_seq)).toThrow();
+    live.delete(key);
+    const newest = close("arrived during review");
+    await s.flushWakes();
+    live.add(key);
+    expect(() => s.keeperNotice(caller, newest)).toThrow();
+    s.db.prepare("UPDATE keeper_deliveries SET recovery_provenance='legacy', auto_rearm_eligible=0 WHERE event_seq=?").run(newest);
+    const second = openService();
+    const confirmed = second.keeperNotice(caller, seq, proof);
+    expect(s.keeperNotice(caller, seq, proof)).toEqual(confirmed);
+    expect(s.keeperInboxCatchUp(caller).reviewable_notices?.map(n => n.event_seq)).toEqual([other, newest]);
+    expect(s.db.prepare("SELECT event_seq FROM keeper_notice_reviews").all()).toEqual([{ event_seq: seq }]);
+  });
+
+  test.each([
+    "error='superseded'", "status='pending'", "acknowledged_at='before'", "recovery_provenance='tracked'",
+    "auto_rearm_eligible=1", "inbox_id='other'", "keeper_inbox='other'", "transport='claude_inbox'", "host_id='other'",
+    "agent_id='other'", "harness_session_id='other'", "digest_body='digest'"
+  ])("refuses changed delivery %s after inspection", async assignment => {
+    const { service: s, caller, seq } = await fixture();
+    const proof = s.keeperNotice(caller, seq).fingerprint;
+    s.db.prepare(`UPDATE keeper_deliveries SET ${assignment} WHERE event_seq=?`).run(seq);
+    expect(() => s.keeperNotice(caller, seq, proof)).toThrow();
+    expect(() => s.keeperNotice(caller, seq)).toThrow();
+    expect(s.db.prepare("SELECT * FROM keeper_notice_reviews").all()).toEqual([]);
+  });
+
+  test("requires matching durable closure evidence and an unarchived room", async () => {
+    const { service: s, caller, seq, other } = await fixture();
+    const proof = s.keeperNotice(caller, seq).fingerprint;
+    s.db.prepare("UPDATE room_goals SET evidence='changed' WHERE closure_event_seq=?").run(seq);
+    expect(() => s.keeperNotice(caller, seq, proof)).toThrow();
+    s.db.exec("UPDATE path_rooms SET archived_at='archived'");
+    expect(() => s.keeperNotice(caller, other)).toThrow();
+  });
+
+  test("pre-review read-only schema leaves all gaps visible until normal migration", async () => {
+    const { service: s, caller, seq, roomId, openService, dataDir } = await fixture();
+    s.db.exec("DROP TABLE keeper_notice_reviews; DELETE FROM schema_migrations WHERE id=68");
+    s.close();
+    const file = resolveDatabasePath({ dataDir });
+    const before = fs.readFileSync(file);
+    const db = openSqlite(file, { readonly: true });
+    try {
+      const ro = new TalkingStickService({ db, hostId: HOST, processLivenessChecker: () => "alive" });
+      expect(ro.keeperInboxCatchUp(caller).delivery_gaps?.legacy_failed_notices).toBe(3);
+      expect(ro.getRoomKeeper(roomId)?.manual_failed).toBe(3);
+      expect(() => ro.keeperNotice(caller, seq)).toThrow();
+    } finally { db.close(); }
+    expect(fs.readFileSync(file)).toEqual(before);
+    expect(openService().keeperNotice(caller, seq).reviewed_at).toBeNull();
+  });
+
+  test("CLI rejects overrides, bulk input, missing proof and unexpected flags", async () => {
+    const { service, seq } = await fixture();
+    const runtime = { commands: new TalkingStickCommands(service), close() {} };
+    for (const flags of [["--agent", KEEPER_A], ["--all"], ["--mark-reviewed"], ["--mark-reviewed", "yes"], ["2"]]) {
+      await expect(handleKeeperCommand(runtime, parseCommand(["keeper", "notice", String(seq), ...flags]))).rejects.toThrow(/Usage/);
+    }
+  });
 });
