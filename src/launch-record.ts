@@ -43,6 +43,14 @@ export interface LaunchRecord {
 
 export const LAUNCH_LOCK_TIMEOUT_MS = 5_000;
 
+export class LaunchLockBusyError extends Error {
+  readonly code = "launch_lock_busy";
+  constructor(message: string) {
+    super(message);
+    this.name = "LaunchLockBusyError";
+  }
+}
+
 export function launchKey(canonicalPath: string): string {
   return createHash("sha256").update(canonicalPath).digest("hex").slice(0, 16);
 }
@@ -115,7 +123,7 @@ export function acquireLaunchLock(
     finally { if (reaping) fs.rmSync(reaper, { recursive: true, force: true }); }
     if (!fs.existsSync(lockPath)) continue;
     if (now() >= deadline) {
-      throw new Error(`Another tt up may be launching ${canonicalPath}. Lock: ${lockPath}; recovery guard: ${reaper}. Inspect the owner before removing either path.`);
+      throw new LaunchLockBusyError(`Another tt up may be launching ${canonicalPath}. Lock: ${lockPath}; recovery guard: ${reaper}. Inspect the owner before removing either path.`);
     }
     Atomics.wait(sleeper, 0, 0, 50);
   }

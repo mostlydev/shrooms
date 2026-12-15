@@ -57,7 +57,7 @@ test("orrery manifest validates and declares only what it reads", () => {
   expect(theme.manifest.optional.actions).toEqual([
     "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "keeper.open",
     "keeper.start", "keeper.restart", "keeper.stop", "keeper.remove", "keeper.rename", "map.place_patch", "goal.confirm", "goal.close",
-    "worker.resume", "worker.restart", "worker.set_model", "models.preview", "models.apply", "models.result", "models.refresh", "room.set_roles", "worker.ack_reminder", "room.up", "room.reopen", "room.invite", "room.start", "worker.pause", "worker.stop", "worker.remove", "worker.stop_remove",
+    "worker.resume", "worker.restart", "worker.set_model", "models.preview", "models.apply", "models.result", "models.refresh", "room.set_roles", "worker.ack_reminder", "room.up", "room.down.preview", "room.down", "room.down.cancel", "room.reopen", "room.invite", "room.start", "worker.pause", "worker.stop", "worker.remove", "worker.stop_remove",
     "room.delete", "room.close", "room.archive", "room.restore", "member.remove", "member.detach", "keeper.unassign", "portal.restart",
     "portal.update.check", "portal.update.build", "portal.update.install", "portal.update.discard"
   ]);
@@ -12742,4 +12742,35 @@ test("G59 PR-C adversarial guards: sole-goal SSE add/replace keeps G1 draft, res
     expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
     expect(t.body.value).toBe("Keep during expand");
   }
+});
+
+test("portal shutdown previews once, shows the impact, and requires a second click with the same fence", async () => {
+  const snapshot = fixtureSnapshot();
+  const room = snapshot.rooms[0] as Record<string, unknown>;
+  room.shutdown_allowed = true;
+  const t = await themeWithActions({ snapshot, actions: () => [...FULL_CATALOGUE(),
+    { name: "room.down.preview", confirm: false }, { name: "room.down", confirm: true },
+    { name: "room.down.cancel", confirm: true }] });
+  await t.click(t.byKey("room:room-a")!);
+  const menu = () => t.byKey("manage-trigger:room|room-a|room-a")!;
+  await t.click(menu());
+  const button = (text: string) => findAll(t.roots(), node => node.tag === "button" && node._text === text)[0]!;
+  const first = button("Stop room");
+  await t.click(first);
+  await t.click(first);
+  expect(t.calls.map(c => c.name)).toEqual(["room.down.preview"]);
+  await t.answer({ ok: true, result: { room_id: "room-a", confirmation: "proof", timeout_ms: 600000,
+    members: [{ agent: "claude:test", worker: "worker-a" }], unmatched: ["orphan"] } });
+  expect(findAll(t.roots(), n => n._text.includes("worker-a") && n._text.includes("orphan"))).not.toHaveLength(0);
+  expect(t.dom.document.activeElement).toBe(button("Cancel"));
+  await t.click(button("Stop alpha"));
+  expect(t.calls[1]).toEqual({ name: "room.down", args: { room_id: "room-a", confirmation: "proof" }, options: { confirmed: true } });
+  await t.answer({ ok: true, result: {} });
+  await t.pushFrame("room", { ...room, shutdown: { phase: "closing", attempt: "one", members: [] } });
+  await t.click(menu());
+  await t.click(button("Cancel stop"));
+  await t.pushFrame("room", { ...room, shutdown: { phase: "stopping", attempt: "one", members: [] } });
+  expect(button("Keep room open")).toBeUndefined();
+  expect(button("Cancel stop")).toBeUndefined();
+  expect(t.calls).toHaveLength(2);
 });

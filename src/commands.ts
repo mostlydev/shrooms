@@ -488,6 +488,7 @@ export class TalkingStickCommands {
     return this.service.syncRoomSetMemberRoom(canonicalPath, roomId);
   }
 
+  roomDownPlan(roomId: string, actor: string) { return this.service.roomDownPlan(roomId, actor); }
   getRoomDown(roomId: string) { return this.service.getRoomDown(roomId); }
   startRoomDown(input: Parameters<TalkingStickService["startRoomDown"]>[0]) { return this.service.startRoomDown(input); }
   parkRoomDown(input: Parameters<TalkingStickService["parkRoomDown"]>[0]) { return this.service.parkRoomDown(input); }
