@@ -612,8 +612,8 @@ export class AcpWorkerHandle implements WorkerHandle {
             code: typeof error.code === "number" && Number.isSafeInteger(error.code) ? error.code : null
           };
           this.emit({ type: "input", input_id: turn.inputId, outcome: "uncertain", native_turn_id: turn.id });
-          this.finish(turn, "error", turnError);
           if (error.auth) this.emit({ type: "state", state: "auth_required" });
+          this.finish(turn, "error", turnError);
           return;
         }
         this.fail({ type: "protocol_error" });

@@ -19,7 +19,7 @@ import { Server } from "../src/server/daemon.js";
 import { formatTurnErrorLabel, holdAction, holdRemedy } from "../src/server/hold-remedy.js";
 import { createRoomBridge } from "../src/server/room-bridge.js";
 import { readServerWorkers } from "../src/server/snapshot.js";
-import { ServerStore, parseTurnErrorInfo, serverDatabasePath } from "../src/server/state.js";
+import { ServerStore, parseTurnErrorInfo, parseTurnOutcome, serverDatabasePath } from "../src/server/state.js";
 import { requestWorkerControl } from "../src/server/worker-control.js";
 import { workerTurnLogPath } from "../src/server/turn-log.js";
 import { openSqlite } from "../src/sqlite.js";
@@ -63,34 +63,53 @@ function makeFakeManagedProcess(onWrite: (line: string) => void): ManagedProcess
 }
 
 describe("ACP session/prompt rejection classification and sanitization", () => {
-  test("classifies allowlisted structured exhaustion separately from 429 rate-limit, generic -32603, echoed prompts, and auth", () => {
-    // Allowlisted structured exhaustion reasons -> provider_exhausted
-    expect(classifyPromptRejection({ code: -32000, message: CANARY, data: { reason: "insufficient_quota" } }, -32000))
+  test("classifies ACP v1 -32000 auth precedence and allowlisted structured exhaustion separately from 429 rate-limit, generic -32603, and echoed prompts", () => {
+    // ACP v1 defines -32000 as auth_required: strict precedence over quota/rate-limit tokens!
+    expect(classifyPromptRejection({ code: -32000, message: "Auth required" }, -32000))
+      .toEqual({ kind: "auth_required", auth: true });
+    expect(classifyPromptRejection({ code: -32000, data: { reason: "insufficient_quota" } }, -32000))
+      .toEqual({ kind: "auth_required", auth: true });
+    expect(classifyPromptRejection({ code: 401, message: "Unauthorized" }, 401))
+      .toEqual({ kind: "auth_required", auth: true });
+    expect(classifyPromptRejection({ code: -32603, data: { reason: "unauthenticated" } }, -32603))
+      .toEqual({ kind: "auth_required", auth: true });
+
+    // Allowlisted structured exhaustion reasons (on non-auth codes like -32603) -> provider_exhausted
+    expect(classifyPromptRejection({ code: -32603, message: CANARY, data: { reason: "insufficient_quota" } }, -32603))
       .toEqual({ kind: "provider_exhausted", auth: false });
-    expect(classifyPromptRejection({ code: -32000, data: { details: [{ reason: "QUOTA_EXCEEDED" }] } }, -32000))
+    expect(classifyPromptRejection({ code: -32603, data: { details: [{ reason: "QUOTA_EXCEEDED" }] } }, -32603))
       .toEqual({ kind: "provider_exhausted", auth: false });
-    expect(classifyPromptRejection({ code: -32000, data: { error: { code: "usage_limit_exceeded" } } }, -32000))
+    expect(classifyPromptRejection({ code: -32603, data: { error: { code: "usage_limit_exceeded" } } }, -32603))
       .toEqual({ kind: "provider_exhausted", auth: false });
 
     // Bare 429 or structured rate-limit -> rate_limited (NEVER provider_exhausted!)
     expect(classifyPromptRejection({ code: 429, message: "Too many requests" }, 429))
       .toEqual({ kind: "rate_limited", auth: false });
-    expect(classifyPromptRejection({ code: -32000, data: { http_status: 429 } }, -32000))
+    expect(classifyPromptRejection({ code: -32603, data: { http_status: 429 } }, -32603))
       .toEqual({ kind: "rate_limited", auth: false });
-    expect(classifyPromptRejection({ code: -32000, data: { reason: "rate_limit_exceeded" } }, -32000))
+    expect(classifyPromptRejection({ code: -32603, data: { reason: "rate_limit_exceeded" } }, -32603))
       .toEqual({ kind: "rate_limited", auth: false });
 
-    // Generic -32603 and free-form message substrings / echoed prompts NEVER establish auth or exhaustion!
+    // Generic -32603, exact single-token message-only strings (R04), fuzzy message/reason substrings (R06), and echoed prompts NEVER establish auth or exhaustion!
     expect(classifyPromptRejection({
       code: -32603,
       message: `Echoed prompt: why did 401 login required insufficient_quota quota_exceeded ${CANARY} happen?`
     }, -32603)).toEqual({ kind: "rejected", auth: false });
+    expect(classifyPromptRejection({ code: -32603, message: "insufficient_quota" }, -32603))
+      .toEqual({ kind: "rejected", auth: false });
+    expect(classifyPromptRejection({ code: -32603, message: "Your quota has been exceeded" }, -32603))
+      .toEqual({ kind: "rejected", auth: false });
+    expect(classifyPromptRejection({ code: -32603, data: { reason: "not_insufficient_quota" } }, -32603))
+      .toEqual({ kind: "rejected", auth: false });
+    expect(classifyPromptRejection({ code: -32603, data: { reason: "insufficient_quota_extra" } }, -32603))
+      .toEqual({ kind: "rejected", auth: false });
 
-    // Structured auth -> auth_required with auth=true
-    expect(classifyPromptRejection({ code: 401, message: "Unauthorized" }, 401))
-      .toEqual({ kind: "auth_required", auth: true });
-    expect(classifyPromptRejection({ code: -32000, data: { reason: "unauthenticated" } }, -32000))
-      .toEqual({ kind: "auth_required", auth: true });
+    // H03: label formatting covers all four kinds cleanly with and without numeric codes.
+    expect(formatTurnErrorLabel({ kind: "provider_exhausted", code: -32603 })).toBe("provider exhausted (code -32603)");
+    expect(formatTurnErrorLabel({ kind: "provider_exhausted", code: null })).toBe("provider exhausted");
+    expect(formatTurnErrorLabel({ kind: "rate_limited", code: 429 })).toBe("rate limited (code 429)");
+    expect(formatTurnErrorLabel({ kind: "auth_required", code: -32000 })).toBe("authentication required (code -32000)");
+    expect(formatTurnErrorLabel({ kind: "rejected", code: -32603 })).toBe("request rejected (code -32603)");
   });
 
   test("AcpWorkerHandle carries sanitized TurnErrorInfo on turn_completed for pre-start and post-start rejections without leaking secrets", async () => {
@@ -159,24 +178,27 @@ describe("ACP session/prompt rejection classification and sanitization", () => {
     });
     expect(events.some((e) => e.type === "state" && e.state === "auth_required")).toBe(false);
 
-    // 3. Structured auth rejection preserves auth_required state emission.
+    // 3. ACP v1 -32000 auth rejection emits auth_required state BEFORE turn_completed so idle/drain cannot race ahead.
     const outcome3 = handle.submit({ input_id: "in-auth", mode: "start_turn", text: "Third prompt" });
     await until(() => sent.filter((m) => m.method === "session/prompt").length === 3);
     const req3 = sent.filter((m) => m.method === "session/prompt")[2]!;
     handle.receive(JSON.stringify({
       jsonrpc: "2.0",
       id: req3.id,
-      error: { code: 401, message: "Login required" }
+      error: { code: -32000, message: "Login required" }
     }));
     expect(await outcome3).toBe("written");
     await until(() => events.some((e) => e.type === "turn_completed" && e.native_turn_id === "in-auth"));
-    expect(events).toContainEqual({
+    const authStateIdx = events.findIndex((e) => e.type === "state" && e.state === "auth_required");
+    const authCompIdx = events.findIndex((e) => e.type === "turn_completed" && e.native_turn_id === "in-auth");
+    expect(authStateIdx).toBeGreaterThanOrEqual(0);
+    expect(authCompIdx).toBeGreaterThan(authStateIdx);
+    expect(events[authCompIdx]).toEqual({
       type: "turn_completed",
       native_turn_id: "in-auth",
       outcome: "error",
-      error: { kind: "auth_required", method: "session/prompt", phase: "rejected", code: 401 }
+      error: { kind: "auth_required", method: "session/prompt", phase: "rejected", code: -32000 }
     });
-    expect(events).toContainEqual({ type: "state", state: "auth_required" });
 
     // 4. Non-end_turn stopReason and cancellation remain distinct (no error object attached).
     const outcome4 = handle.submit({ input_id: "in-cancel", mode: "start_turn", text: "Fourth" });
@@ -196,16 +218,45 @@ describe("ACP session/prompt rejection classification and sanitization", () => {
     expect(events).toContainEqual({ type: "turn_completed", native_turn_id: "in-max", outcome: "error" });
   });
 
-  test("AcpRpc rejects non-safe-integer error codes cleanly to null/undefined", async () => {
+  test("AcpRpc rejects non-safe-integer error codes cleanly to null/undefined and preserves legacy auth detection on non-prompt methods (R08)", async () => {
     const rpc = new AcpRpc();
     rpc.process = makeFakeManagedProcess((line) => {
-      const msg = JSON.parse(line) as { id: number };
+      const msg = JSON.parse(line) as { id: number; method: string };
+      if (msg.method === "session/new") {
+        queueMicrotask(() => rpc.complete({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32603, message: "User is not logged in" }
+        }));
+        return;
+      }
+      if (msg.method === "session/prompt" && msg.id === 2) {
+        queueMicrotask(() => rpc.complete({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32603, message: "User is not logged in" }
+        }));
+        return;
+      }
       queueMicrotask(() => rpc.complete({
         jsonrpc: "2.0",
         id: msg.id,
         error: { code: 1.5, data: { reason: "insufficient_quota" } }
       }));
     });
+    // Non-prompt method keeps legacy message auth detection (auth=true).
+    await expect(rpc.request("session/new", {}, 500)).rejects.toMatchObject({
+      phase: "rejected",
+      auth: true,
+      method: "session/new"
+    });
+    // session/prompt with identical message-only error stays generic rejected (auth=false).
+    await expect(rpc.request("session/prompt", {}, 500)).rejects.toMatchObject({
+      phase: "rejected",
+      auth: false,
+      errorKind: "rejected"
+    });
+    // Non-safe-integer code normalizes to undefined while preserving structured exhaustion.
     await expect(rpc.request("session/prompt", {}, 500)).rejects.toMatchObject({
       phase: "rejected",
       code: undefined,
@@ -350,7 +401,7 @@ describe("Daemon, persistence, CLI/chat/portal, and reconnect behavior for ACP p
             type: "turn_completed",
             native_turn_id: input.input_id,
             outcome: "error",
-            error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32000 }
+            error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32603 }
           });
         };
         return "written";
@@ -372,9 +423,49 @@ describe("Daemon, persistence, CLI/chat/portal, and reconnect behavior for ACP p
     });
     expect(ans2.outcome).toBe("queued");
     await until(() => releaseFirst !== null);
+    // D03: gate handle.stop and spy on store.updateGeneration, drain, and applyLiveModelChange during releaseFirst()
+    // so removing the break after provider_exhausted fails deterministically!
+    let releaseStop!: () => void;
+    const origStop = env.handle.stop.bind(env.handle);
+    env.handle.stop = async () => {
+      await new Promise<void>((resolve) => { releaseStop = resolve; });
+      await origStop();
+    };
+    const stateWritesDuringCompletion: Array<string | undefined> = [];
+    const origUpdateGen = env.store.updateGeneration.bind(env.store);
+    env.store.updateGeneration = ((wId, gen, fields) => {
+      stateWritesDuringCompletion.push(fields.state);
+      return origUpdateGen(wId, gen, fields);
+    }) as typeof env.store.updateGeneration;
+    let drainCallsDuringCompletion = 0;
+    let modelApplyCallsDuringCompletion = 0;
+    const serverPriv = env.server as unknown as {
+      drain(workerId: string): void;
+      applyLiveModelChange(workerId: string, handle: unknown): Promise<void>;
+    };
+    const origDrain = serverPriv.drain.bind(env.server);
+    const origApplyModel = serverPriv.applyLiveModelChange.bind(env.server);
+    serverPriv.drain = (wId: string) => { drainCallsDuringCompletion += 1; origDrain(wId); };
+    serverPriv.applyLiveModelChange = (wId: string, h: unknown) => {
+      modelApplyCallsDuringCompletion += 1;
+      return origApplyModel(wId, h);
+    };
+
     releaseFirst!();
-    await until(() => env.store.worker("w-grok")?.hold_reason === "provider_exhausted");
-    await settle(60);
+
+    // Synchronous completion window assertions (BEFORE stop finishes -> zero idle write, zero model apply, zero drain!).
+    expect(env.store.worker("w-grok")?.hold_reason).toBe("provider_exhausted");
+    expect(stateWritesDuringCompletion).not.toContain("idle");
+    expect(drainCallsDuringCompletion).toBe(0);
+    expect(modelApplyCallsDuringCompletion).toBe(0);
+    expect(env.store.latestGeneration("w-grok")!.state).not.toBe("idle");
+
+    env.store.updateGeneration = origUpdateGen;
+    serverPriv.drain = origDrain;
+    serverPriv.applyLiveModelChange = origApplyModel;
+    releaseStop();
+    await until(() => env.store.latestGeneration("w-grok")?.ended_at !== null);
+    await settle(40);
 
     // 1. Only first intake was ever submitted; second was never sent (rejected at generation end, never dispatched)!
     expect(submitted).toHaveLength(1);
@@ -412,7 +503,7 @@ describe("Daemon, persistence, CLI/chat/portal, and reconnect behavior for ACP p
       kind: "provider_exhausted",
       method: "session/prompt",
       phase: "rejected",
-      code: -32000,
+      code: -32603,
       at: AT
     });
     expect(holdAction("provider_exhausted")).toBe("worker.resume");
@@ -439,7 +530,7 @@ describe("Daemon, persistence, CLI/chat/portal, and reconnect behavior for ACP p
       hold_reason: "provider_exhausted",
       uncertain_inputs: 1,
       last_turn_outcome: "error",
-      last_turn_error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32000, at: AT }
+      last_turn_error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32603, at: AT }
     });
     expect(workers[0]!.start_error).toContain("Provider usage or quota exhausted");
     expect(workers[0]!.start_remedy).toContain("tt server resume w-grok");
@@ -448,8 +539,16 @@ describe("Daemon, persistence, CLI/chat/portal, and reconnect behavior for ACP p
       id: "w-grok",
       hold_reason: "provider_exhausted",
       last_turn_outcome: "error",
-      last_turn_error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32000, at: AT }
+      last_turn_error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32603, at: AT }
     });
+    // C01 / P01 / P02: while held, chat /who, portal worker, and paired room agent MUST NOT show a separate "last turn failed" label!
+    expect("last_turn_error_label" in portalSnap.workers[0]!).toBe(false);
+    const heldRoomAgent = portalSnap.rooms[0]?.agents.find((a) => a.id === "grok:w1");
+    expect(heldRoomAgent).toBeDefined();
+    expect("last_turn_error_label" in heldRoomAgent!).toBe(false);
+    const heldLookups = createHeadlessLookups(env.commands, 0);
+    const heldRouted = routeHeadlessWorkers({ kind: "ready", daemon: "running", workers }, heldLookups);
+    expect(headlessWhoLines(heldRouted.workers, (id) => id, new Date(AT))[0]).not.toContain("last turn failed");
     expect(portalSnap.needs.some((n) => n.kind === "held_worker" && n.subject_id === "w-grok")).toBe(true);
 
     // 5. Explicit operator resume starts generation 2 on the same session and NEVER replays uncertain in-1!
@@ -471,82 +570,177 @@ describe("Daemon, persistence, CLI/chat/portal, and reconnect behavior for ACP p
     expect((env.store.db.prepare("SELECT state FROM inputs WHERE input_id = ?").get(firstId) as { state: string }).state).toBe("uncertain");
   });
 
-  test("preserves stronger holds (bootstrap_failed and existing protocol_error), guards duplicates/stale/out-of-order/uncorrelated completions", async () => {
+  test("preserves stronger holds (bootstrap_failed and existing protocol_error), guards 129-turn eviction/delayed pre-start/duplicates/out-of-order, keeps bootstrap_failed live probe_gone, and stops auth_required from draining", async () => {
     const env = await makeEnv();
-    // 1. Uncorrelated fabricated turn_completed with provider_exhausted (no row in inputs) MUST NOT hold or persist!
+    // 1. Uncorrelated fabricated turn_completed with provider_exhausted MUST NOT hold or persist!
     env.handle.emit({
       type: "turn_completed",
       native_turn_id: "fabricated-turn",
       outcome: "error",
-      error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32000 }
+      error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32603 }
     });
-    await settle(30);
+    await settle(20);
     expect(env.store.worker("w-grok")!.hold_reason).toBeNull();
     expect(env.store.latestGeneration("w-grok")!.last_turn_error_json).toBeNull();
 
-    // 2. Out-of-order completion while another turn is active MUST be ignored!
-    env.store.journalInput({ input_id: "in-active", worker_id: "w-grok", generation: 1, mode: "start_turn", source: "room", created_at: AT });
-    env.store.updateInput("in-active", "w-grok", 1, "accepted", AT, "in-active");
-    env.store.journalInput({ input_id: "in-other", worker_id: "w-grok", generation: 1, mode: "start_turn", source: "room", created_at: AT });
-    env.store.updateInput("in-other", "w-grok", 1, "uncertain", AT, "in-other");
-    env.handle.emit({ type: "turn_started", native_turn_id: "in-active", input_id: "in-active" });
+    // 2. Eviction guard: first prompt fails (429), then 129 successful turns evict it from the 128-entry seen ring,
+    //    then a synthetic late provider_exhausted for the first ID MUST be ignored (no hold, no completeTurn/outcome clobber)!
+    env.handle.submit = async () => "written";
+    const first = await env.server.submit("w-grok", "first turn", "start_turn", "room");
+    env.handle.emit({ type: "input", input_id: first.input_id, outcome: "uncertain", native_turn_id: first.input_id });
     env.handle.emit({
       type: "turn_completed",
-      native_turn_id: "in-other",
+      native_turn_id: first.input_id,
       outcome: "error",
-      error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32000 }
+      error: { kind: "rate_limited", method: "session/prompt", phase: "rejected", code: 429 }
     });
-    await settle(30);
+    for (let i = 0; i < 129; i += 1) {
+      const turnId = `ok-turn-${i}`;
+      env.handle.emit({ type: "turn_started", native_turn_id: turnId });
+      env.handle.emit({ type: "turn_completed", native_turn_id: turnId, outcome: "success" });
+    }
+    env.handle.emit({
+      type: "turn_completed",
+      native_turn_id: first.input_id,
+      outcome: "error",
+      error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32603 }
+    });
+    await settle(20);
     expect(env.store.worker("w-grok")!.hold_reason).toBeNull();
+    expect(env.store.latestGeneration("w-grok")!.last_turn_outcome).toBe("success");
+    expect((env.store.db.prepare("SELECT state FROM inputs WHERE input_id = ?").get(first.input_id) as { state: string }).state).toBe("uncertain");
 
-    // Complete in-active cleanly; duplicate completion of in-active with provider_exhausted MUST be ignored!
-    env.handle.emit({ type: "turn_completed", native_turn_id: "in-active", outcome: "success" });
+    // 3. Delayed prior pre-start rejection arriving while the NEXT prompt awaits turn_started MUST be ignored!
+    const prior = await env.server.submit("w-grok", "prior prompt", "start_turn", "room");
+    env.handle.emit({ type: "input", input_id: prior.input_id, outcome: "uncertain", native_turn_id: prior.input_id });
+    const nextPrompt = await env.server.submit("w-grok", "next prompt", "start_turn", "room");
     env.handle.emit({
       type: "turn_completed",
-      native_turn_id: "in-active",
+      native_turn_id: prior.input_id,
       outcome: "error",
-      error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32000 }
+      error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32603 }
     });
-    await settle(30);
+    await settle(20);
+    expect(env.store.worker("w-grok")!.hold_reason).toBeNull();
+    expect(env.store.latestGeneration("w-grok")!.last_turn_outcome).toBe("success");
+    // Now nextPrompt starts and finishes cleanly; out-of-order and duplicate completions are ignored!
+    env.handle.emit({ type: "turn_started", native_turn_id: nextPrompt.input_id, input_id: nextPrompt.input_id });
+    env.handle.emit({
+      type: "turn_completed",
+      native_turn_id: prior.input_id,
+      outcome: "error",
+      error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32603 }
+    });
+    expect(env.store.worker("w-grok")!.hold_reason).toBeNull();
+    env.handle.emit({ type: "turn_completed", native_turn_id: nextPrompt.input_id, outcome: "success" });
+    env.handle.emit({
+      type: "turn_completed",
+      native_turn_id: nextPrompt.input_id,
+      outcome: "error",
+      error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32603 }
+    });
+    await settle(20);
     expect(env.store.worker("w-grok")!.hold_reason).toBeNull();
     expect(env.store.latestGeneration("w-grok")!.last_turn_outcome).toBe("success");
 
-    // 3. Bootstrap turn failing with provider_exhausted preserves bootstrap_failed (stronger hold)!
-    env.store.journalInput({ input_id: "in-boot", worker_id: "w-grok", generation: 1, mode: "start_turn", source: "bootstrap", created_at: AT });
-    env.store.updateInput("in-boot", "w-grok", 1, "uncertain", AT, "in-boot");
+    // 4. Bootstrap turn failing with provider_exhausted preserves bootstrap_failed (stronger hold)
+    //    AND reconcileWorker still probes a live bootstrap_failed handle to probe_gone!
+    const boot = await env.server.submit("w-grok", "bootstrap", "start_turn", "bootstrap");
+    env.handle.emit({ type: "input", input_id: boot.input_id, outcome: "uncertain", native_turn_id: boot.input_id });
     env.handle.emit({
       type: "turn_completed",
-      native_turn_id: "in-boot",
+      native_turn_id: boot.input_id,
       outcome: "error",
-      error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32000 }
+      error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32603 }
     });
     await settle(30);
     expect(env.store.worker("w-grok")!.hold_reason).toBe("bootstrap_failed");
 
-    // 4. Existing stronger hold (protocol_error) is NEVER overwritten by provider_exhausted!
+    const envBootProbe = await makeEnv();
+    envBootProbe.store.hold("w-grok", "bootstrap_failed", AT);
+    envBootProbe.handle.liveness = "gone";
+    await envBootProbe.server.tick();
+    await settle(20);
+    const endedBoot = envBootProbe.store.latestGeneration("w-grok")!;
+    expect(endedBoot.ended_at).not.toBeNull();
+    expect(endedBoot.exit_json).toContain("probe_gone");
+
+    // 4b. D07: if provider_exhausted hold lands while handle.probe() is in flight, resolving probe("alive") MUST NOT overwrite state back to idle!
+    const envProbeRace = await makeEnv();
+    let releaseProbe!: (val: "alive" | "gone" | "unknown") => void;
+    envProbeRace.handle.probe = () => new Promise((resolve) => { releaseProbe = resolve; });
+    envProbeRace.store.updateGeneration("w-grok", 1, { state: "busy" });
+    const tickPromise = envProbeRace.server.tick();
+    await until(() => typeof releaseProbe === "function");
+    envProbeRace.store.hold("w-grok", "provider_exhausted", AT);
+    releaseProbe("alive");
+    await tickPromise;
+    expect(envProbeRace.store.latestGeneration("w-grok")!.state).toBe("busy");
+
+    // 5. Existing stronger hold (protocol_error) is NEVER overwritten by provider_exhausted!
     const env2 = await makeEnv();
+    env2.handle.submit = async () => "written";
+    const heldIn = await env2.server.submit("w-grok", "before hold", "start_turn", "room");
     env2.store.hold("w-grok", "protocol_error", AT);
-    env2.store.journalInput({ input_id: "in-held", worker_id: "w-grok", generation: 1, mode: "start_turn", source: "room", created_at: AT });
-    env2.store.updateInput("in-held", "w-grok", 1, "uncertain", AT, "in-held");
+    env2.handle.emit({ type: "input", input_id: heldIn.input_id, outcome: "uncertain", native_turn_id: heldIn.input_id });
     env2.handle.emit({
       type: "turn_completed",
-      native_turn_id: "in-held",
+      native_turn_id: heldIn.input_id,
       outcome: "error",
-      error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32000 }
+      error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32603 }
     });
-    await settle(30);
+    await settle(20);
     expect(env2.store.worker("w-grok")!.hold_reason).toBe("protocol_error");
+
+    // 6. Correlated ACP -32000 auth rejection reports auth_required BEFORE idle/drain so a queued second input is NEVER dispatched!
+    const envAuth = await makeEnv();
+    const authSubmitted: string[] = [];
+    let rejectFirstAuth: (() => void) | null = null;
+    envAuth.handle.submit = async (input) => {
+      authSubmitted.push(input.input_id);
+      if (authSubmitted.length === 1) {
+        rejectFirstAuth = () => {
+          envAuth.handle.emit({ type: "input", input_id: input.input_id, outcome: "uncertain", native_turn_id: input.input_id });
+          envAuth.handle.emit({ type: "state", state: "auth_required" });
+          envAuth.handle.emit({
+            type: "turn_completed",
+            native_turn_id: input.input_id,
+            outcome: "error",
+            error: { kind: "auth_required", method: "session/prompt", phase: "rejected", code: -32000 }
+          });
+        };
+        return "written";
+      }
+      return "accepted";
+    };
+    envAuth.seedBatch("auth-b1", "Auth prompt 1");
+    envAuth.seedBatch("auth-b2", "Auth prompt 2");
+    expect(envAuth.server.acceptIntake({
+      type: "deliver", worker_id: "w-grok", generation: 1, token: envAuth.deliveryToken,
+      batch_token: "auth-b1", text: "Auth prompt 1"
+    }).outcome).toBe("queued");
+    expect(envAuth.server.acceptIntake({
+      type: "deliver", worker_id: "w-grok", generation: 1, token: envAuth.deliveryToken,
+      batch_token: "auth-b2", text: "Auth prompt 2"
+    }).outcome).toBe("queued");
+    await until(() => rejectFirstAuth !== null);
+    rejectFirstAuth!();
+    await settle(60);
+    expect(authSubmitted).toHaveLength(1);
+    expect(envAuth.store.latestGeneration("w-grok")!.state).toBe("auth_required");
+    expect(envAuth.store.latestGeneration("w-grok")!.last_turn_outcome).toBe("error");
+    expect(parseTurnErrorInfo(envAuth.store.latestGeneration("w-grok")!.last_turn_error_json)?.kind).toBe("auth_required");
   });
 
-  test("generic/rate-limited errors stay unheld, display separately from idle across CLI/chat/portal/SSE reconnect, stay distinct after a later success, and never leak canary secrets", async () => {
+  test("generic/rate-limited errors stay unheld, display separately from idle across CLI/chat/portal/SSE reconnect, clear stale error on unclassified error, stay distinct after success, and never leak canary secrets", async () => {
     const env = await makeEnv();
-    env.service.openRoom({ context_path: env.roomDir });
+    env.handle.submit = async () => "written";
     // Pre-start 429 rate_limited error (with extra canary field on event.error to verify stripping!).
-    env.store.journalInput({ input_id: "in-429", worker_id: "w-grok", generation: 1, mode: "start_turn", source: "room", created_at: AT });
-    env.handle.emit({ type: "input", input_id: "in-429", outcome: "uncertain", native_turn_id: "in-429" });
+    const r429 = await env.server.submit("w-grok", `Prompt ${CANARY}`, "start_turn", "room");
+    env.handle.emit({ type: "input", input_id: r429.input_id, outcome: "uncertain", native_turn_id: r429.input_id });
     env.handle.emit({
       type: "turn_completed",
-      native_turn_id: "in-429",
+      native_turn_id: r429.input_id,
       outcome: "error",
       error: { kind: "rate_limited", method: "session/prompt", phase: "rejected", code: 429, message: CANARY } as never
     });
@@ -563,7 +757,7 @@ describe("Daemon, persistence, CLI/chat/portal, and reconnect behavior for ACP p
     });
     expect(formatTurnErrorLabel(workersErr[0]!.last_turn_error!)).toBe("rate limited (code 429)");
 
-    // Chat roster displays standby (idle) separately from last turn failed!
+    // Chat roster displays ready (idle) separately from last turn failed!
     const lookups = createHeadlessLookups(env.commands, 0);
     const routedErr = routeHeadlessWorkers({ kind: "ready", daemon: "running", workers: workersErr }, lookups);
     const chatLinesErr = headlessWhoLines(routedErr.workers, (id) => id, new Date(AT));
@@ -576,10 +770,14 @@ describe("Daemon, persistence, CLI/chat/portal, and reconnect behavior for ACP p
     expect(cliStatusErr).toContain("last turn failed: rate limited (code 429)");
     expect(cliStatusErr).not.toContain(CANARY);
 
-    // Portal snapshot & SSE stream reconnect deliver sanitized fields with ZERO canary secret!
+    // Portal snapshot (worker + paired room agent P01/P02) & SSE stream reconnect deliver sanitized fields with ZERO canary secret!
     const snapErr = buildPortalSnapshot(env.service, { kind: "ready", daemon: "running", workers: workersErr }, OP, new Date(AT));
     expect(snapErr.workers[0]).toMatchObject({
       generation_state: "idle",
+      last_turn_outcome: "error",
+      last_turn_error_label: "rate limited (code 429)"
+    });
+    expect(snapErr.rooms[0]?.agents.find((a) => a.id === "grok:w1")).toMatchObject({
       last_turn_outcome: "error",
       last_turn_error_label: "rate limited (code 429)"
     });
@@ -625,11 +823,33 @@ describe("Daemon, persistence, CLI/chat/portal, and reconnect behavior for ACP p
     expect(JSON.stringify(snapErr)).not.toContain(CANARY);
     expect(JSON.stringify(initial)).not.toContain(CANARY);
 
-    // Later successful turn flips last_turn_outcome="success", keeps last_turn_error in history, and clears active failure banner!
-    env.store.journalInput({ input_id: "in-ok", worker_id: "w-grok", generation: 1, mode: "start_turn", source: "room", created_at: AT });
-    env.store.updateInput("in-ok", "w-grok", 1, "accepted", AT, "in-ok");
-    env.handle.emit({ type: "turn_started", native_turn_id: "in-ok", input_id: "in-ok" });
-    env.handle.emit({ type: "turn_completed", native_turn_id: "in-ok", outcome: "success" });
+    // Later unclassified error (e.g. max_tokens with no error metadata) MUST NOT show stale 429 rate limited across CLI/chat/portal!
+    const rUnclassified = await env.server.submit("w-grok", "max tokens turn", "start_turn", "room");
+    env.handle.emit({ type: "turn_started", native_turn_id: rUnclassified.input_id, input_id: rUnclassified.input_id });
+    env.handle.emit({ type: "turn_completed", native_turn_id: rUnclassified.input_id, outcome: "error" });
+    await settle(30);
+    const workersUnclassified = readServerWorkers(env.store.db);
+    expect(workersUnclassified[0]!.last_turn_outcome).toBe("error");
+    expect(workersUnclassified[0]!.last_turn_error).toBeUndefined();
+    const routedUnclassified = routeHeadlessWorkers({ kind: "ready", daemon: "running", workers: workersUnclassified }, lookups);
+    expect(headlessWhoLines(routedUnclassified.workers, (id) => id, new Date(AT))[0]).not.toContain("rate limited");
+    const snapUnclassified = buildPortalSnapshot(env.service, { kind: "ready", daemon: "running", workers: workersUnclassified }, OP, new Date(AT));
+    expect("last_turn_error_label" in snapUnclassified.workers[0]!).toBe(false);
+    const cliStatusUnclassified = await env.captureServerStatus();
+    expect(cliStatusUnclassified).not.toContain("rate limited");
+
+    // Re-trigger a 429, then follow with a successful turn -> last_turn_outcome="success", preserves history without attributing it!
+    const r429b = await env.server.submit("w-grok", "second 429", "start_turn", "room");
+    env.handle.emit({ type: "input", input_id: r429b.input_id, outcome: "uncertain", native_turn_id: r429b.input_id });
+    env.handle.emit({
+      type: "turn_completed",
+      native_turn_id: r429b.input_id,
+      outcome: "error",
+      error: { kind: "rate_limited", method: "session/prompt", phase: "rejected", code: 429 }
+    });
+    const rOk = await env.server.submit("w-grok", "ok turn", "start_turn", "room");
+    env.handle.emit({ type: "turn_started", native_turn_id: rOk.input_id, input_id: rOk.input_id });
+    env.handle.emit({ type: "turn_completed", native_turn_id: rOk.input_id, outcome: "success" });
     await settle(30);
     const workersOk = readServerWorkers(env.store.db);
     expect(workersOk[0]!.last_turn_outcome).toBe("success");
@@ -640,12 +860,33 @@ describe("Daemon, persistence, CLI/chat/portal, and reconnect behavior for ACP p
     expect(snapOk.workers[0]!.last_turn_outcome).toBe("success");
     expect(snapOk.workers[0]!.last_turn_error).toBeDefined();
     expect("last_turn_error_label" in snapOk.workers[0]!).toBe(false);
+    expect("last_turn_error_label" in (snapOk.rooms[0]?.agents.find((a) => a.id === "grok:w1") ?? {})).toBe(false);
     const cliStatusOk = await env.captureServerStatus();
     expect(cliStatusOk).toContain("#1 idle");
     expect(cliStatusOk).not.toContain("last turn failed");
+
+    // Malformed / control / canary `at` and junk `last_turn_outcome` (S04/S06) persisted directly in SQLite are rejected on read in snapshot & SSE!
+    env.store.db.prepare("UPDATE generations SET last_turn_outcome = ?, last_turn_error_json = ? WHERE worker_id = 'w-grok' AND generation = 1")
+      .run(`bogus_${CANARY}`, JSON.stringify({ kind: "rate_limited", method: "session/prompt", phase: "rejected", code: 429, at: `bad\u0007${CANARY}` }));
+    const workersBadAt = readServerWorkers(env.store.db);
+    expect(workersBadAt[0]!.last_turn_outcome).toBeUndefined();
+    expect(workersBadAt[0]!.last_turn_error).toBeUndefined();
+    const snapBadAt = buildPortalSnapshot(env.service, { kind: "ready", daemon: "running", workers: workersBadAt }, OP, new Date(AT));
+    expect("last_turn_outcome" in snapBadAt.workers[0]!).toBe(false);
+    expect("last_turn_error" in snapBadAt.workers[0]!).toBe(false);
+    expect("last_turn_error_label" in snapBadAt.workers[0]!).toBe(false);
+    const badStream = new PortalStream({
+      dataDir: env.dataDir,
+      readSnapshot: () => snapBadAt,
+      readRoomEvents: () => [],
+      readEventCursor: () => 0
+    });
+    cleanup.push(() => badStream.close());
+    const badInitial = badStream.getSnapshot(allowed);
+    expect(JSON.stringify([workersBadAt, snapBadAt, badInitial])).not.toContain(CANARY);
   });
 
-  test("revalidates and strips extra keys on read, and handles legacy DBs without migration 18 columns", () => {
+  test("revalidates and strips extra keys on read, rejects malformed/canary timestamps, and handles legacy DBs without migration 18 columns", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "tt-acp-legacy-"));
     cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
     const dbPath = path.join(root, "legacy.sqlite");
@@ -685,7 +926,7 @@ describe("Daemon, persistence, CLI/chat/portal, and reconnect behavior for ACP p
     expect(workers[0]!.last_turn_outcome).toBeUndefined();
     expect(workers[0]!.last_turn_error).toBeUndefined();
 
-    // Strict read revalidation strips arbitrary secret fields and rejects invalid kinds/methods/codes.
+    // Strict read revalidation strips arbitrary secret fields and rejects invalid kinds/methods/codes/timestamps.
     const sanitized = parseTurnErrorInfo(JSON.stringify({
       kind: "rejected", method: "session/prompt", phase: "rejected", code: -32603, at: AT,
       message: CANARY, stack: CANARY, data: { secret: CANARY }
@@ -695,5 +936,15 @@ describe("Daemon, persistence, CLI/chat/portal, and reconnect behavior for ACP p
     expect(parseTurnErrorInfo({ kind: "bogus", method: "session/prompt", phase: "rejected", code: 1, at: AT })).toBeNull();
     expect(parseTurnErrorInfo({ kind: "rejected", method: "other", phase: "rejected", code: 1, at: AT })).toBeNull();
     expect(parseTurnErrorInfo({ kind: "rejected", method: "session/prompt", phase: "rejected", code: 1.5, at: AT })).toBeNull();
+    expect(parseTurnErrorInfo({ kind: "rejected", method: "session/prompt", phase: "rejected", code: 1, at: CANARY })).toBeNull();
+    expect(parseTurnErrorInfo({ kind: "rejected", method: "session/prompt", phase: "rejected", code: 1, at: "2026-12-15T14:00:00Z" })).toBeNull();
+    expect(parseTurnErrorInfo({ kind: "rejected", method: "session/prompt", phase: "rejected", code: 1, at: "2026-02-30T00:00:00.000Z" })).toBeNull();
+    expect(parseTurnErrorInfo({ kind: "rejected", method: "session/prompt", phase: "rejected", code: 1, at: `${AT}\n${CANARY}` })).toBeNull();
+    expect(parseTurnOutcome("success")).toBe("success");
+    expect(parseTurnOutcome("error")).toBe("error");
+    expect(parseTurnOutcome("interrupted")).toBe("interrupted");
+    expect(parseTurnOutcome("bogus")).toBeNull();
+    expect(parseTurnOutcome("")).toBeNull();
+    expect(parseTurnOutcome(CANARY)).toBeNull();
   });
 });

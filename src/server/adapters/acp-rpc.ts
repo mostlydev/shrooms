@@ -96,7 +96,8 @@ function structuredTokens(errorValue: unknown): { tokens: string[]; httpStatus: 
  */
 export function classifyPromptRejection(errorValue: unknown, code: number | undefined): { kind: TurnErrorKind; auth: boolean } {
   const { tokens, httpStatus } = structuredTokens(errorValue);
-  if (code === 401 || httpStatus === 401 || tokens.some((token) => AUTH_REASONS.has(token))) {
+  // ACP v1 defines -32000 as auth_required; structured auth has strict precedence over quota/rate-limit.
+  if (code === -32000 || code === 401 || httpStatus === 401 || tokens.some((token) => AUTH_REASONS.has(token))) {
     return { kind: "auth_required", auth: true };
   }
   if (tokens.some((token) => RATE_LIMIT_REASONS.has(token))) {

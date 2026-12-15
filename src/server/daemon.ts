@@ -279,6 +279,8 @@ export class Server {
   }>();
   /** Completed native turn ids per worker generation, so duplicate completions never consume newer claims. */
   private completedTurns = new Map<string, Set<string>>();
+  /** Most recently dispatched start_turn prompt per live worker, consumed on turn_started/turn_completed or generation end. */
+  private pendingPrompt = new Map<string, { handle: WorkerHandle; generation: number; inputId: string }>();
   /** Workers currently executing an in-flight live set_model control request. */
   private modelSwitching = new Set<string>();
 
@@ -1645,8 +1647,8 @@ export class Server {
         }
         return;
       }
-      if (worker.hold_reason) {
-        if (!this.stopping.has(worker.worker_id) && worker.hold_reason === "provider_exhausted") {
+      if (worker.hold_reason === "provider_exhausted") {
+        if (!this.stopping.has(worker.worker_id)) {
           await this.stopHandle(worker.worker_id, handle);
         }
         return;
@@ -1656,7 +1658,7 @@ export class Server {
         this.ended(worker.worker_id, handle, { reason: "probe_gone" });
         return;
       }
-      if (this.store.worker(worker.worker_id)?.hold_reason) return;
+      if (this.store.worker(worker.worker_id)?.hold_reason === "provider_exhausted") return;
       const reported = this.reportedState.get(worker.worker_id) ?? "idle";
       this.store.updateGeneration(worker.worker_id, handle.generation, { state: liveness === "unknown" ? "unknown" : reported });
       if (liveness === "unknown") this.probeUnknown.add(worker.worker_id);
@@ -2369,6 +2371,11 @@ export class Server {
         turn.markProgress(at);
         if (turn !== observed) this.startTurnLog(workerId, handle, turn.startedAt);
         this.activeTurn.set(workerId, event.native_turn_id);
+        const pending = this.pendingPrompt.get(workerId);
+        if (pending && pending.handle === handle && pending.generation === generation &&
+            (pending.inputId === event.input_id || pending.inputId === event.native_turn_id)) {
+          this.pendingPrompt.delete(workerId);
+        }
         this.reportedState.set(workerId, "busy");
         this.stateVersion.set(workerId, (this.stateVersion.get(workerId) ?? 0) + 1);
         this.observeTurn(workerId, generation, at, turn, "busy");
@@ -2407,36 +2414,45 @@ export class Server {
         break;
       }
       case "turn_completed": {
-        this.store.completeTurn(workerId, generation, event.native_turn_id, event.outcome, at);
         const completedKey = `${workerId}\u0000${generation}`;
         let seen = this.completedTurns.get(completedKey);
         if (!seen) {
           seen = new Set<string>();
           this.completedTurns.set(completedKey, seen);
         }
-        const alreadyCompleted = seen.has(event.native_turn_id);
+        if (seen.has(event.native_turn_id)) break;
+        const active = this.activeTurn.get(workerId);
+        if (active && active !== event.native_turn_id) break;
+        const pending = this.pendingPrompt.get(workerId);
+        const matchesPending = Boolean(
+          !active && pending && pending.handle === handle && pending.generation === generation &&
+          pending.inputId === event.native_turn_id
+        );
+        const matchesCurrentPrompt = active === event.native_turn_id || matchesPending;
+        // Structured ACP prompt errors must strictly match the current in-flight prompt or active turn
+        // (never an evicted historical journal row or a delayed prior pre-start rejection).
+        if (event.error && !matchesCurrentPrompt) break;
+        if (!active && pending && !matchesPending) {
+          const priorRow = this.store.db.prepare<[string, number, string, string], { state: string }>(
+            `SELECT state FROM inputs
+             WHERE worker_id = ? AND generation = ? AND (native_turn_id = ? OR input_id = ?)
+             ORDER BY rowid DESC LIMIT 1`
+          ).get(workerId, generation, event.native_turn_id, event.native_turn_id);
+          if (priorRow && (priorRow.state === "completed" || priorRow.state === "uncertain" || priorRow.state === "rejected")) break;
+        }
         seen.add(event.native_turn_id);
         if (seen.size > 128) seen.delete(seen.values().next().value!);
+        if (matchesPending) this.pendingPrompt.delete(workerId);
+        this.store.completeTurn(workerId, generation, event.native_turn_id, event.outcome, at);
         const checkBootstrap = () => {
           if (this.store.db.prepare(`SELECT 1 FROM inputs
-            WHERE worker_id = ? AND generation = ? AND native_turn_id = ? AND source = 'bootstrap'`)
-            .get(workerId, generation, event.native_turn_id) &&
+            WHERE worker_id = ? AND generation = ? AND (native_turn_id = ? OR input_id = ?) AND source = 'bootstrap'`)
+            .get(workerId, generation, event.native_turn_id, event.native_turn_id) &&
             (event.outcome !== "success" || !this.completeEnrollment(workerId, handle))) {
             this.store.hold(workerId, "bootstrap_failed", at);
           }
         };
-        if (alreadyCompleted) {
-          checkBootstrap();
-          break;
-        }
-        const active = this.activeTurn.get(workerId);
-        if (active && active !== event.native_turn_id) break;
-        const journaledInput = this.store.db.prepare<[string, number, string, string], { input_id: string }>(
-          `SELECT input_id FROM inputs
-           WHERE worker_id = ? AND generation = ? AND (native_turn_id = ? OR input_id = ?)
-           ORDER BY rowid DESC LIMIT 1`
-        ).get(workerId, generation, event.native_turn_id, event.native_turn_id);
-        const sanitizedError = event.outcome === "error" && event.error && journaledInput
+        const sanitizedError = event.outcome === "error" && event.error && matchesCurrentPrompt
           ? parseTurnErrorInfo({ ...event.error, at })
           : null;
         this.activeTurn.delete(workerId);
@@ -2446,7 +2462,7 @@ export class Server {
         this.turnLogs.delete(workerId);
         this.turnObservation.delete(workerId);
         this.onFreshTurnCompletedForModel(workerId, generation, event.native_turn_id, event.outcome, at);
-        if (journaledInput || active === event.native_turn_id) {
+        if (matchesCurrentPrompt || !event.error) {
           this.store.recordTurnOutcome(workerId, generation, event.outcome, sanitizedError);
         }
         if (sanitizedError) {
@@ -2462,6 +2478,12 @@ export class Server {
             last_model_activity_at: at, last_progress_at: null, turn_started_at: null, turn_phase: null, tool_started_at: null
           });
           this.stopHandle(workerId, handle).catch(() => {});
+          break;
+        }
+        if (sanitizedError?.kind === "auth_required") {
+          report("auth_required", {
+            last_model_activity_at: at, last_progress_at: null, turn_started_at: null, turn_phase: null, tool_started_at: null
+          });
           break;
         }
         report("idle", { last_model_activity_at: at, last_progress_at: null, turn_started_at: null, turn_phase: null, tool_started_at: null });
@@ -2606,6 +2628,7 @@ export class Server {
     if (beforeExit && exit.reason !== "stopped") this.requestMembershipStop(beforeExit, handle);
     this.handles.delete(workerId);
     this.activeTurn.delete(workerId);
+    this.pendingPrompt.delete(workerId);
     this.enrolmentInput.delete(workerId);
     this.turnObservation.delete(workerId);
     this.turnModelEvidence.delete(workerId);
@@ -2759,6 +2782,9 @@ export class Server {
       const version = this.stateVersion.get(workerId) ?? 0;
       let outcome: InputOutcome;
       const claimedModelChange = !busy ? this.prepareNextTurnModel(workerId, handle) : null;
+      if (!busy) {
+        this.pendingPrompt.set(workerId, { handle, generation: handle.generation, inputId: input.input_id });
+      }
       this.promptWriting.add(workerId);
       try {
         outcome = await handle.submit({ input_id: input.input_id, text, mode: busy ? "steer" : "start_turn" });
@@ -2767,6 +2793,13 @@ export class Server {
       } finally {
         handle.setNextTurnModel?.(null);
         this.promptWriting.delete(workerId);
+      }
+      if (outcome === "rejected") {
+        const currentPending = this.pendingPrompt.get(workerId);
+        if (currentPending && currentPending.handle === handle && currentPending.generation === handle.generation &&
+            currentPending.inputId === input.input_id) {
+          this.pendingPrompt.delete(workerId);
+        }
       }
       if (claimedModelChange) {
         this.reconcileSubmittedModelChange(workerId, handle.generation, claimedModelChange.request_id, outcome);
@@ -2948,6 +2981,9 @@ export class Server {
     this.store.updateInput(inputId, workerId, generation, "dispatching", this.at());
     let outcome: InputOutcome;
     const claimedModelChange = mode === "start_turn" ? this.prepareNextTurnModel(workerId, handle) : null;
+    if (mode === "start_turn") {
+      this.pendingPrompt.set(workerId, { handle, generation, inputId });
+    }
     this.promptWriting.add(workerId);
     try {
       outcome = await handle.submit({ input_id: inputId, text, mode });
@@ -2956,6 +2992,12 @@ export class Server {
     } finally {
       handle.setNextTurnModel?.(null);
       this.promptWriting.delete(workerId);
+    }
+    if (outcome === "rejected") {
+      const currentPending = this.pendingPrompt.get(workerId);
+      if (currentPending && currentPending.handle === handle && currentPending.generation === generation && currentPending.inputId === inputId) {
+        this.pendingPrompt.delete(workerId);
+      }
     }
     if (claimedModelChange) {
       this.reconcileSubmittedModelChange(workerId, generation, claimedModelChange.request_id, outcome);

@@ -17,6 +17,8 @@ const TURN_ERROR_KINDS: ReadonlySet<string> = new Set<TurnErrorKind>([
   "rejected"
 ]);
 
+const CANONICAL_ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+
 /** Strictly revalidates a persisted or incoming turn error, retaining only the 5 allowlisted fields. */
 export function parseTurnErrorInfo(raw: unknown): SanitizedTurnError | null {
   let obj: unknown = raw;
@@ -37,7 +39,9 @@ export function parseTurnErrorInfo(raw: unknown): SanitizedTurnError | null {
   } else {
     return null;
   }
-  if (typeof candidate.at !== "string" || candidate.at.length === 0 || candidate.at.length > 64) return null;
+  if (typeof candidate.at !== "string" || !CANONICAL_ISO_UTC.test(candidate.at)) return null;
+  const parsedAt = Date.parse(candidate.at);
+  if (!Number.isFinite(parsedAt) || new Date(parsedAt).toISOString() !== candidate.at) return null;
   return {
     kind: candidate.kind as TurnErrorKind,
     method: "session/prompt",
@@ -1115,13 +1119,22 @@ export class ServerStore {
       .run(outcome, at, workerId, generation, nativeTurnId);
   }
 
-  /** Persists latest turn outcome and (when present) strictly validated last turn error history separately. */
+  /**
+   * Persists latest turn outcome and strictly validated last turn error separately.
+   * An unclassified error (e.g. max_tokens) clears stale error metadata so prior reasons are never
+   * misattributed to the new failure, while a later success keeps prior error history without
+   * attributing it to the current outcome.
+   */
   recordTurnOutcome(workerId: string, generation: number, outcome: TurnOutcome, error?: SanitizedTurnError | null): void {
     const validError = error ? parseTurnErrorInfo(error) : null;
     if (validError) {
       this.db.prepare(`UPDATE generations SET last_turn_outcome = ?, last_turn_error_json = ?
         WHERE worker_id = ? AND generation = ?`)
         .run(outcome, JSON.stringify(validError), workerId, generation);
+    } else if (outcome === "error") {
+      this.db.prepare(`UPDATE generations SET last_turn_outcome = ?, last_turn_error_json = NULL
+        WHERE worker_id = ? AND generation = ?`)
+        .run(outcome, workerId, generation);
     } else {
       this.db.prepare(`UPDATE generations SET last_turn_outcome = ?
         WHERE worker_id = ? AND generation = ?`)
