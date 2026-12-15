@@ -468,6 +468,55 @@ const MIGRATIONS: Array<{ id: number; up: string }> = [{
 }, {
   id: 17,
   up: `ALTER TABLE generations ADD COLUMN thread_effort TEXT;`
+}, {
+  id: 18,
+  up: `CREATE TABLE settings_batches (
+    operation_id TEXT PRIMARY KEY,
+    actor TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    status TEXT NOT NULL,
+    total_targets INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE settings_batch_items (
+    operation_id TEXT NOT NULL REFERENCES settings_batches(operation_id) ON DELETE CASCADE,
+    item_key TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('model', 'role')),
+    worker_id TEXT,
+    room_id TEXT,
+    confirmation TEXT,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    timing TEXT,
+    error TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (operation_id, item_key)
+  );
+  CREATE INDEX settings_batches_updated ON settings_batches(updated_at);
+  CREATE INDEX settings_batch_items_tracking ON settings_batch_items(worker_id, confirmation) WHERE kind = 'model';
+  CREATE TRIGGER settings_batch_item_outcome AFTER UPDATE OF model_change_json ON workers
+  WHEN OLD.model_change_json IS NOT NULL
+  BEGIN
+    UPDATE settings_batch_items SET
+      status = CASE
+        WHEN json_extract(NEW.model_change_json, '$.request_id') IS confirmation
+          THEN CASE json_extract(NEW.model_change_json, '$.status')
+            WHEN 'applied' THEN 'applied' WHEN 'failed' THEN 'failed' WHEN 'applying' THEN 'applying' ELSE status END
+        ELSE CASE json_extract(OLD.model_change_json, '$.status')
+          WHEN 'applied' THEN 'applied' WHEN 'failed' THEN 'failed' ELSE 'superseded' END
+      END,
+      error = CASE
+        WHEN json_extract(NEW.model_change_json, '$.request_id') IS confirmation
+          THEN json_extract(NEW.model_change_json, '$.error')
+        WHEN json_extract(OLD.model_change_json, '$.status') IN ('applied', 'failed')
+          THEN json_extract(OLD.model_change_json, '$.error')
+        ELSE 'Another change replaced this one.'
+      END,
+      updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+    WHERE kind = 'model' AND worker_id = NEW.worker_id AND status IN ('queued', 'waiting_busy', 'applying')
+      AND confirmation = json_extract(OLD.model_change_json, '$.request_id');
+  END;`
 }];
 
 export function serverDatabasePath(dataDir: string): string {
@@ -549,6 +598,7 @@ export class ServerStore {
       this.db.prepare("DELETE FROM control_requests WHERE worker_id = ?").run(workerId);
       this.db.prepare("DELETE FROM audit WHERE worker_id = ?").run(workerId);
       this.db.prepare("DELETE FROM keeper_sessions WHERE worker_id = ?").run(workerId);
+      this.db.prepare("DELETE FROM settings_batch_items WHERE worker_id = ?").run(workerId);
       return removed;
     });
   }
@@ -633,6 +683,9 @@ export class ServerStore {
           AND input_id NOT IN (SELECT input_id FROM bootstrap_sessions) LIMIT ?)`).run(limit).changes;
       deleted += this.db.prepare(`DELETE FROM audit WHERE id IN (
         SELECT id FROM audit WHERE worker_id IS NOT NULL AND worker_id NOT IN (SELECT worker_id FROM workers) LIMIT ?)`).run(limit).changes;
+      deleted += this.db.prepare(`DELETE FROM settings_batch_items WHERE rowid IN (
+        SELECT rowid FROM settings_batch_items WHERE worker_id IS NOT NULL
+          AND worker_id NOT IN (SELECT worker_id FROM workers) LIMIT ?)`).run(limit).changes;
       return deleted;
     });
   }

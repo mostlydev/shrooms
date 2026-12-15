@@ -249,7 +249,7 @@
   function emptyState() {
     return {
       launch: null, rev: 0, operator: null, portal: null, needs: [], rooms: new Map(), archived_rooms: [], keepers: new Map(), workers: new Map(),
-      sets: [], shared_goals: [], workers_problem: null, world: null, messages: new Map(), keeper_messages: new Map(), keeper_menu: [],
+      sets: [], shared_goals: [], workers_problem: null, world: null, settings_batches: [], messages: new Map(), keeper_messages: new Map(), keeper_menu: [],
       starting_keepers: [], message_body_limit: null,
       keeper_arrivals: new Map(), keeper_dropped: new Set(),
       traffic: [], traffic_loaded: false, traffic_has_more: false, traffic_next_before: null,
@@ -305,6 +305,7 @@
     state.shared_goals = snapshot.shared_goals || [];
     state.workers_problem = snapshot.workers_problem || null;
     state.world = snapshot.world && typeof snapshot.world === "object" ? snapshot.world : null;
+    state.settings_batches = Array.isArray(snapshot.settings_batches) ? snapshot.settings_batches : [];
     if (Array.isArray(state.traffic) && state.traffic.length) {
       state.traffic = state.traffic.filter(function (item) {
         return item && (!item.room_id || state.rooms.has(item.room_id));
@@ -382,6 +383,9 @@
         break;
       case "world":
         state.world = payload && typeof payload === "object" ? payload : null;
+        break;
+      case "settings_batches":
+        state.settings_batches = Array.isArray(payload) ? payload : [];
         break;
       case "message":
         if (payload && payload.room_id && payload.message) {
@@ -521,8 +525,27 @@
   function pruneIssued() {
     var now = root.Date.now();
     session.issued.forEach(function (entry, id) {
-      if (now - entry.first > RETRY_WINDOW_MS) session.issued.delete(id);
+      if (!entry.durable && now - entry.first > RETRY_WINDOW_MS) session.issued.delete(id);
     });
+  }
+
+  function actionFingerprint(name, args, confirmed) {
+    return name + "\n" + (confirmed ? "1" : "0") + "\n" + JSON.stringify(args || {});
+  }
+
+  function reserveAction(name, args, options) {
+    var confirmed = Boolean(options && options.confirmed === true);
+    var offered = offeredAction(name);
+    if (!session.token || session.switching || !offered) return null;
+    if (offered.confirm && !confirmed) return null;
+    pruneIssued();
+    var requestId = newRequestId();
+    session.issued.set(requestId, {
+      fingerprint: actionFingerprint(name, args, confirmed),
+      first: root.Date.now(),
+      durable: Boolean(options && options.durable)
+    });
+    return requestId;
   }
 
   function dismissRetry(requestId) {
@@ -731,6 +754,8 @@
       if (retry) answer.retry = true;
       return answer;
     }
+    var signal = options && options.signal ? options.signal : null;
+    if (signal && signal.aborted) return refused("aborted", "Request cancelled.");
     var offered = offeredAction(name);
     if (!session.token) return refused("no_token", "The portal is not connected in this tab.");
     if (session.switching) return refused("switching", "Theme switch in progress.");
@@ -739,14 +764,14 @@
 
     pruneIssued();
     var now = root.Date.now();
-    var fingerprint = name + "\n" + JSON.stringify(args || {});
+    var fingerprint = actionFingerprint(name, args, confirmed);
     if (retrying) {
       var issued = session.issued.get(requestId);
       if (!issued || issued.fingerprint !== fingerprint) {
         return refused("retry_expired", "This request can no longer be repeated safely. Check whether it went through before sending it again.");
       }
     } else {
-      session.issued.set(requestId, { fingerprint: fingerprint, first: now });
+      session.issued.set(requestId, { fingerprint: fingerprint, first: now, durable: Boolean(options && options.durable) });
     }
 
     var body = { request_id: requestId, args: args || {} };
@@ -756,12 +781,17 @@
     var response;
     session.inFlight += 1;
     try {
-      response = await root.fetch("/api/v1/actions/" + encodeURIComponent(name), {
+      var fetchOpts = {
         method: "POST",
         headers: headers,
         body: JSON.stringify(body)
-      });
+      };
+      if (signal) fetchOpts.signal = signal;
+      response = await root.fetch("/api/v1/actions/" + encodeURIComponent(name), fetchOpts);
     } catch (error) {
+      if ((signal && signal.aborted) || (error && error.name === "AbortError")) {
+        return refused("aborted", "Request cancelled.");
+      }
       return refused("unreachable", "The portal did not answer. " + text(error && error.message), true);
     } finally {
       session.inFlight = Math.max(0, session.inFlight - 1);
@@ -2804,6 +2834,7 @@
     hasKeeperNameDraft: hasKeeperNameDraft,
     actions: actions,
     act: act,
+    reserveAction: reserveAction,
     themes: themes,
     activeTheme: activeTheme,
     busyReason: busyReason,

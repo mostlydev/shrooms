@@ -163,7 +163,8 @@ export async function applyPortalRoomRoles(
   commands: TalkingStickCommands,
   dataDir: string,
   operator: DerivedIdentity,
-  rooms: readonly PortalRoomRolesBatchItem[]
+  rooms: readonly PortalRoomRolesBatchItem[],
+  options: { deferWakes?: boolean } = {}
 ): Promise<{ rooms: Array<{ room_id: string; version: number; event_seq: number | null; recipients: string[] }> }> {
   if (!operator.agent_id.startsWith("human:")) {
     throw new ProtocolError("operator_only", "Only the operator can edit room roles from the portal.");
@@ -238,7 +239,11 @@ export async function applyPortalRoomRoles(
   const results = commands.setRoomRolesBatch(operator, { rooms: batch });
   for (const res of results) {
     if (res.recipients.length > 0) {
-      try { await commands.flushWakes(res.room_id); } catch { /* wakes remain durable */ }
+      if (options.deferWakes) {
+        void commands.flushWakes(res.room_id).catch(() => { /* wakes remain durable */ });
+      } else {
+        try { await commands.flushWakes(res.room_id); } catch { /* wakes remain durable */ }
+      }
     }
   }
   return { rooms: results };

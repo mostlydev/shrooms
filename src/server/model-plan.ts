@@ -12,7 +12,7 @@ export interface ModelEdit {
   effort?: string | null;
   except?: string[];
   retry?: string;
-  expected?: { worker_id: string; fence: string; room_id?: string; keeper_inbox?: string };
+  expected?: { worker_id: string; fence: string; room_id?: string; keeper_inbox?: string; contributing_rooms?: string[] };
 }
 export interface ModelMembership {
   id: string;
@@ -106,13 +106,31 @@ function resolve(target: Target, edit: ModelEdit, caps: ReturnType<typeof capabi
 }
 
 type Intent = { worker: string; change: WorkerModelChangeState };
-function prepare(store: ServerStore, env: ModelEnvironment, scope: ModelScope, edit: ModelEdit) {
+/** One read of every worker and its latest generation, shared by every plan prepared from it. */
+export interface ModelContext {
+  workers: Array<{ row: ReturnType<ServerStore["workers"]>[number]; spec: WorkerSpec;
+    gen: ReturnType<ServerStore["latestGeneration"]> }>;
+}
+export function loadModelContext(store: ServerStore): ModelContext {
+  return { workers: store.workers().map(row => ({ row, spec: JSON.parse(row.spec_json) as WorkerSpec,
+    gen: store.latestGeneration(row.worker_id) })) };
+}
+/** Busy and idle are scheduling state: a queued next-turn plan waits through either, so neither invalidates consent. */
+function consentState(state: string): string {
+  return state === "busy" || state === "idle" ? "live" : state;
+}
+export function prepareModelPlan(store: ServerStore, env: ModelEnvironment, scope: ModelScope, edit: ModelEdit,
+  context: ModelContext = loadModelContext(store)) {
   const targets: Target[] = [];
   const intents: Intent[] = [];
   const bindings: unknown[] = [];
   if (("worker" in scope) === ("harness" in scope)) invalid("Select exactly one scope.");
   if (Object.keys(edit).some(key => !["model", "effort", "except", "retry", "expected"].includes(key))) {
     invalid("Unsupported model setting.");
+  }
+  const contributing = edit.expected?.contributing_rooms;
+  if (contributing !== undefined && (!Array.isArray(contributing) || contributing.some(room => typeof room !== "string" || !room))) {
+    invalid("Invalid contributing rooms.");
   }
   const changing = edit.model !== undefined || edit.effort !== undefined;
   for (const value of [edit.model, edit.effort]) {
@@ -122,8 +140,7 @@ function prepare(store: ServerStore, env: ModelEnvironment, scope: ModelScope, e
   if (edit.retry && !retry) invalid("Unknown prior confirmation.");
   if (retry && (modelDigest(retry.scope) !== modelDigest(scope) || retry.edit.model !== edit.model ||
     retry.edit.effort !== edit.effort)) invalid("Retry must use the original scope and settings.");
-  const workers = store.workers().map(row => ({ row, spec: JSON.parse(row.spec_json) as WorkerSpec,
-    gen: store.latestGeneration(row.worker_id) }));
+  const workers = context.workers;
   const sessions = new Set<string>();
   for (const { row, spec, gen } of workers) {
     const worker = row.worker_id;
@@ -138,6 +155,7 @@ function prepare(store: ServerStore, env: ModelEnvironment, scope: ModelScope, e
       configured_effort: spec.effort ?? null, model_change: change, model_catalog: catalog, generation: gen });
     if (edit.expected && (!("worker" in scope) || edit.expected.worker_id !== worker || edit.expected.fence !== snapshot.fence ||
         (edit.expected.room_id && !rooms.includes(edit.expected.room_id)) ||
+        (edit.expected.contributing_rooms ?? []).some(room => !rooms.includes(room)) ||
         (edit.expected.keeper_inbox && !members.some(m => m.keeper && m.inbox === edit.expected!.keeper_inbox)))) {
       invalid("Displayed worker or membership changed. Preview again.");
     }
@@ -206,12 +224,12 @@ function prepare(store: ServerStore, env: ModelEnvironment, scope: ModelScope, e
   targets.push(...external.values());
   targets.sort((a, b) => a.worker.localeCompare(b.worker));
   const confirmation = intents.length ? modelDigest([scope, edit.expected, edit.model, edit.model !== undefined, edit.effort,
-    edit.effort !== undefined, edit.retry, bindings, targets.map(({snapshot, ...t}) => t)]) : null;
+    edit.effort !== undefined, edit.retry, bindings, targets.map(({snapshot, ...t}) => ({ ...t, state: consentState(t.state) }))]) : null;
   return { plan: { scope, edit, targets, confirmation }, intents };
 }
 
 export function previewModels(store: ServerStore, env: ModelEnvironment, scope: ModelScope, edit: ModelEdit = {}): ModelPlan {
-  return store.transaction(() => prepare(store, env, scope, edit).plan);
+  return store.transaction(() => prepareModelPlan(store, env, scope, edit).plan);
 }
 
 interface Receipt { scope: ModelScope; edit: ModelEdit; workers: string[] }
@@ -232,17 +250,33 @@ export function modelResults(store: ServerStore, id: string) {
   }) };
 }
 
+/** Previously admitted confirmation receipts with full scope/edit metadata, in one pass over the audit log. */
+export function modelReceipts(store: ServerStore, ids: readonly string[]): Map<string, Receipt> {
+  const found = new Map<string, Receipt>();
+  if (!ids.length) return found;
+  const rows = store.db.prepare(`SELECT json_extract(detail,'$.id') AS id, detail FROM audit WHERE action = 'models_confirmed'
+    AND json_extract(detail,'$.id') IN (SELECT value FROM json_each(?))`).all(JSON.stringify(ids)) as Array<{ id: string; detail: string }>;
+  for (const row of rows) {
+    if (!found.has(row.id)) {
+      try { found.set(row.id, JSON.parse(row.detail) as Receipt); } catch { /* ignore malformed audit rows */ }
+    }
+  }
+  return found;
+}
+
 /** One write transaction. Only queue intents. The normal idle/turn path owns all adapter writes. */
 export function applyModels(store: ServerStore, environment: () => ModelEnvironment, scope: ModelScope,
-  edit: ModelEdit, id: string, actor: string, at: string) {
+  edit: ModelEdit, id: string, actor: string, at: string,
+  options: { context?: ModelContext; beforeWrite?: (plan: ModelPlan) => void } = {}) {
   return store.transaction(() => {
     const prior = receipt(store, id);
     if (prior && (modelDigest(prior.scope) !== modelDigest(scope) || prior.edit.model !== edit.model ||
         modelDigest(prior.edit.expected ?? null) !== modelDigest(edit.expected ?? null) || prior.edit.effort !== edit.effort || prior.edit.retry !== edit.retry ||
         modelDigest(prior.edit.except ?? []) !== modelDigest(edit.except ?? []))) invalid("Confirmation belongs to a different request.");
     if (!prior) {
-      const { plan, intents } = prepare(store, environment(), scope, edit);
+      const { plan, intents } = prepareModelPlan(store, environment(), scope, edit, options.context);
       if (!id || plan.confirmation !== id) invalid("Preview changed. Inspect the current targets and confirm again.");
+      options.beforeWrite?.(plan);
       for (const { worker, change } of intents) {
         store.updateWorkerModelChange(worker, { ...change, request_id: id, actor, requested_at: at, updated_at: at });
       }
