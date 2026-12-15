@@ -413,10 +413,18 @@ describe.skipIf(process.platform === "win32")("owned Codex app-server", () => {
     expect(f.messages().some(m => m.method === "turn/start")).toBe(false);
     expect(f.spawned).toHaveLength(1);
   });
-  test("reports missing auth without a model turn", async () => {
-    const f = fixture("no-auth"); await f.start();
+  test.each([false, true])("missing auth waits without model discovery or a turn (resume=%s)", async resume => {
+    const f = fixture("no-auth");
+    if (resume) f.spec.resume_session_id = "owned-thread";
+    const handle = await f.start();
     expect(f.events).toContainEqual({ type: "state", state: "auth_required" });
-    expect(f.messages().some(m => m.method === "turn/start")).toBe(false);
+    // Wait for a second account/read round trip so any startup list is in the trace.
+    expect(await handle.probe()).toBe("alive");
+    expect(f.messages().filter(m => m.method === "account/read")).toHaveLength(2);
+    expect(f.messages().some(m => m.method === "model/list" || m.method === "turn/start")).toBe(false);
+    expect(f.events.filter(e => e.type === "model" && e.catalog)).toEqual([
+      expect.objectContaining({ catalog: expect.objectContaining({ refresh_status: "pending", models: [] }) })
+    ]);
   });
   test.each(["", "closed"])("reloads the same idle native session after unload without a new process or prompt (%s)", async mode => {
     const f = fixture(mode); const h = await f.start();

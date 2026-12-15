@@ -7,7 +7,7 @@ import { createRequire } from "node:module";
 import { createProcessEvidence } from "../../server-process-evidence.js";
 import { createSystemProcessInspector } from "../../process-utils.js";
 import { approvalDetail, approvalSummary } from "../approval-detail.js";
-import { AuthModeError, StartProtocolError, TransientStartError, WorkerExecutableError, type ApprovalRefusal, type Capabilities, type HarnessAdapter, InputMode, InputOutcome, type InterruptOutcome, SpawnedProcess, WorkerEvent, WorkerHandle, type WorkerModelCatalog, type WorkerModelOption, WorkerSpec } from "../adapter.js";
+import { CatalogFailure, AuthModeError, StartProtocolError, TransientStartError, WorkerExecutableError, type ApprovalRefusal, type Capabilities, type HarnessAdapter, InputMode, InputOutcome, type InterruptOutcome, SpawnedProcess, WorkerEvent, WorkerHandle, type WorkerModelCatalog, type WorkerModelOption, WorkerSpec } from "../adapter.js";
 import { spawnManagedProcess, UnsentInputError, workerEnvironment, type ManagedProcess } from "./process.js";
 import { turnDetail } from "./turn-content.js";
 
@@ -260,7 +260,10 @@ class CodexHandle implements WorkerHandle {
   private turnEnds = new Map<string, Array<(outcome: string) => void>>();
   private completed = new Map<string, "success" | "error" | "interrupted">();
   private catalogSequence = 0;
+  private publication = 0;
   private accountBinding?: string;
+  private accountEpoch = 0;
+  private initialized = false;
   private closed = false;
   private overflowed = false;
   private authRequired = false;
@@ -307,21 +310,44 @@ class CodexHandle implements WorkerHandle {
       capabilities: { experimentalApi: true } }, timeout);
     await this.rpc.send({ method: "initialized", params: {} });
     await this.openThread(this.spec.resume_session_id);
-    if (await this.checkAuthentication() === "wrong") {
+    // Initial workspace routing can finish before the thread is ready. Never
+    // launch a parallel unbound list from that notification.
+    const auth = await this.checkAuthentication();
+    if (auth === "wrong") {
       throw new AuthModeError("wrong_auth_mode", "Codex is not signed in with a ChatGPT subscription; headless workers never use an API key or another provider.");
     }
+    this.initialized = true;
+    if (auth === "missing") return;
     // Discover the live model catalog asynchronously so startup never blocks on model/list.
-    this.discoverCatalog();
+    this.discoverCatalog(true);
   }
 
-  private discoverCatalog(): void {
+  private discoverCatalog(authenticated = false): void {
     const expected = this.catalogSequence + 1;
-    void this.refreshModelCatalog().catch(() => {
-      if (expected !== this.catalogSequence) return;
-      if (!this.closed) this.emit({ type: "model", catalog: { models: [], default_model: null,
-        capabilities: capabilitiesFor("codex"), refresh_status: "failed", refresh_error: "Model discovery failed.",
-        fetched_at: new Date().toISOString() } });
+    void this.loadCatalog(authenticated).catch(error => {
+      if (expected !== this.catalogSequence || this.closed) return;
+      const stage = error instanceof CatalogFailure ? error.diagnostic : "internal";
+      if (stage === "publish" || stage === "superseded" || (stage === "account/read:auth" && this.authRequired)) return;
+      this.publishCatalog({ models: [], default_model: null, capabilities: capabilitiesFor("codex"),
+        refresh_status: "failed", refresh_error: "Model discovery failed [" + stage + "].",
+        fetched_at: new Date().toISOString() });
     });
+  }
+
+  catalogRevision(): number {
+    return this.closed ? -1 : this.publication;
+  }
+
+  private publishCatalog(catalog: WorkerModelCatalog): boolean {
+    this.publication++;
+    try {
+      this.emit({ type: "model", catalog });
+      return true;
+    } catch {
+      // A listener may already have saved this result. Never emit a second, empty catalog.
+      process.emitWarning("Codex catalog delivery failed [publish].");
+      return false;
+    }
   }
 
   setNextTurnModel(model: string | null, effort?: string): void {
@@ -329,15 +355,26 @@ class CodexHandle implements WorkerHandle {
     this.pendingNextTurnModel = model;
   }
 
-  async refreshModelCatalog(): Promise<WorkerModelCatalog> {
+  refreshModelCatalog(): Promise<WorkerModelCatalog> {
+    return this.loadCatalog(false);
+  }
+
+  private async loadCatalog(authenticated: boolean): Promise<WorkerModelCatalog> {
     const sequence = ++this.catalogSequence;
-    if (sequence > 1 && await this.checkAuthentication() !== "ok") throw new Error("Sign-in required.");
+    this.publication++;
+    try {
+      if (!authenticated && await this.checkAuthentication() !== "ok") throw new CatalogFailure("account/read:auth");
+    } catch (error) {
+      if (error instanceof RpcError) throw new CatalogFailure(`account/read:${error.phase}`, error.code);
+      throw error;
+    }
+    if (sequence !== this.catalogSequence || this.closed) throw new CatalogFailure("superseded");
     const binding = this.accountBinding;
     const catalog = await this.fetchModelCatalog();
     if (this.closed || this.catalogSequence !== sequence || binding !== this.accountBinding) {
-      throw new Error("Catalog superseded");
+      throw new CatalogFailure("superseded");
     }
-    this.emit({ type: "model", catalog });
+    if (!this.publishCatalog(catalog)) throw new CatalogFailure("publish");
     return catalog;
   }
 
@@ -348,8 +385,12 @@ class CodexHandle implements WorkerHandle {
     const cursors = new Set<string>();
     let cursor: string | null = null;
     for (let pageIndex = 0; pageIndex < 20; pageIndex++) {
-      const page = await this.rpc.request("model/list", { cursor, limit: 50, includeHidden: false }, timeout);
-      if (!Array.isArray(page.data)) throw new Error("Invalid model list.");
+      const page: Json = await this.rpc.request("model/list", { cursor, limit: 50, includeHidden: false }, timeout)
+        .catch(error => {
+          if (error instanceof RpcError) throw new CatalogFailure(`model/list:${error.phase}`, error.code);
+          throw error;
+        });
+      if (!Array.isArray(page.data)) throw new CatalogFailure("model/list:data");
       const data = page.data;
       for (const entry of data) {
         const item = object(entry);
@@ -377,9 +418,11 @@ class CodexHandle implements WorkerHandle {
         });
       }
       const next = typeof page.nextCursor === "string" && page.nextCursor ? page.nextCursor : null;
-      if (page.nextCursor != null && typeof page.nextCursor !== "string") throw new Error("Invalid model cursor.");
+      if (page.nextCursor != null && typeof page.nextCursor !== "string") throw new CatalogFailure("model/list:cursor");
       if (!next) break;
-      if (cursors.has(next) || pageIndex === 19) throw new Error("Incomplete model catalog.");
+      if (next === cursor) throw new CatalogFailure("model/list:echo");
+      if (cursors.has(next)) throw new CatalogFailure("model/list:cycle");
+      if (pageIndex === 19) throw new CatalogFailure("model/list:limit");
       cursors.add(next);
       cursor = next;
     }
@@ -462,28 +505,35 @@ class CodexHandle implements WorkerHandle {
     });
   }
 
-  /**
-   * Only a ChatGPT login is a subscription. No login at all is missing, and
-   * waits for one. Anything else, an API key, another provider that needs no
-   * OpenAI login, or an account type this doesn't know, is wrong.
-   */
   private invalidateAccount(): void {
     this.accountBinding = undefined;
-    this.emit({ type: "model", catalog: { models: [], default_model: null,
+    this.publishCatalog({ models: [], default_model: null,
       capabilities: capabilitiesFor("codex"), refresh_status: "stale",
-      refresh_error: "Account changed. Reload required.", fetched_at: "" } });
+      refresh_error: "Account changed. Reload required.", fetched_at: "" });
   }
 
+  /** Only a ChatGPT login is eligible. A missing login waits. Other providers are refused. */
   private async checkAuthentication(): Promise<"ok" | "missing" | "wrong"> {
-    const result = await this.rpc.request("account/read", { refreshToken: false }, 2_000);
+    const epoch = this.accountEpoch;
+    let result = await this.rpc.request("account/read", { refreshToken: false }, 2_000);
+    if (epoch !== this.accountEpoch) {
+      if (this.initialized) throw new CatalogFailure("superseded");
+      const retryEpoch = this.accountEpoch;
+      result = await this.rpc.request("account/read", { refreshToken: false }, 2_000);
+      if (retryEpoch !== this.accountEpoch) throw new CatalogFailure("superseded");
+    }
     const account = result.account === null || result.account === undefined ? null : object(result.account);
-    const binding = createHash("sha256").update(JSON.stringify([account?.type, account?.id, account?.email, account?.planType])).digest("hex");
+    const binding = createHash("sha256").update(JSON.stringify([result.userId, account?.type, account?.id, account?.email, account?.planType])).digest("hex");
     if (this.accountBinding && this.accountBinding !== binding) this.invalidateAccount();
     this.accountBinding = binding;
     const verdict = account?.type === "chatgpt" ? "ok" : !account && result.requiresOpenaiAuth !== false ? "missing" : "wrong";
     if (verdict === "wrong") {
       this.emit({ type: "state", state: "wrong_auth_mode" });
     } else if (verdict === "missing") {
+      if (!this.authRequired) {
+        this.publishCatalog({ models: [], default_model: null, capabilities: capabilitiesFor("codex"),
+          refresh_status: "pending", refresh_error: "Waiting for sign-in [account/read:auth].", fetched_at: "" });
+      }
       this.authRequired = true;
       this.emit({ type: "state", state: "auth_required" });
     } else if (this.authRequired) {
@@ -536,8 +586,10 @@ class CodexHandle implements WorkerHandle {
       this.approval(message.id, method, params); return;
     }
     if (method === "account/updated") {
-      this.invalidateAccount();
+      this.accountEpoch++;
+      if (!this.initialized) return;
       this.discoverCatalog();
+      this.invalidateAccount();
       return;
     }
     if (params.threadId !== this.thread) return;
@@ -739,7 +791,10 @@ class CodexHandle implements WorkerHandle {
     if (!this.thread) return "unknown";
     if (this.resumeFailed) return "unknown";
     try {
-      if (this.authRequired && await this.checkAuthentication() !== "ok") return "alive";
+      if (this.authRequired) {
+        if (await this.checkAuthentication() !== "ok") return "alive";
+        this.discoverCatalog(true);
+      }
       const result = await this.rpc.request("thread/read", { threadId: this.thread, includeTurns: false }, 2_000);
       const thread = object(result.thread);
       const state = object(thread.status).type;

@@ -5,9 +5,9 @@ import { heldDeliveryReminder, heldDeliverySteerText, type HeldDelivery } from "
 import path from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { writeFileAtomic } from "../atomic-write.js";
-import { AuthModeError, RemoteControlRefused, parseExitRpc, sanitizeRpcFailure, StartProtocolError, TransientStartError, WorkerExecutableError,
+import { CatalogFailure, AuthModeError, RemoteControlRefused, parseExitRpc, sanitizeRpcFailure, StartProtocolError, TransientStartError, WorkerExecutableError,
   type ApprovalRefusal, type Harness, type HarnessAdapter, type InputMode, type InputOutcome, type InterruptOutcome, type RemoteControlEntry, type SpawnedProcess, type TransientStartKind,
-  type WorkerEvent, type WorkerHandle, type WorkerSpec } from "./adapter.js";
+  type WorkerEvent, type WorkerModelCatalog, type WorkerHandle, type WorkerSpec } from "./adapter.js";
 import { parseWorkerModelCatalog, parseWorkerModelChange, WAITING_INPUT_FILTER, WAITING_JOURNAL, type ControlRequestRow, type GenerationRow, type GenerationState, type HoldReason, type SharedHostCensus, type ServerStore, type SteerMode, type SteerOutcome, type WorkerModelChangeState, type WorkerRow } from "./state.js";
 import { modelEnvironment } from "./model-members.js";
 import { modelDigest, roomBinding } from "./model-plan.js";
@@ -1661,14 +1661,18 @@ export class Server {
           const current = parseWorkerModelCatalog(worker.model_catalog_json);
           const due = this.catalogRetry.get(handle) ?? Date.parse(current?.fetched_at ?? "") + 15 * 60_000;
           if (current && !this.catalogLoading.has(handle) &&
-              (current.refresh_status === "pending" || this.now().getTime() >= due)) {
+              // Explicit requests clear refresh_error. Sign-in waits recover via the adapter probe.
+              (current.refresh_status === "pending" ? !current.refresh_error : this.now().getTime() >= due)) {
             this.catalogLoading.add(handle);
             this.catalogRetry.set(handle, this.now().getTime() + 15 * 60_000);
-            void handle.refreshModelCatalog().catch(() => {
+            void handle.refreshModelCatalog().catch(error => {
+              if (error instanceof CatalogFailure && error.stage === "superseded") return;
+              const stage = error instanceof CatalogFailure ? error.diagnostic : "internal";
               if (this.handles.get(worker.worker_id) === handle &&
                   this.store.worker(worker.worker_id)?.model_catalog_json === worker.model_catalog_json) {
-                this.store.updateWorkerModelCatalog(worker.worker_id, { ...current, refresh_status: "failed",
-                  refresh_error: "Reload failed. Showing last known catalog." });
+                this.saveCatalog(worker.worker_id, handle, { ...current, refresh_status: "failed",
+                  refresh_error: "Reload failed [" + stage + "]. " +
+                    (current.models.length ? "Showing last known catalog." : "No cached catalog available.") });
               }
             }).finally(() => this.catalogLoading.delete(handle));
           }
@@ -2267,6 +2271,35 @@ export class Server {
     }
   }
 
+  private saveCatalog(workerId: string, handle: WorkerHandle, catalog: WorkerModelCatalog): void {
+    try {
+      this.store.updateWorkerModelCatalog(workerId, catalog);
+    } catch (error) {
+      const sqlite = error as { code?: string; errcode?: number } | null;
+      const busy = sqlite?.code === "SQLITE_BUSY" || sqlite?.errcode === 5;
+      if (!busy) {
+        process.emitWarning("Model catalog save failed [persist].");
+        return;
+      }
+      // Defer just the idempotent UPDATE, never the harness request or other listeners.
+      process.emitWarning("Model catalog save deferred [persist:busy].");
+      const generation = handle.generation;
+      const revision = handle.catalogRevision?.();
+      if (revision === undefined || revision < 0) return;
+      setTimeout(() => {
+        if (this.shuttingDown || this.handles.get(workerId) !== handle ||
+            handle.generation !== generation || handle.catalogRevision?.() !== revision) return;
+        try {
+          const latest = this.store.latestGeneration(workerId);
+          if (latest?.generation !== generation || latest.ended_at) return;
+          this.store.updateWorkerModelCatalog(workerId, catalog);
+        } catch {
+          process.emitWarning("Model catalog save failed [persist:retry].");
+        }
+      }, 100).unref();
+    }
+  }
+
   private onEvent(workerId: string, generation: number, event: WorkerEvent): void {
     const handle = this.handles.get(workerId);
     // Events from an older generation never touch the current one.
@@ -2293,7 +2326,10 @@ export class Server {
           fields.last_turn_model_source = event.last_turn_model ? (event.last_turn_model_source ?? "observed") : null;
         }
         if (Object.keys(fields).length) this.store.updateGeneration(workerId, generation, fields);
-        if (event.catalog) this.store.updateWorkerModelCatalog(workerId, event.catalog);
+        if (event.catalog) {
+          if (handle.catalogRevision) this.saveCatalog(workerId, handle, event.catalog);
+          else this.store.updateWorkerModelCatalog(workerId, event.catalog);
+        }
         const turnEv = this.turnModelEvidence.get(workerId);
         if (turnEv && turnEv.generation === generation) {
           if (event.thread_effort !== undefined) turnEv.threadEffort = event.thread_effort;
