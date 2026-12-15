@@ -17,6 +17,8 @@ function bodyWords(command: string, positionals: readonly string[]): readonly st
       return [];
     case "notes":
       return action === "add" ? args : [];
+    case "handoff":
+      return action === "add" ? args : [];
     case "room":
       return action === "ask" || action === "send" ? args.slice(1) : [];
     case "goal":

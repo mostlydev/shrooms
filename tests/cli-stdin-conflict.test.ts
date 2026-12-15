@@ -174,11 +174,11 @@ describe("text and --stdin together fail closed", () => {
       .resolves.toEqual({ status: "s", next_action: "n" });
   });
 
-  test("room handoff add with text and --stdin stays a usage error", async () => {
+  test("room handoff add with text and --stdin is refused as a body conflict", async () => {
     const { roomId } = setup();
     const before = footprint(roomId);
     await expect(run(["handoff", "add", "story", "--stdin", "--agent", "human:sender", "--in", roomId]))
-      .rejects.toThrow(/^tt handoff \[--in ROOM\]/);
+      .rejects.toThrow(/^Cannot pass both positional text and --stdin\./);
     expect(stdinReads.count).toBe(0);
     expect(footprint(roomId)).toEqual(before);
   });
@@ -244,6 +244,7 @@ describe("the conflict is refused before startup maintenance, the runtime or any
     ["msg send --room with text", () => ["msg", "send", "--room", "hello", "--stdin"], /join them with commas/],
     ["msg reply", () => ["msg", "reply", "req-1", "text", "--stdin"], TEXT],
     ["notes add", () => ["notes", "add", "text", "--stdin"], TEXT],
+    ["handoff add", (room) => ["handoff", "add", "story", "--in", room, "--stdin"], TEXT],
     ["room ask", (room) => ["room", "ask", room, "--to", "codex", "text", "--stdin"], TEXT],
     ["room send", (room) => ["room", "send", room, "--resolves", "B1", "text", "--stdin"], TEXT],
     ["goal add", (room) => ["goal", "add", "text", "--done-when", "c", "--in", room, "--stdin"], TEXT],
@@ -282,7 +283,7 @@ describe("the conflict is refused before startup maintenance, the runtime or any
     const { project } = setup();
     // These pass the guard and fail later for their own reasons (no lease, no request), after the runtime opens.
     for (const argv of [["release", project, "--stdin"], ["assign", "codex:target", project, "--stdin"],
-      ["msg", "send", "codex,grok", "--stdin"], ["msg", "reply", "req-1", "--stdin"]]) {
+      ["msg", "send", "codex,grok", "--stdin"], ["msg", "reply", "req-1", "--stdin"], ["handoff", "add", "--stdin"]]) {
       reached.runtime = 0;
       const { stderr } = await runMain([...argv, "--agent", "human:sender", "--json"]);
       expect(stderr).not.toMatch(/Cannot pass both/);
