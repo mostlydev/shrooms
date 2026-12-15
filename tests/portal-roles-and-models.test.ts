@@ -160,7 +160,15 @@ describe("Portal G55 room roles and G54.3 model plan actions", () => {
           }
         });
         expect(r1.status).toBe(200);
-        expect(r1.body).toMatchObject({ ok: true, result: { rooms: [{ room_id: roomA.room_id, version: 2 }] } });
+        expect(r1.body).toMatchObject({ ok: true, result: { rooms: [{ room_id: roomA.room_id, version: 2, recipients: ["codex:seat-1"] }] } });
+        // B11: role notice goes ONLY to members whose effective roles changed (codex:seat-2 stayed custom-qa and must NOT be notified).
+        const r1Seq = (r1.body as { ok: true; result: { rooms: Array<{ event_seq: number | null }> } }).result.rooms[0]!.event_seq;
+        expect(typeof r1Seq).toBe("number");
+        const r1Event = service.db.prepare<[number], { to_agent_id: string | null; payload_json: string }>(
+          "SELECT to_agent_id, payload_json FROM room_events WHERE event_seq = ?"
+        ).get(r1Seq!)!;
+        expect(r1Event.to_agent_id).toBe("codex:seat-1");
+        expect((JSON.parse(r1Event.payload_json) as { recipients?: string[] }).recipients).toBeUndefined();
 
         const snap1 = buildPortalSnapshot(service, readServerSnapshot(dataDir), OPERATOR.agent_id, new Date());
         const viewA1 = snap1.rooms.find((r) => r.id === roomA.room_id)!;
@@ -242,6 +250,22 @@ describe("Portal G55 room roles and G54.3 model plan actions", () => {
         });
         expect(rStaleMember.status).toBe(409);
         expect(rStaleMember.body).toMatchObject({ ok: false, code: "stale_roles" });
+
+        // 4b. B05: Departed member with expected_joined_at fails closed with zero writes
+        service.leaveRoom({ room_id: roomA.room_id, agent_id: "codex:seat-2" });
+        const rDeparted = await actions.run("room.set_roles", {
+          request_id: "role-departed-member",
+          args: {
+            rooms: [{
+              room_id: roomA.room_id,
+              expected_version: 4,
+              changes: [{ subject: "agent:codex:seat-2", roles: ["tester"], expected_joined_at: joinA2.member.joined_at }]
+            }]
+          }
+        });
+        expect(rDeparted.status).toBe(409);
+        expect(rDeparted.body).toMatchObject({ ok: false, code: "stale_roles" });
+        expect(service.getRoomRoles({ room_id: roomA.room_id }).version).toBe(4);
 
         // 5. Missing expected_joined_at for agent: subject rejected at parser (400)
         const rMissingJoined = await actions.run("room.set_roles", {
@@ -498,7 +522,46 @@ describe("Portal G55 room roles and G54.3 model plan actions", () => {
         expect(blockedApply.status).toBe(409);
         expect(blockedApply.body).toMatchObject({ ok: false, code: "target_active" });
 
-        // Restore fresh catalog and apply cleanly
+        // 4b. B15: Stale catalog refresh blocks both preview and apply (zero writes!)
+        store.updateWorkerModelCatalog("w-codex-1", {
+          models: [
+            { id: "gpt-alpha", label: "Alpha", efforts: ["low", "medium", "high"], default_effort: "medium" },
+            { id: "gpt-beta", label: "Beta", efforts: ["low", "high"], default_effort: "high" }
+          ],
+          default_model: "gpt-alpha",
+          fetched_at: now,
+          refresh_status: "stale"
+        } as never);
+        const stalePreview = await actions.run("models.preview", {
+          request_id: "mp-stale-cat",
+          args: {
+            scope: { worker: "w-codex-1" },
+            edit: {
+              effort: "high",
+              expected: { worker_id: "w-codex-1", fence, room_id: room.room_id }
+            }
+          }
+        });
+        expect(stalePreview.status).toBe(409);
+        expect(stalePreview.body).toMatchObject({ ok: false, code: "target_active" });
+        expect((stalePreview.body as { message?: string }).message).toMatch(/stale/i);
+        const staleApply = await actions.run("models.apply", {
+          request_id: "ma-stale-cat",
+          args: {
+            scope: { worker: "w-codex-1" },
+            edit: {
+              effort: "high",
+              expected: { worker_id: "w-codex-1", fence, room_id: room.room_id }
+            },
+            confirmation: plan.confirmation
+          }
+        });
+        expect(staleApply.status).toBe(409);
+        expect(staleApply.body).toMatchObject({ ok: false, code: "target_active" });
+        expect((staleApply.body as { message?: string }).message).toMatch(/stale/i);
+        expect(store.worker("w-codex-1")?.model_change_json).toBeNull();
+
+        // Restore fresh catalog before lifecycle and keeper-inbox checks
         store.updateWorkerModelCatalog("w-codex-1", {
           models: [
             { id: "gpt-alpha", label: "Alpha", efforts: ["low", "medium", "high"], default_effort: "medium" },
@@ -507,6 +570,143 @@ describe("Portal G55 room roles and G54.3 model plan actions", () => {
           default_model: "gpt-alpha",
           fetched_at: now
         });
+
+        // 4c. B19: models.apply with expected.room_id refuses while the room is closing or moving (zero writes!)
+        service.db.prepare(
+          "INSERT INTO room_down_attempts (attempt_id, room_id, actor, phase, started_at, deadline_at) VALUES ('down-models-1', ?, ?, 'closing', ?, '2026-12-15T00:10:00.000Z')"
+        ).run(room.room_id, OPERATOR.agent_id, now);
+        try {
+          const closingApply = await actions.run("models.apply", {
+            request_id: "ma-room-closing",
+            args: {
+              scope: { worker: "w-codex-1" },
+              edit: {
+                effort: "high",
+                expected: { worker_id: "w-codex-1", fence, room_id: room.room_id }
+              },
+              confirmation: plan.confirmation
+            }
+          });
+          expect(closingApply.status).toBe(409);
+          expect(closingApply.body).toMatchObject({ ok: false, code: "room_closing" });
+          expect(store.worker("w-codex-1")?.model_change_json).toBeNull();
+        } finally {
+          service.db.prepare("DELETE FROM room_down_attempts WHERE attempt_id = 'down-models-1'").run();
+        }
+        service.db.prepare(
+          "INSERT INTO room_moves (source_room_id, destination_path, destination_room_id, plan_json, started_at) VALUES (?, ?, ?, '{}', ?)"
+        ).run(room.room_id, otherDir, otherRoom.room_id, now);
+        try {
+          const movingApply = await actions.run("models.apply", {
+            request_id: "ma-room-moving",
+            args: {
+              scope: { worker: "w-codex-1" },
+              edit: {
+                effort: "high",
+                expected: { worker_id: "w-codex-1", fence, room_id: room.room_id }
+              },
+              confirmation: plan.confirmation
+            }
+          });
+          expect(movingApply.status).toBe(409);
+          expect(movingApply.body).toMatchObject({ ok: false, code: "room_closing" });
+          expect(store.worker("w-codex-1")?.model_change_json).toBeNull();
+        } finally {
+          service.db.prepare("DELETE FROM room_moves WHERE source_room_id = ?").run(room.room_id);
+        }
+
+        // 4d. B20: expected.keeper_inbox mismatch refuses ("This keeper changed"); matching inbox passes
+        const keeperStart = getCurrentProcessStartedAt() ?? "proc-k1";
+        service.registerKeeper({
+          alias: "k-fence",
+          agent_id: "codex:keeper-1",
+          endpoint: {
+            harness_session_id: "harness:codex-keeper-sess-1",
+            host_id: HOST,
+            pid: process.pid,
+            process_started_at: keeperStart,
+            transport: "codex_queue",
+            address: "codex-keeper-sess-1",
+            secret: "fixture-secret"
+          }
+        });
+        const liveInbox = service.listKeepers({ conversationTokens: true }).find((k) => k.alias === "k-fence")!.conversation_inbox!;
+        expect(liveInbox).toBeTruthy();
+        store.addWorker({
+          worker_id: "w-keeper-1",
+          harness: "codex",
+          cwd: roomDir,
+          keeper: { alias: "k-fence", remote_control: false },
+          permissions: { harness: "codex", sandbox: "workspace-write", approval: "on-request" },
+          env: []
+        }, OPERATOR.agent_id, now);
+        store.recordGeneration({
+          worker_id: "w-keeper-1",
+          generation: 1,
+          session_id: "codex-keeper-sess-1",
+          state: "idle",
+          pid: process.pid,
+          process_started_at: keeperStart,
+          pgid: process.pid,
+          started_at: now
+        });
+        store.updateGeneration("w-keeper-1", 1, {
+          thread_model: "gpt-alpha",
+          thread_model_source: "observed",
+          thread_effort: "low"
+        });
+        store.updateWorkerModelCatalog("w-keeper-1", {
+          models: [
+            { id: "gpt-alpha", label: "Alpha", efforts: ["low", "high"], default_effort: "low" }
+          ],
+          default_model: "gpt-alpha",
+          fetched_at: now
+        });
+        const keeperFence = buildPortalSnapshot(service, readServerSnapshot(dataDir), OPERATOR.agent_id, new Date())
+          .workers.find((w) => w.id === "w-keeper-1")!.model!.fence!;
+        const wrongInbox = await actions.run("models.preview", {
+          request_id: "mp-wrong-keeper-inbox",
+          args: {
+            scope: { worker: "w-keeper-1" },
+            edit: {
+              effort: "high",
+              expected: { worker_id: "w-keeper-1", fence: keeperFence, keeper_inbox: "0".repeat(64) }
+            }
+          }
+        });
+        expect(wrongInbox.body).toEqual({ ok: false, code: "target_active", message: expect.stringContaining("This keeper changed") });
+        expect(wrongInbox.status).toBe(409);
+        const okInbox = await actions.run("models.preview", {
+          request_id: "mp-ok-keeper-inbox",
+          args: {
+            scope: { worker: "w-keeper-1" },
+            edit: {
+              effort: "high",
+              expected: { worker_id: "w-keeper-1", fence: keeperFence, keeper_inbox: liveInbox }
+            }
+          }
+        });
+        expect(okInbox.body).toEqual({ ok: true, result: expect.anything() });
+        expect(okInbox.status).toBe(200);
+        const keeperPlan = (okInbox.body as { ok: true; result: { confirmation: string } }).result;
+        const appliedKeeper = await actions.run("models.apply", {
+          request_id: "ma-ok-keeper-inbox",
+          args: {
+            scope: { worker: "w-keeper-1" },
+            edit: {
+              effort: "high",
+              expected: { worker_id: "w-keeper-1", fence: keeperFence, keeper_inbox: liveInbox }
+            },
+            confirmation: keeperPlan.confirmation
+          }
+        });
+        expect(appliedKeeper.status).toBe(200);
+        expect(appliedKeeper.body).toMatchObject({
+          ok: true,
+          result: { id: keeperPlan.confirmation, results: [{ worker: "w-keeper-1", status: "queued" }] }
+        });
+
+        // Apply cleanly on w-codex-1
         const applied = await actions.run("models.apply", {
           request_id: "ma-ok",
           args: {

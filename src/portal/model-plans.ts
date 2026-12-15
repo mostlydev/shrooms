@@ -94,9 +94,10 @@ function assertCatalogWritable(rawCatalogJson: string | null | undefined, parsed
 function validateExpectedTarget(
   store: ServerStore,
   commands: TalkingStickCommands,
+  env: ReturnType<typeof modelEnvironment>,
   scope: ModelScope,
   expected: PortalExpectedModelTarget
-): void {
+): PortalExpectedModelTarget {
   if (!("worker" in scope) || scope.worker !== expected.worker_id) {
     throw new ProtocolError("invalid_input", "edit.expected.worker_id must match the single-worker scope.");
   }
@@ -140,7 +141,15 @@ function validateExpectedTarget(
     if (!keeper || keeper.conversation_inbox !== expected.keeper_inbox) {
       throw new ProtocolError("target_active", "This keeper changed while the menu was open. Reopen and try again.");
     }
+    const member = env.members.find((m) =>
+      m.keeper && m.id === keeper.agent_id && m.harness === spec.harness && m.session === (gen?.session_id ?? null) && m.inbox
+    );
+    if (!member?.inbox) {
+      throw new ProtocolError("target_active", "This keeper changed while the menu was open. Reopen and try again.");
+    }
+    return { ...expected, keeper_inbox: member.inbox };
   }
+  return expected;
 }
 
 function assertTargetedCatalogsWritable(store: ServerStore, workerIds: readonly string[]): void {
@@ -162,8 +171,11 @@ export function previewPortalModels(
   const store = new ServerStore(dbPath);
   try {
     return store.transaction(() => {
-      if (edit.expected) validateExpectedTarget(store, commands, scope, edit.expected);
-      return previewModels(store, modelEnvironment(dataDir, available), scope, edit);
+      const env = modelEnvironment(dataDir, available);
+      const normalizedEdit = edit.expected
+        ? { ...edit, expected: validateExpectedTarget(store, commands, env, scope, edit.expected) }
+        : edit;
+      return previewModels(store, env, scope, normalizedEdit);
     });
   } finally {
     store.close();
@@ -189,16 +201,17 @@ export function applyPortalModels(
   const store = new ServerStore(dbPath);
   try {
     return store.transaction(() => {
-      if (edit.expected) {
-        validateExpectedTarget(store, commands, scope, edit.expected);
-      }
       const env = () => modelEnvironment(dataDir, available);
-      const preview = previewModels(store, env(), scope, edit);
+      const currentEnv = env();
+      const normalizedEdit = edit.expected
+        ? { ...edit, expected: validateExpectedTarget(store, commands, currentEnv, scope, edit.expected) }
+        : edit;
+      const preview = previewModels(store, currentEnv, scope, normalizedEdit);
       if (preview.confirmation === confirmation) {
         const eligibleIds = preview.targets.filter((t) => t.reason === null && t.timing !== null).map((t) => t.worker);
         assertTargetedCatalogsWritable(store, eligibleIds);
       }
-      return applyModels(store, env, scope, edit, confirmation, operator.agent_id, at);
+      return applyModels(store, env, scope, normalizedEdit, confirmation, operator.agent_id, at);
     });
   } finally {
     store.close();
