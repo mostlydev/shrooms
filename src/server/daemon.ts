@@ -8,7 +8,7 @@ import { writeFileAtomic } from "../atomic-write.js";
 import { CatalogFailure, AuthModeError, RemoteControlRefused, parseExitRpc, sanitizeRpcFailure, StartProtocolError, TransientStartError, WorkerExecutableError,
   type ApprovalRefusal, type Harness, type HarnessAdapter, type InputMode, type InputOutcome, type InterruptOutcome, type RemoteControlEntry, type SpawnedProcess, type TransientStartKind,
   type WorkerEvent, type WorkerModelCatalog, type WorkerHandle, type WorkerSpec } from "./adapter.js";
-import { parseWorkerModelCatalog, parseWorkerModelChange, WAITING_INPUT_FILTER, WAITING_JOURNAL, type ControlRequestRow, type GenerationRow, type GenerationState, type HoldReason, type SharedHostCensus, type ServerStore, type SteerMode, type SteerOutcome, type WorkerModelChangeState, type WorkerRow } from "./state.js";
+import { parseTurnErrorInfo, parseWorkerModelCatalog, parseWorkerModelChange, WAITING_INPUT_FILTER, WAITING_JOURNAL, type ControlRequestRow, type GenerationRow, type GenerationState, type HoldReason, type SharedHostCensus, type ServerStore, type SteerMode, type SteerOutcome, type WorkerModelChangeState, type WorkerRow } from "./state.js";
 import { modelEnvironment } from "./model-members.js";
 import { modelDigest, roomBinding } from "./model-plan.js";
 import { catalogBindingDigest, modelProviderPrefix, unsupportedModelVariant } from "./worker-model.js";
@@ -1645,11 +1645,18 @@ export class Server {
         }
         return;
       }
+      if (worker.hold_reason) {
+        if (!this.stopping.has(worker.worker_id) && worker.hold_reason === "provider_exhausted") {
+          await this.stopHandle(worker.worker_id, handle);
+        }
+        return;
+      }
       const liveness = await bounded(handle.probe(), PROBE_TIMEOUT_MS).catch(() => "unknown" as const) ?? "unknown";
       if (liveness === "gone") {
         this.ended(worker.worker_id, handle, { reason: "probe_gone" });
         return;
       }
+      if (this.store.worker(worker.worker_id)?.hold_reason) return;
       const reported = this.reportedState.get(worker.worker_id) ?? "idle";
       this.store.updateGeneration(worker.worker_id, handle.generation, { state: liveness === "unknown" ? "unknown" : reported });
       if (liveness === "unknown") this.probeUnknown.add(worker.worker_id);
@@ -2424,13 +2431,40 @@ export class Server {
         }
         const active = this.activeTurn.get(workerId);
         if (active && active !== event.native_turn_id) break;
+        const journaledInput = this.store.db.prepare<[string, number, string, string], { input_id: string }>(
+          `SELECT input_id FROM inputs
+           WHERE worker_id = ? AND generation = ? AND (native_turn_id = ? OR input_id = ?)
+           ORDER BY rowid DESC LIMIT 1`
+        ).get(workerId, generation, event.native_turn_id, event.native_turn_id);
+        const sanitizedError = event.outcome === "error" && event.error && journaledInput
+          ? parseTurnErrorInfo({ ...event.error, at })
+          : null;
         this.activeTurn.delete(workerId);
-        this.logTurn(workerId, "turn_completed", at, { text: event.outcome });
+        this.logTurn(workerId, "turn_completed", at, {
+          text: sanitizedError ? `${event.outcome}:${sanitizedError.kind}` : event.outcome
+        });
         this.turnLogs.delete(workerId);
         this.turnObservation.delete(workerId);
         this.onFreshTurnCompletedForModel(workerId, generation, event.native_turn_id, event.outcome, at);
-        report("idle", { last_model_activity_at: at, last_progress_at: null, turn_started_at: null, turn_phase: null, tool_started_at: null });
+        if (journaledInput || active === event.native_turn_id) {
+          this.store.recordTurnOutcome(workerId, generation, event.outcome, sanitizedError);
+        }
+        if (sanitizedError) {
+          this.store.audit(at, "server", "turn_error", workerId, { generation, ...sanitizedError });
+        }
         checkBootstrap();
+        if (sanitizedError?.kind === "provider_exhausted") {
+          const currentWorker = this.store.worker(workerId);
+          if (currentWorker && !currentWorker.hold_reason) {
+            this.store.hold(workerId, "provider_exhausted", at);
+          }
+          this.store.updateGeneration(workerId, generation, {
+            last_model_activity_at: at, last_progress_at: null, turn_started_at: null, turn_phase: null, tool_started_at: null
+          });
+          this.stopHandle(workerId, handle).catch(() => {});
+          break;
+        }
+        report("idle", { last_model_activity_at: at, last_progress_at: null, turn_started_at: null, turn_phase: null, tool_started_at: null });
         void this.applyLiveModelChange(workerId, handle);
         this.drain(workerId);
         break;
@@ -2532,6 +2566,7 @@ export class Server {
         break;
       }
       case "state":
+        if (event.state === "idle" && this.store.worker(workerId)?.hold_reason === "provider_exhausted") break;
         report(event.state);
         // Signed in with an API key: it would spend API funds, so it stops and waits for the operator.
         if (event.state === "wrong_auth_mode") {

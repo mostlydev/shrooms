@@ -47,7 +47,7 @@ import { handleServerTurnCommand } from "./server-turn-commands.js";
 import { formatWorkerTurn } from "./worker-turn-format.js";
 import { folderMissing, hasUnrestrictedPermissions, readRoomPresence, readServerDaemonStatus, readServerWorkers, withRoomStaleness,
   workerTotals, type ServerWorkerStatus, type WorkerTotals } from "../server/snapshot.js";
-import { holdRemedy, isAuthHold, staleLabel, staleRemedy } from "../server/hold-remedy.js";
+import { formatTurnErrorLabel, holdRemedy, isAuthHold, staleLabel, staleRemedy } from "../server/hold-remedy.js";
 import { modelEnvironment } from "../server/model-members.js";
 import { modelsCommand, formatModels } from "./models.js";
 import { readLiveServerCapabilities } from "../server/daemon.js";
@@ -1155,6 +1155,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
           `${w.restart_pending ? " · restart pending" : ""}` +
           `${w.generation?.turn ? ` · ${formatWorkerTurn(now, w.generation.turn)}` : ""}` +
           `${w.unrestricted ? " · unrestricted" : ""}${!w.down_room_id && !isAuthHold(w.hold_reason) && w.start_remedy ? ` · ${[w.start_error, w.start_remedy].filter(Boolean).join(" ")}` : ""}` +
+          `${!w.hold_reason && w.last_turn_outcome === "error" && w.last_turn_error ? ` · last turn failed: ${formatTurnErrorLabel(w.last_turn_error)}` : ""}` +
           `${w.queued_inputs ? ` · ${waitingLabel(w.queued_inputs, w.oldest_queued_at, now)}` : ""}` +
           `${w.waiting_steers ? ` · ${w.waiting_steers} steer waiting` : ""}` +
           `${w.held_delivery ? ` · ${heldDeliveryLabel(w.held_delivery)}` : ""}` +

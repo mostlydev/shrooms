@@ -10,12 +10,16 @@ import { resolveContextPath, roomCandidatePaths } from "../path-resolution.js";
 import { parseExitRpc, type TurnPhase, type WorkerPermissions, type WorkerSpec } from "./adapter.js";
 import { readLiveServerCapabilities, readServerOwnerLock, type ProcessLivenessReader } from "./daemon.js";
 import { executableFailure } from "./executable.js";
-import { holdKind, staleReason, type StaleReason } from "./hold-remedy.js";
+import { holdKind, holdRemedy, staleReason, type StaleReason } from "./hold-remedy.js";
 import { holdsSeat, LATEST_PANE_HANDOFF_SQL, parsePaneHandoff } from "./pane-handoff.js";
 import { inspectServerState } from "./root.js";
 import { serverPaths, systemProcessLiveness } from "./run.js";
 import { longToolOverdue, queuedInputOverdue } from "./worker-attention.js";
-import { MEMBERSHIP_STOP_REASON_SQL, parseWorkerModelCatalog, parseWorkerModelChange, WAITING_INPUT_FILTER, WAITING_JOURNAL, type DesiredState, type GenerationState, type HoldReason } from "./state.js";
+import {
+  MEMBERSHIP_STOP_REASON_SQL, parseTurnErrorInfo, parseTurnOutcome, parseWorkerModelCatalog, parseWorkerModelChange,
+  WAITING_INPUT_FILTER, WAITING_JOURNAL,
+  type DesiredState, type GenerationState, type HoldReason, type SanitizedTurnError, type TurnOutcome
+} from "./state.js";
 import { buildWorkerModelSnapshot } from "./worker-model.js";
 import { attachForeignHostedWorkers, readForeignHostedWorkerRecordsFromDb, type ForeignHostedWorkerRecord } from "../portal/foreign-hosted.js";
 
@@ -53,6 +57,8 @@ interface WorkerStatusRow {
   thread_model_source: "observed" | "configured" | "unknown" | null;
   last_turn_model: string | null;
   last_turn_model_source: "observed" | "rerouted" | null;
+  last_turn_outcome: string | null;
+  last_turn_error_json: string | null;
   oldest_queued_at: string | null;
   exit_json: string | null;
   waiting: string | null;
@@ -103,6 +109,9 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?:
   const genModelColumns = columns.has("thread_model") && columns.has("last_turn_model")
     ? "g.thread_model, g.thread_model_source, g.last_turn_model, g.last_turn_model_source"
     : "NULL AS thread_model, NULL AS thread_model_source, NULL AS last_turn_model, NULL AS last_turn_model_source";
+  const genTurnErrorColumns = columns.has("last_turn_outcome") && columns.has("last_turn_error_json")
+    ? "g.last_turn_outcome, g.last_turn_error_json"
+    : "NULL AS last_turn_outcome, NULL AS last_turn_error_json";
   const steerCount = db.prepare<[], { name: string }>("PRAGMA table_info(control_requests)").all()
     .some(column => column.name === "steer_text")
     ? `(SELECT COUNT(*) FROM control_requests c WHERE c.worker_id = w.worker_id AND c.kind IN ('steer', 'ack_reminder')
@@ -116,7 +125,7 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?:
     SELECT w.worker_id, w.spec_json, w.created_at, w.desired, w.desired_version, w.hold_reason, w.next_start_at, w.restart_next,
            ${bootCount} AS hold_boot_count, ${workerModelColumns},
            g.generation, g.state AS generation_state, g.pid, g.process_started_at, g.session_id,
-           g.started_at, g.ended_at, g.last_model_activity_at, ${turnColumns}, ${attentionColumns}, ${genModelColumns}, ${columns.has("thread_effort") ? "g.thread_effort" : "NULL AS thread_effort"},
+           g.started_at, g.ended_at, g.last_model_activity_at, ${turnColumns}, ${attentionColumns}, ${genModelColumns}, ${columns.has("thread_effort") ? "g.thread_effort" : "NULL AS thread_effort"}, ${genTurnErrorColumns},
            g.exit_json, q.waiting, ${columns.has("delivery_token_hash") ? "g.delivery_token_hash" : "NULL"} AS delivery_token_hash,
            CASE WHEN w.desired != 'running' THEN ${MEMBERSHIP_STOP_REASON_SQL} END AS stop_reason,
            CASE WHEN w.desired != 'running' THEN ${LATEST_PANE_HANDOFF_SQL} END AS pane_handoff_json,
@@ -154,9 +163,15 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?:
     const rpcSummary = exitRpc
       ? [exitRpc.method, exitRpc.code !== undefined ? `code ${exitRpc.code}` : null].filter(Boolean).join(", ")
       : "";
+    const lastTurnOutcome: TurnOutcome | null = parseTurnOutcome(row.last_turn_outcome);
+    const lastTurnError: SanitizedTurnError | null = parseTurnErrorInfo(row.last_turn_error_json);
     const holdDetails: { start_error?: string; start_remedy?: string } = {};
     const pinUnavailable = effectiveHold === "protocol_error" && exitRpc?.pin_unavailable === true && Boolean(spec.model);
-    if (executableEnv) {
+    if (effectiveHold === "provider_exhausted") {
+      const codeSuffix = lastTurnError?.code !== null && lastTurnError?.code !== undefined ? ` (code ${lastTurnError.code})` : "";
+      holdDetails.start_error = `Provider usage or quota exhausted during session/prompt${codeSuffix}.`;
+      holdDetails.start_remedy = holdRemedy(row.worker_id, "provider_exhausted", spec.harness);
+    } else if (executableEnv) {
       holdDetails.start_error = `Cannot resolve the ${spec.harness} executable (${executableEnv}).`;
       holdDetails.start_remedy = pinnedPath
         ? `Run tt server stop ${row.worker_id}, then tt server remove ${row.worker_id}. Re-add it with --env ${executableEnv}=literal:/absolute/executable.`
@@ -245,6 +260,8 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?:
         ? { overdue_queue_at: oldest! } : {}),
       uncertain_inputs: row.uncertain_inputs,
       denied_requests: row.denied_requests,
+      ...(lastTurnOutcome ? { last_turn_outcome: lastTurnOutcome } : {}),
+      ...(lastTurnError ? { last_turn_error: lastTurnError } : {}),
       model: buildWorkerModelSnapshot({
         worker_id: row.worker_id,
         harness: spec.harness,

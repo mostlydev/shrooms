@@ -12,7 +12,7 @@ import { resolveDatabasePath } from "./db.js";
 import { deriveHumanCliIdentity } from "./identity.js";
 import { TalkingStickService } from "./service.js";
 import { openSqlite } from "./sqlite.js";
-import { holdAction, isAuthHold, type StaleReason } from "./server/hold-remedy.js";
+import { formatTurnErrorLabel, holdAction, isAuthHold, type StaleReason } from "./server/hold-remedy.js";
 import { folderMissing, readServerSnapshot, snapshotProblem, type ServerSnapshot, type ServerWorkerStatus } from "./server/snapshot.js";
 import { externalModelSnapshot } from "./server/worker-model.js";
 import { routeHeadlessWorkers } from "./cli/chat-server.js";
@@ -430,7 +430,16 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
           `Stop and remove ${member.display_name || shortMemberLabel(member.agent_id)}`,
           "This stops the worker, interrupting any work in progress, then removes it from this room."));
         }
-        return { ...agent, pairing: "paired" as const, menu, model: record.model ?? externalModelSnapshot() };
+        return {
+          ...agent,
+          pairing: "paired" as const,
+          menu,
+          ...(record.last_turn_outcome ? { last_turn_outcome: record.last_turn_outcome } : {}),
+          ...(record.last_turn_error ? { last_turn_error: record.last_turn_error } : {}),
+          ...(!record.hold_reason && record.last_turn_outcome === "error" && record.last_turn_error
+            ? { last_turn_error_label: formatTurnErrorLabel(record.last_turn_error) } : {}),
+          model: record.model ?? externalModelSnapshot()
+        };
       }
       if (member && service.isManagedRoomMember(member)) {
         const foreign = foreignHosted.get(member.agent_id);
@@ -472,6 +481,10 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
       id: worker.worker_id, harness: worker.harness, desired: worker.desired,
       ...unlinkedWorkerStatus(worker, daemonRunning),
       menu: workerManagementMenu(room.room_id, worker, { lifecycle: room.lifecycle, move: read.move }, daemonRunning),
+      ...(worker.last_turn_outcome ? { last_turn_outcome: worker.last_turn_outcome } : {}),
+      ...(worker.last_turn_error ? { last_turn_error: worker.last_turn_error } : {}),
+      ...(!worker.hold_reason && worker.last_turn_outcome === "error" && worker.last_turn_error
+        ? { last_turn_error_label: formatTurnErrorLabel(worker.last_turn_error) } : {}),
       ...(worker.model ? { model: worker.model } : {})
     }));
     const goals = service.listGoals({ room_id: room.room_id, all: true }).map(goalView);
@@ -834,6 +847,10 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
             : DOWN_ROOM_WORKER_REASON
           : routedWorker?.remedy ?? worker.start_remedy ?? null,
         generation_state: worker.generation?.state ?? null, queued_inputs: worker.queued_inputs,
+        ...(worker.last_turn_outcome ? { last_turn_outcome: worker.last_turn_outcome } : {}),
+        ...(worker.last_turn_error ? { last_turn_error: worker.last_turn_error } : {}),
+        ...(!worker.hold_reason && worker.last_turn_outcome === "error" && worker.last_turn_error
+          ? { last_turn_error_label: formatTurnErrorLabel(worker.last_turn_error) } : {}),
         ...(worker.model ? { model: worker.model } : {})
       };
     }),

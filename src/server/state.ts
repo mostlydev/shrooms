@@ -5,7 +5,51 @@ import { openSqlite, type SqliteDatabase } from "../sqlite.js";
 import { withImmediateTransaction } from "../db.js";
 import { hasSharedGeneration, sharingGenerations } from "./membership-gc.js";
 import { censusServerHistory, emptyServerHistoryCounts, HISTORY_PRUNE_BATCH, pruneServerHistoryBatch, RECENT_APPROVALS_SHOWN, addHistoryCount, type ServerHistoryPruneResult, type ServerHistoryTable, emptyServerHistoryResult } from "./history.js";
-import type { InputMode, InputOutcome, InterruptOutcome, TurnPhase, WorkerModelCatalog, WorkerSpec } from "./adapter.js";
+import type { InputMode, InputOutcome, InterruptOutcome, TurnErrorInfo, TurnErrorKind, TurnPhase, WorkerModelCatalog, WorkerSpec } from "./adapter.js";
+
+export type SanitizedTurnError = TurnErrorInfo & { at: string };
+export type TurnOutcome = "success" | "error" | "interrupted";
+
+const TURN_ERROR_KINDS: ReadonlySet<string> = new Set<TurnErrorKind>([
+  "provider_exhausted",
+  "rate_limited",
+  "auth_required",
+  "rejected"
+]);
+
+/** Strictly revalidates a persisted or incoming turn error, retaining only the 5 allowlisted fields. */
+export function parseTurnErrorInfo(raw: unknown): SanitizedTurnError | null {
+  let obj: unknown = raw;
+  if (typeof raw === "string") {
+    if (!raw) return null;
+    try { obj = JSON.parse(raw); } catch { return null; }
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+  const candidate = obj as Record<string, unknown>;
+  if (typeof candidate.kind !== "string" || !TURN_ERROR_KINDS.has(candidate.kind)) return null;
+  if (candidate.method !== "session/prompt") return null;
+  if (candidate.phase !== "rejected") return null;
+  let code: number | null;
+  if (candidate.code === null || candidate.code === undefined) {
+    code = null;
+  } else if (typeof candidate.code === "number" && Number.isSafeInteger(candidate.code)) {
+    code = candidate.code;
+  } else {
+    return null;
+  }
+  if (typeof candidate.at !== "string" || candidate.at.length === 0 || candidate.at.length > 64) return null;
+  return {
+    kind: candidate.kind as TurnErrorKind,
+    method: "session/prompt",
+    phase: "rejected",
+    code,
+    at: candidate.at
+  };
+}
+
+export function parseTurnOutcome(raw: unknown): TurnOutcome | null {
+  return raw === "success" || raw === "error" || raw === "interrupted" ? raw : null;
+}
 
 export type ModelChangeMode = "next_turn" | "restart_same_session" | "restart_fresh";
 export type ModelChangeStatus = "queued" | "applying" | "applied" | "failed";
@@ -97,6 +141,8 @@ export type HoldReason =
   | "resume_failed" | "overflow" | "start_failed" | "executable_ready" | "protocol_error" | "bootstrap_failed"
   /** Not on a subscription login: not signed in, or signed in with an API key or another provider. */
   | "auth_required" | "wrong_auth_mode"
+  /** Structured provider usage/quota exhaustion reported on an ACP session/prompt rejection. */
+  | "provider_exhausted"
   /** Transient startup retries exhausted: auth probe could not complete, or startup handshake timed out. */
   | "auth_check_failed" | "start_timeout"
   /** A permission prompt's denial couldn't be delivered, so the worker may still be waiting on it. */
@@ -181,6 +227,10 @@ export interface GenerationRow {
   /** Harness-observed model of the last executed turn in this generation. */
   last_turn_model: string | null;
   last_turn_model_source: "observed" | "rerouted" | null;
+  /** Outcome of the latest completed turn in this generation. */
+  last_turn_outcome?: TurnOutcome | null;
+  /** Strictly sanitized summary of the last correlated failed ACP prompt in this generation. */
+  last_turn_error_json?: string | null;
 }
 
 /** A room departure retires this generation's conversation across later pause/stop requests. */
@@ -468,6 +518,11 @@ const MIGRATIONS: Array<{ id: number; up: string }> = [{
 }, {
   id: 17,
   up: `ALTER TABLE generations ADD COLUMN thread_effort TEXT;`
+}, {
+  // Strictly sanitized ACP session/prompt rejection summary and latest turn outcome per generation.
+  id: 18,
+  up: `ALTER TABLE generations ADD COLUMN last_turn_outcome TEXT;
+  ALTER TABLE generations ADD COLUMN last_turn_error_json TEXT;`
 }];
 
 export function serverDatabasePath(dataDir: string): string {
@@ -1058,6 +1113,20 @@ export class ServerStore {
       WHERE worker_id = ? AND generation = ? AND native_turn_id = ?
       AND state IN ('dispatching', 'written', 'queued', 'accepted')`)
       .run(outcome, at, workerId, generation, nativeTurnId);
+  }
+
+  /** Persists latest turn outcome and (when present) strictly validated last turn error history separately. */
+  recordTurnOutcome(workerId: string, generation: number, outcome: TurnOutcome, error?: SanitizedTurnError | null): void {
+    const validError = error ? parseTurnErrorInfo(error) : null;
+    if (validError) {
+      this.db.prepare(`UPDATE generations SET last_turn_outcome = ?, last_turn_error_json = ?
+        WHERE worker_id = ? AND generation = ?`)
+        .run(outcome, JSON.stringify(validError), workerId, generation);
+    } else {
+      this.db.prepare(`UPDATE generations SET last_turn_outcome = ?
+        WHERE worker_id = ? AND generation = ?`)
+        .run(outcome, workerId, generation);
+    }
   }
 
   /**

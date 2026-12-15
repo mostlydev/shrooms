@@ -4,10 +4,10 @@ import fs from "node:fs";
 import path from "node:path";
 import type { TalkingStickCommands } from "../commands.js";
 import { resolveContextPath, type ResolvedContextPath } from "../path-resolution.js";
-import { holdRemedy, staleLabel, staleRemedy, type StaleReason } from "../server/hold-remedy.js";
+import { formatTurnErrorLabel, holdRemedy, staleLabel, staleRemedy, type StaleReason } from "../server/hold-remedy.js";
 import { isRunningWorker, snapshotProblem, withHeldDeliveries, withRoomStaleness, type ServerDaemonStatus, type ServerSnapshot,
   type ServerWorkerStatus, type WorkerTurnStatus } from "../server/snapshot.js";
-import type { DesiredState, GenerationState, HoldReason } from "../server/state.js";
+import type { DesiredState, GenerationState, HoldReason, SanitizedTurnError, TurnOutcome } from "../server/state.js";
 import { formatWorkerTurn } from "./worker-turn-format.js";
 import { formatDuration, type BusyMemberInfo } from "./chat-format.js";
 import type { NavigatorRoom } from "./room-navigator.js";
@@ -80,6 +80,8 @@ export interface HeadlessWorker {
   held_delivery?: NonNullable<ServerWorkerStatus["held_delivery"]>;
   denied_requests: number;
   uncertain_inputs: number;
+  last_turn_outcome?: TurnOutcome;
+  last_turn_error?: SanitizedTurnError;
 }
 
 export interface HeadlessView {
@@ -443,7 +445,9 @@ export function routeHeadlessWorkers(snapshot: ServerSnapshot, lookups: Headless
       ...(busy && worker.overdue_queue_at ? { overdue_queue_at: worker.overdue_queue_at } : {}),
       ...(worker.held_delivery ? { held_delivery: worker.held_delivery } : {}),
       denied_requests: worker.denied_requests,
-      uncertain_inputs: worker.uncertain_inputs
+      uncertain_inputs: worker.uncertain_inputs,
+      ...(worker.last_turn_outcome ? { last_turn_outcome: worker.last_turn_outcome } : {}),
+      ...(worker.last_turn_error ? { last_turn_error: worker.last_turn_error } : {})
     };
   });
   return { workers, notice: null };
@@ -543,7 +547,10 @@ export function headlessWhoLines(
       worker.waiting_steers ? `${worker.waiting_steers} steer waiting` : "",
       worker.held_delivery ? `${heldDeliveryLabel(worker.held_delivery)} (${heldDeliveryRemedy(worker.worker_id, worker.held_delivery.token)})` : "",
       worker.denied_requests ? `${worker.denied_requests} denied (tt server approvals)` : "",
-      worker.uncertain_inputs ? `${worker.uncertain_inputs} uncertain` : ""
+      worker.uncertain_inputs ? `${worker.uncertain_inputs} uncertain` : "",
+      !worker.held && worker.last_turn_outcome === "error" && worker.last_turn_error
+        ? `last turn failed: ${formatTurnErrorLabel(worker.last_turn_error)}`
+        : ""
     ].filter(Boolean);
     return [`${worker.worker_id} (${worker.harness})`, stateLabel, where, ...extras].join(" · ") +
       (worker.remedy ? ` → ${worker.remedy}` : "");
