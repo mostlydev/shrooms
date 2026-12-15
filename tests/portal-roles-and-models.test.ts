@@ -294,6 +294,49 @@ describe("Portal G55 room roles and G54.3 model plan actions", () => {
         });
         expect(rArchived.status).toBe(409);
         expect(rArchived.body).toMatchObject({ ok: false, code: "room_archived" });
+
+        // 7b. Down/closing room refuses role writes (B02)
+        const roomDDir = path.join(dataDir, "room-d");
+        fs.mkdirSync(roomDDir, { recursive: true });
+        const roomD = service.openRoom({ context_path: roomDDir });
+        service.db.prepare(
+          "INSERT INTO room_down_attempts (attempt_id, room_id, actor, phase, started_at, deadline_at) VALUES ('down-roles-1', ?, ?, 'closing', '2026-12-15T00:00:00.000Z', '2026-12-15T00:10:00.000Z')"
+        ).run(roomD.room_id, OPERATOR.agent_id);
+        const rClosing = await actions.run("room.set_roles", {
+          request_id: "role-closing",
+          args: {
+            rooms: [{
+              room_id: roomD.room_id,
+              expected_version: 0,
+              changes: [{ subject: "harness:codex", roles: ["tester"] }]
+            }]
+          }
+        });
+        expect(rClosing.status).toBe(409);
+        expect(rClosing.body).toMatchObject({ ok: false, code: "room_down" });
+
+        // 7c. Room with an unfinished move refuses role writes (B03)
+        const roomEDir = path.join(dataDir, "room-e");
+        const roomEDest = path.join(dataDir, "room-e-dest");
+        fs.mkdirSync(roomEDir, { recursive: true });
+        fs.mkdirSync(roomEDest, { recursive: true });
+        const roomE = service.openRoom({ context_path: roomEDir });
+        const roomEDestRow = service.openRoom({ context_path: roomEDest });
+        service.db.prepare(
+          "INSERT INTO room_moves (source_room_id, destination_path, destination_room_id, plan_json, started_at) VALUES (?, ?, ?, '{}', '2026-12-15T00:00:00.000Z')"
+        ).run(roomE.room_id, roomEDest, roomEDestRow.room_id);
+        const rMoving = await actions.run("room.set_roles", {
+          request_id: "role-moving",
+          args: {
+            rooms: [{
+              room_id: roomE.room_id,
+              expected_version: 0,
+              changes: [{ subject: "harness:codex", roles: ["tester"] }]
+            }]
+          }
+        });
+        expect(rMoving.status).toBe(409);
+        expect(rMoving.body).toMatchObject({ ok: false, code: "room_closing" });
       } finally {
         await actions.close();
       }
