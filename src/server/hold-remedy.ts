@@ -1,3 +1,4 @@
+import type { TurnErrorInfo } from "./adapter.js";
 import type { HoldReason } from "./state.js";
 
 export type HoldKind = "transient" | "operator";
@@ -6,7 +7,7 @@ export type HoldKind = "transient" | "operator";
 const TRANSIENT_HOLDS: ReadonlySet<HoldReason> = new Set(["auth_check_failed", "start_timeout"]);
 /** Holds the operator clears with resume, per docs/server.md. */
 const RESUME_HOLDS: ReadonlySet<HoldReason> = new Set([
-  "auth_required", "wrong_auth_mode", "auth_check_failed", "start_timeout",
+  "auth_required", "wrong_auth_mode", "provider_exhausted", "auth_check_failed", "start_timeout",
   "deny_undelivered", "crash_loop", "executable_ready"
 ]);
 /** Holds that need a new conversation. */
@@ -45,10 +46,22 @@ export function holdRemedy(workerId: string, reason: HoldReason, harness?: strin
     }
     return signIn + resumeAfterSignIn;
   }
+  if (reason === "provider_exhausted") {
+    return `restore ${harness ?? "provider"} usage/quota availability, then run tt server resume ${workerId} (does not replay uncertain inputs)`;
+  }
   if (reason === "folder_missing") return "restore the folder; the server starts it again";
   if (RESUME_HOLDS.has(reason)) return `tt server resume ${workerId}`;
   if (FRESH_HOLDS.has(reason)) return `tt server restart ${workerId} --fresh`;
   return "tt server status";
+}
+
+/** Concise sanitized display label for a failed ACP session/prompt turn, separate from liveness. */
+export function formatTurnErrorLabel(error: Pick<TurnErrorInfo, "kind" | "code">): string {
+  const kind = error.kind === "provider_exhausted" ? "provider exhausted"
+    : error.kind === "rate_limited" ? "rate limited"
+      : error.kind === "auth_required" ? "authentication required"
+        : "request rejected";
+  return error.code !== null ? `${kind} (code ${error.code})` : kind;
 }
 
 /** A held worker counts as stale once it has stayed held across this many server startups. */

@@ -340,11 +340,14 @@
       item.appendChild(mark);
       const waiting = labels.queueLine(agent, Date.now());
       if (waiting) item.appendChild(text("span", "muted", ` · ${waiting}`));
+      if (agent.last_turn_error_label) item.appendChild(text("span", "muted", ` · last turn failed: ${agent.last_turn_error_label}`));
       appendManagement(item, room.id + ":member:" + agent.id, agent.menu);
       agents.appendChild(item);
     }
     for (const worker of room.management_workers || []) {
-      const item = text("li", worker.desired === "stopped" ? "management-stopped" : "", worker.id + " · " + worker.desired);
+      const workerText = worker.id + " · " + worker.desired +
+        (worker.last_turn_error_label ? ` · last turn failed: ${worker.last_turn_error_label}` : "");
+      const item = text("li", worker.desired === "stopped" ? "management-stopped" : "", workerText);
       appendManagement(item, room.id + ":worker:" + worker.id, worker.menu);
       agents.appendChild(item);
     }

@@ -268,6 +268,16 @@ export type TurnPhase = "model" | "tool" | "permission";
 export type TurnActivity = "text" | "thought" | "plan" | "tool_started" | "tool_output" | "tool_ended"
   | "permission_requested" | "permission_resolved" | "session_update";
 
+export type TurnErrorKind = "provider_exhausted" | "rate_limited" | "auth_required" | "rejected";
+
+/** Strictly sanitized, secret-free summary of a correlated ACP session/prompt rejection. */
+export interface TurnErrorInfo {
+  kind: TurnErrorKind;
+  method: "session/prompt";
+  phase: "rejected";
+  code: number | null;
+}
+
 export type WorkerEvent =
   | { type: "session"; session_id: string }
   | {
@@ -283,7 +293,7 @@ export type WorkerEvent =
   | { type: "turn_started"; native_turn_id: string; input_id?: string }
   /** Only the private turn log may serialize detail. Never write it to shared logs or SQLite. */
   | { type: "activity"; native_turn_id: string; kind: TurnActivity; read?: import("../worker-view.js").ObservedRead; activity_id?: string; detail?: { tool?: string; text?: string } }
-  | { type: "turn_completed"; native_turn_id: string; outcome: "success" | "error" | "interrupted" }
+  | { type: "turn_completed"; native_turn_id: string; outcome: "success" | "error" | "interrupted"; error?: TurnErrorInfo }
   /** The summary is one short line; detail is the whole native request, as a human reviews it. */
   | { type: "approval_requested"; native_request_id: string; tool: string; summary: string; detail: string }
   /** A permission request refused and cancelled directly by the adapter without offering an answer. */
