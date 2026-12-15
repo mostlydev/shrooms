@@ -21,6 +21,7 @@
     reconfirm: { tag: "Reconfirm", cls: "reconfirm", path: "M8 1 15 14H1Z" },
     lost_agent: { tag: "Lost", cls: "lost", path: "M2 6h12v4H2z" },
     long_tool: { tag: "Long tool", cls: "long-tool", path: "M5 1h6l4 4v6l-4 4H5l-4-4V5z" },
+    model_silence: { tag: "Model silent", cls: "model-silence", path: "M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1zm-1 3h2v5H7zm0 6h2v2H7z" },
     queued_input: { tag: "Waiting input", cls: "queued-input", path: "M1 2h14v3H1zM1 7h10v3H1zM1 12h6v3H1z" },
     held_delivery: { tag: "Delivery held", cls: "held-delivery", path: "M1 3h14v10H1zM1 3l7 6 7-6" }
   };
@@ -1920,7 +1921,7 @@
   }
   function workerArgs(workerId) { return { worker_id: workerId }; }
 
-  var WORKER_NEED_KINDS = { held_worker: true, long_tool: true, queued_input: true, held_delivery: true };
+  var WORKER_NEED_KINDS = { held_worker: true, long_tool: true, model_silence: true, queued_input: true, held_delivery: true };
 
   /** Arguments for a one-click action named by a need, or null when the need does not say enough. */
   function needArgs(need, name) {
@@ -6914,7 +6915,7 @@
     var draggable = actionAvailable("keeper.assign");
     // A hold can belong to a worker that has not joined yet. A long tool can still look busy in the roster.
     var attentionRooms = new Set(list(data.needs).filter(function (need) {
-      return need && need.room_id && (need.kind === "held_worker" || need.kind === "long_tool" || need.kind === "queued_input" || need.kind === "held_delivery");
+      return need && need.room_id && (need.kind === "held_worker" || need.kind === "long_tool" || need.kind === "model_silence" || need.kind === "queued_input" || need.kind === "held_delivery");
     }).map(function (need) { return need.room_id; }));
     var sig = stageSignature(area, orbits, attentionRooms);
     if (sig !== null && sig === ui.lastStageSig && ui.layout && (stageEl.children || []).length > 0) {
@@ -12771,6 +12772,10 @@
         statusSub = statusSub + " · holds stick";
       }
       if (queued) statusSub = statusSub + " · " + queuedText(queued);
+      var rowWorker = workerFor(agent);
+      if (agent.auto_interrupt_stalled || (rowWorker && rowWorker.auto_interrupt_stalled)) {
+        statusSub = statusSub + " · auto-interrupt";
+      }
       nameCol.appendChild(el("span", "row-state is-" + state, statusSub));
       left.appendChild(nameCol);
       row.appendChild(left);
@@ -12850,7 +12855,7 @@
         info.appendChild(harnessMark({ harness: worker.harness || "" }));
         var col = el("span", "row-name-col");
         col.appendChild(el("span", "row-name", str(worker.id)));
-        col.appendChild(el("span", "row-state", unlinkedWorkerLabel(worker)));
+        col.appendChild(el("span", "row-state", unlinkedWorkerLabel(worker) + (worker.auto_interrupt_stalled ? " · auto-interrupt" : "")));
         info.appendChild(col);
         line.appendChild(info);
         var target = { kind: "worker", room: room.id, id: worker.id, label: worker.id };
