@@ -928,6 +928,57 @@ describe("G10 model-silence notices and opt-in bounded auto-interrupt", () => {
     expect(h.interruptArgs).toEqual([hungTurnId]);
   });
 
+  test("post-await performInterrupt revalidates same turn/session/safe room before unconfirmed advice, preserves dispatch silence in audit, and never double-cancels", async () => {
+    for (const duringAwait of ["progress", "permission", "success", "restart"] as const) {
+      let onDuring!: (h: StallFakeHandle) => void;
+      const f = createSetup({
+        autoInterrupt: true,
+        handleBehavior: {
+          onInterrupt: async (h): Promise<"unconfirmed"> => {
+            onDuring(h);
+            return "unconfirmed";
+          }
+        }
+      });
+      await f.boot();
+      onDuring = (h) => {
+        if (duringAwait === "progress") {
+          h.emit({ type: "activity", native_turn_id: h.activeTurn!, kind: "text", detail: { text: "resumed during cancel" } });
+        } else if (duringAwait === "permission") {
+          h.emit({ type: "activity", native_turn_id: h.activeTurn!, kind: "permission_requested", activity_id: "perm-await" });
+        } else if (duringAwait === "success") {
+          const id = h.activeTurn!;
+          h.activeTurn = null;
+          h.emit({ type: "turn_completed", native_turn_id: id, outcome: "success" });
+        } else {
+          f.store.requestRestart(f.worker_id, false, "human:operator", f.at());
+        }
+      };
+
+      await f.server.submit(f.worker_id, "slow turn", "start_turn", "operator");
+      const turnId = f.getHandle().activeTurn!;
+      f.advance(5 * MINUTES);
+      await f.server.noticeWorkerAttention();
+
+      // Cancel ran once; audit captured the original >=5m dispatch silence (never 0s); ZERO stale --or-restart advice sent.
+      expect(f.getHandle().interruptArgs).toEqual([turnId]);
+      expect(f.wakes).toEqual([]);
+      const audits = f.store.db.prepare<[string], { detail: string }>(
+        "SELECT detail FROM audit WHERE worker_id = ? AND action = 'worker_stall_interrupt'"
+      ).all(f.worker_id);
+      expect(audits).toHaveLength(1);
+      expect(JSON.parse(audits[0]!.detail).silent_ms).toBeGreaterThanOrEqual(5 * MINUTES);
+
+      if (duringAwait === "progress") {
+        // If the same turn later goes silent for another 5m, attemptedCancel stays true -> NO second cancel, one notice only.
+        f.advance(5 * MINUTES);
+        await f.server.noticeWorkerAttention();
+        expect(f.getHandle().interruptArgs).toEqual([turnId]);
+        expect(f.wakes).toHaveLength(1);
+      }
+    }
+  });
+
   test("separate explicit --or-restart restarts on the exact same session, delivers queued room envelope once, and never replays uncertain work", async () => {
     const f = createSetup({
       autoInterrupt: true,

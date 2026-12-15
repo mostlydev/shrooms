@@ -1169,7 +1169,8 @@ export class Server {
   private checkStallNoticeEligible(
     workerId: string,
     handle: WorkerHandle,
-    expectedObservation: TurnObservation
+    expectedObservation: TurnObservation,
+    scope?: { expectedSessionId?: string | null; expectedRoomId?: string }
   ): { spec: WorkerSpec; turn: TurnObservation; roomId: string } | null {
     if (this.shuttingDown || this.handles.get(workerId) !== handle) return null;
     if (this.stopping.has(workerId) || this.probeUnknown.has(workerId)) return null;
@@ -1178,6 +1179,8 @@ export class Server {
     const spec = JSON.parse(worker.spec_json) as WorkerSpec;
     if (spec.keeper) return null;
     if (this.reportedState.get(workerId) !== "busy") return null;
+    const sessionId = handle.sessionId();
+    if (scope?.expectedSessionId !== undefined && sessionId !== scope.expectedSessionId) return null;
     const turn = this.turnObservation.get(workerId);
     if (!turn || turn !== expectedObservation || turn.phase !== "model") return null;
     if (!modelSilenceOverdue(turn.startedAt, turn.lastProgressAt, turn.phase, DEFAULT_MODEL_SILENCE_NOTICE_MS, this.now().getTime())) {
@@ -1188,13 +1191,15 @@ export class Server {
       const safe = this.bridge.workerAttentionRoomSafe({
         cwd: spec.cwd,
         harness: spec.harness,
-        session_id: handle.sessionId(),
+        session_id: sessionId,
         pid: handle.pid,
         process_started_at: handle.processStartedAt
       });
       if (!safe) return null;
+      if (scope?.expectedRoomId !== undefined && safe.room_id !== scope.expectedRoomId) return null;
       return { spec, turn, roomId: safe.room_id };
     }
+    if (scope?.expectedRoomId !== undefined) return null;
     return { spec, turn, roomId: "" };
   }
 
@@ -1306,9 +1311,12 @@ export class Server {
         };
         if (!sameTurnEpisode) this.stallEpisodes.set(workerId, episode);
 
-        const emitNoticeOnly = (outcomeOverride?: "interrupted" | "unconfirmed" | "unsupported"): boolean => {
+        const emitNoticeOnly = (
+          outcomeOverride?: "interrupted" | "unconfirmed" | "unsupported",
+          options?: { expectedSessionId?: string | null; expectedRoomId?: string; skipAudit?: boolean }
+        ): boolean => {
           if (episode.noticeSent) return false;
-          const eligible = this.checkStallNoticeEligible(workerId, handle, turn);
+          const eligible = this.checkStallNoticeEligible(workerId, handle, turn, options);
           if (!eligible) return false;
           const queueNow = this.waitingInputsForNotice(workerId, generation, handle, bridge);
           const silentMs = ageMs(eligible.turn.lastProgressAt, this.now().getTime());
@@ -1324,14 +1332,16 @@ export class Server {
           if (accepted) {
             episode.noticeSent = true;
             emittedStallNotice = true;
-            this.store.audit(this.at(), "server", "worker_stall_notice", workerId, {
-              generation,
-              stall_key: episode.key,
-              silent_ms: silentMs,
-              queued_inputs: queueNow.count,
-              auto_interrupt: false,
-              ...(outcome ? { outcome } : {})
-            });
+            if (!options?.skipAudit) {
+              this.store.audit(this.at(), "server", "worker_stall_notice", workerId, {
+                generation,
+                stall_key: episode.key,
+                silent_ms: silentMs,
+                queued_inputs: queueNow.count,
+                auto_interrupt: false,
+                ...(outcome ? { outcome } : {})
+              });
+            }
           }
           return accepted;
         };
@@ -1375,13 +1385,21 @@ export class Server {
                 if (liveness !== "gone") emitNoticeOnly();
               } else {
                 this.interrupting.add(workerId);
+                let dispatchLastProgressAt = afterProbe.turn.lastProgressAt;
+                let dispatchSilentMs = ageMs(dispatchLastProgressAt, this.now().getTime());
                 let result: { outcome: InterruptOutcome; error: string | null; fenced?: boolean };
                 try {
                   result = await this.performInterrupt(
                     workerId,
                     handle,
                     afterProbe.nativeId,
-                    () => Boolean(this.checkStallAutoInterruptFence({ ...fenceInput, ownsInterrupting: true }))
+                    () => {
+                      const verified = this.checkStallAutoInterruptFence({ ...fenceInput, ownsInterrupting: true });
+                      if (!verified) return false;
+                      dispatchLastProgressAt = verified.turn.lastProgressAt;
+                      dispatchSilentMs = ageMs(dispatchLastProgressAt, this.now().getTime());
+                      return true;
+                    }
                   );
                 } finally {
                   this.interrupting.delete(workerId);
@@ -1391,12 +1409,11 @@ export class Server {
                 } else {
                   episode.attemptedCancel = true;
                   if (result.outcome !== "not_busy") episode.cancelOutcome = result.outcome;
-                  const postSilentMs = ageMs(afterProbe.turn.lastProgressAt, this.now().getTime());
                   const queueNow = this.waitingInputsForNotice(workerId, generation, handle, bridge);
                   this.store.audit(this.at(), "server", "worker_stall_interrupt", workerId, {
                     generation,
                     stall_key: episode.key,
-                    silent_ms: postSilentMs,
+                    silent_ms: dispatchSilentMs,
                     queued_inputs: queueNow.count,
                     outcome: result.outcome
                   });
@@ -1407,20 +1424,36 @@ export class Server {
                       }
                     }
                     if (!this.shuttingDown && this.handles.get(workerId) === handle) this.drain(workerId);
-                  }
-                  if (result.outcome !== "not_busy" && !episode.noticeSent) {
-                    const accepted = deliver({
-                      kind: "model_silence",
-                      key: episode.key,
-                      started_at: afterProbe.turn.lastProgressAt,
-                      age_ms: postSilentMs,
-                      ...(queueNow.count ? { count: queueNow.count } : {}),
-                      auto_interrupt_outcome: result.outcome
-                    });
-                    if (accepted) {
-                      episode.noticeSent = true;
-                      emittedStallNotice = true;
+                    const sameOriginalSafeScope = !this.shuttingDown &&
+                      this.handles.get(workerId) === handle &&
+                      handle.sessionId() === sessionId &&
+                      bridge.workerAttentionRoomSafe?.({
+                        cwd,
+                        harness,
+                        session_id: sessionId,
+                        pid: handle.pid,
+                        process_started_at: handle.processStartedAt
+                      })?.room_id === safeRoom!.room_id;
+                    if (!episode.noticeSent && sameOriginalSafeScope) {
+                      const accepted = deliver({
+                        kind: "model_silence",
+                        key: episode.key,
+                        started_at: dispatchLastProgressAt,
+                        age_ms: dispatchSilentMs,
+                        ...(queueNow.count ? { count: queueNow.count } : {}),
+                        auto_interrupt_outcome: "interrupted"
+                      });
+                      if (accepted) {
+                        episode.noticeSent = true;
+                        emittedStallNotice = true;
+                      }
                     }
+                  } else if (result.outcome === "unconfirmed" || result.outcome === "unsupported") {
+                    emitNoticeOnly(result.outcome, {
+                      expectedSessionId: sessionId,
+                      expectedRoomId: safeRoom!.room_id,
+                      skipAudit: true
+                    });
                   }
                 }
               }
