@@ -2973,6 +2973,7 @@
     ui.goalListScroll = 0;
     ui.goalCriteriaOpen.clear();
     ui.showRoster = false;
+    clearNoticesScopedState();
     // G59: fresh open or reopen evicts ordinary saved pause/page and starts Following at newest.
     readingPositions.delete(roomId);
     // G50: Focus by default on all viewports, with Map one click away.
@@ -3447,6 +3448,7 @@
     ui.goalListScroll = 0;
     ui.goalCriteriaOpen.clear();
     ui.showRoster = false;
+    clearNoticesScopedState();
     ui.keeperAlias = null;
     ui.memberId = null;
     ui.showMap = false;
@@ -3752,6 +3754,7 @@
     ui.goalListScroll = 0;
     ui.goalCriteriaOpen.clear();
     ui.showRoster = false;
+    clearNoticesScopedState();
     ui.keeperAlias = null;
     ui.memberId = null;
     ui.showMap = false;
@@ -3864,6 +3867,7 @@
       ui.showRoster = false;
       ui.inviteRoom = null;
       ui.inviteOpener = null;
+      clearNoticesScopedState();
     }
     var view = composeView();
     var draftKey = view ? composeDraftKey(view) : null;
@@ -5708,7 +5712,10 @@
       if (!open) ui.blockerSends.delete(key);
     });
     var pendingConfirm = ui.dockConfirm;
-    var validConfirm = pendingConfirm && actionAvailable(pendingConfirm.action) && needs.some(function (need) {
+    var confirmSurfaceOk = !pendingConfirm || pendingConfirm.surface !== "notices" ||
+      (Boolean(ui.roomId) && ui.roomId === pendingConfirm.roomId && ui.roomPanel === "needs");
+    var confirmPool = pendingConfirm && pendingConfirm.surface === "notices" ? list(data.needs) : needs;
+    var validConfirm = pendingConfirm && confirmSurfaceOk && actionAvailable(pendingConfirm.action) && confirmPool.some(function (need) {
       if (!need || need.id !== pendingConfirm.needId || !list(need.actions).includes(pendingConfirm.action)) return false;
       var currentArgs = needArgs(need, pendingConfirm.action);
       return Boolean(currentArgs && sameArgs(currentArgs, pendingConfirm.args));
@@ -5716,8 +5723,9 @@
     if (pendingConfirm && !validConfirm) ui.dockConfirm = null;
 
     var dockAnswering = Boolean(ui.dockAnswer && ui.dockAnswer.surface !== "notices");
-    if (!visit && (dockAnswering || ui.dockConfirm)) ui.showNeeds = true;
-    var canFold = !visit && needs.length > 0 && !dockAnswering && !ui.dockConfirm;
+    var dockConfirming = Boolean(ui.dockConfirm && ui.dockConfirm.surface !== "notices");
+    if (!visit && (dockAnswering || dockConfirming)) ui.showNeeds = true;
+    var canFold = !visit && needs.length > 0 && !dockAnswering && !dockConfirming;
     needsToggle.hidden = false;
     needsToggle.disabled = !canFold;
     if (needsChevron) needsChevron.hidden = !canFold;
@@ -5783,7 +5791,7 @@
       if (heldWorker && str(heldWorker.remedy)) item.title = str(heldWorker.remedy);
       var fieldKey = blocker ? need.id : null;
       var answering = blocker && ui.dockAnswer?.key === fieldKey && ui.dockAnswer.surface === "dock" && actionAvailable("blocker.answer");
-      var confirming = ui.dockConfirm && ui.dockConfirm.needId === need.id ? ui.dockConfirm : null;
+      var confirming = ui.dockConfirm && ui.dockConfirm.surface !== "notices" && ui.dockConfirm.needId === need.id ? ui.dockConfirm : null;
       var actions = el("span", "need-actions");
       var destructive = [];
       list(need.actions).forEach(function (name, actionIndex) {
@@ -5807,9 +5815,9 @@
           button.setAttribute("data-action", name);
           showIntent(button, name, args, actionLabel(name));
           button.addEventListener("click", function () {
-            if (button.disabled) return;
+            if (button.disabled || button.isConnected === false) return;
             ui.dockAnswer = null;
-            ui.dockConfirm = { needId: need.id, action: name, args: args };
+            ui.dockConfirm = { needId: need.id, action: name, args: args, surface: "dock", roomId: room ? room.id : null };
             render();
             focusKey("need-confirm:" + need.id);
           });
@@ -5836,7 +5844,7 @@
       }
       destructive.forEach(function (button) { actions.appendChild(button); });
       if (actions.children.length) item.appendChild(actions);
-      if (confirming) item.appendChild(dockConfirmBox(need, confirming));
+      if (confirming) item.appendChild(dockConfirmBox(need, confirming, "dock"));
       if (blocker) {
         var detail = dockBlockerBody(fieldKey, blocker, summary);
         if (detail) item.appendChild(detail);
@@ -5846,9 +5854,14 @@
     });
     needsList.scrollTop = scroll;
     if (answer && !validAnswer && active === "field:" + answer.key) focusKey("needs-heading");
-    if (pendingConfirm && !validConfirm &&
-        (active === "need-confirm:" + pendingConfirm.needId || active === "need-cancel:" + pendingConfirm.needId)) {
-      focusKey("needs-heading");
+    if (pendingConfirm && !validConfirm) {
+      if (pendingConfirm.surface === "notices") {
+        if (active === "room-notice-confirm:" + pendingConfirm.needId || active === "room-notice-cancel:" + pendingConfirm.needId) {
+          focusKey("tab-notices");
+        }
+      } else if (active === "need-confirm:" + pendingConfirm.needId || active === "need-cancel:" + pendingConfirm.needId) {
+        focusKey("needs-heading");
+      }
     }
   }
 
@@ -5871,29 +5884,53 @@
     return { before: summary ? summary + " " : "", command: command, after: "" };
   }
 
-  function dockConfirmBox(need, confirm) {
+  function isLiveDockConfirm(confirm, expectedSurface) {
+    if (!confirm || ui.dockConfirm !== confirm) return false;
+    var surface = confirm.surface || "dock";
+    if (expectedSurface && surface !== expectedSurface) return false;
+    if (surface === "notices") {
+      if (!ui.roomId || ui.roomId !== confirm.roomId || ui.roomPanel !== "needs") return false;
+    } else if (!ui.visit && sheetOpen() && viewport().w < 900) {
+      return false;
+    }
+    if (!actionAvailable(confirm.action)) return false;
+    return list(data.needs).some(function (liveNeed) {
+      if (!liveNeed || liveNeed.id !== confirm.needId || !list(liveNeed.actions).includes(confirm.action)) return false;
+      var currentArgs = needArgs(liveNeed, confirm.action);
+      return Boolean(currentArgs && sameArgs(currentArgs, confirm.args));
+    });
+  }
+
+  function dockConfirmBox(need, confirm, surface) {
+    var boxSurface = surface || confirm.surface || "dock";
+    var confirmKey = boxSurface === "notices" ? "room-notice-confirm:" + need.id : "need-confirm:" + need.id;
+    var cancelKey = boxSurface === "notices" ? "room-notice-cancel:" + need.id : "need-cancel:" + need.id;
+    var returnKey = boxSurface === "notices"
+      ? "room-notice-action:" + need.id + ":" + confirm.action
+      : "need-action:" + need.id + ":" + confirm.action;
     var box = el("div", "need-detail need-confirm");
     box.appendChild(el("p", "need-confirm-text", confirmPrompt(confirm.action, confirm.args)));
     var row = el("div", "need-confirm-actions");
     var go = el("button", "pill-btn is-primary", shortLabel(confirm.action));
     go.type = "button";
     go.setAttribute("data-confirm-action", confirm.action);
-    keep(go, "need-confirm:" + need.id);
+    keep(go, confirmKey);
     go.addEventListener("click", function () {
+      if (go.disabled || go.isConnected === false || !isLiveDockConfirm(confirm, boxSurface)) return;
       var args = confirm.args;
       var action = confirm.action;
       ui.dockConfirm = null;
       requestAction(action, args, null, { preconfirmed: true });
-      focusKey("need-action:" + need.id + ":" + action);
+      if (!focusKey(returnKey) && boxSurface === "notices") focusKey("tab-notices");
     });
     var cancel = el("button", "pill-btn", "Cancel");
     cancel.type = "button";
-    keep(cancel, "need-cancel:" + need.id);
+    keep(cancel, cancelKey);
     cancel.addEventListener("click", function () {
-      var action = confirm.action;
+      if (cancel.disabled || cancel.isConnected === false || ui.dockConfirm !== confirm || (confirm.surface || "dock") !== boxSurface) return;
       ui.dockConfirm = null;
       render();
-      focusKey("need-action:" + need.id + ":" + action);
+      if (!focusKey(returnKey) && boxSurface === "notices") focusKey("tab-notices");
     });
     row.appendChild(go);
     row.appendChild(cancel);
@@ -12865,6 +12902,11 @@
     return null;
   }
 
+  function clearNoticesScopedState() {
+    if (ui.dockAnswer && ui.dockAnswer.surface === "notices") ui.dockAnswer = null;
+    if (ui.dockConfirm && ui.dockConfirm.surface === "notices") ui.dockConfirm = null;
+  }
+
   function hideRoomPanel(restoreFocus) {
     var prev = ui.roomPanel;
     if (!prev) return false;
@@ -12874,8 +12916,9 @@
     ui.field = null;
     ui.inviteRoom = null;
     ui.inviteOpener = null;
-    if (ui.dockAnswer && ui.dockAnswer.surface === "notices" && ui.roomId && ui.dockAnswer.roomId === ui.roomId && !ui.visit) {
-      ui.dockAnswer = null;
+    if (!ui.visit) clearNoticesScopedState();
+    else {
+      if (ui.dockConfirm && ui.dockConfirm.surface === "notices") ui.dockConfirm = null;
     }
     render();
     if (restoreFocus) {
@@ -12890,8 +12933,9 @@
       hideRoomPanel(true);
       return;
     }
-    if (panel !== "needs" && ui.dockAnswer && ui.dockAnswer.surface === "notices" && ui.roomId && ui.dockAnswer.roomId === ui.roomId && !ui.visit) {
-      ui.dockAnswer = null;
+    if (panel !== "needs") {
+      if (!ui.visit) clearNoticesScopedState();
+      else if (ui.dockConfirm && ui.dockConfirm.surface === "notices") ui.dockConfirm = null;
     }
     ui.roomPanel = panel;
     ui.selectedGoalKey = null;
@@ -12973,17 +13017,24 @@
     var all = roomAllOpenGoals(room);
     if (!all.length) {
       ui.selectedGoalKey = null;
+      if (ui.field && ui.field.indexOf("goal:") === 0) ui.field = null;
       listEl.appendChild(emptyNote("No open goals in this room."));
-      return;
+      return "empty";
     }
     var selected = ui.selectedGoalKey
       ? all.find(function (entry) { return entry.key === ui.selectedGoalKey; }) || null
       : null;
     if (ui.selectedGoalKey && !selected) {
       ui.selectedGoalKey = null;
+      if (ui.field && ui.field.indexOf("goal:") === 0) ui.field = null;
     }
     var activeEntry = selected || (all.length === 1 ? all[0] : null);
     if (activeEntry) {
+      if (!selected) ui.selectedGoalKey = activeEntry.key;
+      var expectedField = activeEntry.kind === "local" ? "goal:" + activeEntry.goal.id : null;
+      if (ui.field && ui.field.indexOf("goal:") === 0 && ui.field !== expectedField) {
+        ui.field = null;
+      }
       if (all.length > 1) {
         subhead.hidden = false;
         var back = el("button", "room-fly-back");
@@ -12995,8 +13046,9 @@
         subhead.appendChild(back);
       }
       listEl.appendChild(renderGoalDetail(room, activeEntry));
-      return;
+      return "detail:" + activeEntry.key;
     }
+    if (ui.field && ui.field.indexOf("goal:") === 0) ui.field = null;
     all.forEach(function (entry) {
       var row = el("button", "room-goal-row");
       row.type = "button";
@@ -13024,6 +13076,7 @@
       });
       listEl.appendChild(row);
     });
+    return "list";
   }
 
   function renderNoticeItem(room, need, index) {
@@ -13057,7 +13110,9 @@
     if (heldWorker && str(heldWorker.remedy)) item.title = str(heldWorker.remedy);
     var fieldKey = blocker ? need.id : null;
     var answering = blocker && ui.dockAnswer?.key === fieldKey && ui.dockAnswer.surface === "notices" && actionAvailable("blocker.answer");
-    var confirming = ui.dockConfirm && ui.dockConfirm.needId === need.id ? ui.dockConfirm : null;
+    var confirming = ui.dockConfirm && ui.dockConfirm.surface === "notices" && ui.dockConfirm.roomId === room.id && ui.dockConfirm.needId === need.id
+      ? ui.dockConfirm
+      : null;
     var actions = el("span", "need-actions");
     var destructive = [];
     list(need.actions).forEach(function (name, actionIndex) {
@@ -13088,11 +13143,11 @@
         button.setAttribute("data-action", name);
         showIntent(button, name, args, actionLabel(name));
         button.addEventListener("click", function () {
-          if (button.disabled) return;
+          if (button.disabled || button.isConnected === false) return;
           ui.dockAnswer = null;
-          ui.dockConfirm = { needId: need.id, action: name, args: args };
+          ui.dockConfirm = { needId: need.id, action: name, args: args, surface: "notices", roomId: room.id };
           render();
-          focusKey("need-confirm:" + need.id);
+          focusKey("room-notice-confirm:" + need.id);
         });
       } else {
         var holdReason = need.hold && need.hold.reason;
@@ -13107,7 +13162,7 @@
     });
     destructive.forEach(function (button) { actions.appendChild(button); });
     if (actions.children.length) item.appendChild(actions);
-    if (confirming) item.appendChild(dockConfirmBox(need, confirming));
+    if (confirming) item.appendChild(dockConfirmBox(need, confirming, "notices"));
     if (blocker) {
       var detail = dockBlockerBody(fieldKey, blocker, summary);
       if (detail) item.appendChild(detail);
@@ -15399,8 +15454,9 @@
         var subhead = el("div", "room-fly-subhead");
         subhead.hidden = true;
         var flyList = el("div", "room-fly-list");
+        var flySubScope = ui.roomPanel;
         if (ui.roomPanel === "goals") {
-          buildGoalsFly(room, subhead, flyList);
+          flySubScope = buildGoalsFly(room, subhead, flyList);
         } else if (ui.roomPanel === "needs") {
           flyList.appendChild(noticesTabBlock(room));
         } else if (ui.roomPanel === "members") {
@@ -15428,7 +15484,7 @@
         fly.appendChild(subhead);
         fly.appendChild(flyList);
         sheetBody.appendChild(fly);
-        var nextFlyScope = room.id + "|" + ui.roomPanel + "|" + (ui.selectedGoalKey || "");
+        var nextFlyScope = room.id + "|" + ui.roomPanel + "|" + flySubScope;
         ui.roomFlyListEl = flyList;
         ui.roomFlyScope = nextFlyScope;
         flyList.scrollTop = prevFlyScope === nextFlyScope ? flyScroll : 0;
@@ -15700,6 +15756,24 @@
     return false;
   }
 
+  function dockConfirmOwnsEscape(event) {
+    var c = ui.dockConfirm;
+    if (!c) return false;
+    if (c.surface === "notices") {
+      return Boolean(ui.roomId && ui.roomId === c.roomId && ui.roomPanel === "needs" && keyed.get("room-notice-row:" + c.needId));
+    }
+    if (!ui.visit && sheetOpen() && viewport().w < 900) return false;
+    var row = keyed.get("need-row:" + c.needId);
+    if (!row) return false;
+    if (ui.roomId && ui.roomPanel) {
+      var source = (event && event.target && event.target !== doc && event.target !== body)
+        ? event.target
+        : doc.activeElement;
+      return containsNode(row, source);
+    }
+    return true;
+  }
+
   function dockAnswerOwnsEscape(event) {
     var ans = ui.dockAnswer;
     if (!ans) return false;
@@ -15858,14 +15932,17 @@
       focusKey("open-" + fieldKey);
       return;
     }
-    if (ui.dockConfirm) {
+    if (dockConfirmOwnsEscape(event)) {
       if (typeof event.preventDefault === "function") event.preventDefault();
       if (typeof event.stopPropagation === "function") event.stopPropagation();
-      var confirmTarget = "room-notice-action:" + ui.dockConfirm.needId + ":" + ui.dockConfirm.action;
-      var dockTarget = "need-action:" + ui.dockConfirm.needId + ":" + ui.dockConfirm.action;
+      var dismissed = ui.dockConfirm;
       ui.dockConfirm = null;
       render();
-      if (!focusKey(confirmTarget)) focusKey(dockTarget);
+      if (dismissed.surface === "notices") {
+        if (!focusKey("room-notice-action:" + dismissed.needId + ":" + dismissed.action)) focusKey("tab-notices");
+      } else {
+        if (!focusKey("need-action:" + dismissed.needId + ":" + dismissed.action)) focusKey("needs-heading");
+      }
       return;
     }
     if (dockAnswerOwnsEscape(event)) {

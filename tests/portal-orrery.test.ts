@@ -12527,3 +12527,124 @@ test("G59 PR-C: compact badge overlay, deduplicated same-keeper name, 1/18 goals
   await t.click(t.byKey("attention-back")!);
   expect(t.dom.byId.get("sheet-title")!.textContent).toBe("info-room");
 });
+
+test("G59 PR-C adversarial guards: sole-goal SSE add/replace keeps G1 draft, resets scroll & stale field; surface-scoped dockConfirm mounts once, blocks stale posts, and scopes Esc", async () => {
+  // 1. Sole G1 -> Resolve + evidence + scroll 112 -> G2 arrives -> G1 & draft stay, Back resets list scroll -> G1 removed leaving G2 -> scroll 0, stale ui.field cleared, Esc folds Goals.
+  {
+    const base = fixtureSnapshot();
+    const g1 = { id: "G1", title: "Sole goal one", done_when: "Criteria 1", status: "open", needs_reconfirm: false, shared_goal_id: null };
+    const g2 = { id: "G2", title: "Second goal two", done_when: "Criteria 2", status: "open", needs_reconfirm: false, shared_goal_id: null };
+    const roomOne = { ...base.rooms[0]!, id: "room-a", name: "alpha", goals: [g1] };
+    const t = await themeWithActions({
+      snapshot: { ...base, rooms: [roomOne], shared_goals: [] } as unknown as ReturnType<typeof fixtureSnapshot>
+    });
+    await t.click(t.byKey("room:room-a")!);
+    await t.click(t.byKey("tab-goals")!);
+    expect(t.byKey("goal-back")).toBeUndefined();
+    expect(t.byKey("open-goal:G1")).toBeDefined();
+    await t.click(t.byKey("open-goal:G1")!);
+    const evField = t.byKey("field:goal:G1")!;
+    evField.value = "verified G1 evidence";
+    for (const fn of evField.listeners.input ?? []) fn({});
+    findAll([t.dom.byId.get("sheet-body")!], hasClass("room-fly-list"))[0]!.scrollTop = 112;
+
+    // 1a. Push SSE adding G2 -> G1 stays visible with Resolve form, evidence draft, scrollTop 112, and Back button!
+    await t.pushFrame("room", { ...roomOne, goals: [g1, g2] });
+    expect(t.byKey("goal-back")).toBeDefined();
+    expect(t.byKey("field:goal:G1")!.value).toBe("verified G1 evidence");
+    expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("room-fly-list"))[0]!.scrollTop).toBe(112);
+    // Explicit Back returns to list at scrollTop 0 (NOT 112).
+    await t.click(t.byKey("goal-back")!);
+    expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("room-goal-row"))).toHaveLength(2);
+    expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("room-fly-list"))[0]!.scrollTop).toBe(0);
+
+    // 1b. Re-open G1, open Resolve, scroll detail to 112, then remove G1 leaving sole G2 -> G2 opens at scrollTop 0, stale ui.field cleared, Esc folds Goals!
+    await t.click(t.byKey("goal-row:local:G1")!);
+    await t.click(t.byKey("open-goal:G1")!);
+    findAll([t.dom.byId.get("sheet-body")!], hasClass("room-fly-list"))[0]!.scrollTop = 112;
+    await t.pushFrame("room", { ...roomOne, goals: [g2] });
+    expect(t.byKey("goal-back")).toBeUndefined();
+    expect(t.dom.byId.get("sheet-body")!.textContent).toContain("Second goal two");
+    expect(t.byKey("field:goal:G1")).toBeUndefined();
+    expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("room-fly-list"))[0]!.scrollTop).toBe(0);
+    for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+    expect(t.byKey("tab-goals")!.attributes.get("aria-expanded")).toBe("false");
+  }
+
+  // 2. Surface-scoped dockConfirm (held_delivery): strictly one .need-confirm on initiating surface,
+  //    cleared on surface switch, zero posts from stale/drifted/hidden controls, and Escape dismisses one visible layer.
+  {
+    const base = fixtureSnapshot();
+    const heldNeed = {
+      id: "held_delivery:room-a:w-1:tok-1",
+      kind: "held_delivery" as const,
+      room_id: "room-a",
+      subject_id: "w-1",
+      summary: 'Worker w-1 missed ack. Run: tt server steer w-1 "Run: tt ack tok-1"',
+      actions: ["worker.ack_reminder"],
+      informational: false,
+      held_delivery: { room_id: "room-a", token: "tok-1", command: 'tt server steer w-1 "Run: tt ack tok-1"' }
+    };
+    const snap = { ...base, needs: [heldNeed] };
+    const actionsWithAck = () => [...FULL_CATALOGUE(), { name: "worker.ack_reminder", confirm: true }];
+    const t = await themeWithActions({ snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>, actions: actionsWithAck });
+
+    // 2a. Open room-a -> Notices -> Send ack reminder: strictly 1 .need-confirm in sheet-body, 0 in needs-list.
+    await t.click(t.byKey("room:room-a")!);
+    await t.click(t.byKey("tab-notices")!);
+    const noticeAckBtn = t.byKey("room-notice-action:held_delivery:room-a:w-1:tok-1:worker.ack_reminder")!;
+    await t.click(noticeAckBtn);
+    expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("need-confirm"))).toHaveLength(1);
+    expect(findAll([t.dom.byId.get("needs-list")!], hasClass("need-confirm"))).toHaveLength(0);
+    // Escape dismisses the Notices confirm and returns focus to the Notices action button while keeping Notices open.
+    for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+    expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("need-confirm"))).toHaveLength(0);
+    expect(t.byKey("tab-notices")!.attributes.get("aria-expanded")).toBe("true");
+    expect(t.dom.document.activeElement).toBe(t.byKey("room-notice-action:held_delivery:room-a:w-1:tok-1:worker.ack_reminder"));
+
+    // 2b. Re-open Notices confirm, capture controls, switch to Members -> confirm clears, stale clicks post nothing, Esc folds Members!
+    await t.click(t.byKey("room-notice-action:held_delivery:room-a:w-1:tok-1:worker.ack_reminder")!);
+    const staleNoticeConfirm = t.byKey("room-notice-confirm:held_delivery:room-a:w-1:tok-1")!;
+    const staleNoticeCancel = t.byKey("room-notice-cancel:held_delivery:room-a:w-1:tok-1")!;
+    await t.click(t.byKey("tab-members")!);
+    expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("need-confirm"))).toHaveLength(0);
+    expect(findAll([t.dom.byId.get("needs-list")!], hasClass("need-confirm"))).toHaveLength(0);
+    const callsBeforeStale = t.calls.length;
+    for (const fn of staleNoticeConfirm.listeners.click ?? []) fn({});
+    for (const fn of staleNoticeCancel.listeners.click ?? []) fn({});
+    await sleep(10);
+    expect(t.calls.length).toBe(callsBeforeStale);
+    for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+    expect(t.byKey("tab-members")!.attributes.get("aria-expanded")).toBe("false");
+
+    // 2c. Open Send ack reminder in global dock -> 1 .need-confirm in needs-list, 0 in sheet-body;
+    //     after args drift on desktop, stale confirm posts nothing; and on phone (390px) with room sheet + Members open,
+    //     a hidden dock confirm neither blocks Esc nor fires from a captured control.
+    await t.click(t.byKey("tab-notices")!);
+    const toggle = t.dom.byId.get("needs-toggle")!;
+    if (toggle.attributes.get("aria-expanded") !== "true") await t.click(toggle);
+    await t.click(t.byKey("need-action:held_delivery:room-a:w-1:tok-1:worker.ack_reminder")!);
+    expect(findAll([t.dom.byId.get("needs-list")!], hasClass("need-confirm"))).toHaveLength(1);
+    expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("need-confirm"))).toHaveLength(0);
+    const dockConfirmBtn = t.byKey("need-confirm:held_delivery:room-a:w-1:tok-1")!;
+    await t.pushFrame("needs", [
+      { ...heldNeed, held_delivery: { room_id: "room-a", token: "tok-2", command: 'tt server steer w-1 "Run: tt ack tok-2"' } }
+    ]);
+    for (const fn of dockConfirmBtn.listeners.click ?? []) fn({});
+    await sleep(10);
+    expect(t.calls.length).toBe(callsBeforeStale);
+
+    const tPhone = await themeWithActions({ width: 390, snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>, actions: actionsWithAck });
+    const pToggle = tPhone.dom.byId.get("needs-toggle")!;
+    if (pToggle.attributes.get("aria-expanded") !== "true") await tPhone.click(pToggle);
+    await tPhone.click(tPhone.byKey("need-action:held_delivery:room-a:w-1:tok-1:worker.ack_reminder")!);
+    const hiddenDockConfirm = tPhone.byKey("need-confirm:held_delivery:room-a:w-1:tok-1")!;
+    await tPhone.click(tPhone.byKey("room:room-a")!);
+    await tPhone.click(tPhone.byKey("tab-members")!);
+    for (const fn of hiddenDockConfirm.listeners.click ?? []) fn({});
+    await sleep(10);
+    expect(tPhone.calls).toHaveLength(0);
+    for (const fn of tPhone.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+    expect(tPhone.byKey("tab-members")!.attributes.get("aria-expanded")).toBe("false");
+  }
+});
