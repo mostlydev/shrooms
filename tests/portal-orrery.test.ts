@@ -1002,13 +1002,13 @@ test("orrery sends each action with the pinned arguments, only when the catalogu
   await click(needButton("goal.confirm"));
   expect(calls.at(-1)).toEqual(["goal.confirm", { room_id: "room-a", goal_id: "g-1" }, { confirmed: false }]);
 
-  // Answering a blocker opens an in-place chat composer (hiding Answer, no Send/Cancel pair).
+  // Answering a blocker opens a full-width in-place reply composer with aligned Send/Cancel buttons.
   const before = calls.length;
   await click(needButton("blocker.answer"));
   expect(calls.length).toBe(before);
   expect(dom.byId.get("sheet")!.hidden).toBe(true);
   expect(byKey("open-blocker:room-a:b-1")).toBeUndefined();
-  expect(byKey("field-send:blocker:room-a:b-1")).toBeUndefined();
+  expect(byKey("field-send:blocker:room-a:b-1")).toBeDefined();
   expect(byKey("field:blocker:room-a:b-1")).toBeDefined();
   expect((dom.document.activeElement as MockNode | null)?.attributes.get("data-key")).toBe("field:blocker:room-a:b-1");
   type(byKey("field:blocker:room-a:b-1")!, "Run the first sample");
@@ -1363,18 +1363,20 @@ test("an action in flight stays disabled across re-renders and is sent once", as
   await t.answer({ ok: true, result: {}, request_id: "r-1" });
   expect(t.needButton("worker.resume").disabled).toBe(false);
 
-  // The same for Send in the compose panel.
+  // In the compose panel, submitting clears the draft immediately with a Sending chip and does not resend empty submits.
   await t.click(t.byKey("room:room-a")!);
   t.type("Status please");
   await t.submit();
   expect(t.calls).toHaveLength(2);
+  expect(t.body.value).toBe("");
+  expect(t.dom.byId.get("compose-deliveries")!.textContent).toContain("Sending");
   await t.pushFrame("room", t.roomFrame());
   await t.resize();
-  expect(t.dom.byId.get("compose-send")!.disabled).toBe(true);
   await t.submit();
   expect(t.calls).toHaveLength(2);
   await t.answer({ ok: true, result: { event_seq: 7, delivery_status: "delivered" }, request_id: "r-2" });
   expect(t.dom.byId.get("compose-send")!.disabled).toBe(false);
+  expect(t.dom.byId.get("compose-deliveries")!.hidden).toBe(true);
   expect(t.body.value).toBe("");
 });
 
@@ -1396,25 +1398,23 @@ test("Try again reuses the same request id until the portal says the retry expir
   await t.click(t.needButton("worker.resume"));
   expect(t.calls[3]!.options).toEqual({ confirmed: false });
 
-  // A message is offered again only while the box holds exactly the words that were sent.
+  // Uncertain message delivery keeps an explicit Try again chip reusing the exact request_id without matching composer text.
   await t.answer({ ok: true, result: {}, request_id: "req-9" });
   await t.click(t.byKey("room:room-a")!);
   const send = t.dom.byId.get("compose-send")!;
   t.type("First words");
   await t.submit();
   await t.answer({ ok: false, code: "unreachable", message: "No answer.", request_id: "req-2", retry: true });
-  expect(send._text).toBe("Try again");
-  expect(t.dom.byId.get("compose-reason")!._text).toContain("It is not known whether this went through");
+  expect(t.body.value).toBe("");
+  expect(t.dom.byId.get("compose-reason")!._text).toContain("Delivery unconfirmed");
   expect(t.dom.byId.get("compose-reason")!._text).not.toContain("did not go through");
-  t.type("First words, edited");
-  expect(send._text).toBe("Send");
-  t.type("First words");
-  expect(send._text).toBe("Try again");
-  await t.submit();
+  const retryChipBtn = findAll([t.dom.byId.get("compose-deliveries")!], n => n.tag === "button" && n._text === "Try again")[0]!;
+  expect(retryChipBtn).toBeDefined();
+  await t.click(retryChipBtn);
   expect(t.calls.at(-1)).toEqual({ name: "room.message", args: { room_id: "room-a", body: "First words" }, options: { confirmed: false, requestId: "req-2" } });
   await t.answer({ ok: false, code: "uncertain", message: "Unknown.", request_id: "req-2", retry: true });
 
-  // Changed words are a new request: they are what is sent, without the old id.
+  // New words typed in composer are a fresh request without the old id.
   t.type("Other words");
   await t.submit();
   expect(t.calls.at(-1)).toEqual({ name: "room.message", args: { room_id: "room-a", body: "Other words" }, options: { confirmed: false } });
@@ -1657,12 +1657,13 @@ test("a private message needs a keeper whose inbox the portal identifies, and a 
   await t.submit();
   expect(t.calls[0]).toEqual({ name: "keeper.message", args: { alias: "keeper-one", body: "For the first keeper", inbox: "inbox-one" }, options: { confirmed: false } });
   await t.answer({ ok: false, code: "unreachable", message: "No answer.", request_id: "p-1", retry: true });
-  expect(send._text).toBe("Try again");
+  expect(t.dom.byId.get("compose-deliveries")!.textContent).toContain("Try again");
 
   // Another inbox takes the alias: neither the words nor the request to repeat carry over.
   const keepers = t.snapshot.keepers as Array<Record<string, unknown>>;
   await t.pushFrame("keeper", { ...keepers[0], inbox: "inbox-other" });
   expect(t.body.value).toBe("");
+  expect(t.dom.byId.get("compose-deliveries")!.hidden).toBe(true);
   expect(send._text).toBe("Send");
   t.type("For the first keeper");
   expect(send._text).toBe("Send");
@@ -3516,22 +3517,17 @@ test("Orrery blocker cards clamp long text on demand and answer in place with no
   const t = await loadTheme({ snapshot, act: held.act, actions: FULL_CATALOGUE });
   await t.click(t.byKey("room:room-a")!);
 
-  // Long blocker text starts clamped with a Show more toggle; clicking expands and switches to Show less.
+  // Long blocker text renders full authorized content inline with zero secondary Show more clamp.
   const alertText = () => findAll([t.dom.byId.get("needs-list")!], hasClass("need-body"))[0]!;
-  expect(alertText().className).toContain("is-clamped");
-  expect(t.byKey("blocker-more:blocker:room-a:b-1")!._text).toBe("Show more");
-  await t.click(t.byKey("blocker-more:blocker:room-a:b-1")!);
   expect(alertText().className).not.toContain("is-clamped");
-  expect(t.byKey("blocker-more:blocker:room-a:b-1")!._text).toBe("Show less");
+  expect(alertText().textContent).toContain("Line 4: extra details hidden until expanded with Show more.");
+  expect(t.byKey("blocker-more:blocker:room-a:b-1")).toBeUndefined();
 
-  // Clicking Answer hides the Answer button and opens one chat-style textarea in place (no Send/Cancel buttons).
+  // Clicking Answer hides the Answer button and opens a full-width reply box with Send and Cancel.
   await t.click(t.byKey("open-blocker:room-a:b-1")!);
   expect(t.byKey("open-blocker:room-a:b-1")).toBeUndefined();
-  expect(t.byKey("field-send:blocker:room-a:b-1")).toBeUndefined();
-  const alertEl = findAll([t.dom.byId.get("needs-list")!], hasClass("need"))[0]!;
-  const alertButtons = findAll([alertEl], node => node.tag === "button").map(b => b._text);
-  expect(alertButtons).not.toContain("Send");
-  expect(alertButtons).not.toContain("Cancel");
+  expect(t.byKey("field-send:blocker:room-a:b-1")).toBeDefined();
+  expect(t.byKey("field-cancel:blocker:room-a:b-1")).toBeDefined();
   const area = t.byKey("field:blocker:room-a:b-1")!;
   expect(area).toBeDefined();
 
@@ -3815,7 +3811,7 @@ test("dock blocker shows its question once while keeping distinct details, and d
   expect(bodyNodes).toHaveLength(1);
   expect(bodyNodes[0]!._text).toBe("Both are ready; only one can go first.");
 
-  // Long multi-line body starting with its title stays clamped on the remaining lines and supports Show more + document Escape.
+  // Long multi-line body starting with its title renders full remaining lines inline (no second Show more clamp) + document Escape.
   const longDetailRoom = {
     ...snapshot.rooms[0],
     blockers: [{
@@ -3826,20 +3822,18 @@ test("dock blocker shows its question once while keeping distinct details, and d
   await t.pushFrame("room", longDetailRoom);
   const longBodyNode = findAll([t.dom.byId.get("needs-list")!], hasClass("need-body"))[0]!;
   expect(longBodyNode._text.startsWith("Line 2: alpha runs fast.")).toBe(true);
+  expect(longBodyNode._text).toContain("Line 5: extra context.");
   expect(longBodyNode._text).not.toContain("Choose which sample runs first");
-  expect(longBodyNode.className).toContain("is-clamped");
+  expect(longBodyNode.className).not.toContain("is-clamped");
 
-  // Open room sheet, open dock Answer, type draft, move focus to Show more, then press document Escape.
+  // Open room sheet, open dock Answer, type draft, move focus to Cancel button inside dock row, then press document Escape.
   await t.click(t.byKey("room:room-a")!);
   expect(t.dom.byId.get("sheet-title")!._text).toBe("alpha");
   await t.click(t.byKey("open-blocker:room-a:b-1")!);
   const field = t.byKey("field:blocker:room-a:b-1")!;
   field.value = "Run alpha first";
   for (const fn of field.listeners.input ?? []) fn();
-  const moreBtn = t.byKey("blocker-more:blocker:room-a:b-1")!;
-  moreBtn.focus();
-  await t.click(moreBtn);
-  expect(t.byKey("blocker-more:blocker:room-a:b-1")!._text).toBe("Show less");
+  t.byKey("field-cancel:blocker:room-a:b-1")!.focus();
 
   // Document-level Escape dismisses the dock reply, restores Answer with focus, and keeps the room sheet open.
   for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
@@ -3853,7 +3847,7 @@ test("dock blocker shows its question once while keeping distinct details, and d
   // Reopening Answer starts with a cleared draft; pressing Escape from inside the dock row dismisses reply while keeping sheet open.
   await t.click(t.byKey("open-blocker:room-a:b-1")!);
   expect(t.byKey("field:blocker:room-a:b-1")!.value).toBe("");
-  t.byKey("blocker-more:blocker:room-a:b-1")!.focus();
+  t.byKey("field-cancel:blocker:room-a:b-1")!.focus();
   for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
   await sleep(10);
   expect(t.dom.byId.get("focus-layer")!.hidden).toBe(false);
@@ -11709,4 +11703,142 @@ test("G59 PR-A: stale room history fencing (both orders + retry), rAF pin/scroll
     flushRaf();
     expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("true");
   }
+});
+
+test("G59 PR-B: dock chevron header, overdue blocker dedup without secondary Show more, and exact-request prompt draft clear with safe retry/restore", async () => {
+  const base = fixtureSnapshot();
+  const title = "Approve the release checklist?";
+  const body = `${title}\n\nSecond paragraph with full details and a long token ${"ab".repeat(32)}.\n\nThird paragraph must show inline without a second Show more button.`;
+  const overdueSnap = {
+    ...base,
+    needs: [
+      {
+        ...base.needs[0]!,
+        id: "blocker:room-a:b-1",
+        room_id: "room-a",
+        kind: "blocker",
+        subject_id: "b-1",
+        summary: `${title} · open 20m (no keeper designated)`,
+        actions: ["blocker.answer"]
+      }
+    ],
+    rooms: [
+      {
+        ...base.rooms[0]!,
+        blockers: [{
+          id: "b-1",
+          title,
+          body,
+          author_id: "codex:5e6f7a8b",
+          created_at: "2026-12-15T00:00:00.000Z",
+          goal_id: null,
+          needs_reconfirm: false,
+          overdue: { age_ms: 1200000, age_label: "20m", state: "no_keeper", state_label: "no keeper designated", review_at: null, check_status: "none" }
+        }]
+      },
+      base.rooms[1]!
+    ]
+  };
+  const t = await themeWithActions({ snapshot: overdueSnap as unknown as ReturnType<typeof fixtureSnapshot> });
+
+  // 1. Clickable dock header keeps chevron (never overwrites heading with "Collapse"/"Show all").
+  const toggle = t.dom.byId.get("needs-toggle")!;
+  expect(toggle.textContent).not.toContain("Show all");
+  expect(toggle.textContent).not.toContain("Collapse");
+  expect(toggle.attributes.get("aria-expanded")).toBe("false");
+  await t.click(toggle);
+  expect(toggle.attributes.get("aria-expanded")).toBe("true");
+  expect(t.dom.byId.get("needs-heading")!._text).toBe("1 thing needs you");
+
+  // 2. Overdue blocker card shows room/member/age in .need-meta, crisp title headline, and full inline body ONCE (zero duplicated title, zero Show more).
+  const dockRow = t.byKey("need-row:blocker:room-a:b-1")!;
+  expect(dockRow.textContent).toContain("open 20m · no keeper designated");
+  expect(dockRow.textContent).toContain("codex");
+  const dockBody = findAll([dockRow], hasClass("need-body"))[0]!;
+  expect(dockBody.className).not.toContain("is-clamped");
+  expect(dockBody._text).toContain("Third paragraph must show inline");
+  expect(dockBody._text).not.toContain(title);
+  expect(t.byKey("blocker-more:blocker:room-a:b-1")).toBeUndefined();
+
+  // Room Notices tab also renders full deduplicated blocker inline.
+  await t.click(t.byKey("room:room-a")!);
+  await t.click(t.byKey("tab-notices")!);
+  const noticeBody = findAll([t.byKey("room-notice-row:blocker:room-a:b-1")!], hasClass("need-body"))[0]!;
+  expect(noticeBody._text).toContain("Third paragraph must show inline");
+  expect(noticeBody._text).not.toContain(title);
+  await t.click(t.byKey("tab-conversation")!);
+
+  // 3. Validation refusal NEVER clears draft.
+  t.type("@nobody_exists hi");
+  await t.submit();
+  expect(t.calls).toHaveLength(0);
+  expect(t.body.value).toBe("@nobody_exists hi");
+
+  // 4. Early stream echo + delayed HTTP response while operator retypes IDENTICAL text -> never clears the identical new draft!
+  t.type("Exact same text");
+  await t.submit();
+  expect(t.calls).toHaveLength(1);
+  expect(t.body.value).toBe("");
+  expect(t.dom.byId.get("compose-deliveries")!.hidden).toBe(false);
+  // Stream echo arrives BEFORE HTTP ack, and user retypes the exact same text.
+  await t.pushFrame("message", { room_id: "room-a", message: { ...fixtureMessages()[0]!, seq: 500, body: "Exact same text" } });
+  t.type("Exact same text");
+  await t.answer({ ok: true, result: { event_seq: 500, delivery_status: "delivered" }, request_id: "same-1" });
+  expect(t.body.value).toBe("Exact same text");
+  expect(t.dom.byId.get("compose-deliveries")!.hidden).toBe(true);
+
+  // 5. Two in-flight sends completing in REVERSED order resolve strictly by exact request, never clobbering each other or new typing.
+  t.type("First in flight");
+  await t.submit();
+  t.type("Second in flight");
+  await t.submit();
+  t.type("Third still typing");
+  expect(t.pending).toHaveLength(2);
+  // Complete SECOND before FIRST!
+  const secondResolve = t.pending.pop()!;
+  const firstResolve = t.pending.shift()!;
+  secondResolve({ ok: true, result: { event_seq: 502, delivery_status: "delivered" }, request_id: "rev-2" });
+  await sleep(20);
+  expect(t.body.value).toBe("Third still typing");
+  expect(t.dom.byId.get("compose-deliveries")!.textContent).toContain("First in flight");
+  expect(t.dom.byId.get("compose-deliveries")!.textContent).not.toContain("Second in flight");
+  // Fail FIRST definitively while user is STILL typing "Third still typing" -> MUST NOT overwrite "Third still typing", keeps Not sent chip!
+  firstResolve({ ok: false, code: "room_down", message: "Room closed", request_id: "rev-1" });
+  await sleep(20);
+  expect(t.body.value).toBe("Third still typing");
+  expect(t.dom.byId.get("compose-deliveries")!.textContent).toContain("Not sent");
+  expect(t.dom.byId.get("compose-deliveries")!.textContent).toContain("First in flight");
+  // Switch to room-b -> room-a's failed chip MUST NOT bleed into room-b!
+  await t.click(t.byKey("room:room-b")!);
+  expect(t.dom.byId.get("compose-deliveries")!.hidden).toBe(true);
+  // Back to room-a -> dismiss chip, clear composer, then test auto-restore into original destination when switched away!
+  await t.click(t.byKey("room:room-a")!);
+  const dismissBtn = findAll([t.dom.byId.get("compose-deliveries")!], n => n.tag === "button" && n._text === "Dismiss")[0]!;
+  await t.click(dismissBtn);
+  expect(t.dom.byId.get("compose-deliveries")!.hidden).toBe(true);
+
+  // 6. Definitive failure restores into original room-a draft even while user is viewing room-b (never touching room-b!).
+  t.type("Restore to alpha");
+  await t.submit();
+  expect(t.body.value).toBe("");
+  await t.click(t.byKey("room:room-b")!);
+  t.type("Beta draft safe");
+  await t.answer({ ok: false, code: "room_down", message: "Down", request_id: "fail-restore-1" });
+  expect(t.body.value).toBe("Beta draft safe");
+  await t.click(t.byKey("room:room-a")!);
+  expect(t.body.value).toBe("Restore to alpha");
+
+  // 7. Uncertain failure -> Try again reuses exact request_id -> retry_expired offers explicit Restore without auto-resending.
+  await t.submit();
+  await t.answer({ ok: false, code: "unreachable", message: "Network dropped", request_id: "unc-77", retry: true });
+  expect(t.body.value).toBe("");
+  const tryAgainBtn = findAll([t.dom.byId.get("compose-deliveries")!], n => n.tag === "button" && n._text === "Try again")[0]!;
+  await t.click(tryAgainBtn);
+  expect(t.calls.at(-1)!.options).toEqual({ confirmed: false, requestId: "unc-77" });
+  await t.answer({ ok: false, code: "retry_expired", message: "Expired", request_id: "unc-77" });
+  expect(t.dom.byId.get("compose-deliveries")!.textContent).toContain("Check chat");
+  expect(findAll([t.dom.byId.get("compose-deliveries")!], n => n.tag === "button" && n._text === "Try again")).toHaveLength(0);
+  const restoreBtn = findAll([t.dom.byId.get("compose-deliveries")!], n => n.tag === "button" && n._text === "Restore")[0]!;
+  await t.click(restoreBtn);
+  expect(t.body.value).toBe("Restore to alpha");
 });
