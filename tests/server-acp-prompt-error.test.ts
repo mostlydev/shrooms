@@ -572,7 +572,7 @@ describe("Daemon, persistence, CLI/chat/portal, and reconnect behavior for ACP p
 
   test("preserves stronger holds (bootstrap_failed and existing protocol_error), guards 129-turn eviction/delayed pre-start/duplicates/out-of-order, keeps bootstrap_failed live probe_gone, and stops auth_required from draining", async () => {
     const env = await makeEnv();
-    // 1. Uncorrelated fabricated turn_completed (with or without turn_started and no journal row) MUST NOT hold or persist!
+    // 1. Uncorrelated fabricated turn_completed AND absent ACP turn_started MUST NOT hold, persist, or wedge state to busy!
     env.handle.emit({
       type: "turn_completed",
       native_turn_id: "fabricated-turn",
@@ -588,12 +588,11 @@ describe("Daemon, persistence, CLI/chat/portal, and reconnect behavior for ACP p
     });
     await settle(20);
     expect(env.store.worker("w-grok")!.hold_reason).toBeNull();
+    expect(env.store.latestGeneration("w-grok")!.state).toBe("idle");
     expect(env.store.latestGeneration("w-grok")!.last_turn_error_json).toBeNull();
-    // Clean up non-ACP turn_started("absent") with a normal success completion so worker returns idle.
-    env.handle.emit({ type: "turn_completed", native_turn_id: "absent", outcome: "success" });
 
-    // 2. Eviction guard & stale prior start+rejection: first prompt fails (429), then 129 successful turns evict it from the 128-entry seen ring,
-    //    then both a direct late completion AND a stale turn_started(first)+rejection MUST be ignored (no hold, no completeTurn/outcome clobber)!
+    // 2. Eviction guard & stale prior start+rejection (NO compensating success!): first prompt fails (429), then 129 real turns evict it from the 128-entry seen ring,
+    //    then both a direct late completion AND a stale turn_started(first)+rejection MUST be ignored without wedging state to busy!
     env.handle.submit = async () => "written";
     const first = await env.server.submit("w-grok", "first turn", "start_turn", "room");
     env.handle.emit({ type: "input", input_id: first.input_id, outcome: "uncertain", native_turn_id: first.input_id });
@@ -604,9 +603,9 @@ describe("Daemon, persistence, CLI/chat/portal, and reconnect behavior for ACP p
       error: { kind: "rate_limited", method: "session/prompt", phase: "rejected", code: 429 }
     });
     for (let i = 0; i < 129; i += 1) {
-      const turnId = `ok-turn-${i}`;
-      env.handle.emit({ type: "turn_started", native_turn_id: turnId });
-      env.handle.emit({ type: "turn_completed", native_turn_id: turnId, outcome: "success" });
+      const ok = await env.server.submit("w-grok", `ok ${i}`, "start_turn", "room");
+      env.handle.emit({ type: "turn_started", native_turn_id: ok.input_id, input_id: ok.input_id });
+      env.handle.emit({ type: "turn_completed", native_turn_id: ok.input_id, outcome: "success" });
     }
     env.handle.emit({
       type: "turn_completed",
@@ -621,13 +620,43 @@ describe("Daemon, persistence, CLI/chat/portal, and reconnect behavior for ACP p
       outcome: "error",
       error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32603 }
     });
-    env.handle.emit({ type: "turn_completed", native_turn_id: first.input_id, outcome: "success" });
     await settle(20);
     expect(env.store.worker("w-grok")!.hold_reason).toBeNull();
+    expect(env.store.latestGeneration("w-grok")!.state).toBe("idle");
     expect(env.store.latestGeneration("w-grok")!.last_turn_outcome).toBe("success");
     expect((env.store.db.prepare("SELECT state FROM inputs WHERE input_id = ?").get(first.input_id) as { state: string }).state).toBe("uncertain");
 
-    // 2b. Overlapping refused start B (rejected synchronously OR while A rejects during B's await) MUST preserve A's dispatch proof!
+    // 2a. Duplicate turn_started(A) + rejected completion(A) after A already succeeded MUST NOT wedge busy or block a subsequent B provider_exhausted!
+    {
+      const envStaleStart = await makeEnv();
+      envStaleStart.handle.submit = async () => "written";
+      const a = await envStaleStart.server.submit("w-grok", "turn A", "start_turn", "room");
+      envStaleStart.handle.emit({ type: "turn_started", native_turn_id: a.input_id, input_id: a.input_id });
+      envStaleStart.handle.emit({ type: "turn_completed", native_turn_id: a.input_id, outcome: "success" });
+      // Duplicate stale turn_started(A) + rejected completion(A) -> ignored, worker stays idle!
+      envStaleStart.handle.emit({ type: "turn_started", native_turn_id: a.input_id, input_id: a.input_id });
+      envStaleStart.handle.emit({
+        type: "turn_completed",
+        native_turn_id: a.input_id,
+        outcome: "error",
+        error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32603 }
+      });
+      expect(envStaleStart.store.worker("w-grok")!.hold_reason).toBeNull();
+      expect(envStaleStart.store.latestGeneration("w-grok")!.state).toBe("idle");
+      // Subsequent B pre-start provider_exhausted still holds cleanly!
+      const b = await envStaleStart.server.submit("w-grok", "turn B", "start_turn", "room");
+      envStaleStart.handle.emit({ type: "input", input_id: b.input_id, outcome: "uncertain", native_turn_id: b.input_id });
+      envStaleStart.handle.emit({
+        type: "turn_completed",
+        native_turn_id: b.input_id,
+        outcome: "error",
+        error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32603 }
+      });
+      await until(() => envStaleStart.store.worker("w-grok")?.hold_reason === "provider_exhausted");
+    }
+
+    // 2b. Overlapping refused start B (rejected synchronously OR while A rejects during B's await) MUST preserve A's dispatch proof;
+    //     and out-of-order settle where A's held submit resolves AFTER newer B returns written MUST preserve B's dispatch proof!
     {
       const envOverlapA = await makeEnv();
       let calls = 0;
@@ -671,6 +700,60 @@ describe("Daemon, persistence, CLI/chat/portal, and reconnect behavior for ACP p
       expect((await bPromise).outcome).toBe("rejected");
       await until(() => envOverlapAwait.store.worker("w-grok")?.hold_reason === "provider_exhausted");
       expect(envOverlapAwait.store.latestGeneration("w-grok")!.state).not.toBe("idle");
+    }
+    {
+      // Hold A's submit promise, B returns written, A THEN returns written -> B's proof MUST survive!
+      const envOutOfOrderSettle = await makeEnv();
+      let calls = 0;
+      let releaseA!: () => void;
+      envOutOfOrderSettle.handle.submit = async () => {
+        if (++calls === 1) {
+          await new Promise<void>((resolve) => { releaseA = resolve; });
+          return "written";
+        }
+        return "written";
+      };
+      const aPromise = envOutOfOrderSettle.server.submit("w-grok", "prompt A held", "start_turn", "room");
+      await until(() => typeof releaseA === "function");
+      const b = await envOutOfOrderSettle.server.submit("w-grok", "prompt B newer", "start_turn", "room");
+      expect(b.outcome).toBe("written");
+      releaseA();
+      expect((await aPromise).outcome).toBe("written");
+      envOutOfOrderSettle.handle.emit({ type: "input", input_id: b.input_id, outcome: "uncertain", native_turn_id: b.input_id });
+      envOutOfOrderSettle.handle.emit({
+        type: "turn_completed",
+        native_turn_id: b.input_id,
+        outcome: "error",
+        error: { kind: "provider_exhausted", method: "session/prompt", phase: "rejected", code: -32603 }
+      });
+      await until(() => envOutOfOrderSettle.store.worker("w-grok")?.hold_reason === "provider_exhausted");
+      expect(envOutOfOrderSettle.store.latestGeneration("w-grok")!.state).not.toBe("idle");
+    }
+
+    // 2c. Baseline preservation for all harnesses: non-active completion still completes its own journal row,
+    //     and duplicate bootstrap completion still holds bootstrap_failed when enrollment is missing!
+    {
+      const envBase = await makeEnv();
+      envBase.handle.submit = async () => "accepted";
+      const t1 = await envBase.server.submit("w-grok", "turn 1", "start_turn", "room");
+      envBase.store.updateInput(t1.input_id, "w-grok", 1, "accepted", AT, "native-t1");
+      const t2 = await envBase.server.submit("w-grok", "turn 2", "start_turn", "room");
+      envBase.handle.emit({ type: "turn_started", native_turn_id: t2.input_id, input_id: t2.input_id });
+      // Non-active ordinary completion for native-t1 while t2 is active -> still marks t1 completed without clearing active t2!
+      envBase.handle.emit({ type: "turn_completed", native_turn_id: "native-t1", outcome: "success" });
+      expect(envBase.store.db.prepare("SELECT state, turn_outcome FROM inputs WHERE input_id = ?").get(t1.input_id))
+        .toEqual({ state: "completed", turn_outcome: "success" });
+      expect(envBase.store.latestGeneration("w-grok")!.state).toBe("busy");
+      envBase.handle.emit({ type: "turn_completed", native_turn_id: t2.input_id, outcome: "success" });
+      expect(envBase.store.latestGeneration("w-grok")!.state).toBe("idle");
+
+      // Duplicate bootstrap completion: first completion arrives before inputs row is written (race), second duplicate triggers checkBootstrap -> bootstrap_failed!
+      envBase.handle.emit({ type: "turn_completed", native_turn_id: "boot-race-1", outcome: "error" });
+      expect(envBase.store.worker("w-grok")!.hold_reason).toBeNull();
+      envBase.store.journalInput({ input_id: "boot-race-1", worker_id: "w-grok", generation: 1, mode: "start_turn", source: "bootstrap", created_at: AT });
+      envBase.store.updateInput("boot-race-1", "w-grok", 1, "accepted", AT, "boot-race-1");
+      envBase.handle.emit({ type: "turn_completed", native_turn_id: "boot-race-1", outcome: "error" });
+      expect(envBase.store.worker("w-grok")!.hold_reason).toBe("bootstrap_failed");
     }
 
     // 3. Delayed prior pre-start rejection arriving while the NEXT prompt awaits turn_started MUST be ignored!
