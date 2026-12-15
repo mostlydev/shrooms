@@ -136,7 +136,7 @@ async function sendResolution(runtime: Runtime, parsed: ParsedCommand, target: s
 export const KEEPER_USAGE = [
   "tt keeper inbox [--limit 1..100] [--timeout 0..60s] [--json] (registered session only)",
   "tt keeper list | register <alias> | unregister <alias> | rename <alias> <new-alias>",
-  "tt keeper start <alias> [--harness claude|codex] [--restricted|--full] [--no-remote] | sign-in <alias> (private Codex, macOS only) | stop <alias> | restart <alias>",
+  "tt keeper start <alias> [--harness claude|codex] [--model <id>] [--restricted|--full] [--no-remote] | sign-in <alias> (private Codex, macOS only) | stop <alias> | restart <alias>",
   "tt keeper open <alias> [--harness claude|codex] [--print]",
   "tt keeper set <alias> [--in ROOM] | show [--in ROOM] | clear [--in ROOM]",
   "tt keeper set <alias> --set SET | show --set SET | clear --set SET"
@@ -403,7 +403,7 @@ export async function serverKeeper(
   deps: { insideHarness: () => boolean } = { insideHarness: () => runningInsideHarness() !== null }
 ): Promise<void> {
   if (!alias || rest.length) throw new Error(KEEPER_USAGE);
-  const allowed = action === "start" ? ["harness", "restricted", "full", "no-remote", "json", "text"] : ["json", "text"];
+  const allowed = action === "start" ? ["harness", "model", "restricted", "full", "no-remote", "json", "text"] : ["json", "text"];
   for (const flag of parsed.options.keys()) {
     if (!allowed.includes(flag)) throw new Error(`keeper ${action} takes no --${flag}.\n${KEEPER_USAGE}`);
   }
@@ -418,8 +418,11 @@ export async function serverKeeper(
     const registered = runtime.commands.listKeepers().find(keeper => keeper.alias === name);
     const harness = hasOption(parsed, "harness") ? getStringOption(parsed, "harness") : "claude";
     if (harness !== "claude" && harness !== "codex") throw new Error("Choose --harness claude or codex.");
+    if (parsed.options.get("model") === true) throw new Error("--model needs a model ID.");
+    const rawModel = hasOption(parsed, "model") ? parsed.options.get("model") : undefined;
     const result = startServerKeeper(dataDir, {
       alias, actor, harness, full: hasOption(parsed, "full"), remote: harness === "claude" && !hasOption(parsed, "no-remote"),
+      ...(rawModel !== undefined ? { model: String(rawModel) } : {}),
       registration: registered ? { reachable: registered.reachable } : null,
       roomCovers: folder => runtime.commands.peekRoomForPath({ context_path: folder }).room !== null
     });
@@ -435,10 +438,14 @@ export async function serverKeeper(
 
 export function serverKeeperStartLines(status: "started" | "resumed" | "running" | "sign_in_needed", keeper: ServerKeeper): string[] {
   if (status === "sign_in_needed") return [serverKeeperLine(keeper)];
-  if (keeper.harness === "codex") return [`Codex keeper ${keeper.alias} · ${status} · private profile, read-only, no terminal or remote control.`];
-  const head = status === "running" ? `Keeper ${keeper.alias} is already running on the server.`
-    : status === "resumed" ? `Keeper ${keeper.alias} continues in its own session.`
-      : `Keeper ${keeper.alias} is starting on the server. It registers itself within about a minute; rooms keeper list shows it.`;
+  const modelParts: string[] = [];
+  if (keeper.configured_model) modelParts.push(`configured model ${keeper.configured_model}`);
+  if (keeper.observed_model) modelParts.push(`observed model ${keeper.observed_model}`);
+  const modelNote = modelParts.length ? ` · ${modelParts.join(", ")}` : "";
+  if (keeper.harness === "codex") return [`Codex keeper ${keeper.alias} · ${status}${modelNote} · private profile, read-only, no terminal or remote control.`];
+  const head = status === "running" ? `Keeper ${keeper.alias} is already running on the server${modelNote}.`
+    : status === "resumed" ? `Keeper ${keeper.alias} continues in its own session${modelNote}.`
+      : `Keeper ${keeper.alias} is starting on the server${modelNote}. It registers itself within about a minute; rooms keeper list shows it.`;
   return [
     head,
     keeper.restricted

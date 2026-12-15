@@ -2762,10 +2762,27 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
   transition: box-shadow var(--t-fast), background-color var(--t-fast);
 }
 .keeper-open-name::placeholder { color: var(--text-3); }
-.keeper-open-name:focus, .keeper-open-name:focus-visible {
+.keeper-open-name:focus, .keeper-open-name:focus-visible,
+.keeper-open-harness-select:focus, .keeper-open-harness-select:focus-visible,
+.keeper-open-model-input:focus, .keeper-open-model-input:focus-visible,
+.keeper-open-model-select:focus, .keeper-open-model-select:focus-visible {
   outline: none;
   box-shadow: inset 0 0 0 1.5px var(--accent);
 }
+.keeper-open-model { display: grid; gap: 6px; }
+.keeper-open-harness-select, .keeper-open-model-input, .keeper-open-model-select {
+  width: 100%;
+  box-sizing: border-box;
+  height: var(--h-control);
+  padding: 0 10px;
+  border-radius: var(--r-control);
+  border: none;
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+.keeper-open-model-input::placeholder { color: var(--text-3); }
 .keeper-open-choices, .keeper-open-rooms, .keeper-open-line, .keeper-open-waiting, .keeper-open-starting-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .keeper-open-start {
   height: var(--h-control);

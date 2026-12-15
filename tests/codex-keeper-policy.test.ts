@@ -103,10 +103,10 @@ it.skipIf(process.platform !== "darwin")("names only the initial private thread 
       "thread/read": { thread: opened.thread }, "thread/name/set": {}
     });
     const first = new CodexKeeperSession(spec, f.request);
-    expect(await first.open()).toBe("owned");
+    expect(await first.open()).toEqual({ threadId: "owned", threadModel: null, threadModelSource: "unknown", threadEffort: null });
     first.close();
     const resumed = new CodexKeeperSession({ ...spec, resume_session_id: "owned" }, f.request);
-    expect(await resumed.open()).toBe("owned");
+    expect(await resumed.open()).toEqual({ threadId: "owned", threadModel: null, threadModelSource: "unknown", threadEffort: null });
     expect(f.calls.filter(([method]) => method === "thread/name/set")).toEqual([
       ["thread/name/set", { threadId: "owned", name: "atlas" }]]);
     await expect(new CodexKeeperSession(spec, f.request).open()).rejects.toThrow();
@@ -116,6 +116,155 @@ it.skipIf(process.platform !== "darwin")("names only the initial private thread 
       current: () => true, bind: () => true })).toBeNull();
     expect(f.calls.map(([method]) => method).filter(m => ["thread/start", "thread/resume", "turn/start"].includes(m)))
       .toEqual(["thread/start", "thread/resume"]);
+  } finally {
+    fs.rmSync(state, { recursive: true, force: true });
+  }
+});
+
+it.skipIf(process.platform !== "darwin")("passes starting model on fresh Codex keeper start, respects override/reset precedence on resume, reports only validated returned evidence, and fails without fallback on rejection", async () => {
+  const state = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "keeper-session-model-")));
+  try {
+    const mkProfile = (profile: string) => {
+      const pCwd = createKeeperProfile(state, profile);
+      const dirs = inspectKeeperProfile(state, profile);
+      fs.writeFileSync(path.join(dirs.profile, "auth.json"), "{}", { mode: 0o600 });
+      return { pCwd, dirs };
+    };
+
+    // 1. Fresh start with spec.model; server returns a DIFFERENT model -> reports returned model (never substitutes request!).
+    const p1 = mkProfile("b".repeat(32));
+    const openedDifferent = { ...open, cwd: p1.pCwd, model: "gpt-returned-actual", reasoningEffort: "high", thread: { ...thread, cwd: p1.pCwd } };
+    const f1 = fixture({
+      "config/read": { config, layers: [layers[0], { name: { type: "user", file: p1.dirs.profile + "/config.toml", profile: null }, config: {} }] },
+      "account/read": { account: { type: "chatgpt" } }, "thread/start": openedDifferent, "thread/resume": { ...open, cwd: p1.pCwd, thread: { ...thread, cwd: p1.pCwd } },
+      "thread/read": { thread: openedDifferent.thread }, "thread/name/set": {}
+    });
+    const baseSpec: WorkerSpec = {
+      harness: "codex", worker_id: "keeper-m1", state_dir: state, cwd: p1.pCwd, env: [], model: "gpt-requested",
+      permissions: { harness: "codex", sandbox: "read-only", approval: "on-request" },
+      keeper: { alias: "m1", profile_id: "b".repeat(32), remote_control: false }
+    };
+    const s1 = new CodexKeeperSession(baseSpec, f1.request);
+    expect(await s1.open()).toEqual({
+      threadId: "owned",
+      threadModel: "gpt-returned-actual",
+      threadModelSource: "observed",
+      threadEffort: "high"
+    });
+    const startParams = f1.calls.find(([m]) => m === "thread/start")![1] as Record<string, unknown>;
+    expect(startParams.model).toBe("gpt-requested");
+    s1.close();
+
+    // 2. Exact same-thread resume with spec.model ONLY -> MUST NOT pass spec.model on thread/resume; missing response model -> unknown!
+    const s1Resume = new CodexKeeperSession({ ...baseSpec, resume_session_id: "owned" }, f1.request);
+    expect(await s1Resume.open()).toEqual({
+      threadId: "owned",
+      threadModel: null,
+      threadModelSource: "unknown",
+      threadEffort: null
+    });
+    const resumeParams1 = f1.calls.filter(([m]) => m === "thread/resume")[0]![1] as Record<string, unknown>;
+    expect("model" in resumeParams1).toBe(false);
+    s1Resume.close();
+
+    // 3. Resume with explicit model_override passes it; model_override_reset takes precedence over model_override and spec.model!
+    const s1Override = new CodexKeeperSession({ ...baseSpec, resume_session_id: "owned", model_override: "gpt-override" }, f1.request);
+    await s1Override.open();
+    const resumeParams2 = f1.calls.filter(([m]) => m === "thread/resume")[1]![1] as Record<string, unknown>;
+    expect(resumeParams2.model).toBe("gpt-override");
+    s1Override.close();
+
+    const s1Reset = new CodexKeeperSession({ ...baseSpec, resume_session_id: "owned", model_override: "gpt-override", model_override_reset: true }, f1.request);
+    await s1Reset.open();
+    const resumeParams3 = f1.calls.filter(([m]) => m === "thread/resume")[2]![1] as Record<string, unknown>;
+    expect("model" in resumeParams3).toBe(false);
+    s1Reset.close();
+
+    // 4. Fresh start with model_override_reset omits model even when spec.model and model_override are set, and invalid returned model becomes unknown.
+    const p2 = mkProfile("c".repeat(32));
+    const openedBadModel = { ...open, cwd: p2.pCwd, model: "bad\u0007model", thread: { ...thread, cwd: p2.pCwd } };
+    const f2 = fixture({
+      "config/read": { config, layers: [layers[0], { name: { type: "user", file: p2.dirs.profile + "/config.toml", profile: null }, config: {} }] },
+      "account/read": { account: { type: "chatgpt" } }, "thread/start": openedBadModel,
+      "thread/read": { thread: openedBadModel.thread }, "thread/name/set": {}
+    });
+    const s2 = new CodexKeeperSession({
+      ...baseSpec, worker_id: "keeper-m2", cwd: p2.pCwd, model: "gpt-requested", model_override: "gpt-override", model_override_reset: true,
+      keeper: { alias: "m2", profile_id: "c".repeat(32), remote_control: false }
+    }, f2.request);
+    expect(await s2.open()).toEqual({
+      threadId: "owned",
+      threadModel: null,
+      threadModelSource: "unknown",
+      threadEffort: null
+    });
+    const startParams2 = f2.calls.find(([m]) => m === "thread/start")![1] as Record<string, unknown>;
+    expect("model" in startParams2).toBe(false);
+    s2.close();
+
+    // 4b. S04: Fresh start with spec.model actually present in outgoing thread/start and NEITHER result.model NOR thread.model returned -> unknown (never substitutes request!).
+    const p2b = mkProfile("e".repeat(32));
+    const openedNoModel = { ...open, cwd: p2b.pCwd, thread: { ...thread, cwd: p2b.pCwd } };
+    const f2b = fixture({
+      "config/read": { config, layers: [layers[0], { name: { type: "user", file: p2b.dirs.profile + "/config.toml", profile: null }, config: {} }] },
+      "account/read": { account: { type: "chatgpt" } }, "thread/start": openedNoModel,
+      "thread/read": { thread: openedNoModel.thread }, "thread/name/set": {}
+    });
+    const s2b = new CodexKeeperSession({
+      ...baseSpec, worker_id: "keeper-m2b", cwd: p2b.pCwd, model: "gpt-requested",
+      keeper: { alias: "m2b", profile_id: "e".repeat(32), remote_control: false }
+    }, f2b.request);
+    expect(await s2b.open()).toEqual({
+      threadId: "owned",
+      threadModel: null,
+      threadModelSource: "unknown",
+      threadEffort: null
+    });
+    expect((f2b.calls.find(([m]) => m === "thread/start")![1] as Record<string, unknown>).model).toBe("gpt-requested");
+    s2b.close();
+
+    // 4c. S05: Fresh start with top-level result.model omitted and ONLY thread.model supplied -> observed from thread.model!
+    const p2c = mkProfile("f".repeat(32));
+    const openedThreadOnly = {
+      ...open, cwd: p2c.pCwd, reasoningEffort: "medium",
+      thread: { ...thread, cwd: p2c.pCwd, model: "gpt-from-thread" }
+    };
+    const f2c = fixture({
+      "config/read": { config, layers: [layers[0], { name: { type: "user", file: p2c.dirs.profile + "/config.toml", profile: null }, config: {} }] },
+      "account/read": { account: { type: "chatgpt" } }, "thread/start": openedThreadOnly,
+      "thread/read": { thread: openedThreadOnly.thread }, "thread/name/set": {}
+    });
+    const s2c = new CodexKeeperSession({
+      ...baseSpec, worker_id: "keeper-m2c", cwd: p2c.pCwd, model: "gpt-requested",
+      keeper: { alias: "m2c", profile_id: "f".repeat(32), remote_control: false }
+    }, f2c.request);
+    expect(await s2c.open()).toEqual({
+      threadId: "owned",
+      threadModel: "gpt-from-thread",
+      threadModelSource: "observed",
+      threadEffort: "medium"
+    });
+    s2c.close();
+
+    // 5. Rejection from thread/start propagates immediately with zero fallback/retry and zero extra discovery calls.
+    const p3 = mkProfile("d".repeat(32));
+    const calls3: string[] = [];
+    const baseF3 = fixture({
+      "config/read": { config, layers: [layers[0], { name: { type: "user", file: p3.dirs.profile + "/config.toml", profile: null }, config: {} }] },
+      "account/read": { account: { type: "chatgpt" } }
+    });
+    const rejectingRequest = async (method: string, params: Record<string, unknown>) => {
+      calls3.push(method);
+      if (method === "thread/start") throw new Error("Unsupported model requested");
+      return baseF3.request(method, params);
+    };
+    const s3 = new CodexKeeperSession({
+      ...baseSpec, worker_id: "keeper-m3", cwd: p3.pCwd, model: "gpt-unsupported",
+      keeper: { alias: "m3", profile_id: "d".repeat(32), remote_control: false }
+    }, rejectingRequest);
+    await expect(s3.open()).rejects.toThrow("Unsupported model requested");
+    expect(calls3.filter(m => m === "thread/start")).toHaveLength(1);
+    expect(calls3.filter(m => m === "model/list")).toHaveLength(0);
   } finally {
     fs.rmSync(state, { recursive: true, force: true });
   }
