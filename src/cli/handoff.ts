@@ -10,9 +10,22 @@ const DEFAULT_CLI_HANDOFF_STATUS =
 const DEFAULT_CLI_HANDOFF_NEXT_ACTION =
   "(no explicit guidance — proceed as previously established)";
 
+/**
+ * Text on the command line and --stdin both claim to be the body. Taking either one silently
+ * drops the other, so refuse before reading stdin or writing anything.
+ */
+export function rejectTextWithStdin(parsed: ParsedCommand, text: readonly string[], hint = ""): void {
+  if (hasOption(parsed, "stdin") && text.length > 0) {
+    throw new Error(`Cannot pass both positional text and --stdin.${hint ? ` ${hint}` : ""}`);
+  }
+}
+
 export async function resolveHandoff(
   parsed: ParsedCommand
 ): Promise<Handoff> {
+  if (hasOption(parsed, "stdin") && (hasOption(parsed, "status") || hasOption(parsed, "next-action"))) {
+    throw new Error("Cannot pass both --status/--next-action and --stdin. Put the whole handoff in the stdin JSON.");
+  }
   if (hasOption(parsed, "stdin")) {
     const raw = (await readAllStdin()).trim();
     if (!raw) {
