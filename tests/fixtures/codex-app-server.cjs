@@ -3,11 +3,13 @@ const fs = require("node:fs");
 const { spawn } = require("node:child_process");
 const mode = process.env.FIXTURE_MODE;
 let thread = process.env.FIXTURE_UNICODE ? "owned-界" : "owned-thread";
-const fixtureModels = process.env.FIXTURE_MODELS ? JSON.parse(process.env.FIXTURE_MODELS) : null;
+let fixtureModels = process.env.FIXTURE_MODELS ? JSON.parse(process.env.FIXTURE_MODELS) : null;
 let activeModel = process.env.FIXTURE_INITIAL_MODEL || (fixtureModels ? fixtureModels[0]?.model || null : null);
 let turn = null, counter = 0, approval = false, unloaded = false;
 // "two-approvals" raises requests 1 and 2 together; each reply resolves only its own.
 const pendingPair = new Set();
+const accountFile = process.env.FIXTURE_ACCOUNT;
+const accountState = () => JSON.parse(fs.readFileSync(accountFile, "utf8"));
 const output = value => process.stdout.write(JSON.stringify(value) + "\n");
 const reply = (id, result) => output({ id, result });
 const notify = (method, params) => output({ method, params: { threadId: thread, ...params } });
@@ -78,10 +80,34 @@ input.on("line", line => {
       method: "item/tool/requestUserInput", params: { threadId: thread } }), 5);
     return;
   }
+  if (accountFile && m.method === "thread/read") {
+    const { action } = accountState();
+    if (action === "notify") notify("account/updated", {});
+    if (action === "unload") unloaded = true;
+  }
+  if (accountFile && m.method === "account/read") {
+    const { account } = accountState();
+    return reply(m.id, { account: account ? { type: "chatgpt", id: account } : null, requiresOpenaiAuth: true });
+  }
   if (m.method === "account/read") return reply(m.id, mode === "external-provider" ? { account: null, requiresOpenaiAuth: false }
     : { account: mode === "no-auth" ? null : mode === "api-key" ? { type: "apiKey" } : mode === "unknown-account" ? { type: "somethingElse" }
       : { type: "chatgpt", email: "user@example.com", planType: "pro" }, requiresOpenaiAuth: true });
   if (m.method === "model/list") {
+    if (process.env.FIXTURE_CATALOG && fs.existsSync(process.env.FIXTURE_CATALOG)) {
+      const replacement = JSON.parse(fs.readFileSync(process.env.FIXTURE_CATALOG, "utf8"));
+      if (replacement === "malformed") return reply(m.id, { data: {}, nextCursor: null });
+      if (replacement === "hold") {
+        const gate = setInterval(() => {
+          if (!fs.existsSync(process.env.FIXTURE_CATALOG + ".release")) return;
+          clearInterval(gate);
+          reply(m.id, { data: [{ model: "held-model" }], nextCursor: null });
+        }, 10);
+        gate.unref();
+        return;
+      }
+      if (replacement === "loop") return reply(m.id, { data: [], nextCursor: "cursor" });
+      fixtureModels = replacement;
+    }
     if (!fixtureModels) return output({ id: m.id, error: { code: -32601, message: "not implemented" } });
     // Support 2-page pagination to exercise cursor looping.
     if (!m.params?.cursor) {

@@ -5,8 +5,27 @@
 
 export type Harness = "claude" | "codex" | "grok" | "antigravity" | "opencode";
 
-/** One model advertised by a harness's live model catalog (never invented). */
+/** Normalized setting. Only an adapter with a verified writer can enable it. */
+export interface ModelSetting {
+  id: string;
+  label: string;
+  kind: "ordered" | "choice" | "unknown";
+  writable: boolean;
+  values: Array<{ id: string; label: string; description?: string }>;
+  default_id: string | null;
+  current_id?: string | null;
+}
+
+export interface CatalogCapabilities {
+  timing: "next_turn" | "when_idle";
+  refresh_mode: "live" | "restart_same_session" | "unsupported";
+  effort: "turn" | "compound" | "unsupported";
+  allow_fresh_clear?: boolean;
+  reset: "native" | "concrete" | "pinned" | "unsupported";
+}
+
 export interface WorkerModelOption {
+  settings?: ModelSetting[];
   efforts?: string[];
   default_effort?: string;
   /** ACP model IDs can encode both axes. Only expose mappings proved by configOptions. */
@@ -26,6 +45,12 @@ export interface WorkerModelOption {
 
 /** Live model catalog and effective default observed from a harness without prompting. */
 export interface WorkerModelCatalog {
+  capabilities?: CatalogCapabilities;
+  settings?: ModelSetting[];
+  refresh_status?: "fresh" | "failed" | "pending" | "stale";
+  refresh_error?: string | null;
+  /** Opaque adapter account binding. Never expose account credentials. */
+  account_binding?: string;
   models: WorkerModelOption[];
   /**
    * Concrete resolved default model for display and response comparison.

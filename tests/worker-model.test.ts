@@ -12,7 +12,7 @@ import { ClaudeAdapter } from "../src/server/adapters/claude.js";
 import { OpencodeAdapter } from "../src/server/adapters/opencode.js";
 import { GrokAdapter } from "../src/server/adapters/grok.js";
 import { AntigravityAdapter } from "../src/server/adapters/antigravity.js";
-import type { WorkerEvent, WorkerSpec } from "../src/server/adapter.js";
+import type { WorkerEvent, WorkerModelCatalog, WorkerSpec } from "../src/server/adapter.js";
 import { acquireOwnerLock, SERVER_CONTROL_CAPABILITIES, Server } from "../src/server/daemon.js";
 import { prepareServerRoot } from "../src/server/root.js";
 import { serverPaths, systemProcessLiveness } from "../src/server/run.js";
@@ -2883,7 +2883,9 @@ async function codexPlanProbe(effort?: string) {
   const models = SAMPLE_MODELS.map(m => ({ ...m, supportedReasoningEfforts: [
     { reasoningEffort: "high" }, { reasoningEffort: "low" }
   ], defaultReasoningEffort: "low" }));
+  const catalogFile = path.join(roomDir, "catalog.json");
   store.addWorker(codexSpec("probe", roomDir, { effort, env: [
+    { name: "FIXTURE_CATALOG", from: "literal", value: catalogFile },
     { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify(models) },
     { name: "FIXTURE_TRACE", from: "literal", value: trace },
     { name: "FIXTURE_START_GATE", from: "literal", value: gate }
@@ -2909,7 +2911,7 @@ async function codexPlanProbe(effort?: string) {
     await daemon.tick();
     await daemon.tick();
   };
-  return { store, daemon, queue, restart, gate, trace, at };
+  return { store, daemon, queue, restart, gate, trace, at, catalogFile };
 }
 
 test("Codex sends the confirmed effort on resume and the original pin on start", async () => {
@@ -2972,4 +2974,324 @@ test("Codex rejects contradictory effort in turn proof even when the model match
   expect(result()).toMatchObject({ status: "failed", error: expect.stringContaining("requested effort") });
   expect(readServerWorkers(store.db)[0]!.model).toMatchObject({ configured: null, configured_effort: null,
     thread: SAMPLE_MODELS[1]!.model, thread_effort: "low" });
+});
+
+test("runtime catalogs: same Codex process reloads new IDs, refuses stale plans and keeps last good options offline", async () => {
+  const { store, daemon, catalogFile, at } = await codexPlanProbe("low");
+  const { requestCatalogRefresh } = await import("../src/server/worker-model.js");
+  const { modelCompletions, formatModels } = await import("../src/cli/models.js");
+  const scope = { worker: "probe" };
+  const read = () => readServerWorkers(store.db)[0]!.model;
+  const pick = () => modelCompletions({ line: "/model probe --model ", cursor: 21 }, [
+    { worker_id: "probe", harness: "codex", model: read() }
+  ])!;
+  const before = read();
+  const session = store.latestGeneration("probe");
+  const old = previewModels(store, planEnv, scope, { effort: "high" });
+  expect(old.confirmation).toBeTruthy();
+  const edit = { model: "future/Orbit:2", effort: "Ultra+V2" };
+  expect(pick().some(v => v.label === edit.model)).toBe(false);
+  expect(previewModels(store, planEnv, scope, edit).confirmation).toBeNull();
+  const reload = async (value: unknown, status = "fresh") => {
+    fs.writeFileSync(catalogFile, JSON.stringify(value));
+    requestCatalogRefresh(store, "probe", read().fence!);
+    expect(read().catalog?.refresh_status).toBe("pending");
+    await daemon.tick();
+    await waitFor(() => read().catalog?.refresh_status === status);
+  };
+  await reload([{ model: edit.model, displayName: "Orbit", isDefault: true,
+    supportedReasoningEfforts: [{ reasoningEffort: edit.effort, displayName: "New depth" },
+      { reasoningEffort: "quick" }, { reasoningEffort: "bad\u001b" }], defaultReasoningEffort: "quick" }]);
+  expect(read().catalog?.digest).not.toEqual(before.catalog?.digest);
+  expect(read().choices[0]?.settings?.[0]).toMatchObject({ kind: "ordered", writable: true,
+    values: [{ id: edit.effort, label: "New depth" }, { id: "quick" }], default_id: "quick" });
+  expect(pick().map(v => v.label)).toEqual([edit.model]);
+  expect(read().configured_effort).toBe("low");
+  expect(formatModels(previewModels(store, planEnv, scope))).toContain("missing effort pin");
+  expect(() => requestCatalogRefresh(store, "probe", before.fence!)).toThrow(/changed/);
+  expect(() => applyModels(store, () => planEnv, scope, old.edit, old.confirmation!, OPERATOR, at)).toThrow(/changed/);
+  const current = read();
+  for (const failure of [null, "loop", "malformed"]) {
+    await reload(failure, "failed");
+    expect(read().catalog?.refresh_error).toBeTruthy();
+    expect(read().choices).toEqual(current.choices);
+    expect(pick()).toEqual([]);
+    expect(read().modes.find(m => m.mode === "next_turn")).toMatchObject({ enabled: false, reason: expect.stringContaining("stale") });
+    expect(() => requestWorkerModelChange(store, { worker_id: "probe", mode: "next_turn",
+      model: edit.model, actor: OPERATOR, at, request_id: "legacy", fence: read().fence! })).toThrow(/stale model catalog/);
+    expect(read().catalog?.fetched_at).toBe(current.catalog?.fetched_at);
+    expect(read().fence).toEqual(current.fence);
+    expect(previewModels(store, planEnv, scope, edit).confirmation).toBeNull();
+  }
+  await reload([{ model: edit.model, displayName: "Renamed", isDefault: true,
+    supportedReasoningEfforts: [{ reasoningEffort: "quick" }, { reasoningEffort: edit.effort }] }]);
+  const id = previewModels(store, planEnv, scope, edit).confirmation!;
+  expect(id).toBeTruthy();
+  applyModels(store, () => planEnv, scope, edit, id, OPERATOR, at);
+  await daemon.submit("probe", "fast", "start_turn", "operator");
+  await waitFor(() => modelResults(store, id).results[0]?.status === "applied");
+  expect(read()).toMatchObject({ thread: edit.model, thread_effort: edit.effort, configured_effort: edit.effort });
+  expect(store.latestGeneration("probe")).toMatchObject({ generation: session!.generation, session_id: session!.session_id, pid: session!.pid });
+});
+
+test("runtime catalogs: fleet draft expires on individual descriptor drift and account scope stays local", () => {
+  const { store, env, at } = planFleet();
+  const scope = { harness: "codex" } as const;
+  const edit = { effort: "fast" };
+  const a = JSON.parse(store.worker("idle")!.model_catalog_json!);
+  const b = JSON.parse(store.worker("busy")!.model_catalog_json!);
+  const preview = () => previewModels(store, env, scope, edit);
+  const old = preview().confirmation!;
+  for (const change of [{ label: "Relabel" }, { efforts: ["fast", "deep"] }, { default_effort: "deep" }]) {
+    store.updateWorkerModelCatalog("idle", { ...a, models: [{ ...a.models[0], ...change }, a.models[1]] });
+    expect(preview().confirmation).not.toEqual(old);
+    expect(() => applyModels(store, () => env, scope, edit, old, OPERATOR, at)).toThrow(/changed/);
+  }
+  store.updateWorkerModelCatalog("idle", { ...a, fetched_at: "later" });
+  expect(preview().confirmation).toEqual(old);
+  store.updateWorkerModelCatalog("idle", { ...a, account_binding: "other" });
+  expect(preview().confirmation).not.toEqual(old);
+  expect(JSON.parse(store.worker("busy")!.model_catalog_json!)).toEqual(b);
+  expect(store.workers().every(w => w.model_revision === 0)).toBe(true);
+});
+
+test("runtime catalogs: session config updates publish ordered pairs and read-only unknown settings", async () => {
+  const { dataDir, roomDir, serverRoot, store } = makeRoot();
+  const at = new Date().toISOString();
+  const trace = path.join(roomDir, "refresh-acp.jsonl");
+  const next = {
+    models: { availableModels: [...AGY_MODELS, { modelId: "gemini-4-neon-quiet", name: "Quiet" }] },
+    configOptions: [
+      { id: "thought_level", type: "select", name: "Thinking", currentValue: "high",
+        options: [{ value: "quiet", name: "Soft" }, { value: "high", name: "Full" }] },
+      { id: "future", type: "alien", name: "Surprise\u001b[31m", currentValue: "v",
+        options: [{ value: "v", name: "Value" }] }
+    ]
+  };
+  store.addWorker(antigravitySpec("compound", roomDir, { env: [
+    { name: "FIXTURE_TRACE", from: "literal", value: trace },
+    { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify(AGY_MODELS) },
+    { name: "FIXTURE_CONFIG_OPTIONS", from: "literal", value: JSON.stringify(AGY_CONFIG_OPTIONS) },
+    { name: "FIXTURE_CATALOG_UPDATE", from: "literal", value: JSON.stringify(next) }
+  ] }), OPERATOR, at);
+  const daemon = new Server({ store, dataDir, stateDir: serverRoot.dir, processLiveness: systemProcessLiveness(),
+    adapters: { antigravity: new AntigravityAdapter({ command: process.execPath, argsPrefix: [AGY_FIXTURE] }) } });
+  cleanups.push(() => daemon.shutdown());
+  daemon.reconcileStartup();
+  await daemon.tick();
+  const read = () => readServerWorkers(store.db)[0]!.model;
+  const old = read();
+  expect(old.choices[0]?.efforts).toEqual(["high"]);
+  await daemon.submit("compound", "read catalog", "start_turn", "operator");
+  await waitFor(() => read().choices.length === 4);
+  expect(read().catalog!.digest).not.toBe(old.catalog!.digest);
+  expect(read().choices[0]!.efforts).toEqual(["quiet", "high"]);
+  expect(read().choices[0]!.settings![0]).toMatchObject({ label: "Thinking", values: [{ label: "Soft" }, { label: "Full" }] });
+  expect(read().catalog?.settings.find(s => s.id === "future")).toMatchObject({ writable: false, kind: "unknown", current_id: "v" });
+  expect(JSON.stringify(read())).not.toContain("\\u001b");
+  expect(readTraceJsonl(trace).filter(row => row.method === "session/set_model")).toHaveLength(0);
+  const { requestCatalogRefresh } = await import("../src/server/worker-model.js");
+  expect(() => requestCatalogRefresh(store, "compound", read().fence!)).toThrow(/same-session/);
+  expect(store.worker("compound")!.restart_next).toBe(0);
+});
+
+test("runtime catalogs: no ambiguous compound ID or unrecognized writable type", async () => {
+  const { matchAcpModel, describeModel, capabilitiesFor } = await import("../src/server/adapters/catalog.js");
+  expect(matchAcpModel("a-b-c", new Set(["a", "a-b"]), new Set(["b-c", "c"]))).toBeNull();
+  expect(matchAcpModel("a-b", new Set(["a", "a-b"]), new Set(["b"]))).toBeNull();
+  expect(matchAcpModel("a-b", new Set(["a"]), new Set(["c"]))).toBeNull();
+  const described = describeModel({ id: "model", label: "M", efforts: ["z"], settings: [
+    { id: "effort", kind: "unknown", default_id: null, label: "?", values: [{ id: "z", label: "Z" }], writable: true }
+  ] }, capabilitiesFor("codex"));
+  expect(described.settings![0]?.writable).toBe(false);
+});
+
+test("runtime catalogs: descriptor routing, inline target checks and CLI refresh authority", async () => {
+  const { store, env } = planFleet();
+  const { modelsCommand, modelCompletions } = await import("../src/cli/models.js");
+  const { parseCommand } = await import("../src/cli/parser.js");
+  const scope = { worker: "idle" };
+  const catalog = JSON.parse(store.worker("idle")!.model_catalog_json!);
+  store.db.exec("UPDATE workers SET spec_json=json_set(spec_json,'$.harness','grok') WHERE worker_id='idle'");
+  store.updateWorkerModelCatalog("idle", { ...catalog, capabilities: {
+    timing: "next_turn", reset: "unsupported", effort: "turn", refresh_mode: "live"
+  } });
+  const target = previewModels(store, env, scope, { effort: "fast" }).targets[0]!;
+  expect(target).toMatchObject({ timing: "next_turn", target_effort: "fast", snapshot: { thread_effort: "deep" } });
+  expect(previewModels(store, env, scope, { model: null }).confirmation).toBeNull();
+  const worker = { worker_id: "idle", harness: "grok", model: target.snapshot! };
+  const draft = "/model --harness grok --effort ";
+  expect(modelCompletions({ line: draft, cursor: draft.length }, [worker])!.map(x => x.draft.line))
+    .toEqual([draft + "deep ", draft + "fast "]);
+  const expected = { worker_id: "idle", fence: worker.model.fence! };
+  for (const delta of [{ worker_id: "busy" }, { fence: "stale" }, { room_id: "wrong" }, { keeper_inbox: "wrong" }]) {
+    expect(() => previewModels(store, env, scope, { effort: "fast", expected: { ...expected, ...delta } })).toThrow(/membership/);
+  }
+  const args = parseCommand(["server", "models", "idle", "--refresh-catalog"]);
+  expect(() => modelsCommand(args, store, () => env, OPERATOR, false)).toThrow(/operator/);
+  expect(() => modelsCommand(args, store, () => ({ ...env, available: false }), OPERATOR, true)).toThrow(/upgrade/);
+  expect(modelsCommand(args, store, () => env, OPERATOR, true)).toEqual({ status: "pending", worker_id: "idle" });
+  expect(store.worker("idle")!.model_revision).toBe(0);
+});
+
+test("runtime catalogs: a picker never applies the old cursor to another value on refresh", async () => {
+  const { createModelPicker } = await import("../src/cli/models.js");
+  const { store, env } = planFleet();
+  const scope = { worker: "idle" };
+  const picker = createModelPicker();
+  const line = "/model idle --model ";
+  const choices = (text: string) => picker({ line: text, cursor: text.length }, [{
+    worker_id: "idle", harness: "codex", model: previewModels(store, env, scope).targets[0]!.snapshot!
+  }]);
+  expect(choices(line)?.[0]?.label).toBe("one");
+  const catalog = JSON.parse(store.worker("idle")!.model_catalog_json!);
+  store.updateWorkerModelCatalog("idle", { ...catalog, models: catalog.models.reverse() });
+  expect(choices(line)).toEqual([]);
+  expect(choices(line + "t")?.[0]?.label).toBe("two");
+  expect(() => previewModels(store, env, scope, { model: "one", future: "z" } as never)).toThrow(/Unsupported/);
+});
+
+async function accountProbe(holdInitial = false) {
+  const { roomDir } = makeRoot();
+  const trace = path.join(roomDir, "requests");
+  const file = path.join(roomDir, "catalog");
+  const accountFile = path.join(roomDir, "account");
+  const set = (account: string | null, action?: "notify" | "unload") =>
+    fs.writeFileSync(accountFile, JSON.stringify({ account, action }));
+  const list = (id: string) => fs.writeFileSync(file, JSON.stringify(id === "hold" ? id : [{ model: id }]));
+  set("first");
+  list(holdInitial ? "hold" : "alpha");
+  const adapter = new CodexAdapter({ command: process.execPath, argsPrefix: [FIXTURE] });
+  const handle = await adapter.start(codexSpec("probe", roomDir, { env: [
+    { name: "FIXTURE_ACCOUNT", from: "literal", value: accountFile },
+    { name: "FIXTURE_CATALOG", from: "literal", value: file },
+    { name: "FIXTURE_TRACE", from: "literal", value: trace }
+  ] }), 1, () => {});
+  cleanups.push(() => handle.stop(200));
+  const catalogs: WorkerModelCatalog[] = [];
+  handle.onEvent(e => { if (e.type === "model" && e.catalog) catalogs.push(e.catalog); });
+  const count = (method: string) => readTraceJsonl(trace).filter(m => m.method === method).length;
+  await waitFor(() => holdInitial ? count("model/list") === 1 : catalogs.length === 1);
+  const release = () => fs.writeFileSync(file + ".release", "");
+  return { handle, catalogs, set, list, release, count };
+}
+
+test("runtime catalogs: account notification invalidates options and late discovery cannot replace the new catalog", async () => {
+  const { handle, catalogs, set, list, count, release } = await accountProbe(true);
+  // Even a matching account/read must not suppress immediate notification invalidation.
+  set("first", "notify");
+  list("beta");
+  expect(await handle.probe()).toBe("alive");
+  await waitFor(() => catalogs.at(-1)?.models[0]?.id === "beta");
+  expect(catalogs[0]).toMatchObject({ refresh_status: "stale", models: [] });
+  set("first");
+  release();
+  await waitFor(() => count("config/read") === 2);
+  await handle.probe(); // A response after the held discovery's final RPC.
+  expect(catalogs).toHaveLength(2);
+  expect(catalogs[1]!.models[0]!.id).toBe("beta");
+});
+
+test("runtime catalogs: a silent account switch on idle reload supersedes an outstanding list without a new discovery", async () => {
+  const { handle, catalogs, set, list, release, count } = await accountProbe();
+  list("hold");
+  const pending = handle.refreshModelCatalog!();
+  await waitFor(() => count("model/list") === 2);
+  set("second", "unload");
+  expect(await handle.probe()).toBe("alive");
+  release();
+  await expect(pending).rejects.toThrow(/superseded/);
+  expect(catalogs.at(-1)).toMatchObject({ refresh_status: "stale", models: [] });
+  set("second");
+  list("beta");
+  const fresh = await handle.refreshModelCatalog!();
+  expect(fresh.account_binding).not.toEqual(catalogs[0]!.account_binding);
+  expect(fresh.models.map(m => m.id)).toEqual(["beta"]);
+  set(null);
+  await expect(handle.refreshModelCatalog!()).rejects.toThrow(/Sign-in required/);
+  expect(catalogs.at(-1)).toMatchObject({ refresh_status: "stale", models: [] });
+  expect(count("model/list")).toBe(3);
+});
+
+test("runtime catalogs: repeated idle ticks share one pending refresh", async () => {
+  const { store, daemon, catalogFile, trace } = await codexPlanProbe();
+  const { requestCatalogRefresh } = await import("../src/server/worker-model.js");
+  const read = () => readServerWorkers(store.db)[0]!.model;
+  const lists = () => readTraceJsonl(trace).filter(m => m.method === "model/list").length;
+  const initial = lists();
+  fs.writeFileSync(catalogFile, JSON.stringify("hold"));
+  requestCatalogRefresh(store, "probe", read().fence!);
+  await daemon.tick();
+  await waitFor(() => lists() === initial + 1);
+  await daemon.tick();
+  await daemon.tick();
+  expect(read().catalog?.refresh_status).toBe("pending");
+  fs.writeFileSync(catalogFile + ".release", "");
+  await waitFor(() => read().catalog?.refresh_status !== "pending");
+  expect(lists()).toBe(initial + 1);
+  expect(read().choices[0]?.id).toBe("held-model");
+});
+
+test("runtime catalogs: changing only the keeper inbox expires an already confirmed plan at dispatch", async () => {
+  const { store, queue, daemon, trace } = await codexPlanProbe();
+  const session = store.latestGeneration("probe")!.session_id;
+  const membership = (inbox: string): ModelEnvironment => ({ ...planEnv, members: [
+    { id: "keeper", room: "a", harness: "codex", session, keeper: true, inbox }
+  ] });
+  const id = queue({ effort: "high" }, membership("original"));
+  vi.spyOn(await import("../src/server/model-members.js"), "modelEnvironment").mockReturnValue(membership("replacement"));
+  await daemon.submit("probe", "fast", "start_turn", "operator");
+  expect(modelResults(store, id).results[0]).toMatchObject({ status: "failed", error: expect.stringContaining("expired") });
+  expect(readTraceJsonl(trace).find(c => c.method === "turn/start")!.params).not.toHaveProperty("effort");
+});
+
+test("runtime catalogs: current setting echoes preserve a preview but descriptor and observed effort drift do not", () => {
+  const { store, env } = planFleet();
+  const catalog = JSON.parse(store.worker("idle")!.model_catalog_json!);
+  const snapshot = (current: string, label = "Style") => {
+    const setting = { id: "style", label, kind: "choice" as const, current_id: current,
+      default_id: null, writable: false, values: [{ id: "a", label: "A" }, { id: "b", label: "B" }] };
+    store.updateWorkerModelCatalog("idle", { ...catalog, settings: [setting],
+      models: [{ ...catalog.models[0], settings: [setting] }, catalog.models[1]] });
+    return previewModels(store, env, { worker: "idle" }, { effort: "fast" });
+  };
+  const before = snapshot("a");
+  expect(before.confirmation).toBeTruthy();
+  const echo = snapshot("b");
+  expect(echo.targets[0]!.snapshot!.catalog!.settings[0]!.current_id).toBe("b");
+  expect(echo.confirmation).toBe(before.confirmation);
+  expect(snapshot("b", "Changed").confirmation).not.toBe(before.confirmation);
+  store.updateGeneration("idle", 1, { thread_effort: "fast" });
+  expect(snapshot("b").confirmation).not.toBe(before.confirmation);
+});
+
+test("runtime catalogs: unsupported controls stay out of the picker and confirmation replay binds the displayed target", async () => {
+  const { store, env, at } = planFleet();
+  const { modelsCommand, modelCompletions } = await import("../src/cli/models.js");
+  const { parseCommand } = await import("../src/cli/parser.js");
+  const scope = { worker: "idle" };
+  const catalog = JSON.parse(store.worker("idle")!.model_catalog_json!);
+  const caps = { timing: "next_turn", effort: "unsupported", reset: "unsupported", refresh_mode: "live" };
+  store.updateWorkerModelCatalog("idle", { ...catalog, capabilities: caps,
+    models: [catalog.models[0], { ...catalog.models[1], applies_live: false }] });
+  const snapshot = previewModels(store, env, scope).targets[0]!.snapshot!;
+  expect(snapshot.choices[0]!.settings![0]!.writable).toBe(false);
+  expect(snapshot.catalog!.reset_model).toBe(false);
+  expect(previewModels(store, env, scope, { model: null }).targets[0]!.reason).toBe("Model reset unsupported");
+  expect(previewModels(store, env, scope, { effort: "fast" }).confirmation).toBeNull();
+  const choices = (line: string) => modelCompletions({ line, cursor: line.length }, [
+    { worker_id: "idle", harness: "codex", model: snapshot }
+  ])!;
+  expect(choices("/model idle --model ").map(c => c.label)).toEqual(["one"]);
+  expect(choices("/model idle --effort ")).toEqual([]);
+  const args = parseCommand(["server", "models", "idle", "--future", "x"]);
+  expect(() => modelsCommand(args, store, () => env, OPERATOR, true)).toThrow(/Unknown model option/);
+  store.updateWorkerModelCatalog("idle", catalog);
+  const fence = previewModels(store, env, scope).targets[0]!.snapshot!.fence!;
+  const edit = { effort: "fast", expected: { worker_id: "idle", fence, room_id: "a" } };
+  const id = previewModels(store, env, scope, edit).confirmation!;
+  expect(id).toBeTruthy();
+  applyModels(store, () => env, scope, edit, id, OPERATOR, at);
+  expect(() => applyModels(store, () => env, scope, { ...edit, expected: { ...edit.expected, room_id: "b" } },
+    id, OPERATOR, at)).toThrow(/different request/);
 });

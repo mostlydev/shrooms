@@ -1,3 +1,4 @@
+import { capabilitiesFor } from "./catalog.js";
 import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
@@ -62,7 +63,7 @@ function parseClaudeModelCatalog(response: Json, fetchedAt: string): WorkerModel
     });
   }
   if (!models.length && !defaultModel) return null;
-  return { models, default_model: defaultModel, fetched_at: fetchedAt };
+  return { models, capabilities: capabilitiesFor("claude"), default_model: defaultModel, fetched_at: fetchedAt };
 }
 
 class ControlError extends Error {

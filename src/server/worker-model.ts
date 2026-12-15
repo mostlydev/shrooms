@@ -1,3 +1,5 @@
+import { capabilitiesFor, describeModel, catalogId } from "./adapters/catalog.js";
+import type { CatalogCapabilities, ModelSetting } from "./adapter.js";
 import { createHash } from "node:crypto";
 import { ProtocolError } from "../errors.js";
 import type { Harness, WorkerModelCatalog, WorkerModelOption, WorkerSpec } from "./adapter.js";
@@ -29,6 +31,18 @@ export interface WorkerModelModeOption {
 }
 
 export interface WorkerModelSnapshot {
+  catalog?: {
+    version: 1;
+    digest: string;
+    fetched_at: string;
+    refresh_status: NonNullable<WorkerModelCatalog["refresh_status"]>;
+    refresh_error: string | null;
+    refresh_mode: CatalogCapabilities["refresh_mode"];
+    timing: CatalogCapabilities["timing"];
+    reset_model: boolean;
+    reset_effort: boolean;
+    settings: ModelSetting[];
+  };
   configured_effort?: string | null;
   thread_effort?: string | null;
   default_effort?: string | null;
@@ -62,13 +76,18 @@ const HARNESS_LABELS: Record<Harness, string> = {
 /** Deterministic digest of live catalog alias/default/provider/live-eligibility bindings so drift invalidates stale fences. */
 export function catalogBindingDigest(catalog: WorkerModelCatalog | null | undefined): string | null {
   if (!catalog) return null;
+  // Current values can echo a write. Only the descriptor belongs to the catalog.
+  // Observed model and effort are fenced separately by the plan.
+  const descriptors = (settings?: ModelSetting[]) =>
+    settings?.map(({ current_id: _current, ...descriptor }) => descriptor);
   const payload = JSON.stringify([
+    catalog.account_binding, catalog.capabilities, descriptors(catalog.settings),
     catalog.default_model ?? null,
     Boolean(catalog.default_pinned),
     catalog.default_variant ?? null,
     catalog.allowed_providers ? [...catalog.allowed_providers].sort() : null,
     catalog.models.map((entry) => [
-      entry.id,
+      entry.id, entry.label, entry.description, descriptors(entry.settings), entry.is_default,
       entry.resolved_model ?? null,
       entry.variant ?? null,
       entry.applies_live ?? true,
@@ -236,7 +255,17 @@ export function buildWorkerModelSnapshot(input: WorkerModelSnapshotInput): Worke
   const last_turn = liveGen?.last_turn_model ?? null;
   const last_turn_source = last_turn ? (liveGen?.last_turn_model_source ?? "observed") : null;
   const catalog = input.model_catalog;
-  const effort = input.harness === "codex" || input.harness === "antigravity" ? {
+  const caps = capabilitiesFor(input.harness, catalog);
+  const choices = catalog?.models.filter(m => catalogId(m.id)).map(m => describeModel(m, caps)) ?? [];
+  const info: WorkerModelSnapshot["catalog"] = catalog ? {
+    version: 1, digest: catalogBindingDigest(catalog)!, fetched_at: catalog.fetched_at,
+    refresh_status: !liveGen ? "stale" : catalog.refresh_status ?? "fresh", refresh_error: catalog.refresh_error ?? null,
+    refresh_mode: !liveGen ? "unsupported" : caps.refresh_mode,
+    timing: caps.timing, reset_model: caps.reset !== "unsupported" && !!catalog.default_model,
+    reset_effort: caps.effort === "turn" && choices.some(c => !!c.default_effort),
+    settings: (catalog.settings ?? []).map(s => ({ ...s, writable: false }))
+  } : undefined;
+  const effort = caps.effort !== "unsupported" || input.configured_effort ? {
     configured_effort: input.configured_effort ?? catalog?.models.find(m => m.id === input.configured_model)?.effort ?? null,
     thread_effort: liveGen?.thread_effort ?? null,
     default_effort: catalog?.models.find(m => m.id === thread)?.default_effort ?? null
@@ -262,7 +291,7 @@ export function buildWorkerModelSnapshot(input: WorkerModelSnapshotInput): Worke
       last_turn,
       last_turn_source,
       default_model: catalog?.default_model ?? null,
-      choices: catalog?.models ?? [],
+      choices, ...(info ? { catalog: info } : {}),
       catalog_fetched_at: catalog?.fetched_at ?? null,
       supported: false,
       unsupported_reason: `Managed ${label} model switching is unavailable on this platform.`,
@@ -282,6 +311,7 @@ export function buildWorkerModelSnapshot(input: WorkerModelSnapshotInput): Worke
   else if (liveGen) globalBlock = generationBusyReason(liveGen.state);
   else if (input.desired === "running") globalBlock = "Worker is starting. Wait until it is idle before switching models.";
 
+  if (catalog?.refresh_status && catalog.refresh_status !== "fresh") globalBlock ??= "Refresh the stale model catalog.";
   const nextTurnReason = globalBlock;
   const sameSessionReason = globalBlock
     ?? (!running ? "Worker is not running. Use next start instead." : null)
@@ -289,11 +319,10 @@ export function buildWorkerModelSnapshot(input: WorkerModelSnapshotInput): Worke
   const freshReason = globalBlock
     ?? (!running ? "Worker is not running. Use next start instead." : null);
 
-  const immediateHarness = input.harness === "claude" || input.harness === "opencode" ||
-    input.harness === "grok" || input.harness === "antigravity";
+  const immediateHarness = caps.timing === "when_idle";
   const defaultPinned = Boolean(
     catalog?.default_model &&
-    (catalog.default_pinned || input.harness === "grok" || input.harness === "antigravity")
+    (catalog.default_pinned || caps.reset === "pinned")
   );
   const modes: WorkerModelModeOption[] = [
     {
@@ -343,7 +372,7 @@ export function buildWorkerModelSnapshot(input: WorkerModelSnapshotInput): Worke
     last_turn_source,
     default_model: catalog?.default_model ?? null,
     ...(defaultPinned ? { default_pinned: true } : {}),
-    choices: catalog?.models ?? [],
+    choices, ...(info ? { catalog: info } : {}),
     catalog_fetched_at: catalog?.fetched_at ?? null,
     supported: true,
     unsupported_reason: null,
@@ -403,6 +432,9 @@ export function requestWorkerModelChange(
     if (!worker) throw new ProtocolError("invalid_input", `No worker named ${input.worker_id}.`);
     const latest = store.latestGeneration(input.worker_id);
     const catalog = parseWorkerModelCatalog(worker.model_catalog_json);
+    if (latest && !latest.ended_at && input.mode === "next_turn" && catalog?.refresh_status && catalog.refresh_status !== "fresh") {
+      throw new ProtocolError("invalid_input", "Refresh the stale model catalog.");
+    }
     const catalogDigest = catalogBindingDigest(catalog);
     const currentFence = workerModelFingerprint({
       worker_id: worker.worker_id,
@@ -550,9 +582,11 @@ export function requestWorkerModelChange(
       // writes an explicit model id. For Claude and OpenCode, even fresh restarts require
       // a proved default because startup revalidates the route. For ACP (Grok/Antigravity),
       // restart_fresh may clear spec.model without a wire write (and without claiming a thread model).
-      const isAcp = spec.harness === "grok" || spec.harness === "antigravity";
+      const reset = capabilitiesFor(spec.harness, catalog).reset;
+      if (reset === "unsupported") throw new ProtocolError("invalid_input", "Reset is unsupported.");
+      const isAcp = reset === "pinned";
       const effectiveDefault = catalog?.default_model ?? null;
-      if (!effectiveDefault && (spec.harness === "claude" || spec.harness === "opencode" || input.mode !== "restart_fresh")) {
+      if (!effectiveDefault && (reset === "native" || (reset === "concrete" && !capabilitiesFor(spec.harness, catalog).allow_fresh_clear) || input.mode !== "restart_fresh")) {
         throw new ProtocolError(
           "invalid_input",
           "Cannot reset to default until the harness default model is verified from its live catalog."
@@ -596,9 +630,9 @@ export function requestWorkerModelChange(
       // Claude has a verified native "default" reset control that clears the pinned model;
       // ACP restart_fresh clears spec.model with zero wire write (no guessed specifier);
       // Codex, OpenCode, and non-fresh ACP resets send the proved concrete default id.
-      if (spec.harness === "claude" || (isAcp && input.mode === "restart_fresh")) {
+      if (reset === "native" || (isAcp && input.mode === "restart_fresh")) {
         targetModel = null;
-        expectedResolvedModel = spec.harness === "claude" ? effectiveDefault : null;
+        expectedResolvedModel = reset === "native" ? effectiveDefault : null;
       } else {
         targetModel = effectiveDefault;
         expectedResolvedModel = effectiveDefault;
@@ -683,7 +717,7 @@ export function requestWorkerModelChange(
       harness: spec.harness,
       mode: input.mode,
       running,
-      applies_immediately: (spec.harness === "claude" || spec.harness === "opencode" || spec.harness === "grok" || spec.harness === "antigravity") && input.mode === "next_turn" && running,
+      applies_immediately: capabilitiesFor(spec.harness, catalog).timing === "when_idle" && input.mode === "next_turn" && running,
       change,
       configured_model: nextSpec.model ?? null,
       desired_version: nextDesiredVersion,
@@ -699,5 +733,29 @@ export function requestWorkerModelChange(
         catalog_digest: catalogDigest
       })
     };
+  });
+}
+
+/** Queue a read-only reload. Only the daemon owning the live handle performs I/O. */
+export function requestCatalogRefresh(store: ServerStore, workerId: string, fence: string) {
+  return store.transaction(() => {
+    const worker = store.worker(workerId);
+    const generation = store.latestGeneration(workerId);
+    if (!worker || !generation?.session_id || generation.ended_at || worker.desired !== "running" ||
+        worker.hold_reason || worker.restart_next || worker.fresh_next) {
+      throw new ProtocolError("invalid_input", "A running session is required for catalog reload.");
+    }
+    const spec = JSON.parse(worker.spec_json) as WorkerSpec;
+    const catalog = parseWorkerModelCatalog(worker.model_catalog_json);
+    if (!catalog || fence !== workerModelFingerprint({
+      worker_id: workerId, created_at: worker.created_at, desired_version: worker.desired_version,
+      model_revision: worker.model_revision, generation: generation.generation, session_id: generation.session_id,
+      catalog_digest: catalogBindingDigest(catalog)
+    })) throw new ProtocolError("target_active", "Worker or catalog changed. Inspect again.");
+    const mode = capabilitiesFor(spec.harness, catalog).refresh_mode;
+    if (mode !== "live") throw new ProtocolError("invalid_input", mode === "restart_same_session"
+      ? "Catalog reload requires a separately confirmed same-session restart." : "Catalog reload unavailable.");
+    store.updateWorkerModelCatalog(workerId, { ...catalog, refresh_status: "pending", refresh_error: null });
+    return { status: "pending" as const, worker_id: workerId };
   });
 }

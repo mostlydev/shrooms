@@ -109,7 +109,7 @@ export const CHAT_COMMANDS: ChatCommandInfo[] = [
   { name: "resolve", usage: "/resolve ID <answer>", description: "post a room message and close a blocker" },
   { name: "who", usage: "/who [actions]", description: "members and who has the stick; actions manages a member or worker" },
   { name: "worker", usage: "/worker interrupt|steer <worker>", description: "interrupt or steer a headless worker in this room" },
-  { name: "model", usage: "/model [<worker> [<model>|--default|--cancel] [next-turn|restart|fresh] [--yes]]", description: "inspect or switch a headless worker's model in this room" },
+  { name: "model", usage: "/model <worker>|--harness H [--model ID] [--effort ID] [--confirm ID]", description: "preview model and effort, --refresh-catalog, --result ID, or <worker> <model> restart|fresh --yes" },
   { name: "roles", usage: "/roles", description: "edit assignments and harness defaults (Tab switches scope; Enter applies)" },
   { name: "gc", usage: "/gc [apply|vacuum]", description: "preview profile cleanup, apply it, or clean and compact the databases" },
   { name: "keeper", usage: "/keeper [list|inbox|set|clear|start|stop|restart|rename|place|actions|message|messages]", description: "show or change the room’s keeper, place its map patch, start, stop or rename one, or open a private keeper conversation" },

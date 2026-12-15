@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { capabilitiesFor, catalogId, catalogLabel } from "./catalog.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -257,6 +259,8 @@ class CodexHandle implements WorkerHandle {
   private pendingApprovals = new Map<string, PendingApproval>();
   private turnEnds = new Map<string, Array<(outcome: string) => void>>();
   private completed = new Map<string, "success" | "error" | "interrupted">();
+  private catalogSequence = 0;
+  private accountBinding?: string;
   private closed = false;
   private overflowed = false;
   private authRequired = false;
@@ -307,12 +311,16 @@ class CodexHandle implements WorkerHandle {
       throw new AuthModeError("wrong_auth_mode", "Codex is not signed in with a ChatGPT subscription; headless workers never use an API key or another provider.");
     }
     // Discover the live model catalog asynchronously so startup never blocks on model/list.
-    void this.fetchModelCatalog().then((catalog) => {
-      if (!this.closed) {
-        this.emit({ type: "model", catalog });
-      }
-    }).catch(() => {
-      if (!this.closed) this.emit({ type: "model", catalog: { models: [], default_model: null, fetched_at: new Date().toISOString() } });
+    this.discoverCatalog();
+  }
+
+  private discoverCatalog(): void {
+    const expected = this.catalogSequence + 1;
+    void this.refreshModelCatalog().catch(() => {
+      if (expected !== this.catalogSequence) return;
+      if (!this.closed) this.emit({ type: "model", catalog: { models: [], default_model: null,
+        capabilities: capabilitiesFor("codex"), refresh_status: "failed", refresh_error: "Model discovery failed.",
+        fetched_at: new Date().toISOString() } });
     });
   }
 
@@ -322,7 +330,13 @@ class CodexHandle implements WorkerHandle {
   }
 
   async refreshModelCatalog(): Promise<WorkerModelCatalog> {
+    const sequence = ++this.catalogSequence;
+    if (sequence > 1 && await this.checkAuthentication() !== "ok") throw new Error("Sign-in required.");
+    const binding = this.accountBinding;
     const catalog = await this.fetchModelCatalog();
+    if (this.closed || this.catalogSequence !== sequence || binding !== this.accountBinding) {
+      throw new Error("Catalog superseded");
+    }
     this.emit({ type: "model", catalog });
     return catalog;
   }
@@ -331,32 +345,42 @@ class CodexHandle implements WorkerHandle {
     const timeout = this.options.requestTimeoutMs ?? 10_000;
     const models: WorkerModelOption[] = [];
     const seen = new Set<string>();
+    const cursors = new Set<string>();
     let cursor: string | null = null;
     for (let pageIndex = 0; pageIndex < 20; pageIndex++) {
       const page = await this.rpc.request("model/list", { cursor, limit: 50, includeHidden: false }, timeout);
-      const data = Array.isArray(page.data) ? page.data : [];
+      if (!Array.isArray(page.data)) throw new Error("Invalid model list.");
+      const data = page.data;
       for (const entry of data) {
         const item = object(entry);
-        const id = typeof item.model === "string" && item.model.trim()
-          ? item.model.trim()
-          : typeof item.id === "string" && item.id.trim() ? item.id.trim() : null;
-        if (!id || item.hidden === true || seen.has(id)) continue;
+        const id = item.model || item.id;
+        if (!catalogId(id) || item.hidden === true || seen.has(id)) continue;
         seen.add(id);
-        const efforts = Array.isArray(item.supportedReasoningEfforts)
-          ? [...new Set(item.supportedReasoningEfforts.map(e => object(e).reasoningEffort)
-            .filter((v): v is string => typeof v === "string" && /^[a-z0-9_-]{1,64}$/.test(v)))] : [];
+        const values = new Map<string, { id: string; label: string; description?: string }>();
+        for (const raw of Array.isArray(item.supportedReasoningEfforts) ? item.supportedReasoningEfforts : []) {
+          const option = object(raw);
+          const value = option.reasoningEffort;
+          if (!catalogId(value) || values.has(value)) continue;
+          values.set(value, { id: value, label: catalogLabel(option.displayName ?? option.label, value),
+            description: catalogLabel(option.description, "") });
+        }
+        const efforts = [...values.keys()];
         models.push({
-          ...(efforts.length ? { efforts } : {}),
+          ...(efforts.length ? { efforts, settings: [{ id: "effort", label: "Effort", kind: "ordered" as const,
+            writable: true, values: [...values.values()], default_id: null }] } : {}),
           ...(typeof item.defaultReasoningEffort === "string" && efforts.includes(item.defaultReasoningEffort)
             ? { default_effort: item.defaultReasoningEffort } : {}),
           id,
-          label: typeof item.displayName === "string" && item.displayName.trim() ? item.displayName.trim() : id,
-          ...(typeof item.description === "string" && item.description.trim() ? { description: item.description.trim().slice(0, 160) } : {}),
+          label: catalogLabel(item.displayName, id),
+          ...(typeof item.description === "string" && item.description.trim() ? { description: catalogLabel(item.description, "") } : {}),
           ...(item.isDefault === true ? { is_default: true } : {})
         });
       }
       const next = typeof page.nextCursor === "string" && page.nextCursor ? page.nextCursor : null;
-      if (!next || next === cursor) break;
+      if (page.nextCursor != null && typeof page.nextCursor !== "string") throw new Error("Invalid model cursor.");
+      if (!next) break;
+      if (cursors.has(next) || pageIndex === 19) throw new Error("Incomplete model catalog.");
+      cursors.add(next);
       cursor = next;
     }
     let configDefault: string | null = null;
@@ -378,6 +402,7 @@ class CodexHandle implements WorkerHandle {
     const listedDefault = models.find((m) => m.is_default)?.id ?? null;
     return {
       models,
+      capabilities: capabilitiesFor("codex"), account_binding: this.accountBinding,
       default_model: configDefault ?? listedDefault,
       fetched_at: new Date().toISOString()
     };
@@ -442,9 +467,19 @@ class CodexHandle implements WorkerHandle {
    * waits for one. Anything else, an API key, another provider that needs no
    * OpenAI login, or an account type this doesn't know, is wrong.
    */
+  private invalidateAccount(): void {
+    this.accountBinding = undefined;
+    this.emit({ type: "model", catalog: { models: [], default_model: null,
+      capabilities: capabilitiesFor("codex"), refresh_status: "stale",
+      refresh_error: "Account changed. Reload required.", fetched_at: "" } });
+  }
+
   private async checkAuthentication(): Promise<"ok" | "missing" | "wrong"> {
     const result = await this.rpc.request("account/read", { refreshToken: false }, 2_000);
     const account = result.account === null || result.account === undefined ? null : object(result.account);
+    const binding = createHash("sha256").update(JSON.stringify([account?.type, account?.id, account?.email, account?.planType])).digest("hex");
+    if (this.accountBinding && this.accountBinding !== binding) this.invalidateAccount();
+    this.accountBinding = binding;
     const verdict = account?.type === "chatgpt" ? "ok" : !account && result.requiresOpenaiAuth !== false ? "missing" : "wrong";
     if (verdict === "wrong") {
       this.emit({ type: "state", state: "wrong_auth_mode" });
@@ -499,6 +534,11 @@ class CodexHandle implements WorkerHandle {
     const params = object(message.params);
     if (typeof message.id === "number" || typeof message.id === "string") {
       this.approval(message.id, method, params); return;
+    }
+    if (method === "account/updated") {
+      this.invalidateAccount();
+      this.discoverCatalog();
+      return;
     }
     if (params.threadId !== this.thread) return;
     if (method === "turn/started") {

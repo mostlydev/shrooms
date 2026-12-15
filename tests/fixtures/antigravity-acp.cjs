@@ -154,6 +154,13 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
       break;
     case "session/prompt": {
       pending = message.id;
+      if (process.env.FIXTURE_CATALOG_UPDATE) {
+        send({ method: "session/update", params: { sessionId,
+          update: { sessionUpdate: "config_option_update", ...JSON.parse(process.env.FIXTURE_CATALOG_UPDATE) } } });
+        reply({ stopReason: "end_turn" });
+        pending = undefined;
+        break;
+      }
       if (process.env.FIXTURE_STEER_GATE && message.params.prompt[0].text.includes("fixture delay acceptance")) {
         const gate = setInterval(() => {
           if (!fs.existsSync(process.env.FIXTURE_STEER_GATE)) return;

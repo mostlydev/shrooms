@@ -1,3 +1,4 @@
+import { capabilitiesFor } from "./catalog.js";
 import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -61,7 +62,7 @@ export function buildOpencodeCatalog(
   }
   return {
     models,
-    default_model: defaultModel,
+    default_model: defaultModel, capabilities: capabilitiesFor("opencode"),
     default_variant: defaultModel ? "default" : null,
     allowed_providers: [...allowedProviders].sort(),
     fetched_at: fetchedAt
