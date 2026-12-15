@@ -2386,22 +2386,6 @@ export class Server {
           if (terminatedRow && (terminatedRow.state === "completed" || terminatedRow.state === "uncertain" || terminatedRow.state === "rejected")) {
             break;
           }
-          if (matchedStartPrompt) {
-            const validStartRow = this.store.db.prepare<[string, number, string, string], { input_id: string }>(
-              `SELECT input_id FROM inputs
-               WHERE worker_id = ? AND generation = ? AND input_id = ?
-                 AND (native_turn_id IS NULL OR native_turn_id = ?)
-                 AND state NOT IN ('completed', 'rejected')
-               LIMIT 1`
-            ).get(workerId, generation, matchedStartPrompt.inputId, event.native_turn_id);
-            if (!validStartRow) break;
-          } else {
-            const hasLivePrompt = Boolean(
-              !event.input_id && prompts &&
-              [...prompts.values()].some((entry) => entry.handle === handle && entry.generation === generation)
-            );
-            if (!hasLivePrompt) break;
-          }
         }
         if (event.input_id) this.store.updateInput(event.input_id, workerId, generation, "accepted", at, event.native_turn_id);
         this.observeSteerInput(workerId, generation, event.input_id);
@@ -2493,7 +2477,10 @@ export class Server {
         );
         // Structured ACP prompt errors must strictly match BOTH a live dispatched prompt identity
         // (kept across turn_started until completion) AND its consistent non-completed journal row.
-        if (event.error && !hasPromptProof) break;
+        // Reject uncorrelated errors before any side effect; if an unproven error arrives for an
+        // already-active unjournalled turn (e.g. direct-handle test start), discard the error
+        // evidence while still clearing activeTurn so the worker never wedges busy.
+        if (event.error && !hasPromptProof && (!active || active !== event.native_turn_id || alreadyCompleted)) break;
 
         // Preserve baseline journal completion and duplicate bootstrap handling for ordinary
         // and correlated completions across every harness.
