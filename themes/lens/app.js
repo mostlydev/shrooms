@@ -7,6 +7,7 @@
   const statusEl = document.getElementById("status");
   const stepEl = document.getElementById("step");
   const standEl = document.getElementById("stand");
+  const modelsEl = document.getElementById("models");
   const pageEl = document.getElementById("page");
   const themeBarEl = document.getElementById("theme-bar");
 
@@ -51,6 +52,7 @@
     const index = Math.max(0, cycle.indexOf(state.roomId));
     state.roomId = cycle[(index + 1) % cycle.length];
     state.standing = false;
+    state.modelsOpen = false;
     render();
   }
 
@@ -306,6 +308,1355 @@
     if (row) parent.appendChild(row);
   }
 
+  const KEEP_SENTINEL = "__keep__";
+  const DEFAULT_SENTINEL = "__default__";
+  const modelDrafts = new Map();
+  const modelRefreshFlights = new Set();
+  const modelResultFlights = new Set();
+  const modelGroupErrors = new Map();
+  let openModelRowId = null;
+  let modelPanelSummary = "";
+  let modelPanelApplying = false;
+
+  function catalogMetaOf(model) {
+    return model && typeof model === "object" && model.catalog && typeof model.catalog === "object"
+      ? model.catalog
+      : null;
+  }
+
+  function catalogDigestOf(model) {
+    const meta = catalogMetaOf(model);
+    if (meta && typeof meta.digest === "string" && meta.digest) return meta.digest;
+    return model && typeof model.fence === "string" ? model.fence : "";
+  }
+
+  function catalogFailureDetail(model) {
+    const meta = catalogMetaOf(model);
+    if (!meta || typeof meta.refresh_error !== "string" || !meta.refresh_error.trim()) return "";
+    let detail = meta.refresh_error.trim();
+    if (!Array.isArray(model?.choices) || model.choices.length === 0) {
+      detail = detail.replace(/\s*Showing last known catalog\.?/gi, "").trim();
+    }
+    return detail;
+  }
+
+  function catalogWriteBlockedReason(model) {
+    const meta = catalogMetaOf(model);
+    if (!meta) return null;
+    if (meta.refresh_status === "failed") {
+      const detail = catalogFailureDetail(model);
+      return detail
+        ? `Catalog refresh failed (${detail}). Refresh before applying.`
+        : "Catalog refresh failed. Refresh before applying.";
+    }
+    if (meta.refresh_status === "stale") return "Model catalog is stale. Refresh before applying.";
+    if (meta.refresh_status === "pending") return "Refreshing model catalog…";
+    return null;
+  }
+
+  function observedEffortOf(model) {
+    if (!model || typeof model !== "object") return "";
+    if (typeof model.thread_effort === "string" && model.thread_effort) return model.thread_effort;
+    const meta = catalogMetaOf(model);
+    const metaEffort = Array.isArray(meta?.settings)
+      ? meta.settings.find(s => s && s.id === "effort")
+      : null;
+    if (metaEffort && typeof metaEffort.current_id === "string" && metaEffort.current_id) return metaEffort.current_id;
+    return "";
+  }
+
+  function activeChoiceForModel(model, stagedModel) {
+    if (!model || !Array.isArray(model.choices)) return null;
+    const choices = model.choices;
+    if (typeof stagedModel === "string" && stagedModel) {
+      return choices.find(c => c && (c.id === stagedModel || c.resolved_model === stagedModel)) || null;
+    }
+    if (stagedModel === null && model.default_model) {
+      const def = choices.find(c => c && (c.id === model.default_model || c.resolved_model === model.default_model));
+      if (def) return def;
+    }
+    const candidates = [
+      model.thread_source === "observed" ? model.thread : "",
+      model.configured || "",
+      model.default_model || ""
+    ].filter(Boolean);
+    for (const candidate of candidates) {
+      const hit = choices.find(c => c && (c.id === candidate || c.resolved_model === candidate));
+      if (hit) return hit;
+    }
+    return choices[0] || null;
+  }
+
+  function effortSettingForModel(model, choice) {
+    const sources = [choice?.settings, catalogMetaOf(model)?.settings];
+    for (const entries of sources) {
+      if (!Array.isArray(entries)) continue;
+      const found = entries.find(s => s && typeof s === "object" && s.id === "effort");
+      if (found) {
+        return {
+          id: "effort",
+          label: typeof found.label === "string" && found.label ? found.label : "Effort",
+          writable: found.writable !== false,
+          values: Array.isArray(found.values) ? found.values.filter(v => v && typeof v.id === "string") : [],
+          default_id: typeof found.default_id === "string" ? found.default_id : null,
+          current_id: typeof found.current_id === "string" ? found.current_id : null
+        };
+      }
+    }
+    if (choice && Array.isArray(choice.efforts) && choice.efforts.length > 0) {
+      return {
+        id: "effort",
+        label: "Effort",
+        writable: true,
+        values: choice.efforts.map(v => ({ id: String(v), label: String(v) })),
+        default_id: typeof choice.default_effort === "string" ? choice.default_effort : null,
+        current_id: observedEffortOf(model) || null
+      };
+    }
+    return null;
+  }
+
+  function choiceLabel(model, id) {
+    if (!id) return "unknown";
+    const choices = Array.isArray(model?.choices) ? model.choices : [];
+    const hit = choices.find(c => c && (c.id === id || c.resolved_model === id));
+    return hit ? String(hit.label || hit.id) : String(id);
+  }
+
+  function settingValueLabel(setting, id) {
+    if (!id) return "unknown";
+    const values = Array.isArray(setting?.values) ? setting.values : [];
+    const hit = values.find(v => v && v.id === id);
+    return hit ? String(hit.label || hit.id) : String(id);
+  }
+
+  function currentModelDisplay(model) {
+    if (!model || typeof model !== "object") return "unknown";
+    if (!model.supported) return "external";
+    if (model.thread_source === "observed" && model.thread) return choiceLabel(model, model.thread);
+    if (model.configured) return `pinned: ${choiceLabel(model, model.configured)}`;
+    return "unknown";
+  }
+
+  function currentEffortDisplay(model, choice) {
+    const eff = effortSettingForModel(model, choice);
+    const observed = observedEffortOf(model);
+    if (observed) return settingValueLabel(eff, observed);
+    if (model?.configured_effort) return `pinned: ${settingValueLabel(eff, model.configured_effort)}`;
+    return "unknown";
+  }
+
+  function liveModelChangeBadge(model) {
+    const change = model && typeof model.change === "object" ? model.change : null;
+    if (!change || typeof change.status !== "string") return "";
+    if (change.status === "queued") return "queued";
+    if (change.status === "applying") return "applying";
+    if (change.status === "failed") return change.error ? `failed: ${change.error}` : "failed";
+    if (change.status === "applied") return "applied";
+    return "";
+  }
+
+  function targetBlockedReason(model, workerId, kind) {
+    if (!model || typeof model !== "object") return "Model state unavailable.";
+    if (!workerId || model.supported !== true) {
+      return model.unsupported_reason
+        || (kind === "keeper"
+          ? "External keeper — model switching unavailable."
+          : "External session — model switching unavailable.");
+    }
+    if (typeof model.fence !== "string" || !model.fence) return "Worker fence unavailable.";
+    const catBlocked = catalogWriteBlockedReason(model);
+    if (catBlocked) return catBlocked;
+    const meta = catalogMetaOf(model);
+    if (!meta || !Array.isArray(model.choices) || model.choices.length === 0) return "No live model catalog.";
+    return null;
+  }
+
+  function buildModelSnapshot() {
+    const rows = [];
+    const byRowId = new Map();
+    const groupsMap = new Map();
+    const addRow = (row) => {
+      rows.push(row);
+      byRowId.set(row.rowId, row);
+      let group = groupsMap.get(row.harness);
+      if (!group) {
+        group = { harness: row.harness, rows: [] };
+        groupsMap.set(row.harness, group);
+      }
+      group.rows.push(row);
+    };
+    for (const room of orderedRooms()) {
+      for (const agent of agentsIn(room)) {
+        if (!agent || !agent.model || typeof agent.model !== "object") continue;
+        const model = agent.model;
+        const workerId = (typeof agent.worker_id === "string" && agent.worker_id)
+          || (typeof model.worker_id === "string" && model.worker_id)
+          || "";
+        const harness = String(agent.harness || "unknown").toLowerCase();
+        const fence = typeof model.fence === "string" ? model.fence : "";
+        const meta = catalogMetaOf(model);
+        const choices = Array.isArray(model.choices) ? model.choices.filter(c => c && typeof c.id === "string") : [];
+        const liveChoices = choices.filter(c => c.applies_live !== false);
+        const nonLiveChoices = choices.filter(c => c.applies_live === false);
+        const isManaged = Boolean(workerId && model.supported === true && fence);
+        const blockedReason = targetBlockedReason(model, workerId, "room_member");
+        addRow({
+          rowId: `member:${room.id}:${agent.id}`,
+          kind: "room_member",
+          harness,
+          roomId: room.id,
+          roomName: room.name || room.id,
+          agentId: agent.id,
+          keeperAlias: null,
+          keeperInbox: "",
+          label: `${memberName(agent, room)} · ${room.name || room.id}`,
+          shortLabel: memberName(agent, room),
+          workerId,
+          fence,
+          catalogDigest: catalogDigestOf(model),
+          catalogMeta: meta,
+          model,
+          isManaged,
+          blockedReason,
+          liveChoices,
+          nonLiveChoices,
+          canResetModel: Boolean(meta && meta.reset_model === true),
+          canResetEffort: Boolean(meta && meta.reset_effort === true),
+          canRefreshCatalog: Boolean(meta && meta.refresh_mode === "live" && workerId && fence)
+        });
+      }
+    }
+    for (const keeper of state.keepers.values()) {
+      if (!keeper || !keeper.model || typeof keeper.model !== "object") continue;
+      const model = keeper.model;
+      const inbox = typeof keeper.inbox === "string" ? keeper.inbox : "";
+      const workerId = (keeper.server && typeof keeper.server.worker_id === "string" && keeper.server.worker_id)
+        || (typeof model.worker_id === "string" && model.worker_id)
+        || "";
+      const harness = String(keeper.harness || "unknown").toLowerCase();
+      const fence = typeof model.fence === "string" ? model.fence : "";
+      const meta = catalogMetaOf(model);
+      const choices = Array.isArray(model.choices) ? model.choices.filter(c => c && typeof c.id === "string") : [];
+      const liveChoices = choices.filter(c => c.applies_live !== false);
+      const nonLiveChoices = choices.filter(c => c.applies_live === false);
+      const isManaged = Boolean(workerId && model.supported === true && fence);
+      const blockedReason = targetBlockedReason(model, workerId, "keeper");
+      addRow({
+        rowId: `keeper:${keeper.alias}:${inbox}`,
+        kind: "keeper",
+        harness,
+        roomId: null,
+        roomName: `Keeper · ${keeper.alias}`,
+        agentId: null,
+        keeperAlias: keeper.alias,
+        keeperInbox: inbox,
+        label: `Keeper · ${keeper.alias}`,
+        shortLabel: keeper.alias,
+        workerId,
+        fence,
+        catalogDigest: catalogDigestOf(model),
+        catalogMeta: meta,
+        model,
+        isManaged,
+        blockedReason,
+        liveChoices,
+        nonLiveChoices,
+        canResetModel: Boolean(meta && meta.reset_model === true),
+        canResetEffort: Boolean(meta && meta.reset_effort === true),
+        canRefreshCatalog: Boolean(meta && meta.refresh_mode === "live" && workerId && fence)
+      });
+    }
+    const groups = Array.from(groupsMap.values()).sort((a, b) => a.harness.localeCompare(b.harness));
+    return { rows, byRowId, groups };
+  }
+
+  function draftHasEdit(draft) {
+    return Boolean(draft && (draft.model !== undefined || draft.effort !== undefined));
+  }
+
+  function ensureDraft(target) {
+    let draft = modelDrafts.get(target.rowId);
+    if (!draft) {
+      draft = {
+        rowId: target.rowId,
+        workerId: target.workerId,
+        roomId: target.roomId,
+        keeperAlias: target.keeperAlias,
+        keeperInbox: target.keeperInbox,
+        baseFence: target.fence,
+        baseCatalogDigest: target.catalogDigest,
+        model: undefined,
+        effort: undefined,
+        preview: null,
+        previewSeq: 0,
+        previewing: false,
+        applying: false,
+        applyError: "",
+        outcome: null,
+        driftDetected: false,
+        driftReason: ""
+      };
+      modelDrafts.set(target.rowId, draft);
+    }
+    return draft;
+  }
+
+  function syncModelDrift(snapshot) {
+    const snap = snapshot || buildModelSnapshot();
+    for (const draft of modelDrafts.values()) {
+      const live = snap.byRowId.get(draft.rowId) || null;
+      if (!draftHasEdit(draft)) {
+        if (live) {
+          draft.workerId = live.workerId;
+          draft.roomId = live.roomId;
+          draft.keeperAlias = live.keeperAlias;
+          draft.keeperInbox = live.keeperInbox;
+          draft.baseFence = live.fence;
+          draft.baseCatalogDigest = live.catalogDigest;
+        }
+        continue;
+      }
+      if (!live) {
+        draft.driftDetected = true;
+        draft.driftReason = "Target session is no longer available — refresh preview before applying.";
+        draft.preview = null;
+        continue;
+      }
+      const identityChanged = live.workerId !== draft.workerId
+        || live.roomId !== draft.roomId
+        || live.keeperInbox !== draft.keeperInbox;
+      const stateChanged = live.fence !== draft.baseFence
+        || live.catalogDigest !== draft.baseCatalogDigest
+        || !live.isManaged
+        || Boolean(live.blockedReason);
+      if (identityChanged || stateChanged) {
+        draft.driftDetected = true;
+        draft.driftReason = live.blockedReason
+          || "Live model catalog or worker state changed — refresh preview before applying.";
+        draft.preview = null;
+      }
+    }
+    return snap;
+  }
+
+  function evaluateGroupModelCaps(group) {
+    const rows = group.rows;
+    const hasPreview = Boolean(enabled("models.preview"));
+    const hasApply = Boolean(enabled("models.apply"));
+    if (!rows.length) {
+      return {
+        modelBlockedReason: "No sessions in group.",
+        effortBlockedReason: "No sessions in group.",
+        commonChoices: [],
+        commonEfforts: [],
+        canResetModel: false,
+        canResetEffort: false
+      };
+    }
+    const unsupported = rows.filter(r => !r.isManaged || Boolean(r.blockedReason));
+    let modelBlockedReason = null;
+    if (!hasPreview || !hasApply) {
+      modelBlockedReason = !hasPreview
+        ? "models.preview is not in this portal's action catalogue."
+        : "models.apply is not in this portal's action catalogue.";
+    } else if (unsupported.length > 0) {
+      modelBlockedReason = unsupported.length === rows.length
+        ? (unsupported[0].blockedReason || "No supported sessions in this harness group.")
+        : `Group edit blocked: mixed group (${unsupported.length} of ${rows.length} unsupported or blocked) — switch individual supported sessions.`;
+    }
+    let commonChoices = [];
+    let canResetModel = false;
+    if (!modelBlockedReason) {
+      canResetModel = rows.every(r => r.canResetModel);
+      commonChoices = rows[0].liveChoices.filter(choice =>
+        rows.every(r => r.liveChoices.some(other => other.id === choice.id))
+      );
+      if (commonChoices.length === 0 && !canResetModel) {
+        modelBlockedReason = "Group edit blocked: no common live model choice across this group.";
+      }
+    }
+    let effortBlockedReason = modelBlockedReason;
+    let commonEfforts = [];
+    let canResetEffort = false;
+    if (!effortBlockedReason) {
+      const settings = rows.map(r => {
+        const draft = modelDrafts.get(r.rowId);
+        const choice = activeChoiceForModel(r.model, draft ? draft.model : undefined);
+        return effortSettingForModel(r.model, choice);
+      });
+      if (!settings.every(s => s && s.writable && Array.isArray(s.values) && s.values.length > 0)) {
+        effortBlockedReason = "Group effort blocked: not all sessions in this group support writable effort.";
+      } else {
+        canResetEffort = rows.every(r => r.canResetEffort);
+        commonEfforts = settings[0].values.filter(val =>
+          settings.every(s => s.values.some(other => other.id === val.id))
+        );
+        if (commonEfforts.length === 0 && !canResetEffort) {
+          effortBlockedReason = "Group effort blocked: no common effort values across this group.";
+        }
+      }
+    }
+    return {
+      modelBlockedReason,
+      effortBlockedReason,
+      commonChoices,
+      commonEfforts,
+      canResetModel,
+      canResetEffort
+    };
+  }
+
+  function buildExpectedForTarget(target) {
+    const expected = { worker_id: target.workerId, fence: target.fence };
+    if (target.roomId) expected.room_id = target.roomId;
+    if (target.keeperInbox) expected.keeper_inbox = target.keeperInbox;
+    return expected;
+  }
+
+  function extractWorkerReceipt(answer, workerId) {
+    if (!answer || !answer.ok || !answer.result || !Array.isArray(answer.result.results)) return null;
+    const row = answer.result.results.find(entry => entry && entry.worker === workerId) || null;
+    if (!row) return null;
+    return {
+      id: typeof answer.result.id === "string" ? answer.result.id : "",
+      worker: String(row.worker || workerId),
+      status: String(row.status || ""),
+      error: typeof row.error === "string" ? row.error : ""
+    };
+  }
+
+  function formatOutcomeText(outcome) {
+    if (!outcome) return "";
+    if (outcome.status === "applied") return "Applied";
+    if (outcome.status === "queued") {
+      return outcome.timing === "when_idle" ? "Queued (when idle)" : "Queued (next turn)";
+    }
+    if (outcome.status === "applying") return "Applying…";
+    if (outcome.status === "superseded") return "Superseded — model change did not apply.";
+    return outcome.error ? `Failed: ${outcome.error}` : "Failed";
+  }
+
+  async function previewModelRow(rowId) {
+    const snap = buildModelSnapshot();
+    const live = snap.byRowId.get(rowId) || null;
+    const draft = modelDrafts.get(rowId);
+    if (!draft || !draftHasEdit(draft)) return;
+    if (!live || !live.isManaged || live.blockedReason) {
+      draft.preview = {
+        confirmation: null,
+        timing: null,
+        reason: live ? live.blockedReason : "Target session is no longer available.",
+        error: live ? live.blockedReason : "Target session is no longer available.",
+        workerId: live ? live.workerId : "",
+        fence: live ? live.fence : "",
+        catalogDigest: live ? live.catalogDigest : "",
+        roomId: live ? live.roomId : null,
+        keeperInbox: live ? live.keeperInbox : ""
+      };
+      draft.previewing = false;
+      render();
+      return;
+    }
+    const previewEntry = enabled("models.preview");
+    const portal = portalApi();
+    if (!previewEntry || !portal) {
+      draft.preview = {
+        confirmation: null,
+        timing: null,
+        reason: "models.preview is not in this portal's action catalogue.",
+        error: "models.preview is not in this portal's action catalogue.",
+        workerId: live.workerId,
+        fence: live.fence,
+        catalogDigest: live.catalogDigest,
+        roomId: live.roomId,
+        keeperInbox: live.keeperInbox
+      };
+      draft.previewing = false;
+      render();
+      return;
+    }
+    const seq = ++draft.previewSeq;
+    const sentWorkerId = live.workerId;
+    const sentFence = live.fence;
+    const sentDigest = live.catalogDigest;
+    const sentRoomId = live.roomId;
+    const sentKeeperInbox = live.keeperInbox;
+    draft.workerId = sentWorkerId;
+    draft.roomId = sentRoomId;
+    draft.keeperAlias = live.keeperAlias;
+    draft.keeperInbox = sentKeeperInbox;
+    draft.baseFence = sentFence;
+    draft.baseCatalogDigest = sentDigest;
+    draft.driftDetected = false;
+    draft.driftReason = "";
+    draft.previewing = true;
+    draft.preview = null;
+    render();
+    const edit = {};
+    if (draft.model !== undefined) edit.model = draft.model;
+    if (draft.effort !== undefined) edit.effort = draft.effort;
+    edit.expected = buildExpectedForTarget(live);
+    try {
+      const answer = await portal.act("models.preview", { scope: { worker: sentWorkerId }, edit }, {});
+      if (draft.previewSeq !== seq) return;
+      draft.previewing = false;
+      if (answer && answer.code === "theme_changed") return;
+      const latest = buildModelSnapshot().byRowId.get(rowId) || null;
+      if (!latest || latest.workerId !== sentWorkerId || latest.fence !== sentFence
+          || latest.catalogDigest !== sentDigest || latest.roomId !== sentRoomId
+          || latest.keeperInbox !== sentKeeperInbox || latest.blockedReason) {
+        draft.driftDetected = true;
+        draft.driftReason = latest?.blockedReason || "Live model catalog or worker state changed — refresh preview before applying.";
+        draft.preview = null;
+        render();
+        return;
+      }
+      if (!answer || !answer.ok) {
+        const msg = (answer && (answer.message || answer.code)) || "Preview failed.";
+        draft.preview = {
+          confirmation: null,
+          timing: null,
+          reason: msg,
+          error: msg,
+          workerId: sentWorkerId,
+          fence: sentFence,
+          catalogDigest: sentDigest,
+          roomId: sentRoomId,
+          keeperInbox: sentKeeperInbox
+        };
+        render();
+        return;
+      }
+      const plan = answer.result || {};
+      const target = Array.isArray(plan.targets)
+        ? plan.targets.find(t => t && t.worker === sentWorkerId) || null
+        : null;
+      const reason = target && typeof target.reason === "string" ? target.reason : null;
+      const confirmation = typeof plan.confirmation === "string" && plan.confirmation ? plan.confirmation : null;
+      draft.preview = {
+        confirmation,
+        timing: target && typeof target.timing === "string" ? target.timing : null,
+        reason,
+        alreadyApplied: Boolean(!confirmation && reason === "Already applied"),
+        targetModel: target ? (target.target_model ?? null) : null,
+        targetEffort: target ? (target.target_effort ?? null) : null,
+        overrides: Array.isArray(target?.overrides) ? target.overrides : [],
+        workerId: sentWorkerId,
+        fence: sentFence,
+        catalogDigest: sentDigest,
+        roomId: sentRoomId,
+        keeperInbox: sentKeeperInbox,
+        error: ""
+      };
+      render();
+    } catch (error) {
+      if (draft.previewSeq !== seq) return;
+      draft.previewing = false;
+      const msg = error?.message || "Preview failed.";
+      draft.preview = {
+        confirmation: null,
+        timing: null,
+        reason: msg,
+        error: msg,
+        workerId: sentWorkerId,
+        fence: sentFence,
+        catalogDigest: sentDigest,
+        roomId: sentRoomId,
+        keeperInbox: sentKeeperInbox
+      };
+      render();
+    }
+  }
+
+  function stageTargetEdit(rowId, patch) {
+    const snap = buildModelSnapshot();
+    const live = snap.byRowId.get(rowId) || null;
+    if (!live || !live.isManaged || live.blockedReason) return;
+    const draft = ensureDraft(live);
+    if ("model" in patch) {
+      draft.model = patch.model;
+      if (draft.effort !== undefined) {
+        const nextChoice = activeChoiceForModel(live.model, draft.model);
+        const nextEff = effortSettingForModel(live.model, nextChoice);
+        if (!nextEff || !nextEff.writable
+            || (draft.effort === null && !live.canResetEffort)
+            || (typeof draft.effort === "string" && !nextEff.values.some(v => v.id === draft.effort))) {
+          draft.effort = undefined;
+        }
+      }
+    }
+    if ("effort" in patch) draft.effort = patch.effort;
+    draft.applyError = "";
+    draft.outcome = null;
+    draft.preview = null;
+    draft.driftDetected = false;
+    draft.driftReason = "";
+    draft.workerId = live.workerId;
+    draft.roomId = live.roomId;
+    draft.keeperAlias = live.keeperAlias;
+    draft.keeperInbox = live.keeperInbox;
+    draft.baseFence = live.fence;
+    draft.baseCatalogDigest = live.catalogDigest;
+    modelPanelSummary = "";
+    if (!draftHasEdit(draft)) {
+      draft.previewSeq += 1;
+      draft.previewing = false;
+      render();
+      return;
+    }
+    void previewModelRow(rowId);
+  }
+
+  function stageGroupEdit(harness, field, value) {
+    const snap = buildModelSnapshot();
+    const group = snap.groups.find(g => g.harness === harness) || null;
+    if (!group) return;
+    const caps = evaluateGroupModelCaps(group);
+    const blocked = field === "effort" ? caps.effortBlockedReason : caps.modelBlockedReason;
+    if (blocked) {
+      modelGroupErrors.set(harness, blocked);
+      render();
+      return;
+    }
+    if (field === "model") {
+      if (value === null && !caps.canResetModel) {
+        modelGroupErrors.set(harness, "Group model reset is not supported by all sessions.");
+        render();
+        return;
+      }
+      if (typeof value === "string" && !caps.commonChoices.some(c => c.id === value)) {
+        modelGroupErrors.set(harness, "Chosen model is not supported by all sessions in this group.");
+        render();
+        return;
+      }
+    }
+    if (field === "effort") {
+      if (value === null && !caps.canResetEffort) {
+        modelGroupErrors.set(harness, "Group effort reset is not supported by all sessions.");
+        render();
+        return;
+      }
+      if (typeof value === "string" && !caps.commonEfforts.some(v => v.id === value)) {
+        modelGroupErrors.set(harness, "Chosen effort is not supported by all sessions in this group.");
+        render();
+        return;
+      }
+    }
+    modelGroupErrors.delete(harness);
+    const patch = field === "model" ? { model: value } : { effort: value };
+    for (const row of group.rows) {
+      stageTargetEdit(row.rowId, patch);
+    }
+  }
+
+  function refreshModelPreviews(rowIds) {
+    const snap = buildModelSnapshot();
+    const targets = [];
+    for (const draft of modelDrafts.values()) {
+      if (!draftHasEdit(draft)) continue;
+      if (Array.isArray(rowIds) && !rowIds.includes(draft.rowId)) continue;
+      const live = snap.byRowId.get(draft.rowId) || null;
+      draft.applyError = "";
+      draft.preview = null;
+      if (!live) {
+        draft.driftDetected = true;
+        draft.driftReason = "Target session is no longer available.";
+        continue;
+      }
+      draft.workerId = live.workerId;
+      draft.roomId = live.roomId;
+      draft.keeperAlias = live.keeperAlias;
+      draft.keeperInbox = live.keeperInbox;
+      draft.baseFence = live.fence;
+      draft.baseCatalogDigest = live.catalogDigest;
+      draft.driftDetected = false;
+      draft.driftReason = "";
+      targets.push(draft.rowId);
+    }
+    modelPanelSummary = "";
+    render();
+    for (const id of targets) void previewModelRow(id);
+  }
+
+  function discardModelDrafts(rowIds) {
+    for (const draft of modelDrafts.values()) {
+      if (Array.isArray(rowIds) && !rowIds.includes(draft.rowId)) continue;
+      draft.model = undefined;
+      draft.effort = undefined;
+      draft.preview = null;
+      draft.previewSeq += 1;
+      draft.previewing = false;
+      draft.applyError = "";
+      draft.driftDetected = false;
+      draft.driftReason = "";
+    }
+    modelPanelSummary = "";
+    modelGroupErrors.clear();
+    render();
+  }
+
+  function draftReadyToApply(draft, live) {
+    if (!draft || !draftHasEdit(draft) || !live) return false;
+    if (draft.driftDetected || draft.previewing || draft.applying) return false;
+    if (!live.isManaged || live.blockedReason) return false;
+    const prev = draft.preview;
+    if (!prev || typeof prev.confirmation !== "string" || !prev.confirmation) return false;
+    return prev.workerId === live.workerId
+      && prev.fence === live.fence
+      && prev.catalogDigest === live.catalogDigest
+      && prev.roomId === live.roomId
+      && prev.keeperInbox === live.keeperInbox;
+  }
+
+  async function applyModelTargets(rowIds) {
+    const applyEntry = enabled("models.apply");
+    const portal = portalApi();
+    if (!applyEntry || !portal || modelPanelApplying) return;
+    const snap = syncModelDrift();
+    const candidates = [];
+    const alreadyAppliedDrafts = [];
+    let previewRefusedCount = 0;
+    let blockedByDrift = false;
+    for (const draft of modelDrafts.values()) {
+      if (!draftHasEdit(draft)) continue;
+      if (Array.isArray(rowIds) && !rowIds.includes(draft.rowId)) continue;
+      const live = snap.byRowId.get(draft.rowId) || null;
+      if (draft.preview && draft.preview.alreadyApplied && !draft.driftDetected && live
+          && draft.preview.fence === live.fence && draft.preview.catalogDigest === live.catalogDigest) {
+        alreadyAppliedDrafts.push(draft);
+        continue;
+      }
+      if (!draftReadyToApply(draft, live)) {
+        if (draft.driftDetected || !live || (draft.preview && (draft.preview.fence !== live.fence || draft.preview.catalogDigest !== live.catalogDigest))) {
+          draft.driftDetected = true;
+          draft.driftReason = live?.blockedReason || "Live model catalog or worker state changed — refresh preview before applying.";
+          draft.preview = null;
+          blockedByDrift = true;
+        } else if (draft.preview && !draft.preview.confirmation) {
+          previewRefusedCount += 1;
+        }
+        continue;
+      }
+      candidates.push({ draft, live, preview: draft.preview });
+    }
+    if (blockedByDrift || candidates.length === 0) {
+      render();
+      return;
+    }
+    if (applyEntry.confirm && !window.confirm(`Apply model changes to ${candidates.length} session${candidates.length === 1 ? "" : "s"}?`)) {
+      return;
+    }
+    const actOptions = applyEntry.confirm ? { confirmed: true } : {};
+    modelPanelApplying = true;
+    modelPanelSummary = "Applying…";
+    for (const item of candidates) {
+      item.draft.applying = true;
+      item.draft.applyError = "";
+    }
+    render();
+
+    let appliedCount = 0;
+    let queuedCount = 0;
+    let failedCount = 0;
+    let themeChanged = false;
+    const hasResultAction = Boolean(enabled("models.result"));
+
+    await Promise.all(candidates.map(async ({ draft, live, preview }) => {
+      const edit = {};
+      if (draft.model !== undefined) edit.model = draft.model;
+      if (draft.effort !== undefined) edit.effort = draft.effort;
+      edit.expected = buildExpectedForTarget(live);
+      const recordFailure = (message, status, receiptId) => {
+        failedCount += 1;
+        draft.preview = null;
+        draft.applyError = message;
+        draft.driftDetected = true;
+        draft.driftReason = "Refresh preview before retrying failed model change.";
+        draft.outcome = { status: status || "failed", timing: null, receiptId: receiptId || null, error: message };
+      };
+      try {
+        const answer = await portal.act("models.apply", {
+          scope: { worker: live.workerId },
+          edit,
+          confirmation: preview.confirmation
+        }, actOptions);
+        if (answer && answer.code === "theme_changed") {
+          themeChanged = true;
+          return;
+        }
+        if (!answer || !answer.ok) {
+          recordFailure((answer && (answer.message || answer.code)) || "Model apply failed.", "failed", null);
+          return;
+        }
+        let receipt = extractWorkerReceipt(answer, live.workerId);
+        if (receipt && (receipt.status === "queued" || receipt.status === "applying") && receipt.id && hasResultAction) {
+          try {
+            const checked = await portal.act("models.result", { confirmation: receipt.id }, {});
+            if (checked && checked.code === "theme_changed") {
+              themeChanged = true;
+              return;
+            }
+            const tracked = extractWorkerReceipt(checked, live.workerId);
+            if (tracked) receipt = tracked;
+          } catch {
+            // Keep the apply receipt if follow-up result check fails.
+          }
+        }
+        if (!receipt || receipt.status === "failed" || receipt.status === "superseded") {
+          const msg = (receipt && receipt.error)
+            || (receipt && receipt.status === "superseded" ? "Model change was superseded." : "Model change failed.");
+          recordFailure(msg, receipt ? receipt.status : "failed", receipt ? receipt.id : null);
+          return;
+        }
+        draft.model = undefined;
+        draft.effort = undefined;
+        draft.preview = null;
+        draft.applyError = "";
+        draft.driftDetected = false;
+        draft.driftReason = "";
+        draft.outcome = {
+          status: receipt.status,
+          timing: preview.timing || null,
+          receiptId: receipt.id || preview.confirmation,
+          error: ""
+        };
+        if (receipt.status === "applied") appliedCount += 1;
+        else queuedCount += 1;
+      } catch (error) {
+        recordFailure(error?.message || "Model apply failed.", "failed", null);
+      } finally {
+        draft.applying = false;
+      }
+    }));
+
+    modelPanelApplying = false;
+    if (themeChanged) return;
+    if (failedCount === 0) {
+      for (const noopDraft of alreadyAppliedDrafts) {
+        noopDraft.model = undefined;
+        noopDraft.effort = undefined;
+        noopDraft.preview = null;
+        noopDraft.applyError = "";
+      }
+    }
+    const parts = [];
+    if (appliedCount > 0) parts.push(`${appliedCount} applied`);
+    if (queuedCount > 0) parts.push(`${queuedCount} queued`);
+    if (previewRefusedCount > 0) parts.push(`${previewRefusedCount} skipped`);
+    if (failedCount > 0) {
+      modelPanelSummary = `${failedCount} failed${parts.length ? ` (${parts.join(", ")})` : ""} — failed targets stay staged; refresh preview before retrying.`;
+    } else {
+      modelPanelSummary = parts.length ? parts.join(" · ") : "No changes applied.";
+    }
+    releaseStatus(modelPanelSummary);
+    render();
+  }
+
+  async function checkModelResult(rowId) {
+    const resultEntry = enabled("models.result");
+    const portal = portalApi();
+    const draft = modelDrafts.get(rowId);
+    if (!resultEntry || !portal || !draft || !draft.outcome || !draft.outcome.receiptId) return;
+    if (modelResultFlights.has(rowId)) return;
+    modelResultFlights.add(rowId);
+    render();
+    try {
+      const answer = await portal.act("models.result", { confirmation: draft.outcome.receiptId }, {});
+      if (answer && answer.code === "theme_changed") return;
+      const receipt = extractWorkerReceipt(answer, draft.workerId);
+      if (receipt) {
+        draft.outcome = {
+          ...draft.outcome,
+          status: receipt.status,
+          error: receipt.error || ""
+        };
+        if (receipt.status === "failed" || receipt.status === "superseded") {
+          draft.applyError = receipt.error || (receipt.status === "superseded" ? "Model change was superseded." : "Model change failed.");
+        }
+        releaseStatus(formatOutcomeText(draft.outcome));
+      }
+    } catch (error) {
+      releaseStatus(error?.message || "Could not check model status.");
+    } finally {
+      modelResultFlights.delete(rowId);
+      render();
+    }
+  }
+
+  async function refreshWorkerCatalog(target) {
+    const refreshEntry = enabled("models.refresh");
+    const portal = portalApi();
+    if (!refreshEntry || !portal || !target || !target.workerId || !target.fence) return;
+    if (modelRefreshFlights.has(target.workerId)) return;
+    if (refreshEntry.confirm && !window.confirm(`Refresh model catalog for ${target.shortLabel}?`)) return;
+    modelRefreshFlights.add(target.workerId);
+    releaseStatus("Refreshing catalog…");
+    render();
+    try {
+      const answer = await portal.act("models.refresh", {
+        worker_id: target.workerId,
+        fence: target.fence
+      }, refreshEntry.confirm ? { confirmed: true } : {});
+      if (answer && answer.code === "theme_changed") return;
+      if (answer && answer.ok) {
+        releaseStatus("Catalog refresh requested.");
+      } else {
+        const msg = (answer && (answer.message || answer.code)) || "Could not refresh catalog.";
+        const draft = ensureDraft(target);
+        draft.applyError = msg;
+        releaseStatus(msg);
+      }
+    } catch (error) {
+      const msg = error?.message || "Could not refresh catalog.";
+      const draft = ensureDraft(target);
+      draft.applyError = msg;
+      releaseStatus(msg);
+    } finally {
+      modelRefreshFlights.delete(target.workerId);
+      render();
+    }
+  }
+
+  function renderCatalogRefreshButton(target) {
+    const meta = target.catalogMeta;
+    if (!meta || meta.refresh_mode !== "live" || !target.workerId || !target.fence) return null;
+    if (meta.refresh_status !== "failed" && meta.refresh_status !== "stale" && meta.refresh_status !== "pending") return null;
+    const refreshEntry = enabled("models.refresh");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = meta.refresh_status === "pending" || modelRefreshFlights.has(target.workerId)
+      ? "Refreshing catalog…"
+      : "Refresh catalog";
+    button.setAttribute("data-focus-id", `model|refresh-catalog|${target.rowId}`);
+    button.setAttribute("aria-label", `Refresh catalog for ${target.shortLabel}`);
+    button.disabled = !refreshEntry || modelRefreshFlights.has(target.workerId) || meta.refresh_status === "pending";
+    if (!refreshEntry) button.title = "models.refresh is not in this portal's action catalogue.";
+    button.addEventListener("click", () => { void refreshWorkerCatalog(target); });
+    return button;
+  }
+
+  function renderTargetModelEditor(target, inlineMode) {
+    const box = document.createElement("div");
+    box.className = inlineMode ? "model-editor" : "model-row";
+    const draft = modelDrafts.get(target.rowId) || null;
+    const hasEdit = draftHasEdit(draft);
+    const hasPreview = Boolean(enabled("models.preview"));
+    const hasApply = Boolean(enabled("models.apply"));
+
+    const head = document.createElement("div");
+    head.className = "model-row-head";
+    head.appendChild(text("strong", "", inlineMode ? `Model · ${target.shortLabel}` : target.label));
+    const currentChoice = activeChoiceForModel(target.model, draft ? draft.model : undefined);
+    const currentSummary = currentModelDisplay(target.model);
+    const currentEffort = effortSettingForModel(target.model, currentChoice);
+    const effortText = currentEffort ? ` · effort ${currentEffortDisplay(target.model, currentChoice)}` : "";
+    const changeBadge = liveModelChangeBadge(target.model);
+    head.appendChild(text("span", "muted", `${currentSummary}${effortText}${changeBadge ? ` · ${changeBadge}` : ""}`));
+    box.appendChild(head);
+
+    if (!target.isManaged || target.blockedReason) {
+      box.appendChild(text("p", "muted model-note", target.blockedReason || "Model switching unavailable."));
+      const refBtn = renderCatalogRefreshButton(target);
+      if (refBtn) {
+        const actions = document.createElement("div");
+        actions.className = "model-controls";
+        actions.appendChild(refBtn);
+        box.appendChild(actions);
+      }
+    } else {
+      const controls = document.createElement("div");
+      controls.className = "model-controls";
+
+      const modelLabel = document.createElement("label");
+      modelLabel.className = "model-field";
+      modelLabel.appendChild(text("span", "muted", "Model"));
+      const modelSelect = document.createElement("select");
+      modelSelect.setAttribute("aria-label", `Model for ${target.rowId}`);
+      modelSelect.setAttribute("data-focus-id", `model|select|${target.rowId}`);
+      modelSelect.disabled = !hasPreview || Boolean(draft?.applying);
+      if (!hasPreview) modelSelect.title = "models.preview is not in this portal's action catalogue.";
+      const keepOpt = document.createElement("option");
+      keepOpt.value = KEEP_SENTINEL;
+      keepOpt.textContent = `Keep current (${currentSummary})`;
+      modelSelect.appendChild(keepOpt);
+      if (target.canResetModel) {
+        const defOpt = document.createElement("option");
+        defOpt.value = DEFAULT_SENTINEL;
+        defOpt.textContent = "Default model";
+        modelSelect.appendChild(defOpt);
+      }
+      for (const choice of target.liveChoices) {
+        const opt = document.createElement("option");
+        opt.value = choice.id;
+        opt.textContent = String(choice.label || choice.id);
+        modelSelect.appendChild(opt);
+      }
+      for (const choice of target.nonLiveChoices) {
+        const opt = document.createElement("option");
+        opt.value = choice.id;
+        opt.disabled = true;
+        opt.textContent = `${choice.label || choice.id} (requires restart)`;
+        modelSelect.appendChild(opt);
+      }
+      modelSelect.value = draft && draft.model !== undefined
+        ? (draft.model === null ? DEFAULT_SENTINEL : draft.model)
+        : KEEP_SENTINEL;
+      modelSelect.addEventListener("change", () => {
+        const val = modelSelect.value;
+        const nextModel = val === KEEP_SENTINEL ? undefined : val === DEFAULT_SENTINEL ? null : val;
+        stageTargetEdit(target.rowId, { model: nextModel });
+      });
+      modelLabel.appendChild(modelSelect);
+      controls.appendChild(modelLabel);
+
+      const effSetting = effortSettingForModel(target.model, currentChoice);
+      if (effSetting && effSetting.writable && effSetting.values.length > 0) {
+        const effLabel = document.createElement("label");
+        effLabel.className = "model-field";
+        effLabel.appendChild(text("span", "muted", effSetting.label));
+        const effSelect = document.createElement("select");
+        effSelect.setAttribute("aria-label", `Effort for ${target.rowId}`);
+        effSelect.setAttribute("data-focus-id", `model|effort|${target.rowId}`);
+        effSelect.disabled = !hasPreview || Boolean(draft?.applying);
+        if (!hasPreview) effSelect.title = "models.preview is not in this portal's action catalogue.";
+        const keepEff = document.createElement("option");
+        keepEff.value = KEEP_SENTINEL;
+        keepEff.textContent = `Keep current (${currentEffortDisplay(target.model, currentChoice)})`;
+        effSelect.appendChild(keepEff);
+        if (target.canResetEffort) {
+          const defEff = document.createElement("option");
+          defEff.value = DEFAULT_SENTINEL;
+          defEff.textContent = "Default effort";
+          effSelect.appendChild(defEff);
+        }
+        for (const val of effSetting.values) {
+          const opt = document.createElement("option");
+          opt.value = val.id;
+          opt.textContent = String(val.label || val.id);
+          effSelect.appendChild(opt);
+        }
+        effSelect.value = draft && draft.effort !== undefined
+          ? (draft.effort === null ? DEFAULT_SENTINEL : draft.effort)
+          : KEEP_SENTINEL;
+        effSelect.addEventListener("change", () => {
+          const val = effSelect.value;
+          const nextEffort = val === KEEP_SENTINEL ? undefined : val === DEFAULT_SENTINEL ? null : val;
+          stageTargetEdit(target.rowId, { effort: nextEffort });
+        });
+        effLabel.appendChild(effSelect);
+        controls.appendChild(effLabel);
+      }
+
+      const refBtn = renderCatalogRefreshButton(target);
+      if (refBtn) controls.appendChild(refBtn);
+      box.appendChild(controls);
+    }
+
+    if (draft && hasEdit) {
+      if (draft.driftDetected) {
+        const drift = document.createElement("div");
+        drift.className = "model-drift";
+        drift.appendChild(text("span", "", draft.driftReason || "Live model catalog or worker state changed — refresh preview before applying."));
+        const refreshPrev = document.createElement("button");
+        refreshPrev.type = "button";
+        refreshPrev.textContent = "Refresh preview";
+        refreshPrev.setAttribute("data-focus-id", `model|refresh-preview|${target.rowId}`);
+        refreshPrev.setAttribute("aria-label", `Refresh preview for ${target.shortLabel}`);
+        refreshPrev.disabled = !hasPreview || draft.previewing || draft.applying;
+        refreshPrev.addEventListener("click", () => { refreshModelPreviews([target.rowId]); });
+        drift.appendChild(refreshPrev);
+        box.appendChild(drift);
+      } else if (draft.previewing) {
+        box.appendChild(text("p", "muted model-note", "Previewing change…"));
+      } else if (draft.preview) {
+        if (draft.preview.alreadyApplied) {
+          box.appendChild(text("p", "muted model-note", "Already applied"));
+        } else if (draft.preview.reason) {
+          box.appendChild(text("p", "model-error", draft.preview.reason));
+        } else if (draft.preview.confirmation) {
+          const timing = draft.preview.timing === "when_idle" ? "When idle" : "Next turn";
+          box.appendChild(text("p", "muted model-note", `Preview ready · ${timing}`));
+        }
+      }
+    }
+
+    if (draft && draft.applyError) {
+      box.appendChild(text("p", "model-error", draft.applyError));
+    }
+
+    if (draft && draft.outcome && draft.outcome.status !== "failed" && draft.outcome.status !== "superseded") {
+      const outcomeRow = document.createElement("div");
+      outcomeRow.className = "model-controls";
+      const cls = draft.outcome.status === "applied"
+        ? "model-outcome is-applied"
+        : "model-outcome is-queued";
+      outcomeRow.appendChild(text("p", cls, formatOutcomeText(draft.outcome)));
+      if ((draft.outcome.status === "queued" || draft.outcome.status === "applying")
+          && draft.outcome.receiptId && enabled("models.result")) {
+        const checkBtn = document.createElement("button");
+        checkBtn.type = "button";
+        checkBtn.textContent = modelResultFlights.has(target.rowId) ? "Checking…" : "Check status";
+        checkBtn.setAttribute("data-focus-id", `model|check|${target.rowId}`);
+        checkBtn.setAttribute("aria-label", `Check model status for ${target.shortLabel}`);
+        checkBtn.disabled = modelResultFlights.has(target.rowId);
+        checkBtn.addEventListener("click", () => { void checkModelResult(target.rowId); });
+        outcomeRow.appendChild(checkBtn);
+      }
+      box.appendChild(outcomeRow);
+    }
+
+    if (inlineMode) {
+      const footer = document.createElement("div");
+      footer.className = "model-footer";
+      const applyBtn = document.createElement("button");
+      applyBtn.type = "button";
+      applyBtn.textContent = draft?.applying ? "Applying…" : "Apply";
+      applyBtn.setAttribute("data-focus-id", `model|apply|${target.rowId}`);
+      applyBtn.setAttribute("aria-label", `Apply model for ${target.shortLabel}`);
+      const ready = hasApply && draftReadyToApply(draft, target);
+      applyBtn.disabled = !ready || modelPanelApplying;
+      if (!hasApply) applyBtn.title = "models.apply is not in this portal's action catalogue.";
+      else if (draft?.driftDetected) applyBtn.title = "Refresh preview before applying.";
+      applyBtn.addEventListener("click", () => { void applyModelTargets([target.rowId]); });
+      footer.appendChild(applyBtn);
+
+      if (hasEdit) {
+        const discardBtn = document.createElement("button");
+        discardBtn.type = "button";
+        discardBtn.textContent = "Discard";
+        discardBtn.setAttribute("data-focus-id", `model|discard|${target.rowId}`);
+        discardBtn.setAttribute("aria-label", `Discard model edit for ${target.shortLabel}`);
+        discardBtn.disabled = Boolean(draft?.applying);
+        discardBtn.addEventListener("click", () => { discardModelDrafts([target.rowId]); });
+        footer.appendChild(discardBtn);
+      }
+
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.textContent = "Close";
+      closeBtn.setAttribute("data-focus-id", `model|close|${target.rowId}`);
+      closeBtn.setAttribute("aria-label", `Close model editor for ${target.shortLabel}`);
+      closeBtn.addEventListener("click", () => {
+        openModelRowId = null;
+        render();
+        restoreComposer({ label: `Model for ${target.shortLabel}`, id: `model|open|${target.rowId}` });
+      });
+      footer.appendChild(closeBtn);
+      box.appendChild(footer);
+    }
+
+    return box;
+  }
+
+  function appendInlineModelControl(parent, target) {
+    if (!target) return;
+    const summary = currentModelDisplay(target.model);
+    const changeBadge = liveModelChangeBadge(target.model);
+    const labelText = `Model: ${summary}${changeBadge ? ` (${changeBadge})` : ""}`;
+    const isOpen = openModelRowId === target.rowId;
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "model-inline-btn";
+    toggle.textContent = labelText;
+    toggle.setAttribute("aria-label", `Model for ${target.shortLabel}`);
+    toggle.setAttribute("aria-expanded", isOpen ? "true" : "false");
+    toggle.setAttribute("data-focus-id", `model|open|${target.rowId}`);
+    if (!target.isManaged) toggle.title = target.blockedReason || "External session";
+    toggle.addEventListener("click", () => {
+      openModelRowId = isOpen ? null : target.rowId;
+      render();
+    });
+    parent.appendChild(toggle);
+    if (isOpen) parent.appendChild(renderTargetModelEditor(target, true));
+  }
+
+  function renderModelsPanel() {
+    const snap = syncModelDrift();
+    const section = document.createElement("section");
+    section.className = "model-panel";
+    section.appendChild(text("h1", "", "Models"));
+    const stagedDrafts = [];
+    let driftedCount = 0;
+    let previewingCount = 0;
+    let readyCount = 0;
+    for (const draft of modelDrafts.values()) {
+      if (!draftHasEdit(draft)) continue;
+      stagedDrafts.push(draft);
+      if (draft.driftDetected) driftedCount += 1;
+      if (draft.previewing) previewingCount += 1;
+      if (draftReadyToApply(draft, snap.byRowId.get(draft.rowId) || null)) readyCount += 1;
+    }
+
+    const totalSessions = snap.rows.length;
+    section.appendChild(text("p", "muted model-note",
+      `${snap.groups.length} harness${snap.groups.length === 1 ? "" : "es"} · ${totalSessions} session${totalSessions === 1 ? "" : "s"}`));
+
+    if (driftedCount > 0) {
+      const drift = document.createElement("div");
+      drift.className = "model-drift";
+      drift.appendChild(text("span", "", "Live model catalog or worker state changed — refresh preview before applying."));
+      const refAll = document.createElement("button");
+      refAll.type = "button";
+      refAll.textContent = "Refresh preview";
+      refAll.setAttribute("data-focus-id", "model|refresh-preview|all");
+      refAll.setAttribute("aria-label", "Refresh all model previews");
+      refAll.disabled = !enabled("models.preview") || previewingCount > 0 || modelPanelApplying;
+      refAll.addEventListener("click", () => { refreshModelPreviews(); });
+      drift.appendChild(refAll);
+      section.appendChild(drift);
+    }
+
+    if (snap.groups.length === 0) {
+      section.appendChild(text("p", "muted model-note", "No sessions with model state."));
+    }
+
+    for (const group of snap.groups) {
+      const box = document.createElement("div");
+      box.className = "model-group";
+      const caps = evaluateGroupModelCaps(group);
+      const gHead = document.createElement("div");
+      gHead.className = "model-group-head";
+      gHead.appendChild(text("h2", "", `${group.harness} (${group.rows.length})`));
+      box.appendChild(gHead);
+
+      const gControls = document.createElement("div");
+      gControls.className = "model-group-controls";
+
+      const gModelField = document.createElement("label");
+      gModelField.className = "model-field";
+      gModelField.appendChild(text("span", "muted", "Group model"));
+      const gModelSelect = document.createElement("select");
+      gModelSelect.setAttribute("aria-label", `Group model for ${group.harness}`);
+      gModelSelect.setAttribute("data-focus-id", `model|group|select|${group.harness}`);
+      gModelSelect.disabled = Boolean(caps.modelBlockedReason) || modelPanelApplying;
+      if (caps.modelBlockedReason) gModelSelect.title = caps.modelBlockedReason;
+      const gKeep = document.createElement("option");
+      gKeep.value = KEEP_SENTINEL;
+      gKeep.textContent = "Set all in group…";
+      gModelSelect.appendChild(gKeep);
+      if (caps.canResetModel) {
+        const gDef = document.createElement("option");
+        gDef.value = DEFAULT_SENTINEL;
+        gDef.textContent = "Default model (all)";
+        gModelSelect.appendChild(gDef);
+      }
+      for (const choice of caps.commonChoices) {
+        const opt = document.createElement("option");
+        opt.value = choice.id;
+        opt.textContent = String(choice.label || choice.id);
+        gModelSelect.appendChild(opt);
+      }
+      gModelSelect.value = KEEP_SENTINEL;
+      gModelSelect.addEventListener("change", () => {
+        if (gModelSelect.value === KEEP_SENTINEL) return;
+        const val = gModelSelect.value === DEFAULT_SENTINEL ? null : gModelSelect.value;
+        stageGroupEdit(group.harness, "model", val);
+      });
+      gModelField.appendChild(gModelSelect);
+      gControls.appendChild(gModelField);
+
+      const gEffField = document.createElement("label");
+      gEffField.className = "model-field";
+      gEffField.appendChild(text("span", "muted", "Group effort"));
+      const gEffSelect = document.createElement("select");
+      gEffSelect.setAttribute("aria-label", `Group effort for ${group.harness}`);
+      gEffSelect.setAttribute("data-focus-id", `model|group|effort|${group.harness}`);
+      gEffSelect.disabled = Boolean(caps.effortBlockedReason) || modelPanelApplying;
+      if (caps.effortBlockedReason) gEffSelect.title = caps.effortBlockedReason;
+      const gEffKeep = document.createElement("option");
+      gEffKeep.value = KEEP_SENTINEL;
+      gEffKeep.textContent = "Set effort for group…";
+      gEffSelect.appendChild(gEffKeep);
+      if (caps.canResetEffort) {
+        const gEffDef = document.createElement("option");
+        gEffDef.value = DEFAULT_SENTINEL;
+        gEffDef.textContent = "Default effort (all)";
+        gEffSelect.appendChild(gEffDef);
+      }
+      for (const val of caps.commonEfforts) {
+        const opt = document.createElement("option");
+        opt.value = val.id;
+        opt.textContent = String(val.label || val.id);
+        gEffSelect.appendChild(opt);
+      }
+      gEffSelect.value = KEEP_SENTINEL;
+      gEffSelect.addEventListener("change", () => {
+        if (gEffSelect.value === KEEP_SENTINEL) return;
+        const val = gEffSelect.value === DEFAULT_SENTINEL ? null : gEffSelect.value;
+        stageGroupEdit(group.harness, "effort", val);
+      });
+      gEffField.appendChild(gEffSelect);
+      gControls.appendChild(gEffField);
+      box.appendChild(gControls);
+
+      if (caps.modelBlockedReason) {
+        box.appendChild(text("p", "muted model-note", caps.modelBlockedReason));
+      } else if (caps.effortBlockedReason) {
+        box.appendChild(text("p", "muted model-note", caps.effortBlockedReason));
+      }
+      if (modelGroupErrors.has(group.harness)) {
+        box.appendChild(text("p", "model-error", modelGroupErrors.get(group.harness)));
+      }
+
+      const list = document.createElement("div");
+      list.className = "model-list";
+      for (const row of group.rows) {
+        list.appendChild(renderTargetModelEditor(row, false));
+      }
+      box.appendChild(list);
+      section.appendChild(box);
+    }
+
+    if (modelPanelSummary) {
+      section.appendChild(text("p", "model-note", modelPanelSummary));
+    }
+
+    const footer = document.createElement("div");
+    footer.className = "model-footer";
+    const applyAll = document.createElement("button");
+    applyAll.type = "button";
+    applyAll.textContent = modelPanelApplying
+      ? "Applying…"
+      : readyCount > 0 ? `Apply to ${readyCount}` : "Apply";
+    applyAll.setAttribute("data-focus-id", "model|apply|all");
+    applyAll.setAttribute("aria-label", "Apply staged model changes");
+    const canApplyAll = Boolean(enabled("models.apply"))
+      && !modelPanelApplying
+      && driftedCount === 0
+      && previewingCount === 0
+      && readyCount > 0;
+    applyAll.disabled = !canApplyAll;
+    if (!enabled("models.apply")) applyAll.title = "models.apply is not in this portal's action catalogue.";
+    else if (driftedCount > 0) applyAll.title = "Refresh preview before applying.";
+    applyAll.addEventListener("click", () => { void applyModelTargets(); });
+    footer.appendChild(applyAll);
+
+    if (stagedDrafts.length > 0) {
+      const discardAll = document.createElement("button");
+      discardAll.type = "button";
+      discardAll.textContent = "Discard";
+      discardAll.setAttribute("data-focus-id", "model|discard|all");
+      discardAll.setAttribute("aria-label", "Discard staged model changes");
+      discardAll.disabled = modelPanelApplying;
+      discardAll.addEventListener("click", () => { discardModelDrafts(); });
+      footer.appendChild(discardAll);
+    }
+
+    const closePanel = document.createElement("button");
+    closePanel.type = "button";
+    closePanel.textContent = "Done";
+    closePanel.setAttribute("data-focus-id", "model|panel|close");
+    closePanel.setAttribute("aria-label", "Close models");
+    closePanel.addEventListener("click", () => {
+      state.modelsOpen = false;
+      render();
+    });
+    footer.appendChild(closePanel);
+    section.appendChild(footer);
+    return section;
+  }
+
   function renderRoom(room) {
     const article = document.createElement("article");
     const stateName = safeEnum(room.state, KNOWN_ROOM_STATES);
@@ -325,6 +1676,7 @@
     for (const need of needs) list.appendChild(renderNeed(need));
     article.appendChild(list);
 
+    const modelSnap = syncModelDrift();
     article.appendChild(text("h2", "", "Here"));
     const agents = document.createElement("ul");
     agents.className = "agents";
@@ -340,6 +1692,8 @@
       item.appendChild(mark);
       const waiting = labels.queueLine(agent, Date.now());
       if (waiting) item.appendChild(text("span", "muted", ` · ${waiting}`));
+      const target = modelSnap.byRowId.get(`member:${room.id}:${agent.id}`) || null;
+      appendInlineModelControl(item, target);
       appendManagement(item, room.id + ":member:" + agent.id, agent.menu);
       agents.appendChild(item);
     }
@@ -754,16 +2108,34 @@
       }
       section.appendChild(archived);
     }
-    const keepers = Array.from(state.keepers.values()).filter(keeper => (keeper.menu || []).length || keeper.server);
+    const modelSnap = syncModelDrift();
+    const keepers = Array.from(state.keepers.values()).filter(keeper => (keeper.menu || []).length || keeper.server || keeper.model);
     if (keepers.length) {
       section.appendChild(text("h2", "", "Keepers"));
       for (const keeper of keepers) {
         const group = text("div", "row", keeper.alias);
         const serverLine = portalApi()?.serverKeeperLine?.(keeper, "muted keeper-server");
         if (serverLine) group.appendChild(serverLine);
+        const target = modelSnap.byRowId.get(`keeper:${keeper.alias}:${typeof keeper.inbox === "string" ? keeper.inbox : ""}`) || null;
+        appendInlineModelControl(group, target);
         appendManagement(group, "keeper:" + keeper.alias, keeper.menu);
         section.appendChild(group);
       }
+    }
+    if (modelSnap.rows.length > 0) {
+      const modelsRow = document.createElement("div");
+      modelsRow.className = "row";
+      const manageModels = document.createElement("button");
+      manageModels.type = "button";
+      manageModels.textContent = "Manage models";
+      manageModels.setAttribute("data-focus-id", "model|panel|open");
+      manageModels.setAttribute("aria-label", "Manage models");
+      manageModels.addEventListener("click", () => {
+        state.modelsOpen = true;
+        render();
+      });
+      modelsRow.appendChild(manageModels);
+      section.appendChild(modelsRow);
     }
     const newKeeper = newKeeperLine();
     if (newKeeper) section.appendChild(newKeeper);
@@ -774,7 +2146,8 @@
     let found = null;
     const walk = (node) => {
       if (!node || found) return;
-      if (typeof node.getAttribute === "function" && node.getAttribute("data-focus-id") === id && (id.startsWith("manage|") || node.getAttribute("aria-label") === label)) {
+      if (typeof node.getAttribute === "function" && node.getAttribute("data-focus-id") === id
+          && (id.startsWith("manage|") || id.startsWith("model|") || node.getAttribute("aria-label") === label)) {
         found = node;
         return;
       }
@@ -789,7 +2162,10 @@
     if (!active || typeof active.getAttribute !== "function") return null;
     const label = active.getAttribute("aria-label");
     const id = active.getAttribute("data-focus-id");
-    if (label !== "Message" && label !== "Message target" && !(id && (id.startsWith("invite|") || id.startsWith("keeper-open|") || id.startsWith("manage|")))) return null;
+    if (label !== "Message" && label !== "Message target"
+        && !(id && (id.startsWith("invite|") || id.startsWith("keeper-open|") || id.startsWith("manage|") || id.startsWith("model|")))) {
+      return null;
+    }
     if (!id) return null;
     return { label, id, start: active.selectionStart, end: active.selectionEnd };
   }
@@ -932,8 +2308,19 @@
     const room = state.rooms.get(state.roomId);
     stepEl.disabled = state.rooms.size < 2;
     standEl.textContent = state.standing ? "Back to the room" : "How things stand";
+    if (modelsEl) {
+      modelsEl.className = state.modelsOpen ? "on" : "";
+      modelsEl.setAttribute("aria-expanded", state.modelsOpen ? "true" : "false");
+    }
     const place = composerPlace();
     pageEl.textContent = "";
+    if (state.modelsOpen) {
+      closeKeeperThread();
+      pageEl.appendChild(renderModelsPanel());
+      renderThemeBar();
+      restoreComposer(place);
+      return;
+    }
     if (state.standing || !room) {
       closeKeeperThread();
       pageEl.appendChild(renderStand());
@@ -961,16 +2348,40 @@
     setKeeperOpen(false, false);
   });
   document.addEventListener?.("keydown", event => {
-    if (event.key !== "Escape" || !keeperOpenShown) return;
-    event.preventDefault();
-    setKeeperOpen(false, true);
+    if (event.key !== "Escape") return;
+    if (keeperOpenShown) {
+      event.preventDefault();
+      setKeeperOpen(false, true);
+      return;
+    }
+    if (openModelRowId) {
+      event.preventDefault();
+      const closedId = openModelRowId;
+      openModelRowId = null;
+      render();
+      restoreComposer({ label: "", id: `model|open|${closedId}` });
+      return;
+    }
+    if (state.modelsOpen) {
+      event.preventDefault();
+      state.modelsOpen = false;
+      render();
+      if (modelsEl && typeof modelsEl.focus === "function") modelsEl.focus();
+    }
   });
 
   stepEl.addEventListener("click", stepRoom);
   standEl.addEventListener("click", () => {
+    state.modelsOpen = false;
     state.standing = !state.standing;
     render();
   });
+  if (modelsEl) {
+    modelsEl.addEventListener("click", () => {
+      state.modelsOpen = !state.modelsOpen;
+      render();
+    });
+  }
 
   function showStatus(report) {
     if (!report) return;
@@ -978,6 +2389,7 @@
       standingEl.textContent = report.detail || "No portal token in this tab. Open the portal from the private launch page.";
       stepEl.hidden = true;
       standEl.hidden = true;
+      if (modelsEl) modelsEl.hidden = true;
       return;
     }
     if (report.phase === "failed") {
@@ -1003,6 +2415,7 @@
   statusState = state;
   state.roomId = null;
   state.standing = false;
+  state.modelsOpen = false;
   state.composeTarget = "room";
   state.drafts = {};
   state.statuses = {};

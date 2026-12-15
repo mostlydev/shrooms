@@ -1,8 +1,20 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
 import { expect, test, vi } from "vitest";
+import { openDatabase } from "../src/db.js";
+import type { DerivedIdentity } from "../src/identity.js";
+import { buildPortalSnapshot } from "../src/portal-model.js";
+import { PORTAL_ACTIONS, PortalActions } from "../src/portal/actions.js";
 import { discoverBuiltinThemes, loadPortalTheme, resolveThemeAsset } from "../src/portal/theme.js";
+import { getCurrentProcessStartedAt } from "../src/process-utils.js";
+import { acquireOwnerLock } from "../src/server/daemon.js";
+import { prepareServerRoot } from "../src/server/root.js";
+import { serverPaths } from "../src/server/run.js";
+import { readServerSnapshot } from "../src/server/snapshot.js";
+import { ServerStore, serverDatabasePath } from "../src/server/state.js";
+import { TalkingStickService } from "../src/service.js";
 
 const themeDir = path.resolve("themes/lens");
 
@@ -1085,4 +1097,839 @@ test("lens renders the bottom theme switcher, carries the open room and draft, a
   // Busy guard shows the reason next to the switcher.
   const busy = await bootLens(null, "Wait for the current action to finish before switching themes.");
   expect(String(busy.ids["theme-bar"]!.textContent)).toContain("Wait for the current action");
+});
+
+function createLensModelHarness(initialState: {
+  rooms: Array<Record<string, unknown>>;
+  keepers?: Array<Record<string, unknown>>;
+  actions?: Array<{ name: string; confirm: boolean }>;
+  act?: (name: string, args: Record<string, unknown>, options?: Record<string, unknown>) => Promise<unknown>;
+  memberLabel?: (m: Record<string, unknown> | string) => string;
+}) {
+  let activeElement: Record<string, unknown> | null = null;
+  const docListeners: Record<string, Array<(event: unknown) => void>> = {};
+  const makeNode = (tag: string) => {
+    const node: Record<string, unknown> = {
+      tag, children: [] as unknown[], className: "", attrs: {} as Record<string, string>,
+      hidden: false, disabled: false, title: "", type: "", value: "", id: "", _text: "",
+      listeners: {} as Record<string, (event?: unknown) => void>
+    };
+    node.classList = { add(name: string) { node.className = `${String(node.className)} ${name}`.trim(); } };
+    node.setAttribute = (key: string, value: string) => { (node.attrs as Record<string, string>)[key] = value; };
+    node.getAttribute = (key: string) => (node.attrs as Record<string, string>)[key];
+    node.focus = () => { activeElement = node; };
+    node.appendChild = (child: unknown) => { (node.children as unknown[]).push(child); return child; };
+    node.addEventListener = (type: string, fn: (event?: unknown) => void) => {
+      (node.listeners as Record<string, (event?: unknown) => void>)[type] = fn;
+    };
+    node.click = () => (node.listeners as { click?: () => void }).click?.();
+    Object.defineProperty(node, "textContent", {
+      get() {
+        const kids = node.children as Array<{ textContent: string }>;
+        return kids.length ? kids.map(child => child.textContent).join("") : String(node._text);
+      },
+      set(value: string) {
+        node._text = String(value);
+        node.children = [];
+      }
+    });
+    return node;
+  };
+  const walk = (root: Record<string, unknown>): Array<Record<string, unknown>> =>
+    [root, ...((root.children as Array<Record<string, unknown>>) || []).flatMap(walk)];
+
+  const ids: Record<string, Record<string, unknown>> = {
+    standing: makeNode("p"),
+    status: makeNode("p"),
+    step: makeNode("button"),
+    stand: makeNode("button"),
+    models: makeNode("button"),
+    page: makeNode("main"),
+    "theme-bar": makeNode("footer")
+  };
+  let actions = initialState.actions ?? [
+    { name: "models.preview", confirm: false },
+    { name: "models.apply", confirm: false },
+    { name: "models.result", confirm: false },
+    { name: "models.refresh", confirm: false }
+  ];
+  const calls: Array<{ name: string; args: Record<string, unknown>; options?: Record<string, unknown> }> = [];
+  let actImpl = initialState.act ?? (async () => ({ ok: true }));
+  let labelImpl = initialState.memberLabel ?? ((m: Record<string, unknown> | string) =>
+    typeof m === "string" ? m : String(m.display_name || m.id || "unknown"));
+
+  const state = {
+    rooms: new Map(initialState.rooms.map(r => [String(r.id), r])),
+    archived_rooms: [],
+    keepers: new Map((initialState.keepers ?? []).map(k => [String(k.alias), k])),
+    needs: []
+  };
+  let emitChange: (next: unknown) => void = () => {};
+  const context = vm.createContext({
+    document: {
+      get activeElement() { return activeElement; },
+      getElementById: (id: string) => ids[id] ?? null,
+      createElement: makeNode,
+      addEventListener: (type: string, fn: (event: unknown) => void) => {
+        docListeners[type] = docListeners[type] || [];
+        docListeners[type].push(fn);
+      }
+    },
+    window: { confirm: () => true },
+    RoomsPortal: {
+      bindComposerSend: () => {},
+      memberLabel: (m: Record<string, unknown> | string) => labelImpl(m),
+      memberDetail: (m: Record<string, unknown> | string) => (typeof m === "string" ? m : String(m.id || "")),
+      needText: (n: { summary: string }) => n.summary,
+      actions: () => actions,
+      act: async (name: string, args: Record<string, unknown>, options?: Record<string, unknown>) => {
+        calls.push({ name, args, options });
+        return actImpl(name, args, options);
+      },
+      connect: (handlers: { onChange: (next: unknown) => void }) => {
+        emitChange = handlers.onChange;
+        return {
+          state,
+          messages: () => [],
+          keeperMessages: () => [],
+          loadMessages: async () => [],
+          loadKeeperMessages: async () => [],
+          closeKeeperMessages: () => {},
+          stop: () => {}
+        };
+      }
+    },
+    Date, Map, Set, Array, Object, JSON, Promise, String, Number, Boolean
+  });
+  vm.runInContext(fs.readFileSync(path.join(themeDir, "labels.js"), "utf8"), context);
+  vm.runInContext(fs.readFileSync(path.join(themeDir, "app.js"), "utf8"), context);
+  emitChange(state);
+
+  const flush = async () => {
+    for (let i = 0; i < 4; i += 1) await new Promise(resolve => setImmediate(resolve));
+  };
+  const allNodes = () => walk(ids.page!);
+  const byFocus = (focusId: string) =>
+    allNodes().find(n => (n.attrs as Record<string, string>)["data-focus-id"] === focusId) ?? null;
+  const selectValue = (focusId: string, value: string) => {
+    const node = byFocus(focusId);
+    if (!node) throw new Error(`Select not found: ${focusId}`);
+    node.value = value;
+    (node.listeners as { change?: () => void }).change?.();
+  };
+  const clickFocus = (focusId: string) => {
+    const node = byFocus(focusId);
+    if (!node) throw new Error(`Button not found: ${focusId}`);
+    if (node.disabled) return false;
+    (node.listeners as { click?: () => void }).click?.();
+    return true;
+  };
+  const pressEscape = () => {
+    for (const fn of docListeners.keydown ?? []) {
+      fn({ key: "Escape", preventDefault: () => {} });
+    }
+  };
+  return {
+    ids,
+    state,
+    calls,
+    flush,
+    allNodes,
+    byFocus,
+    selectValue,
+    clickFocus,
+    pressEscape,
+    getActiveElement: () => activeElement,
+    emitChange: () => emitChange(state),
+    setActions: (next: Array<{ name: string; confirm: boolean }>) => { actions = next; emitChange(state); },
+    setAct: (fn: (name: string, args: Record<string, unknown>, options?: Record<string, unknown>) => Promise<unknown>) => { actImpl = fn; },
+    setMemberLabel: (fn: (m: Record<string, unknown> | string) => string) => { labelImpl = fn; }
+  };
+}
+
+function makeWorkerModel(overrides: Record<string, unknown> = {}) {
+  return {
+    worker_id: "w-1",
+    supported: true,
+    unsupported_reason: null,
+    fence: "111111111111111111111111",
+    thread: "gpt-alpha",
+    thread_source: "observed",
+    thread_effort: "low",
+    configured: "gpt-alpha",
+    configured_effort: "low",
+    default_model: "gpt-alpha",
+    choices: [
+      {
+        id: "gpt-alpha",
+        label: "Alpha",
+        applies_live: true,
+        settings: [{ id: "effort", label: "Effort", writable: true, values: [{ id: "low", label: "Low" }, { id: "high", label: "High" }] }]
+      },
+      {
+        id: "gpt-beta",
+        label: "Beta",
+        applies_live: true,
+        settings: [{ id: "effort", label: "Effort", writable: true, values: [{ id: "low", label: "Low" }, { id: "high", label: "High" }] }]
+      }
+    ],
+    catalog: {
+      version: 1,
+      digest: "digest-1",
+      fetched_at: "2026-12-15T10:00:00.000Z",
+      refresh_status: "fresh",
+      refresh_error: null,
+      refresh_mode: "live",
+      timing: "next_turn",
+      reset_model: true,
+      reset_effort: true,
+      settings: []
+    },
+    change: null,
+    ...overrides
+  };
+}
+
+test("lens model controls gate on catalogue capabilities, use stable identity and fresh fences across renames/reorders", async () => {
+  const w1Model = makeWorkerModel({
+    worker_id: "w-codex-1",
+    fence: "aaaaaaaaaaaaaaaaaaaaaaaa",
+    choices: [
+      {
+        id: "gpt-alpha",
+        label: "Alpha",
+        applies_live: true,
+        settings: [{ id: "effort", label: "Effort", writable: true, values: [{ id: "low", label: "Low" }, { id: "high", label: "High" }] }]
+      },
+      {
+        id: "gpt-beta",
+        label: "Beta",
+        applies_live: true,
+        settings: [{ id: "effort", label: "Effort", writable: false, values: [{ id: "high", label: "High" }] }]
+      },
+      { id: "provider/non-live", label: "External Provider", applies_live: false }
+    ],
+    catalog: {
+      version: 1,
+      digest: "dig-1",
+      fetched_at: "2026-12-15T10:00:00.000Z",
+      refresh_status: "fresh",
+      refresh_error: null,
+      refresh_mode: "live",
+      timing: "next_turn",
+      reset_model: false,
+      reset_effort: false,
+      settings: []
+    }
+  });
+  const keeperModel = makeWorkerModel({
+    worker_id: "w-keeper-1",
+    fence: "cccccccccccccccccccccccc",
+    thread: "claude-sonnet",
+    configured: "claude-sonnet",
+    choices: [
+      { id: "claude-sonnet", label: "Sonnet", applies_live: true },
+      { id: "claude-opus", label: "Opus", applies_live: true }
+    ]
+  });
+
+  const harness = createLensModelHarness({
+    rooms: [{
+      id: "r1",
+      name: "alpha",
+      state: "open",
+      agents: [
+        { id: "codex:a1", display_name: "First Label", harness: "codex", state: "idle", worker_id: "w-codex-1", model: w1Model },
+        { id: "codex:ext", display_name: "External", harness: "codex", state: "idle", model: { supported: false, unsupported_reason: "External session", choices: [], fence: null } }
+      ]
+    }],
+    keepers: [{
+      alias: "desk",
+      harness: "claude",
+      inbox: "inbox-desk-1",
+      server: { worker_id: "w-keeper-1", state: "idle" },
+      model: keeperModel
+    }],
+    actions: []
+  });
+
+  // Catalogue missing: inline model editor keeps select and apply disabled and makes zero calls.
+  expect(harness.clickFocus("model|open|member:r1:codex:a1")).toBe(true);
+  const selDisabled = harness.byFocus("model|select|member:r1:codex:a1")!;
+  expect(selDisabled.disabled).toBe(true);
+  expect(harness.byFocus("model|apply|member:r1:codex:a1")!.disabled).toBe(true);
+  const options = (selDisabled.children as Array<Record<string, unknown>>);
+  expect(options.some(o => o.value === "__default__")).toBe(false); // reset_model: false
+  const nonLiveOpt = options.find(o => o.value === "provider/non-live");
+  expect(nonLiveOpt?.disabled).toBe(true);
+  expect(String(nonLiveOpt?.textContent)).toContain("requires restart");
+  expect(harness.calls).toHaveLength(0);
+
+  // Enable preview only (no apply): preview succeeds, Apply stays disabled.
+  let resolveSlowPreview: ((value: unknown) => void) | null = null;
+  let previewCall = 0;
+  harness.setAct(async (name, args) => {
+    if (name === "models.preview") {
+      previewCall += 1;
+      if (previewCall === 1) {
+        return new Promise(resolve => { resolveSlowPreview = resolve; });
+      }
+      const worker = (args.scope as { worker: string }).worker;
+      return {
+        ok: true,
+        result: {
+          confirmation: worker === "w-keeper-1" ? "2222222222222222" : "1111111111111111",
+          targets: [{ worker, reason: null, timing: "next_turn" }]
+        }
+      };
+    }
+    return {
+      ok: true,
+      result: { id: "1111111111111111", results: [{ worker: (args.scope as { worker: string }).worker, status: "applied", error: null }] }
+    };
+  });
+  harness.setActions([{ name: "models.preview", confirm: false }]);
+  // Stage effort first (slow preview), then stage gpt-beta (fast preview); stale slow preview must be discarded!
+  harness.selectValue("model|effort|member:r1:codex:a1", "high");
+  harness.selectValue("model|select|member:r1:codex:a1", "gpt-beta");
+  await harness.flush();
+  // Resolve stale first preview after second completed:
+  resolveSlowPreview!({ ok: true, result: { confirmation: "9999999999999999", targets: [{ worker: "w-codex-1", reason: null, timing: "when_idle" }] } });
+  await harness.flush();
+  expect(String(harness.ids.page!.textContent)).toContain("Preview ready · Next turn");
+  // Effort select is omitted when gpt-beta marks effort writable: false!
+  expect(harness.byFocus("model|effort|member:r1:codex:a1")).toBeNull();
+  expect(harness.byFocus("model|apply|member:r1:codex:a1")!.disabled).toBe(true);
+
+  // Rename label & reorder room agents via SSE without changing fence: draft remains bound to stable rowId!
+  harness.setActions([
+    { name: "models.preview", confirm: false },
+    { name: "models.apply", confirm: false }
+  ]);
+  const r1 = harness.state.rooms.get("r1") as { agents: Array<Record<string, unknown>> };
+  r1.agents = [r1.agents[1]!, { ...r1.agents[0]!, display_name: "Renamed Label" }];
+  harness.emitChange();
+  await harness.flush();
+
+  expect(harness.clickFocus("model|apply|member:r1:codex:a1")).toBe(true);
+  await harness.flush();
+  const applyCall = harness.calls.find(c => c.name === "models.apply");
+  expect(applyCall?.args).toEqual({
+    scope: { worker: "w-codex-1" },
+    edit: {
+      model: "gpt-beta",
+      expected: { worker_id: "w-codex-1", fence: "aaaaaaaaaaaaaaaaaaaaaaaa", room_id: "r1" }
+    },
+    confirmation: "1111111111111111"
+  });
+  expect(String(harness.ids.page!.textContent)).toContain("Applied");
+
+  // Escape closes inline editor and restores focus to its opener.
+  harness.pressEscape();
+  expect(harness.byFocus("model|select|member:r1:codex:a1")).toBeNull();
+  expect((harness.getActiveElement()?.attrs as Record<string, string>)?.["data-focus-id"]).toBe("model|open|member:r1:codex:a1");
+
+  // Server-run keeper under How things stand uses keeper_inbox in expected fence.
+  (harness.ids.stand!.listeners as { click: () => void }).click();
+  expect(harness.clickFocus("model|open|keeper:desk:inbox-desk-1")).toBe(true);
+  harness.selectValue("model|select|keeper:desk:inbox-desk-1", "claude-opus");
+  await harness.flush();
+  expect(harness.calls.at(-1)).toMatchObject({
+    name: "models.preview",
+    args: {
+      scope: { worker: "w-keeper-1" },
+      edit: {
+        model: "claude-opus",
+        expected: { worker_id: "w-keeper-1", fence: "cccccccccccccccccccccccc", keeper_inbox: "inbox-desk-1" }
+      }
+    }
+  });
+});
+
+test("lens blocks mixed unsupported groups, disjoint choices, and mixed effort while keeping supported individual rows editable", async () => {
+  const failedCatalog = makeWorkerModel({
+    worker_id: "w-claude-fail",
+    fence: "dddddddddddddddddddddddd",
+    catalog: {
+      version: 1,
+      digest: "dig-fail",
+      fetched_at: "2026-12-15T10:00:00.000Z",
+      refresh_status: "failed",
+      refresh_error: "network error. Showing last known catalog.",
+      refresh_mode: "live",
+      timing: "next_turn",
+      reset_model: true,
+      reset_effort: true,
+      settings: []
+    },
+    choices: []
+  });
+
+  const harness = createLensModelHarness({
+    rooms: [{
+      id: "r1",
+      name: "alpha",
+      state: "open",
+      agents: [
+        // codex: mixed managed + external -> group blocked, w-codex-1 individual editable!
+        { id: "codex:m1", harness: "codex", state: "idle", worker_id: "w-codex-1", model: makeWorkerModel({ worker_id: "w-codex-1", fence: "111111111111111111111111" }) },
+        { id: "codex:ext1", harness: "codex", state: "idle", model: { supported: false, unsupported_reason: "External session", choices: [], fence: null } },
+        // claude: mixed fresh + failed catalog -> group blocked, failed row offers Refresh catalog!
+        { id: "claude:ok", harness: "claude", state: "idle", worker_id: "w-claude-ok", model: makeWorkerModel({ worker_id: "w-claude-ok", fence: "222222222222222222222222" }) },
+        { id: "claude:fail", harness: "claude", state: "idle", worker_id: "w-claude-fail", model: failedCatalog },
+        // grok: 2 managed workers with disjoint models and reset_model: false -> group model blocked!
+        {
+          id: "grok:g1", harness: "grok", state: "idle", worker_id: "w-grok-1",
+          model: makeWorkerModel({
+            worker_id: "w-grok-1", fence: "333333333333333333333333",
+            choices: [{ id: "grok-a", label: "Grok A", applies_live: true }],
+            catalog: { version: 1, digest: "dg1", fetched_at: "2026-12-15T10:00:00.000Z", refresh_status: "fresh", refresh_error: null, refresh_mode: "unsupported", timing: "next_turn", reset_model: false, reset_effort: false, settings: [] }
+          })
+        },
+        {
+          id: "grok:g2", harness: "grok", state: "idle", worker_id: "w-grok-2",
+          model: makeWorkerModel({
+            worker_id: "w-grok-2", fence: "444444444444444444444444",
+            choices: [{ id: "grok-b", label: "Grok B", applies_live: true }],
+            catalog: { version: 1, digest: "dg2", fetched_at: "2026-12-15T10:00:00.000Z", refresh_status: "fresh", refresh_error: null, refresh_mode: "unsupported", timing: "next_turn", reset_model: false, reset_effort: false, settings: [] }
+          })
+        },
+        // opencode: common model, but only one has writable effort -> group model enabled, group effort blocked!
+        {
+          id: "opencode:o1", harness: "opencode", state: "idle", worker_id: "w-oc-1",
+          model: makeWorkerModel({
+            worker_id: "w-oc-1", fence: "555555555555555555555555",
+            choices: [{ id: "shared-m", label: "Shared", applies_live: true, settings: [{ id: "effort", label: "Effort", writable: true, values: [{ id: "high", label: "High" }] }] }]
+          })
+        },
+        {
+          id: "opencode:o2", harness: "opencode", state: "idle", worker_id: "w-oc-2",
+          model: makeWorkerModel({
+            worker_id: "w-oc-2", fence: "666666666666666666666666",
+            choices: [{ id: "shared-m", label: "Shared", applies_live: true }]
+          })
+        }
+      ]
+    }],
+    actions: [
+      { name: "models.preview", confirm: false },
+      { name: "models.apply", confirm: false },
+      { name: "models.result", confirm: false }
+      // models.refresh deliberately omitted first
+    ]
+  });
+
+  (harness.ids.models!.listeners as { click: () => void }).click();
+  expect(harness.byFocus("model|group|select|codex")!.disabled).toBe(true);
+  expect(harness.byFocus("model|group|effort|codex")!.disabled).toBe(true);
+  expect(harness.byFocus("model|select|member:r1:codex:m1")!.disabled).toBe(false);
+  expect(harness.byFocus("model|group|select|claude")!.disabled).toBe(true);
+  expect(harness.byFocus("model|group|select|grok")!.disabled).toBe(true);
+  expect(harness.byFocus("model|group|select|opencode")!.disabled).toBe(false);
+  expect(harness.byFocus("model|group|effort|opencode")!.disabled).toBe(true);
+  const pageText = String(harness.ids.page!.textContent);
+  expect(pageText).toContain("Group edit blocked: mixed group");
+  expect(pageText).toContain("no common live model choice");
+  expect(pageText).toContain("not all sessions in this group support writable effort");
+  expect(pageText).not.toContain("Showing last known catalog");
+
+  // Refresh catalog button is disabled when models.refresh is absent, enabled once listed.
+  expect(harness.byFocus("model|refresh-catalog|member:r1:claude:fail")!.disabled).toBe(true);
+  harness.setActions([
+    { name: "models.preview", confirm: false },
+    { name: "models.apply", confirm: false },
+    { name: "models.refresh", confirm: false }
+  ]);
+  expect(harness.byFocus("model|refresh-catalog|member:r1:claude:fail")!.disabled).toBe(false);
+  expect(harness.clickFocus("model|refresh-catalog|member:r1:claude:fail")).toBe(true);
+  await harness.flush();
+  expect(harness.calls.at(-1)).toEqual({
+    name: "models.refresh",
+    args: { worker_id: "w-claude-fail", fence: "dddddddddddddddddddddddd" },
+    options: {}
+  });
+});
+
+test("lens preserves staged failures on partial apply, distinguishes queued vs applied, and requires refresh after drift", async () => {
+  const m1 = makeWorkerModel({ worker_id: "w-1", fence: "111111111111111111111111" });
+  const m2 = makeWorkerModel({ worker_id: "w-2", fence: "222222222222222222222222" });
+  let w2ShouldFail = true;
+  let resultStatus = "queued";
+  let previewCounter = 0;
+
+  const harness = createLensModelHarness({
+    rooms: [{
+      id: "r1",
+      name: "alpha",
+      state: "open",
+      agents: [
+        { id: "codex:1", harness: "codex", state: "idle", worker_id: "w-1", model: m1 },
+        { id: "codex:2", harness: "codex", state: "idle", worker_id: "w-2", model: m2 }
+      ]
+    }],
+    act: async (name, args) => {
+      if (name === "models.preview") {
+        previewCounter += 1;
+        const worker = (args.scope as { worker: string }).worker;
+        const conf = `${String(previewCounter).padStart(16, "a")}`;
+        return {
+          ok: true,
+          result: {
+            confirmation: conf,
+            targets: [{ worker, reason: null, timing: worker === "w-1" ? "when_idle" : "next_turn" }]
+          }
+        };
+      }
+      if (name === "models.apply") {
+        const worker = (args.scope as { worker: string }).worker;
+        const confirmation = String(args.confirmation);
+        if (worker === "w-2" && w2ShouldFail) {
+          return { ok: true, result: { id: confirmation, results: [{ worker: "w-2", status: "failed", error: "Adapter rejected" }] } };
+        }
+        return {
+          ok: true,
+          result: {
+            id: confirmation,
+            results: [{ worker, status: worker === "w-1" ? "queued" : "applied", error: null }]
+          }
+        };
+      }
+      if (name === "models.result") {
+        return { ok: true, result: { id: String(args.confirmation), results: [{ worker: "w-1", status: resultStatus, error: null }] } };
+      }
+      return { ok: true };
+    }
+  });
+
+  // Open Models panel and stage group edit for codex -> gpt-beta.
+  (harness.ids.models!.listeners as { click: () => void }).click();
+  harness.selectValue("model|group|select|codex", "gpt-beta");
+  await harness.flush();
+  expect(harness.byFocus("model|apply|all")!.disabled).toBe(false);
+  expect(harness.byFocus("model|apply|all")!.textContent).toBe("Apply to 2");
+
+  // Simulate SSE catalog digest drift on w-2 BEFORE applying: Apply must disable and stale confirmation must be dropped!
+  (m2.catalog as { digest: string }).digest = "digest-drifted";
+  m2.fence = "222222222222222222222229";
+  harness.emitChange();
+  await harness.flush();
+  expect(String(harness.ids.page!.textContent)).toContain("Live model catalog or worker state changed — refresh preview before applying.");
+  expect(harness.byFocus("model|apply|all")!.disabled).toBe(true);
+  // Staged selection on w-2 is preserved!
+  expect(harness.byFocus("model|select|member:r1:codex:2")!.value).toBe("gpt-beta");
+
+  // Refresh preview sends the NEW fence for w-2 and re-enables Apply to 2.
+  expect(harness.clickFocus("model|refresh-preview|all")).toBe(true);
+  await harness.flush();
+  const w2Preview = harness.calls.filter(c => c.name === "models.preview" && (c.args.scope as { worker: string }).worker === "w-2").at(-1);
+  expect((w2Preview?.args.edit as { expected: { fence: string } }).expected.fence).toBe("222222222222222222222229");
+  expect(harness.byFocus("model|apply|all")!.disabled).toBe(false);
+
+  // Apply to 2: w-1 returns queued (not applied!), w-2 returns failed -> w-2 stays staged!
+  expect(harness.clickFocus("model|apply|all")).toBe(true);
+  await harness.flush();
+  const afterPartial = String(harness.ids.page!.textContent);
+  expect(afterPartial).toContain("Queued (when idle)");
+  expect(afterPartial).toContain("Adapter rejected");
+  expect(afterPartial).toContain("1 failed (1 queued)");
+  expect(afterPartial).not.toContain("1 applied");
+  // w-1 cleared, w-2 still staged with gpt-beta, Apply disabled until Refresh preview!
+  expect(harness.byFocus("model|select|member:r1:codex:1")!.value).toBe("__keep__");
+  expect(harness.byFocus("model|select|member:r1:codex:2")!.value).toBe("gpt-beta");
+  expect(harness.byFocus("model|apply|all")!.disabled).toBe(true);
+
+  // Check status on queued w-1 transitions from Queued -> Applied via models.result.
+  resultStatus = "applied";
+  expect(harness.clickFocus("model|check|member:r1:codex:1")).toBe(true);
+  await harness.flush();
+  expect(String(harness.ids.page!.textContent)).toContain("Applied");
+
+  // Refresh preview now re-previews ONLY failed w-2, then Apply to 1 succeeds!
+  const beforeRetryPreviews = harness.calls.filter(c => c.name === "models.preview").length;
+  w2ShouldFail = false;
+  expect(harness.clickFocus("model|refresh-preview|all")).toBe(true);
+  await harness.flush();
+  const retryPreviews = harness.calls.filter(c => c.name === "models.preview").slice(beforeRetryPreviews);
+  expect(retryPreviews.map(c => (c.args.scope as { worker: string }).worker)).toEqual(["w-2"]);
+  expect(harness.byFocus("model|apply|all")!.textContent).toBe("Apply to 1");
+  expect(harness.clickFocus("model|apply|all")).toBe(true);
+  await harness.flush();
+  expect(String(harness.ids.page!.textContent)).toContain("1 applied");
+  expect(harness.byFocus("model|select|member:r1:codex:2")!.value).toBe("__keep__");
+});
+
+test("lens discards in-flight preview confirmation if worker drifts before preview resolves and handles Already applied in groups", async () => {
+  const m1 = makeWorkerModel({ worker_id: "w-1", fence: "111111111111111111111111" });
+  const m2 = makeWorkerModel({ worker_id: "w-2", fence: "222222222222222222222222", thread: "gpt-beta", configured: "gpt-beta" });
+  let resolveDriftPreview: ((value: unknown) => void) | null = null;
+  let firstCall = true;
+
+  const harness = createLensModelHarness({
+    rooms: [{
+      id: "r1",
+      name: "alpha",
+      state: "open",
+      agents: [
+        { id: "codex:1", harness: "codex", state: "idle", worker_id: "w-1", model: m1 },
+        { id: "codex:2", harness: "codex", state: "idle", worker_id: "w-2", model: m2 }
+      ]
+    }],
+    act: async (name, args) => {
+      if (name === "models.preview") {
+        const worker = (args.scope as { worker: string }).worker;
+        if (worker === "w-1" && firstCall) {
+          firstCall = false;
+          return new Promise(resolve => { resolveDriftPreview = resolve; });
+        }
+        if (worker === "w-2") {
+          return { ok: true, result: { confirmation: null, targets: [{ worker: "w-2", reason: "Already applied", timing: null }] } };
+        }
+        return { ok: true, result: { confirmation: "ffffffffffffffff", targets: [{ worker: "w-1", reason: null, timing: "next_turn" }] } };
+      }
+      return { ok: true, result: { id: "ffffffffffffffff", results: [{ worker: "w-1", status: "applied", error: null }] } };
+    }
+  });
+
+  (harness.ids.models!.listeners as { click: () => void }).click();
+  harness.selectValue("model|group|select|codex", "gpt-beta");
+  // Drift w-1 BEFORE its preview resolves:
+  m1.fence = "111111111111111111111119";
+  harness.emitChange();
+  resolveDriftPreview!({ ok: true, result: { confirmation: "eeeeeeeeeeeeeeee", targets: [{ worker: "w-1", reason: null, timing: "next_turn" }] } });
+  await harness.flush();
+  expect(harness.byFocus("model|apply|all")!.disabled).toBe(true);
+  expect(String(harness.ids.page!.textContent)).toContain("Live model catalog or worker state changed");
+
+  // Refresh preview: w-1 gets fresh confirmation, w-2 reports Already applied -> Apply to 1 is enabled and applies only w-1!
+  expect(harness.clickFocus("model|refresh-preview|all")).toBe(true);
+  await harness.flush();
+  expect(String(harness.ids.page!.textContent)).toContain("Already applied");
+  expect(harness.byFocus("model|apply|all")!.disabled).toBe(false);
+  expect(harness.byFocus("model|apply|all")!.textContent).toBe("Apply to 1");
+  expect(harness.clickFocus("model|apply|all")).toBe(true);
+  await harness.flush();
+  const applyCalls = harness.calls.filter(c => c.name === "models.apply");
+  expect(applyCalls).toHaveLength(1);
+  expect(applyCalls[0]?.args).toMatchObject({ scope: { worker: "w-1" }, confirmation: "ffffffffffffffff" });
+  expect(String(harness.ids.page!.textContent)).toContain("1 applied");
+});
+
+test("lens blocks stale apply click without intervening render, blocks stale group select, omits models.result when absent, and preserves RPC/superseded failures", async () => {
+  const m1 = makeWorkerModel({ worker_id: "w-1", fence: "111111111111111111111111" });
+  const m2 = makeWorkerModel({ worker_id: "w-2", fence: "222222222222222222222222" });
+  let mode: "rpc_fail" | "superseded" | "queued" = "rpc_fail";
+
+  const harness = createLensModelHarness({
+    rooms: [{
+      id: "r1",
+      name: "alpha",
+      state: "open",
+      agents: [
+        { id: "codex:1", harness: "codex", state: "idle", worker_id: "w-1", model: m1 },
+        { id: "codex:2", harness: "codex", state: "idle", worker_id: "w-2", model: m2 }
+      ]
+    }],
+    actions: [
+      { name: "models.preview", confirm: false },
+      { name: "models.apply", confirm: false }
+      // models.result deliberately omitted
+    ],
+    act: async (name, args) => {
+      if (name === "models.preview") {
+        const worker = (args.scope as { worker: string }).worker;
+        return { ok: true, result: { confirmation: "abababababababab", targets: [{ worker, reason: null, timing: "next_turn" }] } };
+      }
+      if (name === "models.apply") {
+        if (mode === "rpc_fail") return { ok: false, code: "target_active", message: "Preview changed" };
+        if (mode === "superseded") return { ok: true, result: { id: "abababababababab", results: [{ worker: "w-1", status: "superseded", error: null }] } };
+        return { ok: true, result: { id: "abababababababab", results: [{ worker: "w-1", status: "queued", error: null }] } };
+      }
+      throw new Error(`Unexpected action ${name}`);
+    }
+  });
+
+  // 1. Stale group select defense-in-depth: w-2 becomes unsupported BEFORE render, group select must refuse without previewing!
+  (harness.ids.models!.listeners as { click: () => void }).click();
+  expect(harness.byFocus("model|group|select|codex")!.disabled).toBe(false);
+  m2.supported = false;
+  harness.selectValue("model|group|select|codex", "gpt-beta");
+  await harness.flush();
+  expect(harness.calls).toHaveLength(0);
+  expect(String(harness.ids.page!.textContent)).toContain("Group edit blocked: mixed group");
+
+  // 2. Click-time drift guard inside applyModelTargets: fence changes WITHOUT emitChange before clicking enabled Apply!
+  harness.selectValue("model|select|member:r1:codex:1", "gpt-beta");
+  await harness.flush();
+  expect(harness.byFocus("model|apply|all")!.disabled).toBe(false);
+  m1.fence = "111111111111111111111118"; // No emitChange()!
+  expect(harness.clickFocus("model|apply|all")).toBe(true);
+  await harness.flush();
+  expect(harness.calls.filter(c => c.name === "models.apply")).toHaveLength(0);
+  expect(harness.byFocus("model|apply|all")!.disabled).toBe(true);
+
+  // 3. Refresh preview -> RPC failure preserves staged selection and requires refresh before retry.
+  expect(harness.clickFocus("model|refresh-preview|all")).toBe(true);
+  await harness.flush();
+  expect(harness.clickFocus("model|apply|all")).toBe(true);
+  await harness.flush();
+  expect(String(harness.ids.page!.textContent)).toContain("Preview changed");
+  expect(harness.byFocus("model|select|member:r1:codex:1")!.value).toBe("gpt-beta");
+  expect(harness.byFocus("model|apply|all")!.disabled).toBe(true);
+
+  // 4. Superseded receipt preserves staged selection and shows superseded error.
+  mode = "superseded";
+  expect(harness.clickFocus("model|refresh-preview|all")).toBe(true);
+  await harness.flush();
+  expect(harness.clickFocus("model|apply|all")).toBe(true);
+  await harness.flush();
+  expect(String(harness.ids.page!.textContent)).toContain("Model change was superseded.");
+  expect(harness.byFocus("model|select|member:r1:codex:1")!.value).toBe("gpt-beta");
+
+  // 5. Queued apply when models.result is absent: never calls models.result, shows Queued (next turn), omits Check status.
+  mode = "queued";
+  expect(harness.clickFocus("model|refresh-preview|all")).toBe(true);
+  await harness.flush();
+  expect(harness.clickFocus("model|apply|all")).toBe(true);
+  await harness.flush();
+  expect(harness.calls.filter(c => c.name === "models.result")).toHaveLength(0);
+  expect(String(harness.ids.page!.textContent)).toContain("Queued (next turn)");
+  expect(harness.byFocus("model|check|member:r1:codex:1")).toBeNull();
+
+  // 6. Disappeared target during SSE invalidates staged preview.
+  harness.selectValue("model|select|member:r1:codex:1", "gpt-beta");
+  await harness.flush();
+  expect(harness.byFocus("model|apply|all")!.disabled).toBe(false);
+  (harness.state.rooms.get("r1") as { agents: Array<Record<string, unknown>> }).agents = [];
+  harness.emitChange();
+  await harness.flush();
+  expect(harness.byFocus("model|apply|all")!.disabled).toBe(true);
+  expect(String(harness.ids.page!.textContent)).toContain("refresh preview before applying");
+});
+
+test("lens model controls integrate end-to-end with real PortalActions, buildPortalSnapshot, and theme.json", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shrooms-lens-models-"));
+  const roomDir = path.join(dir, "room-main");
+  fs.mkdirSync(roomDir, { recursive: true });
+  const hostId = os.hostname();
+  const db = openDatabase({ dataDir: dir });
+  const service = new TalkingStickService({
+    db,
+    dataDir: dir,
+    hostId,
+    processLivenessChecker: () => "alive"
+  });
+  const root = prepareServerRoot(dir);
+  const store = new ServerStore(serverDatabasePath(root.dir));
+  const paths = serverPaths(root.dir);
+  const startedAt = getCurrentProcessStartedAt() ?? "live-daemon";
+  const operator: DerivedIdentity = {
+    agent_id: "human:operator",
+    process_metadata: { host_id: hostId, pid: process.pid, process_started_at: startedAt }
+  };
+  const lock = acquireOwnerLock(paths.lock, {
+    pid: process.pid,
+    process_started_at: startedAt,
+    socket_path: paths.legacySocket,
+    capabilities: ["worker_model", "worker_model_codex", "model_plans", "model_catalog_v1"]
+  }, () => "alive");
+
+  try {
+    const now = "2026-12-15T10:00:00.000Z";
+    service.openRoom({ context_path: roomDir });
+    service.joinPath({
+      agent_id: "codex:w1",
+      context_path: roomDir,
+      process_metadata: {
+        host_id: hostId,
+        pid: process.pid,
+        process_started_at: startedAt,
+        session_kind: "harness_cli",
+        display_name: "codex-w1",
+        harness_name: "codex",
+        harness_host_id: hostId,
+        harness_pid: process.pid,
+        harness_process_started_at: startedAt,
+        harness_session_id: "harness:codex-sess-1"
+      }
+    });
+    store.addWorker({
+      worker_id: "w-codex-1",
+      harness: "codex",
+      cwd: roomDir,
+      permissions: { harness: "codex", sandbox: "workspace-write", approval: "on-request" },
+      env: []
+    }, operator.agent_id, now);
+    store.recordGeneration({
+      worker_id: "w-codex-1",
+      generation: 1,
+      session_id: "codex-sess-1",
+      state: "idle",
+      pid: process.pid,
+      process_started_at: startedAt,
+      pgid: process.pid,
+      started_at: now
+    });
+    store.updateGeneration("w-codex-1", 1, {
+      thread_model: "gpt-alpha",
+      thread_model_source: "observed",
+      thread_effort: "low"
+    });
+    store.updateWorkerModelCatalog("w-codex-1", {
+      models: [
+        { id: "gpt-alpha", label: "Alpha", efforts: ["low", "high"], default_effort: "low" },
+        { id: "gpt-beta", label: "Beta", efforts: ["low", "high"], default_effort: "high" }
+      ],
+      default_model: "gpt-alpha",
+      fetched_at: now
+    });
+
+    const theme = loadPortalTheme(themeDir);
+    const declaredActions = new Set([...theme.manifest.uses.actions, ...theme.manifest.optional.actions]);
+    expect(declaredActions.has("models.preview")).toBe(true);
+    expect(declaredActions.has("models.apply")).toBe(true);
+    expect(declaredActions.has("models.result")).toBe(true);
+    expect(declaredActions.has("models.refresh")).toBe(true);
+
+    const actions = new PortalActions(dir, declaredActions, Date.now, 60_000, undefined, operator);
+    try {
+      const snap = buildPortalSnapshot(service, readServerSnapshot(dir), operator.agent_id, new Date(now));
+      const room = snap.rooms[0]!;
+      expect(room.agents[0]).toMatchObject({ id: "codex:w1", worker_id: "w-codex-1", pairing: "paired" });
+      expect(room.agents[0]?.model).toMatchObject({ supported: true, worker_id: "w-codex-1" });
+      let reqSeq = 0;
+      const harness = createLensModelHarness({
+        rooms: [room as unknown as Record<string, unknown>],
+        actions: PORTAL_ACTIONS.filter(entry => declaredActions.has(entry.name)).map(entry => ({ name: entry.name, confirm: entry.confirm })),
+        act: async (name, args, options) => {
+          reqSeq += 1;
+          const res = await actions.run(name, {
+            request_id: `lens-e2e-${reqSeq}`,
+            args,
+            ...(options?.confirmed ? { confirmed: true } : {})
+          });
+          return res.body;
+        }
+      });
+
+      (harness.ids.models!.listeners as { click: () => void }).click();
+      harness.selectValue(`model|select|member:${room.id}:codex:w1`, "gpt-beta");
+      await harness.flush();
+      expect(String(harness.ids.page!.textContent)).toContain("Preview ready · Next turn");
+      expect(harness.byFocus("model|apply|all")!.disabled).toBe(false);
+
+      expect(harness.clickFocus("model|apply|all")).toBe(true);
+      await harness.flush();
+      expect(String(harness.ids.page!.textContent)).toContain("Queued (next turn)");
+      expect(harness.calls.map(c => c.name)).toEqual(["models.preview", "models.apply", "models.result"]);
+      const storedChange = JSON.parse(store.worker("w-codex-1")!.model_change_json!);
+      expect(storedChange).toMatchObject({ status: "queued", target_model: "gpt-beta" });
+    } finally {
+      actions.close();
+    }
+  } finally {
+    lock();
+    store.close();
+    service.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
