@@ -5695,8 +5695,9 @@
     });
     if (pendingConfirm && !validConfirm) ui.dockConfirm = null;
 
-    if (!visit && (ui.dockAnswer || ui.dockConfirm)) ui.showNeeds = true;
-    var canFold = !visit && needs.length > 0 && !ui.dockAnswer && !ui.dockConfirm;
+    var dockAnswering = Boolean(ui.dockAnswer && ui.dockAnswer.surface !== "notices");
+    if (!visit && (dockAnswering || ui.dockConfirm)) ui.showNeeds = true;
+    var canFold = !visit && needs.length > 0 && !dockAnswering && !ui.dockConfirm;
     needsToggle.hidden = false;
     needsToggle.disabled = !canFold;
     if (needsChevron) needsChevron.hidden = !canFold;
@@ -5761,7 +5762,7 @@
       var heldWorker = need.kind === "held_worker" ? data.workers.get(need.subject_id) || null : null;
       if (heldWorker && str(heldWorker.remedy)) item.title = str(heldWorker.remedy);
       var fieldKey = blocker ? need.id : null;
-      var answering = blocker && ui.dockAnswer?.key === fieldKey && actionAvailable("blocker.answer");
+      var answering = blocker && ui.dockAnswer?.key === fieldKey && ui.dockAnswer.surface === "dock" && actionAvailable("blocker.answer");
       var confirming = ui.dockConfirm && ui.dockConfirm.needId === need.id ? ui.dockConfirm : null;
       var actions = el("span", "need-actions");
       var destructive = [];
@@ -5772,7 +5773,7 @@
         if (blocker && name === "blocker.answer") {
           field = function () {
             ui.dockConfirm = null;
-            ui.dockAnswer = { key: fieldKey, roomId: room.id, needId: need.id };
+            ui.dockAnswer = { key: fieldKey, roomId: room.id, needId: need.id, surface: "dock" };
             render();
             focusKey("field:" + fieldKey);
           };
@@ -5819,7 +5820,7 @@
       if (blocker) {
         var detail = dockBlockerBody(fieldKey, blocker, summary);
         if (detail) item.appendChild(detail);
-        if (answering) item.appendChild(blockerAnswerBox(fieldKey, room.id, blocker.id));
+        if (answering) item.appendChild(blockerAnswerBox(fieldKey, room.id, blocker.id, "dock"));
       }
       needsList.appendChild(item);
     });
@@ -11785,8 +11786,9 @@
     return form;
   }
 
-  function canActivateBlockerSendButton(btn, entry, expectedStatus, expectedRequestId) {
+  function canActivateBlockerSendButton(btn, entry, expectedStatus, expectedRequestId, expectedSurface) {
     if (!btn || btn.disabled || btn.isConnected === false) return false;
+    if (!ui.dockAnswer || ui.dockAnswer.key !== entry.fieldKey || ui.dockAnswer.surface !== expectedSurface) return false;
     var live = ui.blockerSends.get(entry.fieldKey);
     if (!live || live !== entry) return false;
     if (live.inFlight || live.status === "sending" || live.status !== expectedStatus) return false;
@@ -11873,7 +11875,8 @@
       .then(function () { render(); });
   }
 
-  function blockerAnswerBox(fieldKey, roomId, blockerId) {
+  function blockerAnswerBox(fieldKey, roomId, blockerId, surface) {
+    var boxSurface = surface || "dock";
     var draftKey = fieldDraftKey(roomId, fieldKey);
     var room = roomById(roomId);
     var blocker = room ? list(room.blockers).find(function (b) { return b.id === blockerId; }) || null : null;
@@ -11883,6 +11886,7 @@
     var sendEntry = ui.blockerSends.get(fieldKey) || null;
     if (sendEntry && (sendEntry.roomId !== roomId || sendEntry.blockerId !== blockerId)) sendEntry = null;
     var pending = Boolean(sendEntry && sendEntry.status === "sending");
+    var hasPriorSend = Boolean(sendEntry);
     var box = el("div", "need-detail blocker-answer-box");
     var row = el("div", "blocker-answer-row");
     var area = el("textarea", "compose-body blocker-answer-input");
@@ -11893,8 +11897,14 @@
     area.disabled = pending;
     keep(area, "field:" + fieldKey);
     var restoreBtnRef = null;
+    var sendBtnRef = null;
+    var isLiveEditor = function () {
+      return area.isConnected !== false &&
+        (!sendBtnRef || sendBtnRef.isConnected !== false) &&
+        Boolean(ui.dockAnswer && ui.dockAnswer.key === fieldKey && ui.dockAnswer.surface === boxSurface);
+    };
     var cancel = function () {
-      if (pending) return;
+      if (pending || !isLiveEditor()) return;
       ui.drafts.delete(draftKey);
       ui.blockerTouched.delete(fieldKey);
       if (ui.dockAnswer?.key === fieldKey) ui.dockAnswer = null;
@@ -11902,7 +11912,9 @@
       focusKey("open-" + fieldKey);
     };
     var sendReply = function () {
-      if (pending) return;
+      if (pending || !isLiveEditor()) return;
+      // Preserve newer typing and block a second fresh send until any prior unresolved outcome is settled, restored, or dismissed.
+      if (ui.blockerSends.has(fieldKey)) return;
       ui.drafts.set(draftKey, area.value);
       var text = str(area.value).trim();
       if (!text) { cancel(); return; }
@@ -11929,12 +11941,15 @@
     };
     var sendBtn = el("button", "compose-send blocker-answer-send", pending ? "Sending…" : "Send");
     sendBtn.type = "button";
-    sendBtn.disabled = pending || !str(area.value).trim();
+    sendBtn.disabled = pending || hasPriorSend || !str(area.value).trim();
+    if (hasPriorSend && !pending) sendBtn.title = "Resolve or dismiss the previous reply before sending another";
+    sendBtnRef = sendBtn;
     keep(sendBtn, "field-send:" + fieldKey);
     sendBtn.addEventListener("click", sendReply);
     area.addEventListener("input", function () {
+      if (!isLiveEditor()) return;
       ui.drafts.set(draftKey, area.value);
-      sendBtn.disabled = pending || !str(area.value).trim();
+      sendBtn.disabled = pending || ui.blockerSends.has(fieldKey) || !str(area.value).trim();
       if (restoreBtnRef) restoreBtnRef.disabled = area.value.length > 0;
       autoGrowTextarea(area);
       if (area.value.length > 0) ui.blockerTouched.add(fieldKey);
@@ -11951,7 +11966,7 @@
       if (event.key !== "Enter" || event.shiftKey || event.altKey) return;
       if (typeof event.preventDefault === "function") event.preventDefault();
       if (typeof event.stopPropagation === "function") event.stopPropagation();
-      if (event.repeat || pending) return;
+      if (event.repeat || pending || !isLiveEditor() || ui.blockerSends.has(fieldKey)) return;
       sendReply();
     });
     row.appendChild(area);
@@ -11976,7 +11991,7 @@
         bRetry.type = "button";
         keep(bRetry, "blocker-retry:" + fieldKey);
         bRetry.addEventListener("click", function () {
-          if (!canActivateBlockerSendButton(bRetry, sendEntry, capturedStatus, capturedReqId)) return;
+          if (!canActivateBlockerSendButton(bRetry, sendEntry, capturedStatus, capturedReqId, boxSurface)) return;
           runBlockerSend(sendEntry, capturedReqId);
         });
         actions.appendChild(bRetry);
@@ -11985,7 +12000,7 @@
         bResend.type = "button";
         keep(bResend, "blocker-retry:" + fieldKey);
         bResend.addEventListener("click", function () {
-          if (!canActivateBlockerSendButton(bResend, sendEntry, capturedStatus, null)) return;
+          if (!canActivateBlockerSendButton(bResend, sendEntry, capturedStatus, null, boxSurface)) return;
           runBlockerSend(sendEntry, null);
         });
         actions.appendChild(bResend);
@@ -11998,7 +12013,7 @@
       keep(bRestore, "blocker-restore:" + fieldKey);
       restoreBtnRef = bRestore;
       bRestore.addEventListener("click", function () {
-        if (!canActivateBlockerSendButton(bRestore, sendEntry, capturedStatus, capturedReqId)) return;
+        if (!canActivateBlockerSendButton(bRestore, sendEntry, capturedStatus, capturedReqId, boxSurface)) return;
         if (str(area.value).length > 0 || str(ui.drafts.get(draftKey)).length > 0) return;
         ui.drafts.set(draftKey, sendEntry.rawText);
         area.value = sendEntry.rawText;
@@ -12011,7 +12026,7 @@
       bDismiss.type = "button";
       keep(bDismiss, "blocker-dismiss:" + fieldKey);
       bDismiss.addEventListener("click", function () {
-        if (!canActivateBlockerSendButton(bDismiss, sendEntry, capturedStatus, capturedReqId)) return;
+        if (!canActivateBlockerSendButton(bDismiss, sendEntry, capturedStatus, capturedReqId, boxSurface)) return;
         ui.blockerSends.delete(fieldKey);
         render();
       });
@@ -12854,7 +12869,7 @@
       var heldWorker = need.kind === "held_worker" ? data.workers.get(need.subject_id) || null : null;
       if (heldWorker && str(heldWorker.remedy)) item.title = str(heldWorker.remedy);
       var fieldKey = blocker ? need.id : null;
-      var answering = blocker && ui.dockAnswer?.key === fieldKey && actionAvailable("blocker.answer");
+      var answering = blocker && ui.dockAnswer?.key === fieldKey && ui.dockAnswer.surface === "notices" && actionAvailable("blocker.answer");
       var confirming = ui.dockConfirm && ui.dockConfirm.needId === need.id ? ui.dockConfirm : null;
       var actions = el("span", "need-actions");
       var destructive = [];
@@ -12865,7 +12880,7 @@
         if (blocker && name === "blocker.answer") {
           field = function () {
             ui.dockConfirm = null;
-            ui.dockAnswer = { key: fieldKey, roomId: room.id, needId: need.id };
+            ui.dockAnswer = { key: fieldKey, roomId: room.id, needId: need.id, surface: "notices" };
             render();
             focusKey("field:" + fieldKey);
           };
@@ -12908,7 +12923,7 @@
       if (blocker) {
         var detail = dockBlockerBody(fieldKey, blocker, summary);
         if (detail) item.appendChild(detail);
-        if (answering) item.appendChild(blockerAnswerBox(fieldKey, room.id, blocker.id));
+        if (answering) item.appendChild(blockerAnswerBox(fieldKey, room.id, blocker.id, "notices"));
       }
       listEl.appendChild(item);
     });

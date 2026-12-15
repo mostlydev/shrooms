@@ -12060,4 +12060,103 @@ test("G59 PR-B adversarial guards: unconfirmed/held/throw never fresh-retry, sta
     const noticeCode = findAll([t.byKey("room-notice-row:blocker:room-a:b-code")!], hasClass("need-body"))[0]!;
     expect(noticeCode._text).toBe("  --dry-run\nCheck flags");
   }
+
+  // 6. Single active blocker editor surface across frames (both Notices -> dock and dock -> Notices) + detached Send/Enter guard,
+  //    AND unresolved blocker send blocks fresh second send while preserving newer typing and original same-ID Try again.
+  {
+    const t = await themeWithActions();
+    // Open room-a Notices AND expand global dock simultaneously.
+    await t.click(t.byKey("room:room-a")!);
+    await t.click(t.byKey("tab-notices")!);
+    const toggle = t.dom.byId.get("needs-toggle")!;
+    if (toggle.attributes.get("aria-expanded") !== "true") await t.click(toggle);
+
+    const dockRow = () => t.byKey("need-row:blocker:room-a:b-1")!;
+    const noticeRow = () => t.byKey("room-notice-row:blocker:room-a:b-1")!;
+
+    // 6a. Open Answer from Notices -> ONLY Notices mounts textarea; dock keeps Answer button and 0 textareas.
+    await t.click(findAll([noticeRow()], n => n.attributes.get("data-action") === "blocker.answer")[0]!);
+    expect(findAll([noticeRow()], n => n.tag === "textarea")).toHaveLength(1);
+    expect(findAll([dockRow()], n => n.tag === "textarea")).toHaveLength(0);
+
+    const staleNoticeField = findAll([noticeRow()], n => n.tag === "textarea")[0]!;
+    const staleNoticeSend = findAll([noticeRow()], n => n.tag === "button" && n._text === "Send")[0]!;
+    staleNoticeField.value = "check proposal";
+    for (const fn of staleNoticeField.listeners.input ?? []) fn({});
+    await t.pushFrame("room", t.snapshot.rooms[0]!);
+    // Still only Notices has the editor. Update live Notices draft to "revised decision".
+    expect(findAll([dockRow()], n => n.tag === "textarea")).toHaveLength(0);
+    const liveNoticeField = findAll([noticeRow()], n => n.tag === "textarea")[0]!;
+    expect(liveNoticeField.value).toBe("check proposal");
+    liveNoticeField.value = "revised decision";
+    for (const fn of liveNoticeField.listeners.input ?? []) fn({});
+    // Firing detached staleNoticeSend click or staleNoticeField Enter MUST NOT dispatch or clobber "revised decision".
+    const callsBeforeStaleNotice = t.calls.length;
+    for (const fn of staleNoticeSend.listeners.click ?? []) fn({});
+    for (const fn of staleNoticeField.listeners.keydown ?? []) fn({ key: "Enter", preventDefault() {}, stopPropagation() {} });
+    await sleep(10);
+    expect(t.calls.length).toBe(callsBeforeStaleNotice);
+    expect(findAll([noticeRow()], n => n.tag === "textarea")[0]!.value).toBe("revised decision");
+
+    // 6b. Switch active editor to global dock -> ONLY dock mounts textarea (carrying "revised decision"), Notices has 0 textareas.
+    await t.click(findAll([dockRow()], n => n.attributes.get("data-action") === "blocker.answer")[0]!);
+    expect(findAll([dockRow()], n => n.tag === "textarea")).toHaveLength(1);
+    expect(findAll([noticeRow()], n => n.tag === "textarea")).toHaveLength(0);
+    const staleDockField = findAll([dockRow()], n => n.tag === "textarea")[0]!;
+    const staleDockSend = findAll([dockRow()], n => n.tag === "button" && n._text === "Send")[0]!;
+    expect(staleDockField.value).toBe("revised decision");
+    await t.pushFrame("room", t.snapshot.rooms[0]!);
+    const liveDockField = findAll([dockRow()], n => n.tag === "textarea")[0]!;
+    liveDockField.value = "proposal one";
+    for (const fn of liveDockField.listeners.input ?? []) fn({});
+    const callsBeforeStaleDock = t.calls.length;
+    for (const fn of staleDockSend.listeners.click ?? []) fn({});
+    for (const fn of staleDockField.listeners.keydown ?? []) fn({ key: "Enter", preventDefault() {}, stopPropagation() {} });
+    await sleep(10);
+    expect(t.calls.length).toBe(callsBeforeStaleDock);
+    expect(findAll([dockRow()], n => n.tag === "textarea")[0]!.value).toBe("proposal one");
+
+    // 6c. Submit "proposal one" -> unreachable retry:true q1 -> type "proposal two" ->
+    //     fresh Send/Enter is blocked, "proposal two" stays intact, and original q1 Try again is NOT replaced!
+    await t.click(findAll([dockRow()], n => n.tag === "button" && n._text === "Send")[0]!);
+    expect(t.calls.at(-1)).toEqual({
+      name: "blocker.answer",
+      args: { room_id: "room-a", blocker_id: "b-1", body: "proposal one" },
+      options: { confirmed: false }
+    });
+    await t.answer({ ok: false, code: "unreachable", message: "Lost link", request_id: "q1", retry: true });
+    const fieldAfterFail = findAll([dockRow()], n => n.tag === "textarea")[0]!;
+    const sendAfterFail = findAll([dockRow()], n => n.tag === "button" && n._text === "Send")[0]!;
+    fieldAfterFail.value = "proposal two";
+    for (const fn of fieldAfterFail.listeners.input ?? []) fn({});
+    expect(sendAfterFail.disabled).toBe(true);
+    const callsBeforeBlockedSecond = t.calls.length;
+    for (const fn of sendAfterFail.listeners.click ?? []) fn({});
+    for (const fn of fieldAfterFail.listeners.keydown ?? []) fn({ key: "Enter", preventDefault() {}, stopPropagation() {} });
+    await sleep(10);
+    expect(t.calls.length).toBe(callsBeforeBlockedSecond);
+    expect(findAll([dockRow()], n => n.tag === "textarea")[0]!.value).toBe("proposal two");
+    // Original q1 Try again is still intact and sends "proposal one" with exact requestId "q1".
+    const tryAgainQ1 = findAll([dockRow()], n => n.tag === "button" && n._text === "Try again")[0]!;
+    await t.click(tryAgainQ1);
+    expect(t.calls.at(-1)).toEqual({
+      name: "blocker.answer",
+      args: { room_id: "room-a", blocker_id: "b-1", body: "proposal one" },
+      options: { confirmed: false, requestId: "q1" }
+    });
+    await t.answer({ ok: false, code: "retry_expired", message: "Expired", request_id: "q1" });
+    expect(findAll([dockRow()], n => n.tag === "textarea")[0]!.value).toBe("proposal two");
+    expect(findAll([dockRow()], n => n.tag === "button" && n._text === "Send")[0]!.disabled).toBe(true);
+    // Explicitly dismissing the expired chip re-enables Send for "proposal two".
+    await t.click(findAll([dockRow()], n => n.tag === "button" && n._text === "Dismiss")[0]!);
+    const sendAfterDismiss = findAll([dockRow()], n => n.tag === "button" && n._text === "Send")[0]!;
+    expect(sendAfterDismiss.disabled).toBe(false);
+    await t.click(sendAfterDismiss);
+    expect(t.calls.at(-1)).toEqual({
+      name: "blocker.answer",
+      args: { room_id: "room-a", blocker_id: "b-1", body: "proposal two" },
+      options: { confirmed: false }
+    });
+    await t.answer({ ok: true, result: { event_seq: 99 }, request_id: "q2" });
+  }
 });
