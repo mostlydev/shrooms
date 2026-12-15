@@ -705,6 +705,18 @@ describe("Portal G55 room roles and G54.3 model plan actions", () => {
           ok: true,
           result: { id: keeperPlan.confirmation, results: [{ worker: "w-keeper-1", status: "queued" }] }
         });
+        const keeperResult = await actions.run("models.result", {
+          request_id: "mr-ok-keeper-inbox",
+          args: { confirmation: keeperPlan.confirmation }
+        });
+        expect(keeperResult.status).toBe(200);
+        const rawInboxId = service.db.prepare<[string], { inbox_id: string }>(
+          "SELECT inbox_id FROM keeper_inboxes WHERE alias = ?"
+        ).get("k-fence")!.inbox_id;
+        expect(rawInboxId).toBeTruthy();
+        expect(JSON.stringify(okInbox.body)).not.toContain(rawInboxId);
+        expect(JSON.stringify(appliedKeeper.body)).not.toContain(rawInboxId);
+        expect(JSON.stringify(keeperResult.body)).not.toContain(rawInboxId);
 
         // Apply cleanly on w-codex-1
         const applied = await actions.run("models.apply", {

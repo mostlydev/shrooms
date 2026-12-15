@@ -161,6 +161,12 @@ function assertTargetedCatalogsWritable(store: ServerStore, workerIds: readonly 
   }
 }
 
+function stripExpectedFromResult<T extends { edit?: PortalModelEdit }>(result: T): T {
+  if (!result.edit || !("expected" in result.edit)) return result;
+  const { expected: _expected, ...restEdit } = result.edit;
+  return { ...result, edit: restEdit };
+}
+
 export function previewPortalModels(
   commands: TalkingStickCommands,
   dataDir: string,
@@ -175,7 +181,7 @@ export function previewPortalModels(
       const normalizedEdit = edit.expected
         ? { ...edit, expected: validateExpectedTarget(store, commands, env, scope, edit.expected) }
         : edit;
-      return previewModels(store, env, scope, normalizedEdit);
+      return stripExpectedFromResult(previewModels(store, env, scope, normalizedEdit));
     });
   } finally {
     store.close();
@@ -211,7 +217,7 @@ export function applyPortalModels(
         const eligibleIds = preview.targets.filter((t) => t.reason === null && t.timing !== null).map((t) => t.worker);
         assertTargetedCatalogsWritable(store, eligibleIds);
       }
-      return applyModels(store, env, scope, normalizedEdit, confirmation, operator.agent_id, at);
+      return stripExpectedFromResult(applyModels(store, env, scope, normalizedEdit, confirmation, operator.agent_id, at));
     });
   } finally {
     store.close();
@@ -225,7 +231,7 @@ export function portalModelResults(dataDir: string, confirmation: string) {
   const { dbPath } = readServerAvailability(dataDir);
   const store = new ServerStore(dbPath);
   try {
-    return modelResults(store, confirmation);
+    return stripExpectedFromResult(modelResults(store, confirmation));
   } finally {
     store.close();
   }
