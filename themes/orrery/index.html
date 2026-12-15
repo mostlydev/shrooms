@@ -53,9 +53,13 @@
       <button class="pill-btn" id="attention-back" type="button" hidden>← Back</button>
       <span class="beacon" id="needs-beacon" aria-hidden="true"></span>
       <h2 class="dock-title" id="needs-heading" tabindex="-1">Nothing needs you</h2>
-      <button class="pill-btn" type="button" id="needs-toggle" aria-controls="needs-list" hidden>Show all</button>
-      <p class="reason" id="needs-reason"></p>
+      <button class="dock-head-toggle" type="button" id="needs-toggle" aria-controls="needs-list" aria-expanded="false">
+        <span class="dock-chevron" id="needs-chevron" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m5 7 5 5 5-5"/></svg>
+        </span>
+      </button>
     </div>
+    <p class="reason dock-reason" id="needs-reason"></p>
     <ol class="needs-list" id="needs-list"></ol>
   </section>
 
@@ -115,8 +119,9 @@
         </div>
         <span class="compose-scope-note" id="compose-scope-note" hidden>Not posted in room</span>
       </div>
+      <div class="compose-deliveries" id="compose-deliveries" aria-live="polite" hidden></div>
       <div class="compose-row">
-        <textarea class="compose-body" id="compose-body" rows="2" placeholder="Message room, @mention, or /command…" aria-label="Message" aria-describedby="compose-limit"></textarea>
+        <textarea class="compose-body" id="compose-body" rows="1" placeholder="Message room, @mention, or /command…" aria-label="Message" aria-describedby="compose-limit"></textarea>
         <button class="compose-send" id="compose-send" type="submit" disabled>Send</button>
       </div>
       <p class="reason compose-limit" id="compose-limit" hidden></p>

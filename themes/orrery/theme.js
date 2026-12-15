@@ -1526,6 +1526,7 @@
   var sheetClose = byId("sheet-close");
   var composeForm = byId("compose");
   var composeCompletions = byId("compose-completions");
+  var composeDeliveries = byId("compose-deliveries");
   var composeBody = byId("compose-body");
   var composeSend = byId("compose-send");
   var composeReason = byId("compose-reason");
@@ -1603,6 +1604,13 @@
     roomKeeperBindings: new Map(),
     // Last send intent key per room so outcomes stay visible after the composer clears.
     roomLastSendKey: new Map(),
+    // G59 PR-B: exact-request pending/failed/unconfirmed composer and blocker sends, isolated per destination.
+    composeSends: [],
+    composeSendSeq: 0,
+    blockerSends: new Map(),
+    blockerSendSeq: 0,
+    // Per-view composer status notes ({ text, passing }), isolated by view so rooms never bleed.
+    viewNotes: new Map(),
     // Intents in flight or waiting to be tried again, and the last word about each, by intent key.
     intents: new Map(),
     notes: new Map(),
@@ -2031,14 +2039,14 @@
     var delivery = result ? result.delivery_status : undefined;
     if (name === "room.message") {
       // Posted means the portal named the room event. Without one the answer proves nothing: the words stay.
-      if (!result || typeof result.event_seq !== "number") return { sent: false, note: POSTED_UNKNOWN_TEXT, passing: false };
+      if (!result || typeof result.event_seq !== "number") return { sent: false, uncertain: true, note: POSTED_UNKNOWN_TEXT, passing: false };
       var posted = delivery === "refused" ? (args && args.to_agent_id ? POSTED_UNWOKEN_TEXT : POSTED_NOBODY_WOKEN_TEXT) :
         POSTED_TEXT[delivery] || "Posted";
       return { sent: true, note: posted, passing: true };
     }
     if (name === "keeper.message") {
-      if (delivery === "refused") return { sent: false, note: KEEPER_REFUSED_TEXT, passing: false };
-      if (delivery === "held") return { sent: false, note: KEEPER_HELD_TEXT, passing: false };
+      if (delivery === "refused") return { sent: false, uncertain: false, note: KEEPER_REFUSED_TEXT, passing: false };
+      if (delivery === "held") return { sent: false, uncertain: true, note: KEEPER_HELD_TEXT, passing: false };
       return { sent: true, note: KEEPER_SENT_TEXT[delivery] || "Sent", passing: true };
     }
     if (name === "worker.ack_reminder") {
@@ -2047,8 +2055,8 @@
       }
       return { sent: true, note: "", passing: true };
     }
-    if (delivery === "held") return { sent: false, note: HELD_TEXT, passing: false };
-    if (delivery === "refused") return { sent: false, note: REFUSED_TEXT, passing: false };
+    if (delivery === "held") return { sent: false, uncertain: true, note: HELD_TEXT, passing: false };
+    if (delivery === "refused") return { sent: false, uncertain: false, note: REFUSED_TEXT, passing: false };
     return { sent: true, note: "", passing: false };
   }
 
@@ -5587,11 +5595,50 @@
   stageEl.addEventListener("transitionend", syncEdges);
 
   var needsToggle = byId("needs-toggle");
+  var needsChevron = byId("needs-chevron");
   needsToggle.addEventListener("click", function () {
+    if (needsToggle.disabled) return;
     ui.showNeeds = !ui.showNeeds;
     render();
     focusKey("needs-toggle");
   });
+
+  function autoGrowTextarea(textarea) {
+    if (!textarea || !textarea.style) return;
+    textarea.style.height = "auto";
+    var sh = typeof textarea.scrollHeight === "number" ? textarea.scrollHeight : 0;
+    if (sh > 0) {
+      textarea.style.height = Math.min(160, Math.max(40, sh + 2)) + "px";
+    }
+  }
+
+  function blockerMetaLine(room, blocker, includeRoom) {
+    var meta = el("div", "need-meta");
+    var left = el("span", "need-meta-who");
+    if (includeRoom && room) {
+      left.appendChild(el("span", "need-room-name", str(room.name)));
+    }
+    var authorLabel = blocker && blocker.author_id
+      ? Portal.memberLabel(blocker.author_id, room)
+      : "";
+    if (authorLabel) {
+      if (includeRoom && room) left.appendChild(el("span", "need-meta-sep", " · "));
+      left.appendChild(el("span", "need-meta-author", authorLabel));
+    }
+    meta.appendChild(left);
+    var whenText = "";
+    if (blocker && blocker.overdue) {
+      var parts = [];
+      if (blocker.overdue.age_label) parts.push("open " + str(blocker.overdue.age_label));
+      if (blocker.overdue.state_label) parts.push(str(blocker.overdue.state_label));
+      whenText = parts.join(" · ");
+    } else if (blocker && blocker.created_at) {
+      var a = ago(blocker.created_at, data.now ? Date.parse(data.now) : undefined);
+      if (a) whenText = a + " ago";
+    }
+    if (whenText) meta.appendChild(el("span", "need-meta-age", whenText));
+    return meta;
+  }
 
   // Needs dock
   function renderNeeds() {
@@ -5631,8 +5678,15 @@
     if (answer && !validAnswer) {
       ui.drafts.delete(fieldDraftKey(answer.roomId, answer.key));
       ui.blockerTouched.delete(answer.key);
+      ui.blockerSends.delete(answer.key);
       ui.dockAnswer = null;
     }
+    ui.blockerSends.forEach(function (entry, key) {
+      var r = roomById(entry.roomId);
+      var open = r && (list(r.blockers).some(function (b) { return b.id === entry.blockerId; }) ||
+        list(data.needs).some(function (n) { return n && n.id === key; }));
+      if (!open) ui.blockerSends.delete(key);
+    });
     var pendingConfirm = ui.dockConfirm;
     var validConfirm = pendingConfirm && actionAvailable(pendingConfirm.action) && needs.some(function (need) {
       if (!need || need.id !== pendingConfirm.needId || !list(need.actions).includes(pendingConfirm.action)) return false;
@@ -5641,12 +5695,15 @@
     });
     if (pendingConfirm && !validConfirm) ui.dockConfirm = null;
 
-    if (!visit && (ui.dockAnswer || ui.dockConfirm)) ui.showNeeds = true;
-    var canFold = !visit && needs.length > 0 && !ui.dockAnswer && !ui.dockConfirm;
-    needsToggle.hidden = !canFold;
+    var dockAnswering = Boolean(ui.dockAnswer && ui.dockAnswer.surface !== "notices");
+    if (!visit && (dockAnswering || ui.dockConfirm)) ui.showNeeds = true;
+    var canFold = !visit && needs.length > 0 && !dockAnswering && !ui.dockConfirm;
+    needsToggle.hidden = false;
+    needsToggle.disabled = !canFold;
+    if (needsChevron) needsChevron.hidden = !canFold;
     needsList.hidden = canFold && !ui.showNeeds;
-    needsToggle.textContent = ui.showNeeds ? "Collapse" : "Show all";
     needsToggle.setAttribute("aria-expanded", String(!needsList.hidden));
+    needsToggle.setAttribute("aria-label", canFold ? (ui.showNeeds ? "Collapse attention items" : "Expand attention items") : heading);
     keep(needsToggle, "needs-toggle");
     dockEl.classList.toggle("is-folded", needsList.hidden);
     dockEl.classList.toggle("is-answering", Boolean(ui.dockAnswer));
@@ -5667,17 +5724,21 @@
       item.setAttribute("data-need", String(index));
       keep(item, "need-row:" + need.id);
       var room = roomById(need.room_id);
+      var blocker = dockBlocker(need, room);
+      var summary = Portal.needText(need, data);
+      if (blocker) item.appendChild(blockerMetaLine(room, blocker, true));
       var row = el(room ? "button" : "div", "need-summary");
       var glyph = svgEl("svg", { "class": "need-glyph", "viewBox": "0 0 16 16", "role": "img", "aria-label": kind.tag });
       glyph.appendChild(svgEl("path", { d: kind.path }));
       row.appendChild(glyph);
-      var summary = Portal.needText(need, data);
       var caption = el("span", "need-caption");
-      if (room && (need.kind === "blocker" || need.kind === "reconfirm")) {
+      if (room && !blocker && (need.kind === "blocker" || need.kind === "reconfirm")) {
         caption.appendChild(el("span", "need-room-name", str(room.name) + " · "));
       }
       var heldCommand = splitHeldDeliveryCommand(need, summary);
-      if (heldCommand) {
+      if (blocker) {
+        caption.appendChild(el("span", "need-text need-headline", str(blocker.title) || summary));
+      } else if (heldCommand) {
         if (heldCommand.before) caption.appendChild(el("span", "need-text", heldCommand.before));
         var commandChip = el("code", "need-cmd", heldCommand.command);
         commandChip.title = heldCommand.command;
@@ -5689,7 +5750,7 @@
       row.appendChild(caption);
       if (room) {
         row.type = "button";
-        row.setAttribute("aria-label", kind.tag + " · " + summary + " · Open room " + str(room.name));
+        row.setAttribute("aria-label", kind.tag + " · " + (blocker ? str(blocker.title) || summary : summary) + " · Open room " + str(room.name));
         row.addEventListener("click", function () {
           openRoom(room.id);
           focusKey("sheet-close");
@@ -5698,11 +5759,10 @@
       }
       item.appendChild(row);
 
-      var blocker = dockBlocker(need, room);
       var heldWorker = need.kind === "held_worker" ? data.workers.get(need.subject_id) || null : null;
       if (heldWorker && str(heldWorker.remedy)) item.title = str(heldWorker.remedy);
       var fieldKey = blocker ? need.id : null;
-      var answering = blocker && ui.dockAnswer?.key === fieldKey && actionAvailable("blocker.answer");
+      var answering = blocker && ui.dockAnswer?.key === fieldKey && ui.dockAnswer.surface === "dock" && actionAvailable("blocker.answer");
       var confirming = ui.dockConfirm && ui.dockConfirm.needId === need.id ? ui.dockConfirm : null;
       var actions = el("span", "need-actions");
       var destructive = [];
@@ -5713,7 +5773,7 @@
         if (blocker && name === "blocker.answer") {
           field = function () {
             ui.dockConfirm = null;
-            ui.dockAnswer = { key: fieldKey, roomId: room.id, needId: need.id };
+            ui.dockAnswer = { key: fieldKey, roomId: room.id, needId: need.id, surface: "dock" };
             render();
             focusKey("field:" + fieldKey);
           };
@@ -5760,7 +5820,7 @@
       if (blocker) {
         var detail = dockBlockerBody(fieldKey, blocker, summary);
         if (detail) item.appendChild(detail);
-        if (answering) item.appendChild(blockerAnswerBox(fieldKey, room.id, blocker.id));
+        if (answering) item.appendChild(blockerAnswerBox(fieldKey, room.id, blocker.id, "dock"));
       }
       needsList.appendChild(item);
     });
@@ -5826,38 +5886,28 @@
     return list(room.blockers).find(function (blocker) { return blocker.id === need.subject_id; }) || null;
   }
 
+  function stripDuplicateFirstLine(bodyText, heading) {
+    var head = str(heading).trim();
+    if (!head) return null;
+    if (bodyText === head) return "";
+    if (bodyText.indexOf(head) !== 0) return null;
+    var tail = bodyText.slice(head.length);
+    if (!/^[ \t]*\r?\n/.test(tail)) return null;
+    return tail.replace(/^[ \t]*(?:\r?\n)+/, "");
+  }
+
   function dockBlockerBody(key, blocker, summary) {
     var bodyText = str(blocker.body).trim();
-    var summaryText = str(summary).trim();
-    if (!bodyText || bodyText === summaryText) return null;
-    if (summaryText && bodyText.indexOf(summaryText) === 0) {
-      var tail = bodyText.slice(summaryText.length);
-      if (/^[ \t]*[\r\n]/.test(tail)) {
-        bodyText = tail.replace(/^\s+/, "");
-      } else if (/^[\s.:;—–\-·]+/.test(tail)) {
-        bodyText = tail.replace(/^[\s.:;—–\-·]+/, "");
-      } else {
-        bodyText = "…" + tail.trim();
-      }
-      if (!bodyText) return null;
-    }
-    var longText = bodyText.length > 180 || bodyText.split("\n").length > 3;
-    var expanded = ui.expandedBlockers.has(key);
+    if (!bodyText) return null;
+    // Deduplicate at most once, only when the heading matches an actual whole first line,
+    // preserving mid-line continuations and leading code/punctuation verbatim.
+    var stripped = stripDuplicateFirstLine(bodyText, blocker.title);
+    if (stripped === null) stripped = stripDuplicateFirstLine(bodyText, summary);
+    if (stripped !== null) bodyText = stripped;
+    if (!bodyText) return null;
+    // G59 PR-B: show full authorized text inline inside the single scrolling area; no secondary 180-char clamp or Show more.
     var detail = el("div", "need-detail");
-    detail.appendChild(el("p", "need-body" + (longText && !expanded ? " is-clamped" : ""), bodyText));
-    if (longText) {
-      var more = el("button", "need-more", expanded ? "Show less" : "Show more");
-      more.type = "button";
-      more.setAttribute("aria-expanded", expanded ? "true" : "false");
-      keep(more, "blocker-more:" + key);
-      more.addEventListener("click", function () {
-        if (expanded) ui.expandedBlockers.delete(key);
-        else ui.expandedBlockers.add(key);
-        render();
-        focusKey("blocker-more:" + key);
-      });
-      detail.appendChild(more);
-    }
+    detail.appendChild(el("p", "need-body", bodyText));
     return detail;
   }
 
@@ -11736,30 +11786,194 @@
     return form;
   }
 
-  function blockerAnswerBox(fieldKey, roomId, blockerId) {
+  function canActivateBlockerSendButton(btn, entry, expectedStatus, expectedRequestId, expectedSurface) {
+    if (!btn || btn.disabled || btn.isConnected === false) return false;
+    if (!ui.dockAnswer || ui.dockAnswer.key !== entry.fieldKey || ui.dockAnswer.surface !== expectedSurface) return false;
+    var live = ui.blockerSends.get(entry.fieldKey);
+    if (!live || live !== entry) return false;
+    if (live.inFlight || live.status === "sending" || live.status !== expectedStatus) return false;
+    if ((live.requestId || null) !== (expectedRequestId || null)) return false;
+    var room = roomById(entry.roomId);
+    if (!room) return false;
+    var stillOpen = list(room.blockers).some(function (b) { return b.id === entry.blockerId; }) ||
+      list(data.needs).some(function (n) { return n && n.id === entry.fieldKey; });
+    return stillOpen;
+  }
+
+  function runBlockerSend(entry, retryRequestId) {
+    if (!entry || entry.inFlight) return;
+    if (!actionAvailable("blocker.answer")) return;
+    entry.inFlight = true;
+    entry.status = "sending";
+    entry.reason = "";
+    if (retryRequestId) entry.requestId = retryRequestId;
+    render();
+    var options = { confirmed: false };
+    if (retryRequestId) options.requestId = retryRequestId;
+    Promise.resolve()
+      .then(function () { return Portal.act("blocker.answer", blockerAnswerArgs(entry.roomId, entry.blockerId, entry.text), options); })
+      .then(function (answer) {
+        entry.inFlight = false;
+        answer = answer || {};
+        if (ui.blockerSends.get(entry.fieldKey) !== entry) return;
+        if (answer.code === "theme_changed") {
+          ui.blockerSends.delete(entry.fieldKey);
+          return;
+        }
+        var why = str(answer.message) || str(answer.code) || "no answer";
+        if (answer.ok === true) {
+          var bOutcome = acceptedOutcome("blocker.answer", blockerAnswerArgs(entry.roomId, entry.blockerId, entry.text), answer.result);
+          if (!bOutcome.sent) {
+            if (bOutcome.uncertain) {
+              entry.status = "expired";
+              entry.requestId = null;
+              entry.reason = bOutcome.note;
+              return;
+            }
+            entry.status = "failed";
+            entry.requestId = null;
+            entry.reason = bOutcome.note;
+            if (str(ui.drafts.get(entry.draftKey)).length === 0) {
+              ui.drafts.set(entry.draftKey, entry.rawText);
+              ui.blockerSends.delete(entry.fieldKey);
+              setNote(intentKey("blocker.answer", blockerAnswerArgs(entry.roomId, entry.blockerId, "")), entry.reason);
+            }
+            return;
+          }
+          ui.blockerSends.delete(entry.fieldKey);
+          if (str(ui.drafts.get(entry.draftKey)).length > 0) return;
+          ui.blockerTouched.delete(entry.fieldKey);
+          if (ui.dockAnswer?.key === entry.fieldKey) {
+            var active = activeKey();
+            ui.dockAnswer = null;
+            if (active === "field:" + entry.fieldKey || doc.activeElement === doc.body) {
+              render();
+              focusKey(keyed.has("need-open:" + entry.fieldKey) ? "need-open:" + entry.fieldKey : "needs-heading");
+            }
+          }
+          return;
+        }
+        var requestId = str(answer.request_id) || entry.requestId;
+        if (answer.retry === true && requestId) {
+          entry.status = "unconfirmed";
+          entry.requestId = requestId;
+          entry.reason = "Delivery unconfirmed (" + why + "). " + UNKNOWN_OUTCOME;
+          return;
+        }
+        if (answer.code === "retry_expired" || answer.retry === true) {
+          entry.status = "expired";
+          entry.requestId = null;
+          entry.reason = answer.code === "retry_expired"
+            ? RETRY_EXPIRED_TEXT
+            : "Delivery unconfirmed (" + why + "). " + UNKNOWN_OUTCOME;
+          return;
+        }
+        entry.status = "failed";
+        entry.requestId = null;
+        entry.reason = "Not sent: " + why;
+        if (str(ui.drafts.get(entry.draftKey)).length === 0) {
+          ui.drafts.set(entry.draftKey, entry.rawText);
+          ui.blockerSends.delete(entry.fieldKey);
+          setNote(intentKey("blocker.answer", blockerAnswerArgs(entry.roomId, entry.blockerId, "")), entry.reason);
+        }
+      })
+      .catch(function (error) {
+        entry.inFlight = false;
+        if (ui.blockerSends.get(entry.fieldKey) !== entry) return;
+        var why = str(error && error.message) || "unknown error";
+        if (entry.requestId) {
+          entry.status = "unconfirmed";
+          entry.reason = "Delivery unconfirmed (" + why + "). " + UNKNOWN_OUTCOME;
+        } else {
+          entry.status = "expired";
+          entry.requestId = null;
+          entry.reason = "Delivery unconfirmed (" + why + "). " + UNKNOWN_OUTCOME;
+        }
+      })
+      .then(function () { render(); });
+  }
+
+  function blockerAnswerBox(fieldKey, roomId, blockerId, surface) {
+    var boxSurface = surface || "dock";
     var draftKey = fieldDraftKey(roomId, fieldKey);
+    var room = roomById(roomId);
+    var blocker = room ? list(room.blockers).find(function (b) { return b.id === blockerId; }) || null : null;
+    var authorLabel = blocker && blocker.author_id ? Portal.memberLabel(blocker.author_id, room) : "";
+    var targetLabel = (room ? str(room.name) : roomId) + (authorLabel ? " · " + authorLabel : "");
     var probe = blockerAnswerArgs(roomId, blockerId, "");
-    var intent = intentOf("blocker.answer", probe);
-    var pending = Boolean(intent && intent.pending);
+    var sendEntry = ui.blockerSends.get(fieldKey) || null;
+    if (sendEntry && (sendEntry.roomId !== roomId || sendEntry.blockerId !== blockerId)) sendEntry = null;
+    var pending = Boolean(sendEntry && sendEntry.status === "sending");
+    var hasPriorSend = Boolean(sendEntry);
     var box = el("div", "need-detail blocker-answer-box");
+    var row = el("div", "blocker-answer-row");
     var area = el("textarea", "compose-body blocker-answer-input");
-    area.rows = 2;
-    area.placeholder = "Answer " + blockerId + "… Enter to send, Esc to cancel";
-    area.setAttribute("aria-label", "Answer to the blocker");
+    area.rows = 1;
+    area.placeholder = "Write a reply…";
+    area.setAttribute("aria-label", "Reply to " + targetLabel + " (" + blockerId + ")");
     area.value = ui.drafts.get(draftKey) || "";
     area.disabled = pending;
     keep(area, "field:" + fieldKey);
+    var restoreBtnRef = null;
+    var sendBtnRef = null;
+    var isLiveEditor = function () {
+      return area.isConnected !== false &&
+        (!sendBtnRef || sendBtnRef.isConnected !== false) &&
+        Boolean(ui.dockAnswer && ui.dockAnswer.key === fieldKey && ui.dockAnswer.surface === boxSurface);
+    };
     var cancel = function () {
+      if (pending || !isLiveEditor()) return;
       ui.drafts.delete(draftKey);
       ui.blockerTouched.delete(fieldKey);
       if (ui.dockAnswer?.key === fieldKey) ui.dockAnswer = null;
       render();
       focusKey("open-" + fieldKey);
     };
-    area.addEventListener("input", function () {
+    var sendReply = function () {
+      if (pending || !isLiveEditor()) return;
+      // Recheck action availability BEFORE clearing draft or installing a sending entry.
+      if (!actionAvailable("blocker.answer")) return;
+      // Preserve newer typing and block a second fresh send until any prior unresolved outcome is settled, restored, or dismissed.
+      if (ui.blockerSends.has(fieldKey)) return;
       ui.drafts.set(draftKey, area.value);
+      var text = str(area.value).trim();
+      if (!text) { cancel(); return; }
+      var rawBeforeClear = area.value;
+      ui.drafts.delete(draftKey);
+      area.value = "";
+      autoGrowTextarea(area);
+      setNote(intentKey("blocker.answer", probe), "");
+      var entry = {
+        sendId: "blocker-send-" + (++ui.blockerSendSeq),
+        fieldKey: fieldKey,
+        roomId: roomId,
+        blockerId: blockerId,
+        draftKey: draftKey,
+        rawText: rawBeforeClear,
+        text: text,
+        status: "sending",
+        inFlight: false,
+        requestId: null,
+        reason: ""
+      };
+      ui.blockerSends.set(fieldKey, entry);
+      runBlockerSend(entry, null);
+    };
+    var sendBtn = el("button", "compose-send blocker-answer-send", pending ? "Sending…" : "Send");
+    sendBtn.type = "button";
+    sendBtn.disabled = pending || hasPriorSend || !str(area.value).trim();
+    if (hasPriorSend && !pending) sendBtn.title = "Resolve or dismiss the previous reply before sending another";
+    sendBtnRef = sendBtn;
+    keep(sendBtn, "field-send:" + fieldKey);
+    sendBtn.addEventListener("click", sendReply);
+    area.addEventListener("input", function () {
+      if (!isLiveEditor()) return;
+      ui.drafts.set(draftKey, area.value);
+      sendBtn.disabled = pending || ui.blockerSends.has(fieldKey) || !str(area.value).trim();
+      if (restoreBtnRef) restoreBtnRef.disabled = area.value.length > 0;
+      autoGrowTextarea(area);
       if (area.value.length > 0) ui.blockerTouched.add(fieldKey);
-      else if (ui.blockerTouched.has(fieldKey)) cancel();
+      else if (ui.blockerTouched.has(fieldKey) && !ui.blockerSends.has(fieldKey)) cancel();
     });
     area.addEventListener("keydown", function (event) {
       if (event.isComposing || event.keyCode === 229) return;
@@ -11772,28 +11986,86 @@
       if (event.key !== "Enter" || event.shiftKey || event.altKey) return;
       if (typeof event.preventDefault === "function") event.preventDefault();
       if (typeof event.stopPropagation === "function") event.stopPropagation();
-      if (event.repeat || pending) return;
-      ui.drafts.set(draftKey, area.value);
-      var text = str(area.value).trim();
-      if (!text) { cancel(); return; }
-      requestAction("blocker.answer", blockerAnswerArgs(roomId, blockerId, text), function (sent) {
-        var sentText = str(sent.body);
-        if (clearDraftIfSent(draftKey, sentText)) {
-          ui.blockerTouched.delete(fieldKey);
-          if (ui.dockAnswer?.key === fieldKey) {
-            var active = activeKey();
-            ui.dockAnswer = null;
-            if (active === "field:" + fieldKey || doc.activeElement === doc.body) {
-              render();
-              focusKey(keyed.has("need-open:" + fieldKey) ? "need-open:" + fieldKey : "needs-heading");
-            }
-          }
-        }
-      });
+      if (event.repeat || pending || !isLiveEditor() || ui.blockerSends.has(fieldKey)) return;
+      sendReply();
     });
-    box.appendChild(area);
+    row.appendChild(area);
+    row.appendChild(sendBtn);
+    box.appendChild(row);
+    if (sendEntry && sendEntry.status !== "sending") {
+      var chip = el("div", "compose-delivery is-" + sendEntry.status);
+      keep(chip, "blocker-delivery:" + fieldKey);
+      var info = el("div", "compose-delivery-info");
+      var badgeText = sendEntry.status === "unconfirmed" ? "Delivery unconfirmed"
+        : sendEntry.status === "expired" ? "Check conversation"
+        : "Not sent";
+      info.appendChild(el("span", "compose-delivery-badge", badgeText));
+      info.appendChild(el("span", "compose-delivery-preview", composeSendPreview(sendEntry.rawText)));
+      if (sendEntry.reason) info.appendChild(el("span", "compose-delivery-reason", sendEntry.reason));
+      chip.appendChild(info);
+      var actions = el("div", "compose-delivery-actions");
+      var capturedStatus = sendEntry.status;
+      var capturedReqId = sendEntry.requestId;
+      if (capturedStatus === "unconfirmed" && capturedReqId) {
+        var bRetry = el("button", "pill-btn is-primary", "Try again");
+        bRetry.type = "button";
+        keep(bRetry, "blocker-retry:" + fieldKey);
+        bRetry.addEventListener("click", function () {
+          if (!canActivateBlockerSendButton(bRetry, sendEntry, capturedStatus, capturedReqId, boxSurface)) return;
+          runBlockerSend(sendEntry, capturedReqId);
+        });
+        actions.appendChild(bRetry);
+      } else if (capturedStatus === "failed") {
+        var bResend = el("button", "pill-btn is-primary", "Retry");
+        bResend.type = "button";
+        keep(bResend, "blocker-retry:" + fieldKey);
+        bResend.addEventListener("click", function () {
+          if (!canActivateBlockerSendButton(bResend, sendEntry, capturedStatus, null, boxSurface)) return;
+          runBlockerSend(sendEntry, null);
+        });
+        actions.appendChild(bResend);
+      }
+      var bRestore = el("button", "pill-btn", "Restore");
+      bRestore.type = "button";
+      var occupied = area.value.length > 0;
+      bRestore.disabled = occupied;
+      if (occupied) bRestore.title = "Clear current reply before restoring";
+      keep(bRestore, "blocker-restore:" + fieldKey);
+      restoreBtnRef = bRestore;
+      bRestore.addEventListener("click", function () {
+        if (!canActivateBlockerSendButton(bRestore, sendEntry, capturedStatus, capturedReqId, boxSurface)) return;
+        if (str(area.value).length > 0 || str(ui.drafts.get(draftKey)).length > 0) return;
+        ui.drafts.set(draftKey, sendEntry.rawText);
+        area.value = sendEntry.rawText;
+        ui.blockerSends.delete(fieldKey);
+        render();
+        focusKey("field:" + fieldKey);
+      });
+      actions.appendChild(bRestore);
+      var bDismiss = el("button", "pill-btn", "Dismiss");
+      bDismiss.type = "button";
+      keep(bDismiss, "blocker-dismiss:" + fieldKey);
+      bDismiss.addEventListener("click", function () {
+        if (!canActivateBlockerSendButton(bDismiss, sendEntry, capturedStatus, capturedReqId, boxSurface)) return;
+        ui.blockerSends.delete(fieldKey);
+        render();
+      });
+      actions.appendChild(bDismiss);
+      chip.appendChild(actions);
+      box.appendChild(chip);
+    }
+    var foot = el("div", "blocker-answer-foot");
+    foot.appendChild(el("span", "blocker-answer-target", "Reply to " + targetLabel));
+    var cancelBtn = el("button", "pill-btn blocker-answer-cancel", "Cancel");
+    cancelBtn.type = "button";
+    cancelBtn.disabled = pending;
+    keep(cancelBtn, "field-cancel:" + fieldKey);
+    cancelBtn.addEventListener("click", cancel);
+    foot.appendChild(cancelBtn);
+    box.appendChild(foot);
     var note = pending ? "Sending…" : noteFor("blocker.answer", probe);
     if (note) box.appendChild(el("p", "reason field-note", note));
+    autoGrowTextarea(area);
     return box;
   }
 
@@ -12592,14 +12864,18 @@
       var item = el("li", "need is-" + kind.cls + (need.informational ? " is-informational" : ""));
       item.setAttribute("data-need", String(index));
       keep(item, "room-notice-row:" + need.id);
+      var blocker = dockBlocker(need, room);
+      var summary = Portal.needText(need, data);
+      if (blocker) item.appendChild(blockerMetaLine(room, blocker, false));
       var row = el("div", "need-summary");
       var glyph = svgEl("svg", { "class": "need-glyph", "viewBox": "0 0 16 16", "role": "img", "aria-label": kind.tag });
       glyph.appendChild(svgEl("path", { d: kind.path }));
       row.appendChild(glyph);
-      var summary = Portal.needText(need, data);
       var caption = el("span", "need-caption");
       var heldCommand = splitHeldDeliveryCommand(need, summary);
-      if (heldCommand) {
+      if (blocker) {
+        caption.appendChild(el("span", "need-text need-headline", str(blocker.title) || summary));
+      } else if (heldCommand) {
         if (heldCommand.before) caption.appendChild(el("span", "need-text", heldCommand.before));
         var commandChip = el("code", "need-cmd", heldCommand.command);
         commandChip.title = heldCommand.command;
@@ -12610,11 +12886,10 @@
       }
       row.appendChild(caption);
       item.appendChild(row);
-      var blocker = dockBlocker(need, room);
       var heldWorker = need.kind === "held_worker" ? data.workers.get(need.subject_id) || null : null;
       if (heldWorker && str(heldWorker.remedy)) item.title = str(heldWorker.remedy);
       var fieldKey = blocker ? need.id : null;
-      var answering = blocker && ui.dockAnswer?.key === fieldKey && actionAvailable("blocker.answer");
+      var answering = blocker && ui.dockAnswer?.key === fieldKey && ui.dockAnswer.surface === "notices" && actionAvailable("blocker.answer");
       var confirming = ui.dockConfirm && ui.dockConfirm.needId === need.id ? ui.dockConfirm : null;
       var actions = el("span", "need-actions");
       var destructive = [];
@@ -12625,7 +12900,7 @@
         if (blocker && name === "blocker.answer") {
           field = function () {
             ui.dockConfirm = null;
-            ui.dockAnswer = { key: fieldKey, roomId: room.id, needId: need.id };
+            ui.dockAnswer = { key: fieldKey, roomId: room.id, needId: need.id, surface: "notices" };
             render();
             focusKey("field:" + fieldKey);
           };
@@ -12668,7 +12943,7 @@
       if (blocker) {
         var detail = dockBlockerBody(fieldKey, blocker, summary);
         if (detail) item.appendChild(detail);
-        if (answering) item.appendChild(blockerAnswerBox(fieldKey, room.id, blocker.id));
+        if (answering) item.appendChild(blockerAnswerBox(fieldKey, room.id, blocker.id, "notices"));
       }
       listEl.appendChild(item);
     });
@@ -13938,10 +14213,229 @@
     else composeSend.textContent = "Send";
     var lastRoomKey = room && planned.kind === "empty" ? ui.roomLastSendKey.get(room.id) || null : null;
     var lastRoomNote = lastRoomKey ? ui.notes.get(lastRoomKey) || "" : "";
+    var viewNoteEntry = view ? ui.viewNotes.get(view) || null : null;
+    var viewNote = viewNoteEntry ? viewNoteEntry.text : "";
     var actionNote = sendable
-      ? (noteFor(actionPlan.name, actionPlan.args) || lastRoomNote)
+      ? (noteFor(actionPlan.name, actionPlan.args) || viewNote || lastRoomNote)
       : (actionPlan && actionPlan.name === "keeper.message" ? "This keeper cannot be messaged right now." : SEND_LATER + ".");
     composeReason.textContent = ui.composeMoved ? COMPOSE_MOVED_TEXT : ui.composeNote || actionNote;
+  }
+
+  function composeSendPreview(rawText) {
+    var line = str(rawText).replace(/\s+/g, " ").trim();
+    return line.length > 64 ? line.slice(0, 61) + "…" : line;
+  }
+
+  function removeComposeSend(sendId) {
+    ui.composeSends = ui.composeSends.filter(function (entry) { return entry.sendId !== sendId; });
+  }
+
+  function findComposeSend(sendId) {
+    return ui.composeSends.find(function (entry) { return entry.sendId === sendId; }) || null;
+  }
+
+  function currentDraftTextForKey(draftKey) {
+    return ui.composeShown === draftKey
+      ? str(composeBody.value)
+      : str(ui.drafts.get(draftKey));
+  }
+
+  function restoreComposeSendDraft(entry) {
+    if (!entry) return false;
+    // Never overwrite any existing text (including whitespace or indentation).
+    if (currentDraftTextForKey(entry.draftKey).length > 0) return false;
+    ui.drafts.set(entry.draftKey, entry.rawText);
+    if (entry.roomId && entry.bindingSnapshot) {
+      ui.roomKeeperBindings.set(entry.roomId, entry.bindingSnapshot);
+    }
+    if (ui.composeShown === entry.draftKey) {
+      composeBody.value = entry.rawText;
+      autoGrowTextarea(composeBody);
+      updateCompletions();
+    }
+    return true;
+  }
+
+  function canActivateComposeDeliveryButton(btn, entry, expectedView, expectedStatus, expectedRequestId) {
+    if (!btn || btn.disabled || btn.isConnected === false) return false;
+    if (composeView() !== expectedView || composeDraftKey(expectedView) !== entry.draftKey) return false;
+    var live = findComposeSend(entry.sendId);
+    if (!live || live !== entry) return false;
+    if (live.view !== expectedView || live.draftKey !== entry.draftKey) return false;
+    if (live.inFlight || live.status === "sending" || live.status !== expectedStatus) return false;
+    if ((live.requestId || null) !== (expectedRequestId || null)) return false;
+    return true;
+  }
+
+  function runComposeSend(entry, retryRequestId) {
+    if (!entry || entry.inFlight) return;
+    entry.inFlight = true;
+    entry.status = "sending";
+    entry.reason = "";
+    if (retryRequestId) entry.requestId = retryRequestId;
+    var existingNote = ui.viewNotes.get(entry.view);
+    if (existingNote && existingNote.passing) ui.viewNotes.delete(entry.view);
+    render();
+    var options = { confirmed: false };
+    if (retryRequestId) options.requestId = retryRequestId;
+    Promise.resolve()
+      .then(function () { return Portal.act(entry.name, entry.args, options); })
+      .then(function (answer) {
+        entry.inFlight = false;
+        answer = answer || {};
+        if (!findComposeSend(entry.sendId)) return;
+        var why = str(answer.message) || str(answer.code) || "no answer";
+        if (answer.code === "theme_changed") {
+          removeComposeSend(entry.sendId);
+          return;
+        }
+        if (answer.ok === true) {
+          var outcome = acceptedOutcome(entry.name, entry.args, answer.result);
+          if (outcome.sent) {
+            removeComposeSend(entry.sendId);
+            ui.viewNotes.set(entry.view, { text: outcome.note, passing: outcome.passing });
+            if (entry.roomId && ui.roomId === entry.roomId && ui.roomThread?.roomId === entry.roomId) {
+              ui.roomThread.jump = true;
+            }
+            return;
+          }
+          if (outcome.uncertain) {
+            // Unconfirmed outcome (held keeper delivery or missing room event_seq): never claim "Not sent" or offer fresh-ID Retry.
+            entry.status = "expired";
+            entry.requestId = null;
+            entry.reason = outcome.note;
+            if (restoreComposeSendDraft(entry)) {
+              removeComposeSend(entry.sendId);
+              ui.viewNotes.set(entry.view, { text: outcome.note, passing: false });
+            }
+            return;
+          }
+          // Definitive refusal inside accepted response (e.g. keeper delivery_status === "refused").
+          entry.status = "failed";
+          entry.requestId = null;
+          entry.reason = outcome.note;
+          if (restoreComposeSendDraft(entry)) {
+            removeComposeSend(entry.sendId);
+            ui.viewNotes.set(entry.view, { text: outcome.note, passing: false });
+          }
+          return;
+        }
+        var requestId = str(answer.request_id) || entry.requestId;
+        if (answer.retry === true && requestId) {
+          entry.status = "unconfirmed";
+          entry.requestId = requestId;
+          entry.reason = "Delivery unconfirmed (" + why + "). " + UNKNOWN_OUTCOME;
+          ui.viewNotes.set(entry.view, { text: entry.reason, passing: false });
+          return;
+        }
+        if (answer.code === "retry_expired" || answer.retry === true) {
+          entry.status = "expired";
+          entry.requestId = null;
+          entry.reason = answer.code === "retry_expired"
+            ? RETRY_EXPIRED_TEXT
+            : "Delivery unconfirmed (" + why + "). " + UNKNOWN_OUTCOME;
+          ui.viewNotes.set(entry.view, { text: entry.reason, passing: false });
+          return;
+        }
+        // Definitive server refusal: safe to offer fresh-ID Retry.
+        entry.status = "failed";
+        entry.requestId = null;
+        entry.reason = "Not sent: " + why;
+        if (restoreComposeSendDraft(entry)) {
+          removeComposeSend(entry.sendId);
+          ui.viewNotes.set(entry.view, { text: entry.reason, passing: false });
+        }
+      })
+      .catch(function (error) {
+        entry.inFlight = false;
+        if (!findComposeSend(entry.sendId)) return;
+        var why = str(error && error.message) || "unknown error";
+        if (entry.requestId) {
+          entry.status = "unconfirmed";
+          entry.reason = "Delivery unconfirmed (" + why + "). " + UNKNOWN_OUTCOME;
+          ui.viewNotes.set(entry.view, { text: entry.reason, passing: false });
+        } else {
+          // Unexpected throw lacks proof of non-delivery: require checking the conversation, never fresh-ID Retry.
+          entry.status = "expired";
+          entry.requestId = null;
+          entry.reason = "Delivery unconfirmed (" + why + "). " + UNKNOWN_OUTCOME;
+          ui.viewNotes.set(entry.view, { text: entry.reason, passing: false });
+        }
+      })
+      .then(function () { render(); });
+  }
+
+  function renderComposeDeliveries(view) {
+    if (!composeDeliveries) return;
+    composeDeliveries.textContent = "";
+    var items = view ? ui.composeSends.filter(function (entry) { return entry.view === view; }) : [];
+    composeDeliveries.hidden = items.length === 0;
+    if (!items.length) return;
+    items.forEach(function (entry) {
+      var row = el("div", "compose-delivery is-" + entry.status);
+      keep(row, "compose-delivery:" + entry.sendId);
+      var info = el("div", "compose-delivery-info");
+      var badgeText = entry.status === "sending" ? "Sending…"
+        : entry.status === "unconfirmed" ? "Delivery unconfirmed"
+        : entry.status === "expired" ? "Check conversation"
+        : "Not sent";
+      info.appendChild(el("span", "compose-delivery-badge", badgeText));
+      info.appendChild(el("span", "compose-delivery-preview", composeSendPreview(entry.rawText)));
+      if (entry.reason) info.appendChild(el("span", "compose-delivery-reason", entry.reason));
+      row.appendChild(info);
+      if (entry.status !== "sending") {
+        var actions = el("div", "compose-delivery-actions");
+        var capturedStatus = entry.status;
+        var capturedReqId = entry.requestId;
+        if (capturedStatus === "unconfirmed" && capturedReqId) {
+          var retryBtn = el("button", "pill-btn is-primary", "Try again");
+          retryBtn.type = "button";
+          keep(retryBtn, "compose-retry:" + entry.sendId);
+          retryBtn.addEventListener("click", function () {
+            if (!canActivateComposeDeliveryButton(retryBtn, entry, view, capturedStatus, capturedReqId)) return;
+            runComposeSend(entry, capturedReqId);
+          });
+          actions.appendChild(retryBtn);
+        } else if (capturedStatus === "failed") {
+          var resendBtn = el("button", "pill-btn is-primary", "Retry");
+          resendBtn.type = "button";
+          keep(resendBtn, "compose-retry:" + entry.sendId);
+          resendBtn.addEventListener("click", function () {
+            if (!canActivateComposeDeliveryButton(resendBtn, entry, view, capturedStatus, null)) return;
+            runComposeSend(entry, null);
+          });
+          actions.appendChild(resendBtn);
+        }
+        var restoreBtn = el("button", "pill-btn", "Restore");
+        restoreBtn.type = "button";
+        var draftOccupied = currentDraftTextForKey(entry.draftKey).length > 0;
+        restoreBtn.disabled = draftOccupied;
+        if (draftOccupied) {
+          restoreBtn.title = "Clear current draft before restoring";
+          restoreBtn.setAttribute("aria-label", "Restore disabled while composer has text");
+        }
+        keep(restoreBtn, "compose-restore:" + entry.sendId);
+        restoreBtn.addEventListener("click", function () {
+          if (!canActivateComposeDeliveryButton(restoreBtn, entry, view, capturedStatus, capturedReqId)) return;
+          if (!restoreComposeSendDraft(entry)) return;
+          removeComposeSend(entry.sendId);
+          render();
+          if (composeBody && typeof composeBody.focus === "function") composeBody.focus();
+        });
+        actions.appendChild(restoreBtn);
+        var dismissBtn = el("button", "pill-btn", "Dismiss");
+        dismissBtn.type = "button";
+        keep(dismissBtn, "compose-dismiss:" + entry.sendId);
+        dismissBtn.addEventListener("click", function () {
+          if (!canActivateComposeDeliveryButton(dismissBtn, entry, view, capturedStatus, capturedReqId)) return;
+          removeComposeSend(entry.sendId);
+          render();
+        });
+        actions.appendChild(dismissBtn);
+        row.appendChild(actions);
+      }
+      composeDeliveries.appendChild(row);
+    });
   }
 
   function renderCompose(room, alias) {
@@ -13963,6 +14457,8 @@
       ui.composeNote = "";
       ui.completionDismissed = false;
     }
+    autoGrowTextarea(composeBody);
+    renderComposeDeliveries(view);
     showComposeSend();
     updateCompletions();
   }
@@ -14711,12 +15207,18 @@
     }
     // A line about the last send is done with once the operator writes the next words.
     var view = composeView();
+    if (view) {
+      var prevViewNote = ui.viewNotes.get(view);
+      if (prevViewNote && prevViewNote.passing) ui.viewNotes.delete(view);
+    }
     var planned = view ? planCompose(composeBody.value) : null;
     if (planned && planned.kind === "action") clearPassingNote(planned.name, planned.args);
     else if (ui.roomId) clearPassingNote("room.message", roomMessageArgs(ui.roomId, "", null));
     else if (ui.keeperAlias) clearPassingNote("keeper.message", keeperMessageArgs(ui.keeperAlias, ""));
+    autoGrowTextarea(composeBody);
     updateCompletions();
     showComposeSend();
+    renderComposeDeliveries(view);
   }
   composeBody.addEventListener("input", composeEdited);
   if (composeRoom) composeRoom.addEventListener("click", selectComposeRoom);
@@ -14763,18 +15265,32 @@
     ui.completions = [];
     ui.completionDismissed = false;
     renderCompletions();
-    // The message shows when it arrives on the stream. Only this view's draft is cleared,
-    // and only if it still holds the exact text that was sent.
+    // G59 PR-B: clear ONLY the submitted draft immediately on valid dispatch and track strictly by sendId/requestId,
+    // never matching by text or overwriting new typing.
     var roomAtSend = ui.roomId;
-    var sentRaw = rawText.trim();
-    if (roomAtSend) ui.roomLastSendKey.set(roomAtSend, intentKey(planned.name, planned.args));
-    requestAction(planned.name, planned.args, function () {
-      if (clearCurrentComposeDraft(draftKey, sentRaw)) {
-        if (roomAtSend) ui.roomKeeperBindings.delete(roomAtSend);
-        updateCompletions();
-      }
-      if (roomAtSend && ui.roomThread?.roomId === roomAtSend) ui.roomThread.jump = true;
-    });
+    var bindingSnapshot = roomAtSend ? (ui.roomKeeperBindings.get(roomAtSend) || null) : null;
+    if (roomAtSend) ui.roomKeeperBindings.delete(roomAtSend);
+    ui.drafts.delete(draftKey);
+    composeBody.value = "";
+    autoGrowTextarea(composeBody);
+    updateCompletions();
+    ui.viewNotes.delete(view);
+    var entry = {
+      sendId: "send-" + (++ui.composeSendSeq),
+      view: view,
+      draftKey: draftKey,
+      roomId: roomAtSend,
+      rawText: rawText,
+      bindingSnapshot: bindingSnapshot,
+      name: planned.name,
+      args: planned.args,
+      status: "sending",
+      inFlight: false,
+      requestId: null,
+      reason: ""
+    };
+    ui.composeSends.push(entry);
+    runComposeSend(entry, null);
   });
   // Defer background stream redraws while a pointer is held down so clicks never straddle a DOM swap.
   doc.addEventListener("pointerdown", function (event) {
