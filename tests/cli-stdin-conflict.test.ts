@@ -11,7 +11,26 @@ vi.mock("../src/cli/handoff.js", async (importOriginal) => {
   return { ...actual, readAllStdin: async () => { stdinReads.count++; return "body from stdin"; } };
 });
 
-import { runCli } from "../src/cli.js";
+// Counts the startup work and runtime opens that a refused conflict must never reach.
+const reached = vi.hoisted(() => ({ runtime: 0, maintenance: 0, update: 0 }));
+vi.mock("../src/cli/runtime.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/cli/runtime.js")>();
+  return { ...actual, createRuntime: (...args: Parameters<typeof actual.createRuntime>) => { reached.runtime++; return actual.createRuntime(...args); } };
+});
+vi.mock("../src/cli/startup-maintenance.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/cli/startup-maintenance.js")>();
+  return { ...actual, runStartupMaintenance: async (...args: Parameters<typeof actual.runStartupMaintenance>) => {
+    reached.maintenance++; return actual.runStartupMaintenance(...args);
+  } };
+});
+vi.mock("../src/cli/startup-update.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/cli/startup-update.js")>();
+  return { ...actual, runStartupUpdate: async (...args: Parameters<typeof actual.runStartupUpdate>) => {
+    reached.update++; return actual.runStartupUpdate(...args);
+  } };
+});
+
+import { runCli, runCliMain } from "../src/cli.js";
 import { resolveHandoff } from "../src/cli/handoff.js";
 import { parseCommand } from "../src/cli/parser.js";
 import { TalkingStickService } from "../src/service.js";
@@ -32,6 +51,9 @@ beforeEach(() => {
   process.env.TALKING_STICK_DISABLE_SKILLER = "1";
   process.env.TALKING_STICK_DISABLE_SKILL_SYNC = "1";
   stdinReads.count = 0;
+  reached.runtime = 0;
+  reached.maintenance = 0;
+  reached.update = 0;
 });
 
 afterEach(() => {
@@ -192,6 +214,79 @@ describe("inline-only and --stdin-only stay unchanged", () => {
         .map(row => row.body)).toEqual([STDIN_BODY, "inline finding"]);
     } finally {
       service.close();
+    }
+  });
+});
+
+// The CLI entry point as a shell sees it: stderr payload and exit code, nothing reached.
+async function runMain(argv: string[]): Promise<{ stderr: string; code: number | undefined }> {
+  let stderr = "";
+  let code: number | undefined;
+  vi.spyOn(process.stdout, "write").mockImplementation((() => true) as typeof process.stdout.write);
+  vi.spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array) => {
+    stderr += chunk.toString();
+    return true;
+  }) as typeof process.stderr.write);
+  vi.spyOn(process, "exit").mockImplementation(((value?: number) => { code = value; }) as typeof process.exit);
+  try {
+    await runCliMain(argv);
+  } finally {
+    vi.restoreAllMocks();
+  }
+  return { stderr, code };
+}
+
+describe("the conflict is refused before startup maintenance, the runtime or any room lookup", () => {
+  const TEXT = /^Cannot pass both positional text and --stdin\./;
+  const HANDOFF = /^Cannot pass both --status\/--next-action and --stdin\./;
+  const cases: Array<[string, (room: string) => string[], RegExp]> = [
+    ["msg send, space-separated recipients", () => ["msg", "send", "codex", "grok", "--stdin"], /join them with commas/],
+    ["msg send --room with text", () => ["msg", "send", "--room", "hello", "--stdin"], /join them with commas/],
+    ["msg reply", () => ["msg", "reply", "req-1", "text", "--stdin"], TEXT],
+    ["notes add", () => ["notes", "add", "text", "--stdin"], TEXT],
+    ["room ask", (room) => ["room", "ask", room, "--to", "codex", "text", "--stdin"], TEXT],
+    ["room send", (room) => ["room", "send", room, "--resolves", "B1", "text", "--stdin"], TEXT],
+    ["goal add", (room) => ["goal", "add", "text", "--done-when", "c", "--in", room, "--stdin"], TEXT],
+    ["goal edit", (room) => ["goal", "edit", "G1", "text", "--in", room, "--stdin"], TEXT],
+    ["goal close", (room) => ["goal", "close", "G1", "done", "text", "--in", room, "--stdin"], TEXT],
+    ["blocker add", (room) => ["blocker", "add", "text", "--in", room, "--stdin"], TEXT],
+    ["blocker wait", (room) => ["blocker", "wait", "B1", "text", "--until", "1h", "--in", room, "--stdin"], TEXT],
+    ["blocker withdraw", (room) => ["blocker", "withdraw", "B1", "text", "--in", room, "--stdin"], TEXT],
+    ["release", () => ["release", "--status", "s", "--stdin"], HANDOFF],
+    ["pass", () => ["pass", "--next-action", "n", "--stdin"], HANDOFF],
+    ["assign", () => ["assign", "codex:target", "--status", "s", "--next-action", "n", "--stdin"], HANDOFF]
+  ];
+
+  test.each(cases)("%s exits 1 with the JSON error on stderr and reaches nothing", async (_label, argv, message) => {
+    const { roomId } = setup();
+    const before = footprint(roomId);
+    const { stderr, code } = await runMain([...argv(roomId), "--agent", "human:sender", "--json"]);
+    expect(code).toBe(1);
+    const payload = JSON.parse(stderr) as { error: string; message: string };
+    expect(payload.error).toBe("cli_error");
+    expect(payload.message).toMatch(message);
+    expect(reached).toEqual({ runtime: 0, maintenance: 0, update: 0 });
+    expect(stdinReads.count).toBe(0);
+    expect(footprint(roomId)).toEqual(before);
+  });
+
+  test("without --json the error is plain text on stderr", async () => {
+    setup();
+    const { stderr, code } = await runMain(["msg", "send", "codex", "grok", "--stdin", "--agent", "human:sender"]);
+    expect(code).toBe(1);
+    expect(stderr).toMatch(/^Cannot pass both positional text and --stdin\. For several recipients/);
+    expect(reached).toEqual({ runtime: 0, maintenance: 0, update: 0 });
+  });
+
+  test("path and target slots stay valid next to --stdin", async () => {
+    const { project } = setup();
+    // These pass the guard and fail later for their own reasons (no lease, no request), after the runtime opens.
+    for (const argv of [["release", project, "--stdin"], ["assign", "codex:target", project, "--stdin"],
+      ["msg", "send", "codex,grok", "--stdin"], ["msg", "reply", "req-1", "--stdin"]]) {
+      reached.runtime = 0;
+      const { stderr } = await runMain([...argv, "--agent", "human:sender", "--json"]);
+      expect(stderr).not.toMatch(/Cannot pass both/);
+      expect(reached.runtime).toBe(1);
     }
   });
 });
