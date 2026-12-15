@@ -549,6 +549,10 @@ test.each(["thread/closed", "thread/status/changed", "error", "turn/completed"])
     const f = fixture();
     const handle = await f.start();
     const threadId = handle.sessionId()!;
+    // The ordinary fixture starts discovery asynchronously. Its rejected
+    // model/list still publishes a catalog before we switch to keeper mode.
+    await until(() => f.events.some(event => event.type === "model" && !!event.catalog));
+    expect(f.messages().some(message => message.method === "model/list")).toBe(true);
     // Use the fixture RPC connection with an already submitted private turn.
     const session = new CodexKeeperSession(f.spec, async () => { throw new Error("unexpected RPC"); });
     const pending = new CodexKeeperTurn(threadId, "question");
