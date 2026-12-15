@@ -8,7 +8,7 @@ import { writeFileAtomic } from "../atomic-write.js";
 import { CatalogFailure, AuthModeError, RemoteControlRefused, parseExitRpc, sanitizeRpcFailure, StartProtocolError, TransientStartError, WorkerExecutableError,
   type ApprovalRefusal, type Harness, type HarnessAdapter, type InputMode, type InputOutcome, type InterruptOutcome, type RemoteControlEntry, type SpawnedProcess, type TransientStartKind,
   type WorkerEvent, type WorkerModelCatalog, type WorkerHandle, type WorkerSpec } from "./adapter.js";
-import { parseWorkerModelCatalog, parseWorkerModelChange, WAITING_INPUT_FILTER, WAITING_JOURNAL, type ControlRequestRow, type GenerationRow, type GenerationState, type HoldReason, type SharedHostCensus, type ServerStore, type SteerMode, type SteerOutcome, type WorkerModelChangeState, type WorkerRow } from "./state.js";
+import { parseWorkerModelCatalog, parseWorkerModelChange, WAITING_INPUT_FILTER, WAITING_JOURNAL, type ControlRequestRow, type GenerationRow, type GenerationState, type HoldReason, type KeeperRemoteRecord, type SharedHostCensus, type ServerStore, type SteerMode, type SteerOutcome, type WorkerModelChangeState, type WorkerRow } from "./state.js";
 import { modelEnvironment } from "./model-members.js";
 import { modelDigest, roomBinding } from "./model-plan.js";
 import { catalogBindingDigest, modelProviderPrefix, unsupportedModelVariant } from "./worker-model.js";
@@ -254,6 +254,8 @@ export class Server {
   private ticksSinceStartup = 0;
   /** Keepers whose remote entry is being renamed right now. */
   private readonly keeperTitling = new Set<string>();
+  /** Keepers whose remote-control toggle or startup check is in flight right now. */
+  private readonly keeperRemoteBusy = new Set<string>();
   /** When a title request that got no answer may be asked again. */
   private readonly keeperTitleRetry = new Map<string, number>();
   /** This startup's identity: each keeper gets at most one summary per value. */
@@ -1654,7 +1656,10 @@ export class Server {
       this.store.updateGeneration(worker.worker_id, handle.generation, { state: liveness === "unknown" ? "unknown" : reported });
       if (liveness === "unknown") this.probeUnknown.add(worker.worker_id);
       else this.probeUnknown.delete(worker.worker_id);
-      if (liveness === "alive") void this.syncKeeperRemoteTitle(worker.worker_id, handle).catch(() => undefined);
+      if (liveness === "alive") {
+        void this.syncKeeperRemoteControl(worker, handle).catch(() => undefined);
+        void this.syncKeeperRemoteTitle(worker.worker_id, handle).catch(() => undefined);
+      }
       if (liveness === "alive") {
         if (reported === "idle" && handle.refreshModelCatalog && worker.model_catalog_json &&
             !this.activeTurn.has(worker.worker_id) && !this.modelSwitching.has(worker.worker_id)) {
@@ -2073,7 +2078,7 @@ export class Server {
       this.recoverMembership(current, handle);
       this.store.updateGeneration(worker.worker_id, generation, { state: this.reportedState.get(worker.worker_id) ?? "idle" });
     }
-    if (spec.keeper) await this.enableKeeperRemote(worker.worker_id, spec.keeper, handle);
+    if (spec.keeper) await this.enableKeeperRemote(worker.worker_id, spec.keeper, handle, current.desired_version);
     // An ACP fresh-session reset clears spec.model with no wire write and must not
     // fabricate a thread model if the harness did not report one during session/new.
     this.settleFreshResetWithoutThreadModel(worker.worker_id, generation, this.at());
@@ -2085,32 +2090,165 @@ export class Server {
    * reattaching the entry an earlier generation had. A keeper without it still
    * runs: the reason is recorded for status.
    */
-  private async enableKeeperRemote(workerId: string, keeper: NonNullable<WorkerSpec["keeper"]>, handle: WorkerHandle): Promise<void> {
-    if (!keeper.remote_control) {
-      this.store.recordKeeperRemote(workerId, keeper.alias, handle.generation, this.at(), null);
-      return;
+  private async enableKeeperRemote(workerId: string, keeper: NonNullable<WorkerSpec["keeper"]>, handle: WorkerHandle,
+    startVersion: number): Promise<void> {
+    await this.applyKeeperRemoteControl(workerId, handle, keeper.remote_control, keeper.alias, startVersion, true);
+  }
+
+  /**
+   * Reconciles a live desired remote-control toggle (`spec.keeper.remote_control`)
+   * for a running server-run keeper. Late responses are fenced against exact
+   * worker handle, generation, session, and `desired_version`.
+   */
+  private async syncKeeperRemoteControl(worker: WorkerRow, handle: WorkerHandle): Promise<void> {
+    const keeper = this.keeperOf(worker.worker_id);
+    if (!keeper || this.stopping.has(worker.worker_id) || this.keeperRemoteBusy.has(worker.worker_id) ||
+        worker.desired !== "running" || worker.restart_next || worker.hold_reason) return;
+    const session = this.store.keeperSession(worker.worker_id);
+    // Serialize with startup: wait until initial enableKeeperRemote recorded this generation.
+    if (!session || session.generation !== handle.generation) return;
+    if (session.remote_version === worker.desired_version) return;
+    if (session.remote_version === null) {
+      const matches = keeper.remote_control
+        ? Boolean(session.remote_url && !session.remote_error)
+        : Boolean(!session.remote_url && !session.remote_error);
+      if (matches) return;
     }
-    if (!handle.remoteControl) {
-      this.store.recordKeeperRemote(workerId, keeper.alias, handle.generation, this.at(), { remote_error: "unsupported" });
-      return;
-    }
-    const prior = this.store.keeperSession(workerId)?.remote_session_id ?? undefined;
-    const ask = (reattach?: string) => bounded(handle.remoteControl!({ enabled: true, name: keeperRemoteTitle(keeper.alias),
-      ...(reattach ? { reattach_session_id: reattach } : {}) }), KEEPER_REMOTE_TIMEOUT_MS);
-    let entry: RemoteControlEntry | null | undefined;
+    await this.applyKeeperRemoteControl(worker.worker_id, handle, keeper.remote_control, keeper.alias, worker.desired_version, false);
+  }
+
+  private async applyKeeperRemoteControl(
+    workerId: string,
+    handle: WorkerHandle,
+    desired: boolean,
+    expectedAlias: string,
+    expectedVersion: number,
+    isStartup: boolean
+  ): Promise<void> {
+    if (this.keeperRemoteBusy.has(workerId)) return;
+    this.keeperRemoteBusy.add(workerId);
+    const expectedGen = handle.generation;
+    const expectedSessionId = handle.sessionId();
+    const commitFenced = (
+      record: KeeperRemoteRecord,
+      options: { newTitleUrl?: string; auditAction?: string; requested?: boolean } = {}
+    ): boolean => {
+      if (!this.store.db.open) return false;
+      return this.store.transaction(() => {
+        const liveWorker = this.store.worker(workerId);
+        const liveGen = this.store.latestGeneration(workerId);
+        if (this.handles.get(workerId) !== handle ||
+            !liveWorker || liveWorker.desired !== "running" || liveWorker.restart_next ||
+            liveWorker.desired_version !== expectedVersion ||
+            !liveGen || liveGen.ended_at !== null || liveGen.generation !== expectedGen ||
+            liveGen.session_id !== expectedSessionId) {
+          return false;
+        }
+        const liveAlias = this.keeperOf(workerId)?.alias ?? expectedAlias;
+        this.store.recordKeeperRemote(workerId, liveAlias, expectedGen, this.at(), record);
+        if (options.newTitleUrl) {
+          this.store.recordKeeperRemoteTitle(workerId, options.newTitleUrl, keeperRemoteTitle(liveAlias), "taken");
+        }
+        if (options.auditAction) {
+          // Never write URLs or remote session secrets into audit logs.
+          this.store.audit(this.at(), "server", options.auditAction, workerId, {
+            generation: expectedGen,
+            desired_version: expectedVersion,
+            ...(options.requested !== undefined ? { requested: options.requested } : {})
+          });
+        }
+        return true;
+      });
+    };
     try {
-      entry = await ask(prior);
-    } catch (error) {
-      // Only Claude's own refusal shows the earlier entry cannot be attached; then one new entry is asked for.
-      // After a lost or late answer the request may have taken effect, and a second one could add a duplicate entry.
-      entry = prior && error instanceof RemoteControlRefused ? await ask().catch(() => undefined) : undefined;
+      if (isStartup && !desired) {
+        commitFenced({ state: "off", clear_session: true, version: expectedVersion });
+        return;
+      }
+      if (!handle.remoteControl) {
+        commitFenced({ state: "unsupported", remote_error: "unsupported", version: expectedVersion },
+          { auditAction: isStartup ? undefined : "keeper_remote_unsupported" });
+        return;
+      }
+      const priorSession = this.store.keeperSession(workerId);
+      if (desired) {
+        // Never issue a second bridge on the same generation after an unanswered request.
+        if (!isStartup && priorSession?.generation === expectedGen && priorSession.remote_state === "uncertain") {
+          commitFenced({ state: "uncertain", remote_error: "uncertain", version: expectedVersion },
+            { auditAction: "keeper_remote_uncertain", requested: true });
+          return;
+        }
+        const prior = priorSession?.remote_session_id ?? undefined;
+        const ask = (reattach?: string) => boundedControl(handle.remoteControl!({
+          enabled: true,
+          name: keeperRemoteTitle(expectedAlias),
+          ...(reattach ? { reattach_session_id: reattach } : {})
+        }), KEEPER_REMOTE_TIMEOUT_MS);
+        let entry: RemoteControlEntry | null | typeof CONTROL_TIMEOUT | undefined;
+        let outcome: "on" | "refused" | "uncertain" = "uncertain";
+        try {
+          entry = await ask(prior);
+          if (entry && entry !== CONTROL_TIMEOUT) outcome = "on";
+          else outcome = "uncertain";
+        } catch (error) {
+          if (error instanceof RemoteControlRefused) {
+            if (prior) {
+              try {
+                entry = await ask();
+                if (entry && entry !== CONTROL_TIMEOUT) outcome = "on";
+                else outcome = "uncertain";
+              } catch (retryError) {
+                outcome = retryError instanceof RemoteControlRefused ? "refused" : "uncertain";
+              }
+            } else {
+              outcome = "refused";
+            }
+          } else {
+            // Lost, late, or transport error: do not issue a second bridge.
+            outcome = "uncertain";
+          }
+        }
+        if (outcome === "on" && entry && entry !== CONTROL_TIMEOUT) {
+          commitFenced(
+            { state: "on", remote_session_id: entry.remote_session_id, remote_url: entry.url, version: expectedVersion },
+            { newTitleUrl: entry.remote_session_id !== prior ? entry.url : undefined, auditAction: "keeper_remote_on" }
+          );
+        } else if (outcome === "refused") {
+          commitFenced(
+            { state: "refused", remote_error: "unavailable", version: expectedVersion },
+            { auditAction: isStartup ? "keeper_remote_failed" : "keeper_remote_refused", requested: true }
+          );
+        } else {
+          commitFenced(
+            { state: "uncertain", remote_error: "uncertain", version: expectedVersion },
+            { auditAction: isStartup ? "keeper_remote_failed" : "keeper_remote_uncertain", requested: true }
+          );
+        }
+        return;
+      }
+
+      // Live disable: Claude returns null on confirmed success; timeout or error is uncertain.
+      let result: RemoteControlEntry | null | typeof CONTROL_TIMEOUT;
+      let outcome: "off" | "refused" | "uncertain" = "uncertain";
+      try {
+        result = await boundedControl(handle.remoteControl({ enabled: false }), KEEPER_REMOTE_TIMEOUT_MS);
+        if (result === null) outcome = "off";
+        else outcome = "uncertain";
+      } catch (error) {
+        outcome = error instanceof RemoteControlRefused ? "refused" : "uncertain";
+      }
+      if (outcome === "off") {
+        commitFenced({ state: "off", version: expectedVersion }, { auditAction: "keeper_remote_off" });
+      } else if (outcome === "refused") {
+        commitFenced({ state: "refused", remote_error: "unavailable", version: expectedVersion },
+          { auditAction: "keeper_remote_refused", requested: false });
+      } else {
+        commitFenced({ state: "uncertain", remote_error: "uncertain", version: expectedVersion },
+          { auditAction: "keeper_remote_uncertain", requested: false });
+      }
+    } finally {
+      this.keeperRemoteBusy.delete(workerId);
     }
-    if (!this.store.db.open || !this.store.worker(workerId)) return;
-    this.store.recordKeeperRemote(workerId, keeper.alias, handle.generation, this.at(), entry
-      ? { remote_session_id: entry.remote_session_id, remote_url: entry.url } : { remote_error: "unavailable" });
-    // A new entry carries the name it was asked for. A reattached one keeps whatever it was called.
-    if (entry && entry.remote_session_id !== prior) this.store.recordKeeperRemoteTitle(workerId, entry.url, keeperRemoteTitle(keeper.alias), "taken");
-    this.store.audit(this.at(), "server", entry ? "keeper_remote_on" : "keeper_remote_failed", workerId, { generation: handle.generation });
   }
 
   /**
@@ -2124,7 +2262,8 @@ export class Server {
     const session = this.store.keeperSession(workerId);
     // A null title is a keeper from before titles were recorded that has never been renamed.
     if (!keeper?.remote_control || !session?.remote_url || session.remote_error || session.generation !== handle.generation ||
-        session.remote_title === null || this.keeperTitling.has(workerId)) return;
+        (session.remote_state !== null && session.remote_state !== "on") ||
+        session.remote_title === null || this.keeperTitling.has(workerId) || this.keeperRemoteBusy.has(workerId)) return;
     const wanted = keeperRemoteTitle(keeper.alias);
     if (session.remote_title === wanted || session.remote_title_tried === wanted) return;
     if ((this.keeperTitleRetry.get(workerId) ?? 0) > Date.parse(this.at())) return;

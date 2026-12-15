@@ -279,7 +279,7 @@ describe("a keeper the server runs", () => {
     store.setNextStart("keeper-night-desk", null);
     await server.tick();
     expect(adapter.handles).toHaveLength(3);
-    expect(store.keeperSession("keeper-night-desk")).toMatchObject({ remote_error: "unavailable", generation: 3 });
+    expect(store.keeperSession("keeper-night-desk")).toMatchObject({ remote_error: "uncertain", remote_state: "uncertain", generation: 3 });
     expect(store.worker("keeper-night-desk")).toMatchObject({ desired: "running", hold_reason: null });
   });
 
@@ -317,7 +317,7 @@ describe("a keeper the server runs", () => {
     store.setNextStart("keeper-night-desk", null);
     await server.tick();
     expect(adapter.last.remoteCalls).toEqual([{ enabled: true, name: "keeper night-desk", reattach_session_id: `remote-${first.pid}` }]);
-    expect(store.keeperSession("keeper-night-desk")).toMatchObject({ remote_session_id: `remote-${first.pid}`, remote_error: "unavailable", generation: 2 });
+    expect(store.keeperSession("keeper-night-desk")).toMatchObject({ remote_session_id: `remote-${first.pid}`, remote_error: "uncertain", remote_state: "uncertain", generation: 2 });
     // The next start still reattaches the entry it had.
     adapter.prepare = null;
     adapter.last.emit({ type: "exited", code: 1, signal: null });
@@ -350,5 +350,127 @@ describe("a keeper the server runs", () => {
     await server.tick();
     expect(store.worker("keeper-night-desk")?.desired).toBe("paused");
     expect(unregistered).toEqual([]);
+  });
+
+  test("toggles remote control live with separated desired/confirmed state, refusal, uncertain, and late-response fencing", async () => {
+    const { store, adapter, server, finishRegistration } = setup();
+    const settle = () => new Promise<void>(resolve => setTimeout(resolve, 15));
+    await server.tick();
+    finishRegistration();
+    const handle = adapter.last;
+    const url = `https://remote.example/${handle.pid}`;
+    expect(store.keeperSession("keeper-night-desk")).toMatchObject({
+      remote_state: "on", remote_url: url, remote_version: 1, generation: 1
+    });
+
+    // 1. Live disable confirmed only when remoteControl(false) resolves null.
+    let resolveDisable!: (value: { remote_session_id: string; url: string } | null) => void;
+    handle.remote = (input) => {
+      expect(input).toEqual({ enabled: false });
+      return new Promise(resolve => { resolveDisable = resolve; });
+    };
+    const w0 = store.worker("keeper-night-desk")!;
+    store.setKeeperRemoteControl({
+      worker_id: "keeper-night-desk", alias: "night-desk", generation: 1, session_id: "native-keeper",
+      expected_version: w0.desired_version, enabled: false, actor: "human:op", at: "t1"
+    });
+    // Desired flipped to false, but live confirmed state is still version 1 until confirmed.
+    expect(store.keeperSession("keeper-night-desk")).toMatchObject({ remote_state: "on", remote_version: 1 });
+    await server.tick();
+    resolveDisable(null);
+    await settle();
+    expect(store.keeperSession("keeper-night-desk")).toMatchObject({
+      remote_state: "off", remote_url: null, remote_error: null, remote_version: 2
+    });
+
+    // 2. Live enable refused -> remote_state=refused; retry succeeds -> remote_state=on.
+    handle.remote = async () => { throw new RemoteControlRefused(); };
+    const w1 = store.worker("keeper-night-desk")!;
+    store.setKeeperRemoteControl({
+      worker_id: "keeper-night-desk", alias: "night-desk", generation: 1, session_id: "native-keeper",
+      expected_version: w1.desired_version, enabled: true, actor: "human:op", at: "t2"
+    });
+    await server.tick();
+    await settle();
+    expect(store.keeperSession("keeper-night-desk")).toMatchObject({
+      remote_state: "refused", remote_error: "unavailable", remote_version: 3
+    });
+    handle.remote = async () => ({ remote_session_id: "remote-rebuilt", url: "https://remote.example/code/rebuilt" });
+    const w2 = store.worker("keeper-night-desk")!;
+    store.setKeeperRemoteControl({
+      worker_id: "keeper-night-desk", alias: "night-desk", generation: 1, session_id: "native-keeper",
+      expected_version: w2.desired_version, enabled: true, actor: "human:op", at: "t3"
+    });
+    await server.tick();
+    await settle();
+    expect(store.keeperSession("keeper-night-desk")).toMatchObject({
+      remote_state: "on", remote_url: "https://remote.example/code/rebuilt", remote_error: null, remote_version: 4
+    });
+
+    // 3. Live disable refusal preserves prior URL and does not prove disable.
+    handle.remote = async () => { throw new RemoteControlRefused(); };
+    const w3 = store.worker("keeper-night-desk")!;
+    store.setKeeperRemoteControl({
+      worker_id: "keeper-night-desk", alias: "night-desk", generation: 1, session_id: "native-keeper",
+      expected_version: w3.desired_version, enabled: false, actor: "human:op", at: "t4"
+    });
+    await server.tick();
+    await settle();
+    expect(store.keeperSession("keeper-night-desk")).toMatchObject({
+      remote_state: "refused", remote_url: "https://remote.example/code/rebuilt", remote_error: "unavailable", remote_version: 5
+    });
+
+    // 4. Live disable uncertain (lost response) preserves prior URL and does not prove disable.
+    handle.remote = async () => { throw new Error("timeout"); };
+    const w4 = store.worker("keeper-night-desk")!;
+    store.setKeeperRemoteControl({
+      worker_id: "keeper-night-desk", alias: "night-desk", generation: 1, session_id: "native-keeper",
+      expected_version: w4.desired_version, enabled: false, actor: "human:op", at: "t5"
+    });
+    await server.tick();
+    await settle();
+    expect(store.keeperSession("keeper-night-desk")).toMatchObject({
+      remote_state: "uncertain", remote_url: "https://remote.example/code/rebuilt", remote_error: "uncertain", remote_version: 6
+    });
+    // Cannot issue a second bridge enable while uncertain on this generation.
+    expect(() => store.setKeeperRemoteControl({
+      worker_id: "keeper-night-desk", alias: "night-desk", generation: 1, session_id: "native-keeper",
+      expected_version: 6, enabled: true, actor: "human:op", at: "t6"
+    })).toThrow(/uncertain/i);
+
+    // 5. Late response is dropped when a newer control change lands before the wire resolves.
+    let resolveLate!: (value: null) => void;
+    handle.remote = () => new Promise(resolve => { resolveLate = resolve; });
+    store.setKeeperRemoteControl({
+      worker_id: "keeper-night-desk", alias: "night-desk", generation: 1, session_id: "native-keeper",
+      expected_version: 6, enabled: false, actor: "human:op", at: "t7"
+    });
+    await server.tick();
+    // Restart bumps desired_version before the wire call answers.
+    store.requestRestart("keeper-night-desk", false, "human:op", "t8");
+    resolveLate(null);
+    await settle();
+    expect(store.keeperSession("keeper-night-desk")).toMatchObject({ remote_state: "uncertain", remote_version: 6 });
+
+    // 6. Audit logs never contain remote URLs or remote session IDs.
+    const auditText = JSON.stringify(store.db.prepare("SELECT * FROM audit").all());
+    expect(auditText).not.toContain("https://remote.example");
+    expect(auditText).not.toContain("remote-rebuilt");
+  });
+
+  test("regular room members never invoke remoteControl on startup or reconcile", async () => {
+    const { store, adapter, server, dataDir, clock } = setup();
+    const roomDir = path.join(dataDir, "member-room");
+    fs.mkdirSync(roomDir, { recursive: true });
+    store.addWorker({
+      worker_id: "room-member-claude", harness: "claude", cwd: roomDir,
+      permissions: { harness: "claude", mode: "default" }, env: []
+    }, "human:op", "t0");
+    await server.tick();
+    clock.at += 10_000;
+    await server.tick();
+    const memberHandle = adapter.handles.find(h => h.spec.worker_id === "room-member-claude")!;
+    expect(memberHandle).toBeDefined();
+    expect(memberHandle.remoteCalls).toEqual([]);
   });
 });

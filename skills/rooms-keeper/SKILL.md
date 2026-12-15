@@ -43,6 +43,7 @@ rooms keeper inbox --json [--timeout 30]          # this registered session's un
 rooms keeper list --json                         # every registered inbox: reachable, last ack, rooms and sets it keeps
 rooms keeper open <alias> [--harness claude|codex] [--print] # operator shell only (refused in agent sessions unless --print): open a desktop keeper session
 rooms keeper start <alias> [--restricted|--full] [--no-remote] # operator shell only: start a Claude keeper on the rooms server; it registers itself
+rooms keeper remote <alias> on|off # operator shell only: toggle Remote Control on a running server-run Claude keeper
 rooms keeper stop <alias> | restart <alias>      # operator shell only: stop a server-run keeper and remove its inbox, or restart it in the same session
 rooms keeper rename <alias> <new-alias>          # operator shell only: rename a keeper; its rooms, sets and conversation carry over
 rooms keeper register <alias>                    # register this session's native inbox outside rooms

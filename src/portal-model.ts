@@ -667,7 +667,10 @@ function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[], now: Date, arc
 function serverKeeperView(keeper: ServerKeeper) {
   return {
     state: keeper.desired === "stopped" ? "stopping" : keeper.hold_reason ? "held" : keeper.desired === "paused" ? "paused" : keeper.state ?? "starting",
-    hold_reason: keeper.hold_reason, restricted: keeper.restricted, remote: keeper.remote, remote_url: keeper.remote_url,
+    hold_reason: keeper.hold_reason, restricted: keeper.restricted,
+    remote_desired: keeper.remote_desired,
+    remote_supported: keeper.remote_supported,
+    remote: keeper.remote, remote_url: keeper.remote_url,
     // The name Claude's session list still shows after a rename it has not taken.
     ...(keeper.remote_title ? { remote_title: keeper.remote_title } : {})
   };
@@ -678,11 +681,52 @@ function keptRoomsNote(rooms: readonly string[]): string {
   return rooms.length === 0 ? "" : rooms.length === 1 ? `${rooms[0]} moves to No keeper. ` : `Its ${rooms.length} rooms move to No keeper. `;
 }
 
+function keeperRemoteMenuItem(keeper: ServerKeeper, conversationInbox?: string | null): PortalMenuItem {
+  const stopping = keeper.desired === "stopped" ? "Stopping" : null;
+  const resume = keeper.desired !== "running" || keeper.hold_reason;
+  const nextEnabled = keeper.remote === "off" && !keeper.remote_desired
+    ? true
+    : keeper.remote === "unavailable" && keeper.remote_desired
+      ? true
+      : false;
+  const label = !nextEnabled && !keeper.remote_desired && (keeper.remote === "unavailable" || keeper.remote === "uncertain")
+    ? "Retry turning remote control off"
+    : nextEnabled && keeper.remote_desired && keeper.remote === "unavailable"
+      ? "Retry remote control"
+      : nextEnabled
+        ? "Turn remote control on"
+        : "Turn remote control off";
+  const reason = !keeper.remote_supported ? "Not supported for this harness"
+    : stopping ? stopping
+      : resume ? "Keeper is not running"
+        : !keeper.generation || !keeper.session_id || keeper.state === "starting" ? "Keeper is still starting"
+          : keeper.remote === "pending" ? "Waiting for remote control update"
+            : nextEnabled && keeper.remote === "uncertain" ? "Restart keeper before re-enabling remote control"
+              : null;
+  const args: Record<string, string | number> = {
+    alias: keeper.alias,
+    mode: nextEnabled ? "on" : "off",
+    worker_id: keeper.worker_id,
+    ...(keeper.generation !== null ? { generation: keeper.generation } : {}),
+    ...(keeper.session_id !== null ? { session_id: keeper.session_id } : {}),
+    expected_version: keeper.desired_version,
+    ...(conversationInbox ? { inbox: conversationInbox } : {})
+  };
+  const effect = nextEnabled
+    ? `Turn remote control on for ${keeper.alias}`
+    : `Turn remote control off for ${keeper.alias}`;
+  const note = nextEnabled
+    ? `Exposes ${keeper.alias} to your Claude account on other devices.`
+    : `Stops remote access to ${keeper.alias} from Claude on other devices.`;
+  return menuItem("keeper.remote_control", args, label, reason, effect, note);
+}
+
 /** Removing a keeper the server runs ends its session; the server then removes its inbox. */
-function serverKeeperMenu(keeper: ServerKeeper, rooms: readonly string[] = []): PortalMenuItem[] {
+function serverKeeperMenu(keeper: ServerKeeper, rooms: readonly string[] = [], conversationInbox?: string | null): PortalMenuItem[] {
   const stopping = keeper.desired === "stopped" ? "Stopping" : null;
   const resume = keeper.desired !== "running" || keeper.hold_reason;
   return [
+    ...(conversationInbox !== undefined ? [keeperRemoteMenuItem(keeper, conversationInbox)] : []),
     menuItem("keeper.restart", { alias: keeper.alias }, resume ? "Resume" : "Restart", stopping,
       resume ? `Resume ${keeper.alias} in its session` : `Restart ${keeper.alias} in the same session`),
     menuItem("keeper.stop", { alias: keeper.alias }, "Remove keeper", stopping, `Stop and remove ${keeper.alias}`,
@@ -770,7 +814,7 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
             `Unassign ${visible.name}`)] : [];
         }),
         renameKeeperMenu(keeper, run?.desired === "stopped" ? "Stopping" : null),
-        ...(run ? serverKeeperMenu(run, keeper.rooms.map(room => room.name)) : [ownKeeperMenu(keeper, keeper.rooms.map(room => room.name))])
+        ...(run ? serverKeeperMenu(run, keeper.rooms.map(room => room.name), keeper.conversation_inbox) : [ownKeeperMenu(keeper, keeper.rooms.map(room => room.name))])
       ]
     };
   });
