@@ -11822,6 +11822,24 @@
         }
         var why = str(answer.message) || str(answer.code) || "no answer";
         if (answer.ok === true) {
+          var bOutcome = acceptedOutcome("blocker.answer", blockerAnswerArgs(entry.roomId, entry.blockerId, entry.text), answer.result);
+          if (!bOutcome.sent) {
+            if (bOutcome.uncertain) {
+              entry.status = "expired";
+              entry.requestId = null;
+              entry.reason = bOutcome.note;
+              return;
+            }
+            entry.status = "failed";
+            entry.requestId = null;
+            entry.reason = bOutcome.note;
+            if (str(ui.drafts.get(entry.draftKey)).length === 0) {
+              ui.drafts.set(entry.draftKey, entry.rawText);
+              ui.blockerSends.delete(entry.fieldKey);
+              setNote(intentKey("blocker.answer", blockerAnswerArgs(entry.roomId, entry.blockerId, "")), entry.reason);
+            }
+            return;
+          }
           ui.blockerSends.delete(entry.fieldKey);
           if (str(ui.drafts.get(entry.draftKey)).length > 0) return;
           ui.blockerTouched.delete(entry.fieldKey);
@@ -11913,6 +11931,8 @@
     };
     var sendReply = function () {
       if (pending || !isLiveEditor()) return;
+      // Recheck action availability BEFORE clearing draft or installing a sending entry.
+      if (!actionAvailable("blocker.answer")) return;
       // Preserve newer typing and block a second fresh send until any prior unresolved outcome is settled, restored, or dismissed.
       if (ui.blockerSends.has(fieldKey)) return;
       ui.drafts.set(draftKey, area.value);

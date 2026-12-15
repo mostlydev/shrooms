@@ -12159,4 +12159,61 @@ test("G59 PR-B adversarial guards: unconfirmed/held/throw never fresh-retry, sta
     });
     await t.answer({ ok: true, result: { event_seq: 99 }, request_id: "q2" });
   }
+
+  // 7. Blocker reply early-return (action revoked before submit), Portal.act throw, accepted-but-unsent (held), and h2 dock heading semantics.
+  {
+    let allowBlockerAnswer = true;
+    let mode: "throw" | "held" = "throw";
+    const calls: unknown[] = [];
+    const t = await loadTheme({
+      actions: () => FULL_CATALOGUE().filter(a => allowBlockerAnswer || a.name !== "blocker.answer"),
+      act: (...args: unknown[]) => {
+        calls.push(args);
+        if (mode === "throw") return Promise.reject(new Error("socket dropped"));
+        return Promise.resolve({ ok: true, result: { delivery_status: "held" }, request_id: "b-held-1" });
+      }
+    });
+    // Heading is an h2 sibling of needs-toggle (never nested inside a button).
+    const heading = t.dom.byId.get("needs-heading")!;
+    expect(heading.tag).toBe("h2");
+    expect(heading.parentNode).not.toBe(t.dom.byId.get("needs-toggle"));
+
+    // 7a. Early-return when blocker.answer becomes unavailable: draft stays intact, zero Portal.act call, no stuck Sending state!
+    await t.click(t.byKey("open-blocker:room-a:b-1")!);
+    const field = t.byKey("field:blocker:room-a:b-1")!;
+    const sendBtn = t.byKey("field-send:blocker:room-a:b-1")!;
+    field.value = "Important reply";
+    for (const fn of field.listeners.input ?? []) fn({});
+    allowBlockerAnswer = false;
+    await t.click(sendBtn);
+    expect(calls).toHaveLength(0);
+    expect(field.value).toBe("Important reply");
+    expect(t.byKey("blocker-delivery:blocker:room-a:b-1")).toBeUndefined();
+    expect(sendBtn._text).toBe("Send");
+
+    // 7b. Portal.act throw on blocker.answer -> Check conversation, zero fresh Retry, Restore recovers "Important reply".
+    allowBlockerAnswer = true;
+    mode = "throw";
+    await t.click(sendBtn);
+    await sleep(20);
+    expect(calls).toHaveLength(1);
+    const chipAfterThrow = t.byKey("blocker-delivery:blocker:room-a:b-1")!;
+    expect(chipAfterThrow.textContent).toContain("Check conversation");
+    expect(chipAfterThrow.textContent).not.toContain("Not sent");
+    expect(t.byKey("blocker-retry:blocker:room-a:b-1")).toBeUndefined();
+    await t.click(t.byKey("blocker-restore:blocker:room-a:b-1")!);
+    expect(t.byKey("field:blocker:room-a:b-1")!.value).toBe("Important reply");
+
+    // 7c. Accepted-but-unsent (delivery_status: "held") -> Check conversation, zero fresh Retry, Restore recovers "Important reply".
+    mode = "held";
+    await t.click(t.byKey("field-send:blocker:room-a:b-1")!);
+    await sleep(20);
+    expect(calls).toHaveLength(2);
+    const chipAfterHeld = t.byKey("blocker-delivery:blocker:room-a:b-1")!;
+    expect(chipAfterHeld.textContent).toContain("Check conversation");
+    expect(chipAfterHeld.textContent).not.toContain("Not sent");
+    expect(t.byKey("blocker-retry:blocker:room-a:b-1")).toBeUndefined();
+    await t.click(t.byKey("blocker-restore:blocker:room-a:b-1")!);
+    expect(t.byKey("field:blocker:room-a:b-1")!.value).toBe("Important reply");
+  }
 });
