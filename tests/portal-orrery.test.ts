@@ -11836,9 +11836,228 @@ test("G59 PR-B: dock chevron header, overdue blocker dedup without secondary Sho
   await t.click(tryAgainBtn);
   expect(t.calls.at(-1)!.options).toEqual({ confirmed: false, requestId: "unc-77" });
   await t.answer({ ok: false, code: "retry_expired", message: "Expired", request_id: "unc-77" });
-  expect(t.dom.byId.get("compose-deliveries")!.textContent).toContain("Check chat");
+  expect(t.dom.byId.get("compose-deliveries")!.textContent).toContain("Check conversation");
   expect(findAll([t.dom.byId.get("compose-deliveries")!], n => n.tag === "button" && n._text === "Try again")).toHaveLength(0);
   const restoreBtn = findAll([t.dom.byId.get("compose-deliveries")!], n => n.tag === "button" && n._text === "Restore")[0]!;
   await t.click(restoreBtn);
   expect(t.body.value).toBe("Restore to alpha");
+});
+
+test("G59 PR-B adversarial guards: unconfirmed/held/throw never fresh-retry, stale button clicks blocked, occupied/whitespace Restore disabled, blocker retry in dock+Notices, and exact whole-line dedup", async () => {
+  // 1. Uncertain outcomes (held keeper, room ok without event_seq, and unexpected throw) while newer text is typed:
+  //    MUST show "Check conversation", NEVER "Not sent", and ZERO Retry / Try again buttons.
+  {
+    const t = await themeWithActions();
+    // 1a. Held keeper response while typing newer text.
+    await t.click(t.byKey("orbit:keeper-one")!);
+    t.type("First keeper question");
+    await t.submit();
+    t.type("Newer keeper typing");
+    await t.answer({ ok: true, result: { delivery_status: "held" }, request_id: "k-held-1" });
+    const kBar = t.dom.byId.get("compose-deliveries")!;
+    expect(kBar.hidden).toBe(false);
+    expect(kBar.textContent).toContain("Check conversation");
+    expect(kBar.textContent).not.toContain("Not sent");
+    expect(findAll([kBar], n => n.tag === "button" && (n._text === "Retry" || n._text === "Try again"))).toHaveLength(0);
+    expect(t.body.value).toBe("Newer keeper typing");
+
+    // 1b. Room ok:true without event_seq while typing newer text.
+    await t.click(t.byKey("room:room-a")!);
+    t.type("Maybe posted");
+    await t.submit();
+    t.type("Follow-up text");
+    await t.answer({ ok: true, result: { delivery_status: "delivered" }, request_id: "r-noseq-1" });
+    const rBar = t.dom.byId.get("compose-deliveries")!;
+    expect(rBar.textContent).toContain("Check conversation");
+    expect(rBar.textContent).not.toContain("Not sent");
+    expect(findAll([rBar], n => n.tag === "button" && (n._text === "Retry" || n._text === "Try again"))).toHaveLength(0);
+    expect(t.body.value).toBe("Follow-up text");
+    // Dismiss to keep room-a clean for throw test.
+    await t.click(findAll([rBar], n => n.tag === "button" && n._text === "Dismiss")[0]!);
+
+    // 1c. Unexpected Portal.act rejection (no proof of non-delivery) -> Check conversation, no fresh Retry.
+    let rejectNext = (_err: Error) => {};
+    const throwCalls: unknown[] = [];
+    const tThrow = await loadTheme({
+      actions: FULL_CATALOGUE,
+      act: (...callArgs: unknown[]) => {
+        throwCalls.push(callArgs);
+        return new Promise((_res, rej) => { rejectNext = rej; });
+      }
+    });
+    await tThrow.click(tThrow.byKey("room:room-a")!);
+    const bodyEl = tThrow.dom.byId.get("compose-body")!;
+    bodyEl.value = "Might have landed";
+    for (const fn of bodyEl.listeners.input ?? []) fn({});
+    for (const fn of tThrow.dom.byId.get("compose")!.listeners.submit ?? []) fn({ preventDefault() {} });
+    await sleep(10);
+    bodyEl.value = "Typing after throw";
+    for (const fn of bodyEl.listeners.input ?? []) fn({});
+    rejectNext(new Error("socket reset"));
+    await sleep(20);
+    const throwBar = tThrow.dom.byId.get("compose-deliveries")!;
+    expect(throwBar.textContent).toContain("Check conversation");
+    expect(throwBar.textContent).not.toContain("Not sent");
+    expect(findAll([throwBar], n => n.tag === "button" && (n._text === "Retry" || n._text === "Try again"))).toHaveLength(0);
+  }
+
+  // 2. Stale captured Try again / Restore / Dismiss handlers + double activation across expiry and room switch.
+  {
+    const t = await themeWithActions();
+    await t.click(t.byKey("room:room-a")!);
+    t.type("Unreachable once");
+    await t.submit();
+    expect(t.calls).toHaveLength(1);
+    await t.answer({ ok: false, code: "unreachable", message: "Lost link", request_id: "q1", retry: true });
+    const bar = t.dom.byId.get("compose-deliveries")!;
+    const capturedTryAgain = findAll([bar], n => n.tag === "button" && n._text === "Try again")[0]!;
+    const capturedRestore = findAll([bar], n => n.tag === "button" && n._text === "Restore")[0]!;
+    const capturedDismiss = findAll([bar], n => n.tag === "button" && n._text === "Dismiss")[0]!;
+    // Click Try again once, then double-click capturedTryAgain while in-flight -> ONLY 1 retry sent (total 2 calls).
+    await t.click(capturedTryAgain);
+    await t.click(capturedTryAgain);
+    expect(t.calls).toHaveLength(2);
+    expect(t.calls[1]!.options).toEqual({ confirmed: false, requestId: "q1" });
+    // Respond retry_expired -> firing original capturedTryAgain MUST NOT send a third Portal.act without q1!
+    await t.answer({ ok: false, code: "retry_expired", message: "Expired", request_id: "q1" });
+    await t.click(capturedTryAgain);
+    expect(t.calls).toHaveLength(2);
+    // Switch to room-b -> firing capturedRestore or capturedDismiss from room-a MUST NOT mutate room-b or room-a!
+    await t.click(t.byKey("room:room-b")!);
+    await t.click(capturedRestore);
+    await t.click(capturedDismiss);
+    expect(t.body.value).toBe("");
+    await t.click(t.byKey("room:room-a")!);
+    expect(t.dom.byId.get("compose-deliveries")!.hidden).toBe(false);
+  }
+
+  // 3. Definitive failure while occupied (including whitespace/indentation) disables Restore and NEVER overwrites newer text.
+  {
+    const t = await themeWithActions();
+    await t.click(t.byKey("room:room-a")!);
+    t.type("Original text");
+    await t.submit();
+    t.type("newer");
+    await t.answer({ ok: false, code: "room_down", message: "Room is down", request_id: "d1" });
+    const bar = () => t.dom.byId.get("compose-deliveries")!;
+    expect(bar().textContent).toContain("Not sent");
+    expect(findAll([bar()], n => n.tag === "button" && n._text === "Retry")).toHaveLength(1);
+    const restoreWhileTyped = findAll([bar()], n => n.tag === "button" && n._text === "Restore")[0]!;
+    expect(restoreWhileTyped.disabled).toBe(true);
+    // Clicking disabled Restore MUST NOT overwrite "newer" and MUST keep original recoverable.
+    for (const fn of restoreWhileTyped.listeners.click ?? []) fn({});
+    await sleep(10);
+    expect(t.body.value).toBe("newer");
+    expect(bar().hidden).toBe(false);
+    // Whitespace / indentation counts as typing too: Restore stays disabled!
+    t.type("   ");
+    const restoreWhileSpaces = findAll([bar()], n => n.tag === "button" && n._text === "Restore")[0]!;
+    expect(restoreWhileSpaces.disabled).toBe(true);
+    for (const fn of restoreWhileSpaces.listeners.click ?? []) fn({});
+    await sleep(10);
+    expect(t.body.value).toBe("   ");
+    expect(bar().hidden).toBe(false);
+    // Clearing composer completely enables Restore and recovers original text cleanly.
+    t.type("");
+    const restoreWhenEmpty = findAll([bar()], n => n.tag === "button" && n._text === "Restore")[0]!;
+    expect(restoreWhenEmpty.disabled).toBe(false);
+    await t.click(restoreWhenEmpty);
+    expect(t.body.value).toBe("Original text");
+    expect(bar().hidden).toBe(true);
+  }
+
+  // 4. Blocker answer unreachable retry:true -> preserves recoverable reply + real same-ID Try again -> retry_expired
+  //    shows check-first guidance & Restore without Retry, pinned in BOTH global dock AND room Notices tab.
+  {
+    const t = await themeWithActions();
+    // 4a. Global dock blocker reply.
+    await t.click(t.byKey("open-blocker:room-a:b-1")!);
+    const dockField = t.byKey("field:blocker:room-a:b-1")!;
+    dockField.value = "check proposal";
+    for (const fn of dockField.listeners.input ?? []) fn({});
+    await t.click(t.byKey("field-send:blocker:room-a:b-1")!);
+    expect(t.calls.at(-1)).toEqual({
+      name: "blocker.answer",
+      args: { room_id: "room-a", blocker_id: "b-1", body: "check proposal" },
+      options: { confirmed: false }
+    });
+    await t.answer({ ok: false, code: "unreachable", message: "Lost link", request_id: "q-b1", retry: true });
+    const dockChip = t.byKey("blocker-delivery:blocker:room-a:b-1")!;
+    expect(dockChip.textContent).toContain("Delivery unconfirmed");
+    expect(dockChip.textContent).toContain("check proposal");
+    const dockTryAgain = t.byKey("blocker-retry:blocker:room-a:b-1")!;
+    expect(dockTryAgain._text).toBe("Try again");
+    await t.click(dockTryAgain);
+    expect(t.calls.at(-1)!.options).toEqual({ confirmed: false, requestId: "q-b1" });
+    await t.answer({ ok: false, code: "retry_expired", message: "Expired", request_id: "q-b1" });
+    expect(t.byKey("blocker-delivery:blocker:room-a:b-1")!.textContent).toContain("Check conversation");
+    expect(t.byKey("blocker-retry:blocker:room-a:b-1")).toBeUndefined();
+    // Captured stale dockTryAgain MUST NOT send another Portal.act!
+    const callsBeforeStale = t.calls.length;
+    await t.click(dockTryAgain);
+    expect(t.calls.length).toBe(callsBeforeStale);
+    // Restore recovers "check proposal" into empty dock reply field.
+    await t.click(t.byKey("blocker-restore:blocker:room-a:b-1")!);
+    expect(t.byKey("field:blocker:room-a:b-1")!.value).toBe("check proposal");
+    await t.click(t.byKey("field-cancel:blocker:room-a:b-1")!);
+
+    // 4b. Room Notices tab blocker reply with unreachable retry:true -> same-ID Try again succeeds!
+    await t.click(t.byKey("room:room-a")!);
+    await t.click(t.byKey("tab-notices")!);
+    const noticeRow = t.byKey("room-notice-row:blocker:room-a:b-1")!;
+    const noticeAnswerBtn = findAll([noticeRow], n => n.attributes.get("data-action") === "blocker.answer")[0]!;
+    await t.click(noticeAnswerBtn);
+    const noticeField = findAll([t.byKey("room-notice-row:blocker:room-a:b-1")!], n => n.tag === "textarea")[0]!;
+    noticeField.value = "notices reply";
+    for (const fn of noticeField.listeners.input ?? []) fn({});
+    const noticeSendBtn = findAll([t.byKey("room-notice-row:blocker:room-a:b-1")!], n => n.tag === "button" && n._text === "Send")[0]!;
+    await t.click(noticeSendBtn);
+    await t.answer({ ok: false, code: "unreachable", message: "Lost link", request_id: "q-b2", retry: true });
+    const noticeRetry = findAll([t.byKey("room-notice-row:blocker:room-a:b-1")!], n => n.tag === "button" && n._text === "Try again")[0]!;
+    expect(noticeRetry._text).toBe("Try again");
+    await t.click(noticeRetry);
+    expect(t.calls.at(-1)!.options).toEqual({ confirmed: false, requestId: "q-b2" });
+    await t.answer({ ok: true, result: { event_seq: 12 }, request_id: "q-b2" });
+    expect(findAll([t.byKey("room-notice-row:blocker:room-a:b-1")!], n => n.tag === "button" && n._text === "Try again")).toHaveLength(0);
+  }
+
+  // 5. Whole-line-only dedup once: mid-line 240-char title + " --dry-run" preserves "--dry-run" verbatim on BOTH dock and Notices;
+  //    exact whole-line match strips once while preserving leading indentation/punctuation and duplicate later lines.
+  {
+    const base = fixtureSnapshot();
+    const longPrefix = "a".repeat(240);
+    const fullLongBody = `${longPrefix} --dry-run`;
+    const b1 = {
+      ...base.rooms[0]!.blockers[0]!,
+      id: "b-long",
+      title: longPrefix,
+      body: fullLongBody
+    };
+    const b2 = {
+      ...base.rooms[0]!.blockers[0]!,
+      id: "b-code",
+      title: "Check flags",
+      body: "Check flags\n  --dry-run\nCheck flags"
+    };
+    const snap = {
+      ...base,
+      needs: [
+        { id: "blocker:room-a:b-long", room_id: "room-a", kind: "blocker" as const, subject_id: "b-long", summary: longPrefix, actions: ["blocker.answer"] },
+        { id: "blocker:room-a:b-code", room_id: "room-a", kind: "blocker" as const, subject_id: "b-code", summary: "Check flags", actions: ["blocker.answer"] }
+      ],
+      rooms: [{ ...base.rooms[0]!, blockers: [b1, b2] }]
+    };
+    const t = await loadTheme({ snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>, actions: FULL_CATALOGUE });
+    const dockLong = findAll([t.byKey("need-row:blocker:room-a:b-long")!], hasClass("need-body"))[0]!;
+    expect(dockLong._text).toBe(fullLongBody);
+    const dockCode = findAll([t.byKey("need-row:blocker:room-a:b-code")!], hasClass("need-body"))[0]!;
+    expect(dockCode._text).toBe("  --dry-run\nCheck flags");
+    // Same exact preservation in Room Notices tab.
+    await t.click(t.byKey("room:room-a")!);
+    await t.click(t.byKey("tab-notices")!);
+    const noticeLong = findAll([t.byKey("room-notice-row:blocker:room-a:b-long")!], hasClass("need-body"))[0]!;
+    expect(noticeLong._text).toBe(fullLongBody);
+    const noticeCode = findAll([t.byKey("room-notice-row:blocker:room-a:b-code")!], hasClass("need-body"))[0]!;
+    expect(noticeCode._text).toBe("  --dry-run\nCheck flags");
+  }
 });
