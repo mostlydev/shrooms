@@ -3547,3 +3547,42 @@ test("an account update during reload invalidates a delayed auth response before
   expect(catalogs.at(-1)?.models[0]?.id).toBe("beta");
   expect(count("model/list")).toBe(2);
 });
+
+test.each(["startup", "probe"])("Codex %s keeps the two-second account deadline", async phase => {
+  const { roomDir } = makeRoot();
+  const trace = path.join(roomDir, "requests");
+  const file = path.join(roomDir, "catalog");
+  const gate = file + ".account-hold";
+  const adapter = new CodexAdapter({ command: process.execPath, argsPrefix: [FIXTURE] });
+  const start = async () => {
+    const handle = await adapter.start(codexSpec("probe", roomDir, { env: [
+      { name: "FIXTURE_MODE", from: "literal", value: "no-auth" },
+      { name: "FIXTURE_CATALOG", from: "literal", value: file },
+      { name: "FIXTURE_TRACE", from: "literal", value: trace }
+    ] }), 1, () => {});
+    cleanups.push(() => handle.stop(200));
+    return handle;
+  };
+  const handle = phase === "probe" ? await start() : undefined;
+  fs.writeFileSync(gate, "ok");
+  // Release a valid reply well after the probe deadline but inside the reload window.
+  const result = (handle ? handle.probe() : start()).catch(error => error);
+  await waitFor(() => !fs.existsSync(gate));
+  await new Promise(resolve => setTimeout(resolve, 2_450));
+  fs.writeFileSync(gate + ".release", "");
+  if (handle) {
+    expect(await result).toBe("unknown");
+    await waitFor(() => readTraceJsonl(trace).some(m => m.releasedAccountRead));
+  } else {
+    expect(await result).toMatchObject({ kind: "start_timeout", rpc: { method: "account/read", phase: "uncertain" } });
+  }
+  expect(readTraceJsonl(trace).some(m => m.method === "model/list")).toBe(false);
+}, 15_000);
+
+test("Codex model/list retains the longer catalog deadline", async () => {
+  const { catalogs, release } = await accountProbe(true);
+  await new Promise(resolve => setTimeout(resolve, 2_450));
+  release();
+  await waitFor(() => catalogs.length > 0);
+  expect(catalogs[0]?.models[0]?.id).toBe("held-model");
+}, 15_000);
