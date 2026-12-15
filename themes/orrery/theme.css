@@ -3134,7 +3134,7 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
 /* The reader shares its space with the room controls until expanded. */
 .sheet.reading :is(#sheet-goals, .room-sheet-tools, .sheet-grip) { display: none; }
 .sheet.reading .sheet-body { overflow: hidden; }
-.sheet.reading .sheet-body > :not(.room-thread) { display: none; }
+.sheet.reading .sheet-body > :not(.room-thread):not(.room-fly) { display: none; }
 .room-thread { display: flex; flex-direction: column; min-width: 0; }
 .room-thread .room-messages { min-height: 0; height: auto; flex: 1; overscroll-behavior: contain; }
 .keeper-thread { flex: 0 0 46vh; }
@@ -4741,23 +4741,234 @@ body.is-placing-patch .orbit-group {
   .settings-cell-btn { max-width: 132px; font-size: 11.5px; }
 }
 
-/* G59 PR-A: Compact two-row room panel, stable tabs, one pane, highlight-only roster */
+/* G59: Compact ~80px two-row room panel, badge overlay, 1/18 goals, truthful roster */
+.sheet.is-room-chat {
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+}
 .sheet.is-room-chat .sheet-head {
-  padding: 10px 14px 8px;
-  gap: 8px;
+  padding: 4px 8px 0;
+  gap: 4px;
   align-items: center;
-  min-height: 52px;
+  height: 41px;
+  min-height: 41px;
+  border-bottom: 0;
   flex: none;
 }
 .sheet.is-room-chat .sheet-heading {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 6px 10px;
+  flex-wrap: nowrap;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+.sheet.is-room-chat .sheet-title {
+  font-size: 15.5px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   min-width: 0;
 }
+.sheet.is-room-chat.is-same-keeper .sheet-title {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.sheet.is-room-chat .sheet-sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 0;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.sheet.is-room-chat .sheet-sub .keeper-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 6px;
+  border-radius: 7px;
+  line-height: 1.25;
+}
+.sheet.is-room-chat .sheet-sub .keeper-link.is-same-identity {
+  font-size: 15.5px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--text);
+  padding: 2px 6px;
+  text-decoration: none;
+}
+.sheet.is-room-chat .sheet-sub .keeper-link.is-same-identity::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 1.5px;
+  background: var(--working, #9fdeaa);
+  transform: rotate(45deg);
+}
+.sheet.is-room-chat .sheet-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.sheet.is-room-chat #sheet-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.sheet.is-room-chat .sheet-actions .pill-btn,
+.sheet.is-room-chat .sheet-actions .reader-button {
+  min-height: 29px;
+  padding: 0 7px;
+  font-size: 12px;
+  line-height: 1;
+  border-radius: 7px;
+  white-space: nowrap;
+}
+.sheet.is-room-chat .sheet-follow-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--accent);
+}
+.sheet.is-room-chat .sheet-follow-btn:not(.paused)::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+.sheet.is-room-chat .sheet-follow-btn.paused {
+  color: var(--text-2);
+}
+.sheet.is-room-chat .sheet-follow-btn.paused::before {
+  display: none;
+}
+.sheet.is-room-chat .sheet-close {
+  margin-top: 0;
+  width: 29px;
+  height: 29px;
+  min-width: 29px;
+}
 .sheet.is-room-chat #sheet-goals { display: none; }
+
+/* Row 2: fixed 39px compact badge bar (41 + 39 = 80 CSS px total at 446px) */
+.room-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 39px;
+  min-height: 39px;
+  padding: 1px 10px 6px;
+  border-bottom: 1px solid var(--glass-edge);
+  flex: none;
+  background: transparent;
+}
+.room-badges[hidden] { display: none; }
+.room-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 8px;
+  background: rgba(20, 37, 55, 0.9);
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 520;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.room-badge svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.room-badge b {
+  font-size: 12px;
+  font-weight: 620;
+  font-variant-numeric: tabular-nums;
+}
+.room-badge:hover {
+  background: rgba(28, 51, 71, 0.95);
+  color: var(--text);
+}
+.room-badge:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.room-badge[aria-expanded="true"] {
+  background: rgba(21, 57, 83, 0.95);
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px rgba(80, 154, 186, 0.85);
+}
+.room-badge.is-warn {
+  color: var(--blocker, #ffc282);
+  background: rgba(50, 38, 34, 0.92);
+}
+.room-badge.is-warn[aria-expanded="true"] {
+  background: rgba(64, 45, 35, 0.96);
+  box-shadow: inset 0 0 0 1px rgba(230, 162, 101, 0.85);
+}
+.room-fly-hide {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-height: 30px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 540;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.room-fly-hide:hover { background: rgba(28, 51, 71, 0.9); color: var(--text); }
+.room-fly-hide:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.room-fly-hide svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
 .sheet.is-room-chat .sheet-body {
+  position: relative;
   display: flex;
   flex-direction: column;
   padding: 0;
@@ -4765,68 +4976,210 @@ body.is-placing-patch .orbit-group {
   min-height: 0;
   flex: 1;
 }
-.sheet.is-room-chat .room-tabs {
-  display: flex;
-  align-items: stretch;
-  gap: 14px;
-  height: 39px;
-  padding: 0 14px;
-  margin: 0;
-  border-bottom: 1px solid var(--glass-edge);
-  flex: none;
-  background: transparent;
-}
-.sheet.is-room-chat .room-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 100%;
-  padding: 0 2px;
-  border: 0;
-  border-bottom: 2px solid transparent;
-  border-radius: 0;
-  background: transparent;
-  color: var(--text-2);
-  font-size: 13px;
-  font-weight: 550;
-  white-space: nowrap;
-}
-.sheet.is-room-chat .room-tab:hover {
-  color: var(--text);
-  background: transparent;
-}
-.sheet.is-room-chat .room-tab.is-active,
-.sheet.is-room-chat .room-tab[aria-pressed="true"] {
-  color: var(--accent);
-  border-bottom-color: var(--accent);
-}
-.sheet.is-room-chat .room-tab-count {
-  font-size: 12px;
-  color: var(--text-3);
-  font-variant-numeric: tabular-nums;
-}
-.sheet.is-room-chat .room-tab.has-dot::after {
-  content: "";
-  display: inline-block;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--blocker, #ffb974);
-  margin-left: 2px;
-}
-.sheet.is-room-chat .room-pane {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  padding: 8px 14px 14px;
-}
 .sheet.is-room-chat .room-thread {
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  padding: 6px 14px 0;
+  padding: 0 14px 0;
+}
+.room-thread-pager {
+  display: flex;
+  justify-content: center;
+  padding: 6px 0 2px;
+  flex: none;
+}
+.room-thread-pager[hidden] { display: none; }
+.room-thread-pager .reader-button {
+  font-size: 12px;
+  padding: 3px 10px;
+}
+
+/* Single bounded overlay below the Row-2 badges — keeps Chat mounted with zero reflow */
+.room-fly {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  max-height: min(82%, 440px);
+  background: var(--surface-solid, #101e2d);
+  border-bottom: 1px solid rgba(61, 88, 111, 0.9);
+  box-shadow: 0 14px 24px rgba(2, 8, 17, 0.65);
+}
+.room-fly[hidden] { display: none; }
+.room-fly::before {
+  content: "";
+  height: 1px;
+  flex: none;
+  background: linear-gradient(90deg, rgba(106, 195, 239, 0.5), transparent);
+}
+.room-fly-subhead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 35px;
+  padding: 2px 10px 2px 6px;
+  background: rgba(20, 38, 56, 0.98);
+  border-bottom: 1px solid var(--glass-edge);
+  flex: none;
+}
+.room-fly-subhead[hidden] { display: none; }
+.room-fly-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 540;
+  min-height: 29px;
+  padding: 0 7px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.room-fly-back svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.room-fly-back:hover { background: rgba(28, 51, 71, 0.9); color: var(--text); }
+.room-fly-back:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.room-fly-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* Goals list & single-goal detail inside .room-fly-list (zero nested scroller) */
+.room-goal-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 7px 14px;
+  border: 0;
+  border-bottom: 1px solid var(--edge-whisper);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+.room-goal-row:last-child { border-bottom: 0; }
+.room-goal-row:hover { background: rgba(28, 51, 71, 0.72); }
+.room-goal-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.room-goal-row .gid {
+  color: var(--accent);
+  font: 12px var(--mono, ui-monospace, monospace);
+  min-width: 32px;
+  flex: none;
+}
+.room-goal-row .gid.is-shared {
+  color: var(--working, #9fdeaa);
+}
+.room-goal-row .goal-row-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 13px;
+}
+.room-goal-row .goal-row-meta {
+  font-size: 11.5px;
+  color: var(--text-3);
+  flex: none;
+  white-space: nowrap;
+}
+.room-goal-row .goal-row-chevron {
+  width: 14px;
+  height: 14px;
+  color: var(--text-3);
+  flex: none;
+}
+.room-goal-detail {
+  padding: 12px 14px 14px;
+  overflow-wrap: anywhere;
+}
+.room-goal-detail-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+.room-goal-detail-meta .gid {
+  color: var(--accent);
+  font: 12px var(--mono, ui-monospace, monospace);
+}
+.room-goal-detail-title {
+  margin: 5px 0 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.goal-criteria {
+  margin-top: 8px;
+}
+.goal-criteria summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 540;
+  color: var(--accent);
+  padding: 4px 0;
+}
+.goal-criteria summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.goal-criteria-body {
+  margin: 4px 0 0;
+  padding: 2px 0 4px 12px;
+  border-left: 1px solid rgba(60, 89, 111, 0.9);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.room-goal-detail .alert-actions {
+  margin-top: 10px;
+}
+
+.room-fly-section-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-3);
+  padding: 10px 14px 4px;
+}
+.room-fly-members-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 14px 4px;
+}
+.room-fly-list .room-members-pane,
+.room-fly-list .room-notices-pane {
+  padding: 8px 14px 12px;
+}
+.room-fly-list .empty-note {
+  padding: 14px;
+  margin: 0;
 }
 .room-members-pane .management-member {
   display: flex;
@@ -4889,24 +5242,18 @@ body.is-placing-patch .orbit-group {
   padding: 0;
   list-style: none;
 }
-.room-goals-pane .room-goal-cards {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
 .management-quick-row {
   display: flex;
   gap: 6px;
   margin-bottom: 6px;
 }
 
+@media (max-width: 433px) {
+  .room-badges { gap: 4px; padding: 1px 6px 6px; }
+  .room-badge { padding: 0 7px; gap: 4px; font-size: 12px; }
+  .room-fly-hide span { display: none; }
+}
 @media (max-width: 560px) {
-  .sheet.is-room-chat .room-tabs {
-    gap: 8px;
-    justify-content: space-between;
-    padding: 0 10px;
-  }
-  .sheet.is-room-chat .room-tab { font-size: 12.5px; }
   .room-members-pane .management-member {
     flex-wrap: wrap;
     padding: 8px 4px;
