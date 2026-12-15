@@ -13,7 +13,7 @@ import { handleKeeperCommand } from "../src/cli/room-admin.js";
 import type { SetKeeperState } from "../src/types.js";
 import { handleSetCommand } from "../src/cli/room-sets.js";
 import type { Runtime } from "../src/cli/runtime.js";
-import { readSetStatus, renderSetStatusText, setStatusReader, setKeeperLabel } from "../src/cli/set-status.js";
+import { readSetStatus, renderSetStatusText, setStatusReader, setKeeperLines, setKeeperLabel } from "../src/cli/set-status.js";
 import { renderSetPanel } from "../src/cli/set-panel.js";
 import { handleUpCommand } from "../src/cli/up.js";
 import type { ChatFormatContext } from "../src/cli/chat-format.js";
@@ -627,6 +627,21 @@ describe("keeper list", () => {
     expect(f.service.unregisterStaleKeeper({ alias: "beta", incarnation: pick("beta").incarnation, agent_id: OPERATOR })).toBe("removed");
   });
 
+  test("stale room and set keepers point to approved Codex recovery without disclosing aliases on refusal", async () => {
+    const f = setup();
+    const { apiRoom } = seedInventory(f);
+    f.gone.add("harness:alpha");
+    const show = await capture(() => handleKeeperCommand(f.runtime, parseCommand(["keeper", "show", "--in", apiRoom, "--text"])));
+    for (const text of [show, setKeeperLines(f.service.getSetKeeper("flux")!).join("\n")]) {
+      expect(text).toContain("Resume the same Codex thread and run rooms keeper register alpha with operator approval");
+      expect(text).toContain("rooms keeper inbox --json");
+      expect(text).toContain("rooms keeper unregister alpha from the operator shell");
+    }
+    const read = () => f.service.keeperInboxCatchUp({ agent_id: "codex:unknown" });
+    expect(read).toThrow(/rooms keeper list/);
+    expect(read).not.toThrow(/alpha|beta|gamma/);
+  });
+
   test("rooms keeper list prints one line per inbox and one hint naming the unreachable ones", async () => {
     const f = setup();
     seedInventory(f);
@@ -637,7 +652,7 @@ describe("keeper list", () => {
     expect(lines.slice(1)).toEqual([
       "gamma · codex:gamma · codex/codex_queue · live · no ack yet · keeps nothing",
       "beta · codex:beta · codex/codex_queue · UNREACHABLE · no ack yet · keeps web",
-      "Unreachable: beta. To remove a stale inbox, run rooms keeper unregister <alias> from the operator shell."
+      "Unreachable: beta. Resume the same Codex thread and run rooms keeper register <alias> with operator approval. Then check rooms keeper inbox --json for items and delivery gaps. To remove a stale inbox, run rooms keeper unregister <alias> from the operator shell."
     ]);
 
     const json = JSON.parse(await capture(() => handleKeeperCommand(f.runtime, parseCommand(["keeper", "list", "--json"]))));
