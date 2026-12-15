@@ -197,12 +197,13 @@ heartbeats (`session_update` and content-free `tool_output`) refresh
 real model text/thought/plan output, tool starts/ends, and genuine progress
 reset it. Defaults are 30 minutes for a tool, 5 minutes for model silence
 (`phase=model`, even with no queued inputs), and 15 minutes for waiting input.
-Set the server environment variables `TT_SERVER_LONG_TOOL_MS`,
-`TT_SERVER_MODEL_SILENCE_MS`, or `TT_SERVER_QUEUED_INPUT_MS` to positive
-milliseconds to change the thresholds. The server checks them on its normal
-tick. A bounded tool title, when supplied by the harness, goes only in the
-designated keeper's delivery. Raw command arguments and tool output are not
-collected by this feature.
+Set the server environment variables `TT_SERVER_LONG_TOOL_MS` or
+`TT_SERVER_QUEUED_INPUT_MS` to positive milliseconds to change the tool or queue
+thresholds; model silence uses a single 5-minute threshold across the daemon,
+snapshots, CLI, chat, and portal. The server checks them on its normal tick. A
+bounded tool title, when supplied by the harness, goes only in the designated
+keeper's delivery. Raw command arguments and tool output are not collected by
+this feature.
 
 By default, nothing stops, restarts, or interrupts a worker automatically on
 model silence: `model_silence` only notifies once per stalled turn (excluding
@@ -211,14 +212,18 @@ permission waits, and archived/closing/moving/shared rooms). An operator may
 explicitly opt a room worker into at most one bounded turn cancel per stalled
 turn via `tt server add ... --auto-interrupt-stalled`,
 `tt server stall-interrupt <worker> on|off`, or `/worker stall-interrupt <worker> on|off`
-in `tt chat` (visible in `tt server status`, `tt server turn`, `/who`, and the
-portal). Opt-in stall auto-interrupt rechecks handle, generation, session,
-`desired_version`, native turn, liveness, room scope, and pending controls
-before cancelling the turn; it preserves the session, never restarts
-automatically, never replays uncertain inputs, and if cancel is unconfirmed or
-unsupported, directs the operator to `tt server interrupt <worker> --or-restart`.
-For waiting input, the keeper can recommend `tt server steer <worker> "<message>"`
-or `tt server interrupt <worker>` when urgent, or `tt server restart <worker>` if
+in `tt chat` (visible in `tt server status`, `tt server turn`, `/who`, and both
+portal themes). Opt-in stall auto-interrupt rechecks handle, generation,
+session, `desired_version`, native turn, liveness, room scope, and pending
+controls before cancelling the turn; if cancel is blocked by a cancel-only gate
+(such as a timed-out probe or pending model/control request) while the turn is
+still silent and eligible, it falls back to one default sanitized notice.
+Auto-interrupt preserves the session, never restarts automatically, never
+replays uncertain inputs, and if cancel is unconfirmed or unsupported, directs
+the operator to `tt server interrupt <worker> --or-restart` to cancel or, if
+unconfirmed or unsupported, restart on the same session. For waiting input, the
+keeper can recommend `tt server steer <worker> "<message>"` or
+`tt server interrupt <worker>` when urgent, or `tt server restart <worker>` if
 stuck to resume the same native session.
 
 ### Idle-room checks and overdue-blocker sweeps

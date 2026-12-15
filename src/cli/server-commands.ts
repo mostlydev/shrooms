@@ -895,6 +895,20 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
   if ((action === "install" || action === "uninstall") && parsed.positionals.length !== 1) {
     fail(`tt server ${action} does not take positional arguments.`);
   }
+  if (action === "add") {
+    if (parsed.positionals.length !== 2) {
+      fail("Usage: tt server add <worker> --harness claude|codex|grok|agy|opencode --cwd PATH [options]");
+    }
+    if (hasOption(parsed, "auto-interrupt-stalled")) {
+      if (parsed.options.get("auto-interrupt-stalled") !== true) {
+        fail("--auto-interrupt-stalled does not take a value; use tt server stall-interrupt <worker> on|off.");
+      }
+      const resolved = resolveCliIdentity(parsed, { ...process.env, TT_HARNESS_EXPORT: "1" });
+      if (resolved.source !== "human_cli_default") {
+        throw new ProtocolError("operator_only", "Only the operator can enable stall auto-interrupt.");
+      }
+    }
+  }
   // Reading never creates state; writing prepares the protected root, and both
   // refuse while older state in the data directory still waits to move.
   const preview = (action === "install" || action === "uninstall") && hasOption(parsed, "print");

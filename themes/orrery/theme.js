@@ -12772,6 +12772,10 @@
         statusSub = statusSub + " · holds stick";
       }
       if (queued) statusSub = statusSub + " · " + queuedText(queued);
+      var rowWorker = workerFor(agent);
+      if (agent.auto_interrupt_stalled || (rowWorker && rowWorker.auto_interrupt_stalled)) {
+        statusSub = statusSub + " · auto-interrupt";
+      }
       nameCol.appendChild(el("span", "row-state is-" + state, statusSub));
       left.appendChild(nameCol);
       row.appendChild(left);
@@ -12851,7 +12855,7 @@
         info.appendChild(harnessMark({ harness: worker.harness || "" }));
         var col = el("span", "row-name-col");
         col.appendChild(el("span", "row-name", str(worker.id)));
-        col.appendChild(el("span", "row-state", unlinkedWorkerLabel(worker)));
+        col.appendChild(el("span", "row-state", unlinkedWorkerLabel(worker) + (worker.auto_interrupt_stalled ? " · auto-interrupt" : "")));
         info.appendChild(col);
         line.appendChild(info);
         var target = { kind: "worker", room: room.id, id: worker.id, label: worker.id };

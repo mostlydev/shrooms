@@ -1,10 +1,13 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { runChatSession } from "../src/cli/chat.js";
 import { parseCommand } from "../src/cli/parser.js";
 import { headlessWhoLines, routeHeadlessWorkers } from "../src/cli/chat-server.js";
 import { handleServerCommand, setWorkerStallInterrupt } from "../src/cli/server-commands.js";
+import { TalkingStickCommands } from "../src/commands.js";
 import type { DerivedIdentity } from "../src/identity.js";
 import { buildPortalSnapshot } from "../src/portal-model.js";
 import type { Capabilities, Harness, HarnessAdapter, InputMode, InputOutcome, InterruptOutcome, WorkerEvent, WorkerHandle, WorkerSpec } from "../src/server/adapter.js";
@@ -141,9 +144,11 @@ function createSetup(options: {
   autoInterrupt?: boolean;
   keeper?: { alias: string; remote_control: boolean };
   handleBehavior?: FakeHandleBehavior;
-  modelSilenceNoticeMs?: number;
   controlTimeoutMs?: number;
   fixedSessionId?: string | null;
+  assignKeeper?: boolean;
+  omitRoomSafeCheck?: boolean;
+  wrapRoomSafe?: (orig: NonNullable<ReturnType<typeof createRoomBridge>["workerAttentionRoomSafe"]>) => NonNullable<ReturnType<typeof createRoomBridge>["workerAttentionRoomSafe"]>;
 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "tt-model-silence-"));
   cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -222,17 +227,22 @@ function createSetup(options: {
 
   const stateDir = path.join(root, "state");
   fs.mkdirSync(stateDir, { recursive: true });
+  const baseBridge = createRoomBridge(room, { hostId, dataDir });
+  const bridge = options.omitRoomSafeCheck
+    ? { ...baseBridge, workerAttentionRoomSafe: undefined }
+    : options.wrapRoomSafe && baseBridge.workerAttentionRoomSafe
+      ? { ...baseBridge, workerAttentionRoomSafe: options.wrapRoomSafe(baseBridge.workerAttentionRoomSafe) }
+      : baseBridge;
   const server = new Server({
     store,
     adapters: { [harness]: adapter },
     stateDir,
     socketPath,
     now: clock,
-    bridge: createRoomBridge(room, { hostId, dataDir }),
+    bridge,
     processLiveness: () => "alive",
     toolNoticeMs: 30 * MINUTES,
     queueNoticeMs: 15 * MINUTES,
-    modelSilenceNoticeMs: options.modelSilenceNoticeMs ?? DEFAULT_MODEL_SILENCE_NOTICE_MS,
     controlTimeoutMs: options.controlTimeoutMs ?? 100
   });
   serverRef = server;
@@ -253,7 +263,9 @@ function createSetup(options: {
       harness_session_id: "harness:fixture-keeper"
     }
   });
-  room.setRoomKeeper({ room_id, agent_id: "human:operator", alias: "fixture" });
+  if (options.assignKeeper !== false) {
+    room.setRoomKeeper({ room_id, agent_id: "human:operator", alias: "fixture" });
+  }
 
   const spec: WorkerSpec = {
     worker_id,
@@ -515,6 +527,7 @@ describe("G10 model-silence notices and opt-in bounded auto-interrupt", () => {
     await fm.server.noticeWorkerAttention();
     expect(fm.wakes).toEqual([]);
     expect(fm.getHandle().interruptArgs).toEqual([]);
+    expect(fm.portal().needs.some(n => n.kind === "model_silence")).toBe(false);
 
     // 5. Shared/foreign room membership for same live process excluded.
     const fsSetup = createSetup({ autoInterrupt: true });
@@ -539,6 +552,7 @@ describe("G10 model-silence notices and opt-in bounded auto-interrupt", () => {
     await fsSetup.server.noticeWorkerAttention();
     expect(fsSetup.wakes).toEqual([]);
     expect(fsSetup.getHandle().interruptArgs).toEqual([]);
+    expect(fsSetup.portal().needs.some(n => n.kind === "model_silence")).toBe(false);
 
     // 6. Archived room excluded.
     const fa = createSetup({ autoInterrupt: true });
@@ -595,6 +609,11 @@ describe("G10 model-silence notices and opt-in bounded auto-interrupt", () => {
     // Queue a real room message behind the hung turn through the real room delivery pipeline.
     await f.sendRoomMessage("queued room follow-up");
 
+    // Portal surfaces opt-in auto_interrupt_stalled on both worker and paired room agent.
+    const snapBefore = f.portal();
+    expect(snapBefore.workers[0].auto_interrupt_stalled).toBe(true);
+    expect(snapBefore.rooms[0].agents.find(a => a.worker_id === f.worker_id)?.auto_interrupt_stalled).toBe(true);
+
     f.advance(5 * MINUTES);
     await f.server.noticeWorkerAttention();
     await new Promise(resolve => setTimeout(resolve, 40));
@@ -612,14 +631,18 @@ describe("G10 model-silence notices and opt-in bounded auto-interrupt", () => {
     expect(h.prompts[0]!.text).toBe("hung turn prompt");
     expect(h.prompts[1]!.text).toContain("queued room follow-up");
 
-    // One sanitized notice confirming interrupt + audit record.
+    // One sanitized notice confirming interrupt + sanitized audit record (digest + queued count, no native_turn_id or raw error).
     expect(f.wakes).toHaveLength(1);
     expect(f.wakes[0]).toContain("auto-interrupt confirmed (same session preserved)");
     const audits = f.store.db.prepare<[string], { action: string; detail: string }>(
       "SELECT action, detail FROM audit WHERE worker_id = ? AND action = 'worker_stall_interrupt'"
     ).all(f.worker_id);
     expect(audits).toHaveLength(1);
-    expect(JSON.parse(audits[0]!.detail)).toMatchObject({ outcome: "interrupted", native_turn_id: hungTurnId });
+    const parsedAudit = JSON.parse(audits[0]!.detail);
+    expect(parsedAudit).toMatchObject({ outcome: "interrupted", queued_inputs: 1 });
+    expect(parsedAudit.stall_key).toMatch(/^[a-f0-9]{64}$/);
+    expect(parsedAudit.native_turn_id).toBeUndefined();
+    expect(parsedAudit.error).toBeUndefined();
   });
 
   test("opt-in unconfirmed/timed-out interrupt fences pending write, never auto-restarts or holds, and directs to --or-restart", async () => {
@@ -712,7 +735,7 @@ describe("G10 model-silence notices and opt-in bounded auto-interrupt", () => {
       expect(f.getHandle().interruptArgs).toEqual([]);
     }
 
-    // 3. Pending operator control request -> operator wins, zero interrupt.
+    // 3. Pending operator control request -> operator wins (0 interrupts), STILL emits one sanitized notice.
     {
       const f = createSetup({ autoInterrupt: true });
       await f.boot();
@@ -728,9 +751,15 @@ describe("G10 model-silence notices and opt-in bounded auto-interrupt", () => {
       await f.server.noticeWorkerAttention();
       expect(f.getHandle().probeCalls).toBe(0);
       expect(f.getHandle().interruptArgs).toEqual([]);
+      expect(f.wakes).toHaveLength(1);
+      expect(f.wakes[0]).toContain("has had no model activity for 5m");
+      // Second tick does not spam a second notice.
+      f.advance(1 * MINUTES);
+      await f.server.noticeWorkerAttention();
+      expect(f.wakes).toHaveLength(1);
     }
 
-    // 4. Pending queued model change -> operator wins, zero interrupt.
+    // 4. Pending queued model change -> operator wins (0 interrupts), STILL emits one sanitized notice.
     {
       const f = createSetup({ autoInterrupt: true });
       await f.boot();
@@ -754,20 +783,35 @@ describe("G10 model-silence notices and opt-in bounded auto-interrupt", () => {
       await f.server.noticeWorkerAttention();
       expect(f.getHandle().probeCalls).toBe(0);
       expect(f.getHandle().interruptArgs).toEqual([]);
+      expect(f.wakes).toHaveLength(1);
     }
 
-    // 5. Probe returns gone -> zero interrupt.
+    // 5. Probe returns unknown -> 0 interrupts, STILL emits one sanitized notice; probe returns gone -> 0 interrupts, 0 notices.
     {
-      const f = createSetup({ autoInterrupt: true, handleBehavior: { onProbe: async (): Promise<"gone"> => "gone" } });
-      await f.boot();
-      await f.server.submit(f.worker_id, "work", "start_turn", "operator");
-      f.advance(5 * MINUTES);
-      await f.server.noticeWorkerAttention();
-      expect(f.getHandle().probeCalls).toBe(1);
-      expect(f.getHandle().interruptArgs).toEqual([]);
+      const fUnknown = createSetup({ autoInterrupt: true, handleBehavior: { onProbe: async (): Promise<"unknown"> => "unknown" } });
+      await fUnknown.boot();
+      await fUnknown.server.submit(fUnknown.worker_id, "work", "start_turn", "operator");
+      fUnknown.advance(5 * MINUTES);
+      await fUnknown.server.noticeWorkerAttention();
+      expect(fUnknown.getHandle().probeCalls).toBe(1);
+      expect(fUnknown.getHandle().interruptArgs).toEqual([]);
+      expect(fUnknown.wakes).toHaveLength(1);
+      // Repeated tick does not spam.
+      fUnknown.advance(1 * MINUTES);
+      await fUnknown.server.noticeWorkerAttention();
+      expect(fUnknown.wakes).toHaveLength(1);
+
+      const fGone = createSetup({ autoInterrupt: true, handleBehavior: { onProbe: async (): Promise<"gone"> => "gone" } });
+      await fGone.boot();
+      await fGone.server.submit(fGone.worker_id, "work", "start_turn", "operator");
+      fGone.advance(5 * MINUTES);
+      await fGone.server.noticeWorkerAttention();
+      expect(fGone.getHandle().probeCalls).toBe(1);
+      expect(fGone.getHandle().interruptArgs).toEqual([]);
+      expect(fGone.wakes).toEqual([]);
     }
 
-    // 6. Room begins closing during probe -> zero interrupt.
+    // 6. Room begins closing during probe -> 0 interrupts AND 0 stale notices (and portal hides model_silence).
     {
       let closeRoom!: () => void;
       const f = createSetup({
@@ -791,7 +835,97 @@ describe("G10 model-silence notices and opt-in bounded auto-interrupt", () => {
       await f.server.noticeWorkerAttention();
       expect(f.getHandle().probeCalls).toBe(1);
       expect(f.getHandle().interruptArgs).toEqual([]);
+      expect(f.wakes).toEqual([]);
+      expect(f.portal().needs.some(n => n.kind === "model_silence")).toBe(false);
     }
+  });
+
+  test("microtask transitions right before handle.interrupt are fenced synchronously and missing workerAttentionRoomSafe fails closed", async () => {
+    for (const kind of ["tool", "permission", "progress", "operator_off"] as const) {
+      let safeCalls = 0;
+      let firedMicrotask = false;
+      let trigger!: () => void;
+      const f = createSetup({
+        autoInterrupt: true,
+        wrapRoomSafe: (orig) => (input) => {
+          safeCalls += 1;
+          const result = orig(input);
+          // 1st call: initial safeRoom, 2nd: beforeProbe, 3rd: afterProbe (right before performInterrupt).
+          if (safeCalls === 3 && !firedMicrotask) {
+            firedMicrotask = true;
+            queueMicrotask(() => trigger());
+          }
+          return result;
+        }
+      });
+      await f.boot();
+      const h = f.getHandle();
+      trigger = () => {
+        if (kind === "tool") {
+          h.emit({ type: "activity", native_turn_id: h.activeTurn!, kind: "tool_started", activity_id: "late-t1", detail: { tool: "Bash" } });
+        } else if (kind === "permission") {
+          h.emit({ type: "activity", native_turn_id: h.activeTurn!, kind: "permission_requested", activity_id: "late-p1" });
+        } else if (kind === "progress") {
+          h.emit({ type: "activity", native_turn_id: h.activeTurn!, kind: "text", detail: { text: "late model token" } });
+        } else {
+          f.store.setWorkerAutoInterruptStalled(f.worker_id, false, "human:operator", f.at());
+        }
+      };
+      await f.server.submit(f.worker_id, "work", "start_turn", "operator");
+      f.advance(5 * MINUTES);
+      await f.server.noticeWorkerAttention();
+      expect(firedMicrotask).toBe(true);
+      expect(h.interruptArgs).toEqual([]);
+      if (kind === "operator_off") {
+        // Still model-silent, so opt-out falls back to ONE default notice.
+        expect(f.wakes).toHaveLength(1);
+        expect(f.wakes[0]).toContain("has had no model activity for 5m");
+      } else {
+        // No longer model-silent -> zero stale notices.
+        expect(f.wakes).toEqual([]);
+      }
+    }
+
+    // Missing workerAttentionRoomSafe fails closed for automatic cancel.
+    const fNoSafe = createSetup({ autoInterrupt: true, omitRoomSafeCheck: true });
+    await fNoSafe.boot();
+    await fNoSafe.server.submit(fNoSafe.worker_id, "work", "start_turn", "operator");
+    fNoSafe.advance(5 * MINUTES);
+    await fNoSafe.server.noticeWorkerAttention();
+    expect(fNoSafe.getHandle().interruptArgs).toEqual([]);
+  });
+
+  test("failed/no-keeper notice is not marked sent and tracks attemptedCancel independently so a later keeper gets notice without a second cancel", async () => {
+    const f = createSetup({
+      autoInterrupt: true,
+      assignKeeper: false,
+      handleBehavior: { interruptOutcome: "unconfirmed" }
+    });
+    await f.boot();
+    const h = f.getHandle();
+    await f.server.submit(f.worker_id, "hung", "start_turn", "operator");
+    const hungTurnId = h.activeTurn!;
+
+    // At 5m with no keeper assigned: bounded cancel runs ONCE, notice is not accepted (0 wakes).
+    f.advance(5 * MINUTES);
+    await f.server.noticeWorkerAttention();
+    expect(h.interruptArgs).toEqual([hungTurnId]);
+    expect(f.wakes).toEqual([]);
+
+    // Assign keeper and tick again: notice IS delivered once preserving outcome, ZERO second cancel!
+    f.room.setRoomKeeper({ room_id: f.room_id, agent_id: "human:operator", alias: "fixture" });
+    f.advance(1 * MINUTES);
+    await f.server.noticeWorkerAttention();
+    expect(h.interruptArgs).toEqual([hungTurnId]);
+    expect(f.wakes).toHaveLength(1);
+    expect(f.wakes[0]).toContain("auto-interrupt was unconfirmed");
+    expect(f.wakes[0]).toContain("to cancel or, if unconfirmed or unsupported, restart on the same session");
+
+    // Subsequent tick does not repeat the notice.
+    f.advance(1 * MINUTES);
+    await f.server.noticeWorkerAttention();
+    expect(f.wakes).toHaveLength(1);
+    expect(h.interruptArgs).toEqual([hungTurnId]);
   });
 
   test("separate explicit --or-restart restarts on the exact same session, delivers queued room envelope once, and never replays uncertain work", async () => {
@@ -891,19 +1025,27 @@ describe("G10 model-silence notices and opt-in bounded auto-interrupt", () => {
       env: []
     }, "human:operator", nowIso);
 
-    // Non-operator is refused.
+    // Non-operator is refused on BOTH stall-interrupt and add --auto-interrupt-stalled (zero writes).
     cliIdentity.current = {
       identity: { agent_id: "claude:member", process_metadata: {} },
       source: "harness_cli_env_detection"
     };
     await expect(handleServerCommand(parseCommand(["server", "stall-interrupt", "w-room", "on"])))
       .rejects.toThrow(/Only the operator/);
+    await expect(handleServerCommand(parseCommand(["server", "add", "w-denied", "--harness", "claude", "--cwd", cwd, "--auto-interrupt-stalled"])))
+      .rejects.toThrow(/Only the operator/);
+    expect(store.worker("w-denied")).toBeNull();
 
-    // Operator can toggle on and off via CLI, and keepers are refused.
+    // Operator is refused on trailing value `--auto-interrupt-stalled false` and `--auto-interrupt-stalled=false` (zero writes).
     cliIdentity.current = {
       identity: { agent_id: "human:operator", process_metadata: {} },
       source: "human_cli_default"
     };
+    await expect(handleServerCommand(parseCommand(["server", "add", "w-badval", "--harness", "claude", "--cwd", cwd, "--auto-interrupt-stalled", "false"])))
+      .rejects.toThrow(/Usage: tt server add/);
+    await expect(handleServerCommand(parseCommand(["server", "add", "w-badval", "--harness", "claude", "--cwd", cwd, "--auto-interrupt-stalled=false"])))
+      .rejects.toThrow(/Unknown option/);
+    expect(store.worker("w-badval")).toBeNull();
     await expect(handleServerCommand(parseCommand(["server", "stall-interrupt", "k-lead", "on"])))
       .rejects.toThrow(/Keeper worker k-lead does not support stall auto-interrupt/);
 
@@ -992,5 +1134,45 @@ describe("G10 model-silence notices and opt-in bounded auto-interrupt", () => {
     });
     expect(off.auto_interrupt_stalled).toBe(false);
     expect(readServerWorkers(store.db, Date.now()).find(w => w.worker_id === "w-room")?.auto_interrupt_stalled).toBeUndefined();
+
+    // Chat /worker stall-interrupt enforces genuine operator provenance (not human: prefix alone) with zero writes when inside a harness.
+    const chatService = new TalkingStickService({ dataDir, hostId: "local-chat-fixture", processLivenessChecker: () => "alive" });
+    cleanups.push(() => chatService.close());
+    chatService.openRoom({ context_path: cwd });
+    const runChatToggle = async (insideHarness: boolean) => {
+      const input = new PassThrough();
+      const output = Object.assign(new PassThrough(), { columns: 100, rows: 24 });
+      let text = "";
+      output.on("data", (chunk: Buffer | string) => { text += chunk.toString(); });
+      const session = runChatSession({
+        runtime: { commands: new TalkingStickCommands(chatService), close() {} },
+        identity: { agent_id: "human:operator", process_metadata: { host_id: "local-chat-fixture", session_kind: "human_chat" } },
+        context_path: cwd,
+        input,
+        output,
+        terminal: false,
+        color: false,
+        history: 0,
+        show_turn_events: false,
+        poll_ms: 5,
+        room_management: !insideHarness,
+        inside_harness: () => insideHarness
+      });
+      await new Promise(resolve => setTimeout(resolve, 40));
+      input.write("/worker stall-interrupt w-room on\n");
+      await new Promise(resolve => setTimeout(resolve, 60));
+      input.write("/quit\n");
+      input.end();
+      await session;
+      return text;
+    };
+
+    const harnessOut = await runChatToggle(true);
+    expect(harnessOut).toContain("Only the operator");
+    expect(readServerWorkers(store.db, Date.now()).find(w => w.worker_id === "w-room")?.auto_interrupt_stalled).toBeUndefined();
+
+    const operatorOut = await runChatToggle(false);
+    expect(operatorOut).toContain("opt-in bounded stall auto-interrupt enabled");
+    expect(readServerWorkers(store.db, Date.now()).find(w => w.worker_id === "w-room")?.auto_interrupt_stalled).toBe(true);
   });
 });

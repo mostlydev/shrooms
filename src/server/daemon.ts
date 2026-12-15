@@ -116,7 +116,6 @@ export interface ServerOptions {
    */
   toolNoticeMs?: number;
   queueNoticeMs?: number;
-  modelSilenceNoticeMs?: number;
   roomIdleCheckIntervalMs?: number;
   roomIdleGraceMs?: number;
   bootDigest?: boolean;
@@ -235,11 +234,18 @@ export class Server {
   private readonly enrolmentInput = new Map<string, { handle: WorkerHandle; inputId: string }>();
   private readonly toolNoticeMs: number;
   private readonly queueNoticeMs: number;
-  private readonly modelSilenceNoticeMs: number;
   private readonly roomIdleCheckIntervalMs: number;
   private readonly roomIdleGraceMs: number;
   private readonly queueEpisodes = new Map<string, { generation: number; key: string }>();
-  private readonly stallEpisodes = new Map<string, { generation: number; startedAt: string; key: string; attemptedInterrupt: boolean }>();
+  private readonly stallEpisodes = new Map<string, {
+    generation: number;
+    observation: TurnObservation;
+    startedAt: string;
+    key: string;
+    attemptedCancel: boolean;
+    cancelOutcome?: "interrupted" | "unconfirmed" | "unsupported";
+    noticeSent: boolean;
+  }>();
   private readonly activeTurn = new Map<string, string>();
   private readonly catalogLoading = new WeakSet<WorkerHandle>();
   private readonly catalogRetry = new WeakMap<WorkerHandle, number>();
@@ -309,7 +315,6 @@ export class Server {
     this.retryJitter = options.retryJitter ?? Math.random;
     this.toolNoticeMs = options.toolNoticeMs ?? DEFAULT_TOOL_NOTICE_MS;
     this.queueNoticeMs = options.queueNoticeMs ?? DEFAULT_QUEUE_NOTICE_MS;
-    this.modelSilenceNoticeMs = options.modelSilenceNoticeMs ?? DEFAULT_MODEL_SILENCE_NOTICE_MS;
     this.roomIdleCheckIntervalMs = Math.max(1, options.roomIdleCheckIntervalMs ?? DEFAULT_ROOM_IDLE_CHECK_MS);
     this.roomIdleGraceMs = Math.max(1, options.roomIdleGraceMs ?? DEFAULT_ROOM_IDLE_GRACE_MS);
     this.bootDigestPending = options.bootDigest ?? false;
@@ -506,11 +511,23 @@ export class Server {
     void pending.then(settled, settled);
   }
 
-  private async performInterrupt(workerId: string, handle: WorkerHandle, turnId: string | null):
-    Promise<{ outcome: InterruptOutcome; error: string | null }> {
-    const pending = Promise.resolve().then(() => handle.interrupt(turnId ?? undefined));
+  private async performInterrupt(
+    workerId: string,
+    handle: WorkerHandle,
+    turnId: string | null,
+    beforeSend?: () => boolean
+  ): Promise<{ outcome: InterruptOutcome; error: string | null; fenced?: boolean }> {
+    let fenced = false;
+    const pending = Promise.resolve().then(() => {
+      if (beforeSend && !beforeSend()) {
+        fenced = true;
+        return "not_busy" as const;
+      }
+      return handle.interrupt(turnId ?? undefined);
+    });
     try {
       const outcome = await boundedControl(pending, this.controlTimeoutMs);
+      if (fenced) return { outcome: "not_busy", error: null, fenced: true };
       if (outcome === CONTROL_TIMEOUT) {
         this.blockControlWrite(workerId, handle, pending);
         return { outcome: "unconfirmed", error: "control_timeout" };
@@ -1149,23 +1166,60 @@ export class Server {
     return queue;
   }
 
-  private checkStallAutoInterruptFence(
+  private checkStallNoticeEligible(
     workerId: string,
     handle: WorkerHandle,
-    expectedVersion: number,
-    expectedStartedAt: string,
-    expectedSessionId: string
-  ): { spec: WorkerSpec; turn: TurnObservation; nativeId: string } | null {
+    expectedObservation: TurnObservation
+  ): { spec: WorkerSpec; turn: TurnObservation; roomId: string } | null {
     if (this.shuttingDown || this.handles.get(workerId) !== handle) return null;
-    if (this.stopping.has(workerId) || this.interrupting.has(workerId) || this.controlInFlight.has(workerId) ||
-        this.modelSwitching.has(workerId) || this.promptWriting.has(workerId) ||
-        this.blockedControlHandles.has(handle) || this.probeUnknown.has(workerId) ||
-        handle.pendingControlWrite?.()) {
+    if (this.stopping.has(workerId) || this.probeUnknown.has(workerId)) return null;
+    const worker = this.store.worker(workerId);
+    if (!worker || worker.desired !== "running" || worker.hold_reason || worker.restart_next) return null;
+    const spec = JSON.parse(worker.spec_json) as WorkerSpec;
+    if (spec.keeper) return null;
+    if (this.reportedState.get(workerId) !== "busy") return null;
+    const turn = this.turnObservation.get(workerId);
+    if (!turn || turn !== expectedObservation || turn.phase !== "model") return null;
+    if (!modelSilenceOverdue(turn.startedAt, turn.lastProgressAt, turn.phase, DEFAULT_MODEL_SILENCE_NOTICE_MS, this.now().getTime())) {
+      return null;
+    }
+    if (this.isBootstrapTurnRunning(workerId, handle.generation, turn.nativeId)) return null;
+    if (this.bridge?.workerAttentionRoomSafe) {
+      const safe = this.bridge.workerAttentionRoomSafe({
+        cwd: spec.cwd,
+        harness: spec.harness,
+        session_id: handle.sessionId(),
+        pid: handle.pid,
+        process_started_at: handle.processStartedAt
+      });
+      if (!safe) return null;
+      return { spec, turn, roomId: safe.room_id };
+    }
+    return { spec, turn, roomId: "" };
+  }
+
+  private checkStallAutoInterruptFence(input: {
+    workerId: string;
+    handle: WorkerHandle;
+    expectedVersion: number;
+    expectedObservation: TurnObservation;
+    expectedNativeId: string;
+    expectedSessionId: string;
+    expectedRoomId: string;
+    ownsInterrupting?: boolean;
+  }): { spec: WorkerSpec; turn: TurnObservation; nativeId: string; roomId: string } | null {
+    const { workerId, handle } = input;
+    if (this.shuttingDown || this.handles.get(workerId) !== handle) return null;
+    if (!this.bridge?.workerAttentionRoomSafe) return null;
+    if (this.stopping.has(workerId) || (!input.ownsInterrupting && this.interrupting.has(workerId)) ||
+        this.controlInFlight.has(workerId) || this.modelSwitching.has(workerId) ||
+        this.promptWriting.has(workerId) || this.blockedControlHandles.has(handle) ||
+        this.probeUnknown.has(workerId) || handle.pendingControlWrite?.()) {
       return null;
     }
     if (this.store.hasActiveControlRequest(workerId)) return null;
     const worker = this.store.worker(workerId);
-    if (!worker || worker.desired !== "running" || worker.desired_version !== expectedVersion ||
+    if (!worker || worker.desired !== "running" || worker.desired_version !== input.expectedVersion ||
         worker.hold_reason || worker.restart_next) return null;
     const modelChange = parseWorkerModelChange(worker.model_change_json);
     if (modelChange && (modelChange.status === "queued" || modelChange.status === "applying")) return null;
@@ -1174,26 +1228,24 @@ export class Server {
     if (!this.adapters[spec.harness]?.capabilities().interrupt) return null;
     if (this.reportedState.get(workerId) !== "busy") return null;
     const sessionId = handle.sessionId();
-    if (!sessionId || sessionId !== expectedSessionId) return null;
+    if (!sessionId || sessionId !== input.expectedSessionId) return null;
     const turn = this.turnObservation.get(workerId);
-    if (!turn || turn.startedAt !== expectedStartedAt || turn.phase !== "model") return null;
+    if (!turn || turn !== input.expectedObservation || turn.phase !== "model") return null;
     const nativeId = turn.nativeId ?? this.activeTurn.get(workerId) ?? null;
-    if (!nativeId) return null;
-    if (!modelSilenceOverdue(turn.startedAt, turn.lastProgressAt, turn.phase, this.modelSilenceNoticeMs, this.now().getTime())) {
+    if (!nativeId || nativeId !== input.expectedNativeId) return null;
+    if (!modelSilenceOverdue(turn.startedAt, turn.lastProgressAt, turn.phase, DEFAULT_MODEL_SILENCE_NOTICE_MS, this.now().getTime())) {
       return null;
     }
     if (this.isBootstrapTurnRunning(workerId, handle.generation, nativeId)) return null;
-    if (this.bridge?.workerAttentionRoomSafe) {
-      const safe = this.bridge.workerAttentionRoomSafe({
-        cwd: spec.cwd,
-        harness: spec.harness,
-        session_id: sessionId,
-        pid: handle.pid,
-        process_started_at: handle.processStartedAt
-      });
-      if (!safe) return null;
-    }
-    return { spec, turn, nativeId };
+    const safe = this.bridge.workerAttentionRoomSafe({
+      cwd: spec.cwd,
+      harness: spec.harness,
+      session_id: sessionId,
+      pid: handle.pid,
+      process_started_at: handle.processStartedAt
+    });
+    if (!safe || safe.room_id !== input.expectedRoomId) return null;
+    return { spec, turn, nativeId, roomId: safe.room_id };
   }
 
   /** Report overdue work and model silence (with opt-in bounded interrupt only). Delivery keys dedupe per exact turn or contiguous queue episode. */
@@ -1211,10 +1263,11 @@ export class Server {
       const generation = handle.generation;
       const spec = JSON.parse(worker.spec_json) as WorkerSpec;
       const { cwd, harness } = spec;
-      const deliver = (notice: Omit<WorkerAttentionNotice, "worker_id" | "generation" | "cwd" | "harness" | "session_id" | "pid" | "process_started_at">) => {
-        foundAttention = true;
-        bridge.noticeAttention!({ worker_id: workerId, generation, cwd,
-          harness, session_id: handle.sessionId(), pid: handle.pid, process_started_at: handle.processStartedAt, ...notice });
+      const deliver = (notice: Omit<WorkerAttentionNotice, "worker_id" | "generation" | "cwd" | "harness" | "session_id" | "pid" | "process_started_at">): boolean => {
+        const accepted = bridge.noticeAttention!({ worker_id: workerId, generation, cwd,
+          harness, session_id: handle.sessionId(), pid: handle.pid, process_started_at: handle.processStartedAt, ...notice }) !== false;
+        if (accepted) foundAttention = true;
+        return accepted;
       };
       const turn = this.turnObservation.get(workerId);
       if (busy && turn) {
@@ -1230,118 +1283,155 @@ export class Server {
         }
       }
       const existingStall = this.stallEpisodes.get(workerId);
-      let stallRecordedThisTurn = Boolean(
-        turn && existingStall && existingStall.generation === generation && existingStall.startedAt === turn.startedAt
+      const sameTurnEpisode = Boolean(
+        turn && existingStall && existingStall.generation === generation && existingStall.observation === turn
       );
-      if (existingStall && !stallRecordedThisTurn) {
+      if (existingStall && !sameTurnEpisode) {
         this.stallEpisodes.delete(workerId);
       }
       const currentlyModelSilent = Boolean(
         reported === "busy" && turn && !spec.keeper &&
         !this.isBootstrapTurnRunning(workerId, generation, turn.nativeId) &&
-        modelSilenceOverdue(turn.startedAt, turn.lastProgressAt, turn.phase, this.modelSilenceNoticeMs, now)
+        modelSilenceOverdue(turn.startedAt, turn.lastProgressAt, turn.phase, DEFAULT_MODEL_SILENCE_NOTICE_MS, now)
       );
       let emittedStallNotice = false;
-      if (currentlyModelSilent && turn && !stallRecordedThisTurn &&
-          !this.interrupting.has(workerId) && !this.controlInFlight.has(workerId) &&
-          !this.modelSwitching.has(workerId) && !this.promptWriting.has(workerId)) {
-        const stallKey = hashToken(JSON.stringify([generation, turn.startedAt]));
-        const sessionId = handle.sessionId();
-        const safeRoom = bridge.workerAttentionRoomSafe
-          ? bridge.workerAttentionRoomSafe({ cwd, harness, session_id: sessionId, pid: handle.pid, process_started_at: handle.processStartedAt })
-          : { room_id: "" };
-        if (safeRoom) {
-          const silentMs = ageMs(turn.lastProgressAt, now);
+      if (currentlyModelSilent && turn) {
+        const episode = sameTurnEpisode ? existingStall! : {
+          generation,
+          observation: turn,
+          startedAt: turn.startedAt,
+          key: hashToken(JSON.stringify([generation, turn.startedAt])),
+          attemptedCancel: false,
+          noticeSent: false
+        };
+        if (!sameTurnEpisode) this.stallEpisodes.set(workerId, episode);
+
+        const emitNoticeOnly = (outcomeOverride?: "interrupted" | "unconfirmed" | "unsupported"): boolean => {
+          if (episode.noticeSent) return false;
+          const eligible = this.checkStallNoticeEligible(workerId, handle, turn);
+          if (!eligible) return false;
+          const queueNow = this.waitingInputsForNotice(workerId, generation, handle, bridge);
+          const silentMs = ageMs(eligible.turn.lastProgressAt, this.now().getTime());
+          const outcome = outcomeOverride ?? episode.cancelOutcome;
+          const accepted = deliver({
+            kind: "model_silence",
+            key: episode.key,
+            started_at: eligible.turn.lastProgressAt,
+            age_ms: silentMs,
+            ...(queueNow.count ? { count: queueNow.count } : {}),
+            ...(outcome ? { auto_interrupt_outcome: outcome } : {})
+          });
+          if (accepted) {
+            episode.noticeSent = true;
+            emittedStallNotice = true;
+            this.store.audit(this.at(), "server", "worker_stall_notice", workerId, {
+              generation,
+              stall_key: episode.key,
+              silent_ms: silentMs,
+              queued_inputs: queueNow.count,
+              auto_interrupt: false,
+              ...(outcome ? { outcome } : {})
+            });
+          }
+          return accepted;
+        };
+
+        if (!episode.noticeSent) {
           const interruptSupported = Boolean(this.adapters[harness]?.capabilities().interrupt);
-          const canOptInInterrupt = Boolean(
+          const sessionId = handle.sessionId();
+          const nativeId = turn.nativeId ?? this.activeTurn.get(workerId) ?? null;
+          const safeRoom = bridge.workerAttentionRoomSafe
+            ? bridge.workerAttentionRoomSafe({ cwd, harness, session_id: sessionId, pid: handle.pid, process_started_at: handle.processStartedAt })
+            : null;
+          const canAttemptCancel = Boolean(
             spec.auto_interrupt_stalled === true &&
+            !episode.attemptedCancel &&
             interruptSupported &&
             sessionId &&
-            (turn.nativeId ?? this.activeTurn.get(workerId)) &&
+            nativeId &&
+            safeRoom &&
             !this.blockedControlHandles.has(handle)
           );
-          if (canOptInInterrupt) {
+          if (canAttemptCancel) {
             const expectedVersion = worker.desired_version;
-            const expectedStartedAt = turn.startedAt;
-            this.stallEpisodes.set(workerId, { generation, startedAt: expectedStartedAt, key: stallKey, attemptedInterrupt: true });
-            const beforeProbe = this.checkStallAutoInterruptFence(workerId, handle, expectedVersion, expectedStartedAt, sessionId!);
+            const fenceInput = {
+              workerId,
+              handle,
+              expectedVersion,
+              expectedObservation: turn,
+              expectedNativeId: nativeId!,
+              expectedSessionId: sessionId!,
+              expectedRoomId: safeRoom!.room_id
+            };
+            const beforeProbe = this.checkStallAutoInterruptFence(fenceInput);
             if (!beforeProbe) {
-              this.stallEpisodes.delete(workerId);
+              emitNoticeOnly();
             } else {
               const liveness = await bounded(handle.probe(), PROBE_TIMEOUT_MS).catch(() => "unknown" as const) ?? "unknown";
               const afterProbe = liveness === "alive"
-                ? this.checkStallAutoInterruptFence(workerId, handle, expectedVersion, expectedStartedAt, sessionId!)
+                ? this.checkStallAutoInterruptFence(fenceInput)
                 : null;
               if (!afterProbe) {
-                this.stallEpisodes.delete(workerId);
+                if (liveness !== "gone") emitNoticeOnly();
               } else {
-                stallRecordedThisTurn = true;
-                emittedStallNotice = true;
                 this.interrupting.add(workerId);
-                let outcome: InterruptOutcome = "unconfirmed";
-                let interruptError: string | null = null;
+                let result: { outcome: InterruptOutcome; error: string | null; fenced?: boolean };
                 try {
-                  const result = await this.performInterrupt(workerId, handle, afterProbe.nativeId);
-                  outcome = result.outcome;
-                  interruptError = result.error;
+                  result = await this.performInterrupt(
+                    workerId,
+                    handle,
+                    afterProbe.nativeId,
+                    () => Boolean(this.checkStallAutoInterruptFence({ ...fenceInput, ownsInterrupting: true }))
+                  );
                 } finally {
                   this.interrupting.delete(workerId);
                 }
-                const postSilentMs = ageMs(afterProbe.turn.lastProgressAt, this.now().getTime());
-                this.store.audit(this.at(), "server", "worker_stall_interrupt", workerId, {
-                  generation,
-                  native_turn_id: afterProbe.nativeId,
-                  silent_ms: postSilentMs,
-                  outcome,
-                  ...(interruptError ? { error: interruptError } : {})
-                });
-                if (outcome === "interrupted") {
-                  for (const approval of this.store.pendingApprovals()) {
-                    if (approval.worker_id === workerId && approval.generation === generation) {
-                      this.store.settleApproval(approval.approval_id, "denied", "server", this.at());
+                if (result.fenced) {
+                  emitNoticeOnly();
+                } else {
+                  episode.attemptedCancel = true;
+                  if (result.outcome !== "not_busy") episode.cancelOutcome = result.outcome;
+                  const postSilentMs = ageMs(afterProbe.turn.lastProgressAt, this.now().getTime());
+                  const queueNow = this.waitingInputsForNotice(workerId, generation, handle, bridge);
+                  this.store.audit(this.at(), "server", "worker_stall_interrupt", workerId, {
+                    generation,
+                    stall_key: episode.key,
+                    silent_ms: postSilentMs,
+                    queued_inputs: queueNow.count,
+                    outcome: result.outcome
+                  });
+                  if (result.outcome === "interrupted") {
+                    for (const approval of this.store.pendingApprovals()) {
+                      if (approval.worker_id === workerId && approval.generation === generation) {
+                        this.store.settleApproval(approval.approval_id, "denied", "server", this.at());
+                      }
+                    }
+                    if (!this.shuttingDown && this.handles.get(workerId) === handle) this.drain(workerId);
+                  }
+                  if (result.outcome !== "not_busy" && !episode.noticeSent) {
+                    const accepted = deliver({
+                      kind: "model_silence",
+                      key: episode.key,
+                      started_at: afterProbe.turn.lastProgressAt,
+                      age_ms: postSilentMs,
+                      ...(queueNow.count ? { count: queueNow.count } : {}),
+                      auto_interrupt_outcome: result.outcome
+                    });
+                    if (accepted) {
+                      episode.noticeSent = true;
+                      emittedStallNotice = true;
                     }
                   }
-                  if (!this.shuttingDown && this.handles.get(workerId) === handle) this.drain(workerId);
-                }
-                if (outcome !== "not_busy") {
-                  const queueNow = this.waitingInputsForNotice(workerId, generation, handle, bridge);
-                  deliver({
-                    kind: "model_silence",
-                    key: stallKey,
-                    started_at: afterProbe.turn.lastProgressAt,
-                    age_ms: postSilentMs,
-                    ...(queueNow.count ? { count: queueNow.count } : {}),
-                    auto_interrupt_outcome: outcome
-                  });
                 }
               }
             }
           } else {
-            stallRecordedThisTurn = true;
-            emittedStallNotice = true;
-            this.stallEpisodes.set(workerId, { generation, startedAt: turn.startedAt, key: stallKey, attemptedInterrupt: false });
-            const queueNow = this.waitingInputsForNotice(workerId, generation, handle, bridge);
-            const unsupportedOptIn = Boolean(spec.auto_interrupt_stalled === true && !interruptSupported);
-            this.store.audit(this.at(), "server", "worker_stall_notice", workerId, {
-              generation,
-              silent_ms: silentMs,
-              queued_inputs: queueNow.count,
-              auto_interrupt: false,
-              ...(unsupportedOptIn ? { outcome: "unsupported" } : {})
-            });
-            deliver({
-              kind: "model_silence",
-              key: stallKey,
-              started_at: turn.lastProgressAt,
-              age_ms: silentMs,
-              ...(queueNow.count ? { count: queueNow.count } : {}),
-              ...(unsupportedOptIn ? { auto_interrupt_outcome: "unsupported" as const } : {})
-            });
+            emitNoticeOnly(spec.auto_interrupt_stalled === true && !interruptSupported ? "unsupported" : undefined);
           }
         }
       }
       if (!busy && !this.queueEpisodes.has(workerId)) continue;
-      if (emittedStallNotice || (currentlyModelSilent && stallRecordedThisTurn)) continue;
+      if (emittedStallNotice || (currentlyModelSilent && this.stallEpisodes.get(workerId)?.noticeSent)) continue;
       const queue = this.store.waitingWorkerInputs(workerId, generation);
       // Consult receipts only when a raw queue would actually generate a notice.
       if (turn && queue.count && queue.count <= 128 && bridge.outstandingWork &&

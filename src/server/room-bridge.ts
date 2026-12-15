@@ -20,7 +20,7 @@ import { durationLabel, type WorkerAttentionNotice } from "./worker-attention.js
 export interface RoomBridge {
   acceptWorkerView?: TalkingStickService["acceptWorkerView"];
   outstandingWork?(queue: WorkerQueue): ReturnType<typeof outstandingWork>;
-  noticeAttention?(input: WorkerAttentionNotice): void;
+  noticeAttention?(input: WorkerAttentionNotice): boolean | void;
   /** Verifies that a worker's room is open, non-moving, non-closing, and not shared/foreign for this live process. */
   workerAttentionRoomSafe?(input: {
     cwd: string;
@@ -409,10 +409,10 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
           remedy = `Check tt server turn ${input.worker_id} to verify progress.`;
         } else if (input.auto_interrupt_outcome === "unconfirmed" || input.auto_interrupt_outcome === "unsupported") {
           description = `has had no model activity for ${duration}${queuedSuffix}; auto-interrupt was ${input.auto_interrupt_outcome}`;
-          remedy = `Run tt server interrupt ${input.worker_id} --or-restart to restart on the same session.`;
+          remedy = `Run tt server interrupt ${input.worker_id} --or-restart to cancel or, if unconfirmed or unsupported, restart on the same session.`;
         } else {
           description = `has had no model activity for ${duration}${queuedSuffix}`;
-          remedy = `Check tt server turn ${input.worker_id}; run tt server interrupt ${input.worker_id} to cancel the turn (same session) or tt server interrupt ${input.worker_id} --or-restart if stuck.`;
+          remedy = `Check tt server turn ${input.worker_id}; run tt server interrupt ${input.worker_id} to cancel the turn (same session) or tt server interrupt ${input.worker_id} --or-restart to cancel or, if unconfirmed or unsupported, restart on the same session.`;
         }
       } else {
         description = `is busy with ${input.count} waiting · oldest ${duration}`;
@@ -422,11 +422,12 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
       const title = input.title && displayText(input.title, 160);
       const dedupe = { worker_id: input.worker_id, generation: input.generation,
         hold_reason: `attention:${input.kind}:${input.key}` };
-      if (!service.recordWorkerHold({ ...dedupe, cwd: input.cwd, body,
+      if (service.recordWorkerHold({ ...dedupe, cwd: input.cwd, body,
         keeper_attention: title ? `${body} Tool reported by the harness: ${title}` : body,
-        attention_worker: input })) {
-        service.rearmWorkerHoldDelivery(dedupe);
+        attention_worker: input }) !== null) {
+        return true;
       }
+      return service.rearmWorkerHoldDelivery(dedupe);
     },
     noticeHold(input) {
       if (service.recordWorkerHold({ ...input, body: heldWorkerNoticeText(input) }) !== null) return true;

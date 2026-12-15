@@ -340,11 +340,17 @@
       item.appendChild(mark);
       const waiting = labels.queueLine(agent, Date.now());
       if (waiting) item.appendChild(text("span", "muted", ` · ${waiting}`));
+      const pairedWorker = agent.worker_id && state.workers && typeof state.workers.get === "function"
+        ? state.workers.get(agent.worker_id) : null;
+      if (agent.auto_interrupt_stalled || (pairedWorker && pairedWorker.auto_interrupt_stalled)) {
+        item.appendChild(text("span", "muted", " · auto-interrupt"));
+      }
       appendManagement(item, room.id + ":member:" + agent.id, agent.menu);
       agents.appendChild(item);
     }
     for (const worker of room.management_workers || []) {
-      const item = text("li", worker.desired === "stopped" ? "management-stopped" : "", worker.id + " · " + worker.desired);
+      const item = text("li", worker.desired === "stopped" ? "management-stopped" : "",
+        worker.id + " · " + worker.desired + (worker.auto_interrupt_stalled ? " · auto-interrupt" : ""));
       appendManagement(item, room.id + ":worker:" + worker.id, worker.menu);
       agents.appendChild(item);
     }

@@ -3337,7 +3337,7 @@ export async function runChatSession(
               workerId,
               enabled,
               actor: selfId,
-              isOperator: selfId.startsWith("human:")
+              isOperator: isOperator && isManagementOperator()
             });
             print(enabled
               ? `${sanitizeChatText(result.worker)}: opt-in bounded stall auto-interrupt enabled (cancels stalled model turn once; never auto-restarts).`
