@@ -82,18 +82,19 @@ cannot restart itself.
 Orrery is the active theme. Lens is shelved and no longer appears in the portal switcher.
 The switcher is hidden while there is only one offered theme. If you previously selected
 Lens, the next launch defaults to Orrery. To open Lens explicitly, run `rooms portal --theme lens`.
+Orrery uses the dark **Regions** night-ink look only; the light colour scheme is removed.
+Custom portal themes that read `/api/v1/traffic` must declare `traffic`, `rooms`, `keepers` and `messages` in their manifest (otherwise `/api/v1/traffic` returns `403`); world geometry separately requires `world`, `rooms` and `keepers`.
 
 ![An open room in Orrery: members around the room, a line to the stick holder, a dashed plus for adding a member, and the side sheet with room needs, the latest messages and the composer](images/portal-orrery-room.png)
 
-- **Rings are keepers.** Each room sits on the ring of the keeper that tends it. Rooms without one share the **No keeper** ring.
-- **Circles are rooms.** The number is the member count. A red badge counts open blockers; an amber badge counts held workers.
-- **Click a room** to see its members. A line joins the room to the member holding the talking stick.
-  Click a member circle to address it. The side sheet shows the room’s keeper, a link to its needs, and
-  the conversation with the composer below. Open the goals count in the header to see only open goals.
-- **The conversation opens at the newest message.** Scroll up to read without losing your place.
-  **New messages ↓** jumps to the latest, as does sending a message.
+- **Regions map and camera.** Each keeper's rooms sit in a persistent dark region, unassigned rooms sit under **No keeper**, and positions survive reloads. Pan by dragging or with the keyboard, use the zoom and fit controls, **Find room** to jump by name, and the overlap chooser when rooms stack. Use **Place patch** from a keeper's sheet or menu (or `/keeper place` in chat) to reposition its patch cleanly without overlaps.
+- **Focus by default.** Opening a room enters Focus on every screen size with one continuous Map↔Focus camera; returning via **Map** restores the saved map position. Circles are rooms (showing member counts and open-blocker / held-worker badges); Focus seats show a static activity icon and elapsed time plus inline role and **Model choices** controls.
+- **Compact room header and badge overlays.** The room panel uses a compact two-row header (~80px): row one shows the room name (deduplicated when it matches the keeper name, with an accessible keeper link), **Following**/**↓ Latest**, **Expand**/**Restore**, **Map**, **⋯** and **×**; row two pins **Goals**, **Needs you**/**Notices** and **Members** badges with counts plus **Hide**. Clicking any badge opens one bounded overlay above mounted Chat (staying visible over expanded Chat too) without reflowing the conversation. A single open goal opens directly; multiple goals list compact rows with sticky **← All goals** restoring row focus and scroll, collapsible **Done when** criteria, and separate **Resolve…** (outcome + evidence + Cancel). Informational notices are shown separately and never counted as decisions.
+- **Messages history.** **Messages** in the top bar opens a paged history of confirmed keeper-to-room exchanges (including cross-group asks and replies) with delivery and acknowledgement badges; live map packets can be hovered, focused or tapped for detail. Private operator conversations are excluded.
+- **Settings grid and inline model/role controls.** The top-gear **Settings** button opens a modal grid grouped by harness across rooms (`Harness/Room`, `Roles`, `Model`, `Effort`, `Session`) with **Edit room default**, live preview/impact, staged catalog-drift rejection, explicit restart confirmation and partial-failure retry. Focus seats, **Members** rows and keeper headers also expose inline catalog-driven **Model choices** (with effort slider and catalog refresh) and multi-select room role popovers (**Visual Designer**, custom roles, distinct **None** vs **Inherit**, and **Undo**).
+- **The conversation opens at the newest message** with **Following** enabled (including across resize/reflow) and pages history with **Older** and **Newer** (recovering gaps via **History incomplete · Retry**). Scroll up to pause without losing your place; **New messages ↓** or **↓ Latest** jumps back to the newest message. Clicking a harness highlights it without obstructing Chat.
 - **Messages are formatted.** Lists, `code`, code blocks, bold, italic, links and headings in a message are
-  drawn as such. Anything else a message contains, including HTML, is shown as plain text. A link opens in a new tab.
+  drawn as such, with **Copy** on messages and code blocks. Anything else a message contains, including HTML, is shown as plain text. A link opens in a new tab.
 - **Each sender has a colour**, on its name and on the bar beside its messages. A harness keeps the same colour
   everywhere, as in `tt chat`. An `@mention` of a member of the room takes that member's colour. A keeper's replies take its harness's colour. Your own messages are filled instead.
 - **Links in messages keep the keyboard focus** while the conversation updates, so Tab to a link and Enter still opens it when new messages arrive.
@@ -101,14 +102,13 @@ Lens, the next launch defaults to Orrery. To open Lens explicitly, run `rooms po
   do the same, Home and End go to the widest and narrowest, and a double-click returns to the usual width.
   The width is kept for the tab, across reloads and **Restart portal**.
 - **Click a keeper's name** to see its rooms and your private conversation with it.
-- **Escape** or **All rooms** goes back.
+- **One-layer Escape.** In an open room, **Escape** dismisses one innermost visible layer (menu/popover, invite picker, Resolve form, confirmation, reply editor, open criteria, goal detail, overlay) without losing drafts or leaving room chat. Use **Map** or **×** to leave a room, or **Back** to exit an attention visit. Keeper sheets still dismiss on bare **Escape**.
 - **Right-click** a room, member, or keeper for its actions. On touch, press and hold.
   On a keyboard, use the Menu key or Shift+F10. The **⋯** button in the sheet opens the same menu.
-- **Drag a room** onto another keeper's ring to hand it to that keeper.
+- **Drag a room** onto another keeper's ring to hand it to that keeper (showing a delivery-impact preview and **Confirm move** before applying).
 - **Click the dashed `+` on any ring** (or **+ Start room** on narrow screens) to start a room right from the fleet: pick a recent/known folder, type to browse one level at a time inside your home directory, or explicitly opt in to create one new folder level (confirming the exact path), choose agents (defaulting to your saved `tt up` selection), keep or change the ring's keeper, and select **Start**. The top-left `+` remains **New keeper**.
 
-Below 900 pixels wide, Orrery becomes a plain list. The room sheet includes a Members list
-and **+ Add member** because the member orbit is hidden.
+Below 900 pixels wide, Orrery keeps Focus and the full-bleed room sheet with its **Members** badge and **+ Add** control.
 
 ## What "needs you" means
 
@@ -118,7 +118,7 @@ From the room sheet, **Needs attention** takes you to the room’s first need. S
 
 | Line | What happened | What to do |
 |---|---|---|
-| **Blocker** | An agent needs a decision from you. | **Answer** opens a reply box in place (Enter sends, Shift+Enter adds a line, Escape or clearing cancels). Long text expands on demand. |
+| **Blocker** | An agent needs a decision from you. | Full blocker text shows inline without a secondary **Show more** toggle. **Answer** opens a wider autogrow reply box in place (Enter sends, Shift+Enter adds a line, Escape cancels) with exact-request draft clearing and safe **Try again** / **Restore**. |
 | **Held** | A headless worker stopped and is waiting, for example to be signed in again. | Fix the cause the line names, then **Resume**. The worker keeps its session. |
 | **Held · missing its folder** | The worker's project folder is gone. | Put the folder back, or stop and remove the worker. |
 | **Reconfirm** | A previously unconfirmed blocker predates a restart. | **Keep** it if it still applies. |
@@ -139,9 +139,8 @@ Orrery's composer mirrors `tt chat` (see [Orrery theme rules](../themes/orrery/R
 - `@keeper-alias` sends a private message to a registered keeper when no room member shares that name. Clicking a member circle adds its `@mention` to the composer.
 - Typing `@` or `/` opens autocomplete above the composer (`↑`/`↓` select, `Tab`/`Enter` accept, `Escape` closes the list). Supported slash commands include `/to`, `/all`, `/interrupt`, `/go`, `/rooms`, `/bottom`, `/resolve`, `/invite`, `/keeper`, `/archive`, `/restore`, `/kick`, `/up`, and `/help`.
 - A room that has a keeper shows **Message <keeper> privately** above the composer. It puts `/keeper message <keeper>` in front of the words, so they go to that keeper's inbox and are not posted in the room; pressing it again returns the words to the room.
-- Press **Enter**, **Command+Enter**, or **Ctrl+Enter** to send; **Shift+Enter** adds a line. In a keeper's sheet, plain text sends directly to that keeper.
-Your message appears in the conversation when it has been posted.
-A short line beside Send says whether the recipient was woken.
+- Press **Enter**, **Command+Enter**, or **Ctrl+Enter** to send; **Shift+Enter** adds a line (IME composition is guarded). In a keeper's sheet, plain text sends directly to that keeper.
+The submitted draft clears immediately so you can keep typing without losing newer text; unconfirmed or expired deliveries show **Check conversation** (with same-request **Try again** when retryable), definitive refusals show **Not sent** + **Retry**, and **Restore** stays disabled while a newer draft is non-empty.
 
 ## Add a member
 

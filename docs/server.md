@@ -166,6 +166,7 @@ held:
 | `resume_failed` | The harness rejected resuming the recorded conversation (or a live reconnect failed). Starting fresh drops saved conversation context: use `tt server restart <worker> --fresh` when you want a new conversation. |
 | `bootstrap_failed` | Check `tt server approvals` and the worker’s permission settings. Once the worker can join, run `tt server restart <worker> --fresh`. To keep the saved conversation after an enrolment turn that was cut short, run `tt server resume <worker>`: the resumed session is prompted to join again. |
 | `folder_missing` | The worker's folder is gone; the record is kept. Restore the folder and the server starts it again, or stop and remove the worker. |
+| `protocol_error` (`held: configured model unavailable`) | Set for Grok/Antigravity ACP workers when `rpc.pin_unavailable` is true. Model switches are refused while held and the worker is never removed automatically: check `tt server status` for the configured model, restore its availability before running `tt server resume <worker>`, or if permanently unavailable leave the worker held (preserving its records) and start a separate worker. |
 
 ### Tool time and waiting input
 
@@ -203,6 +204,14 @@ restarts, or interrupts a worker automatically. For waiting input, the keeper
 can recommend `tt server steer <worker> "<message>"` or
 `tt server interrupt <worker>` when urgent, or `tt server restart <worker>` if
 stuck to resume the same native session.
+
+### Idle-room checks and overdue-blocker sweeps
+
+The server monitors open rooms with open goals for stalls and open blockers for overdue dispositions on its normal tick:
+
+- **Idle-room checks**: When an open room with open goals makes no progress for 15 minutes, the server wakes the room's current liaison (`room_idle_check`). If another 15 minutes pass without progress (or when no liaison is live or the wake fails), the server escalates once to the room's designated keeper. If every open goal is genuinely waiting on unchanged human decisions, the room can record `tt room idle-wait --episode <key> --goals <G1,...> --blockers <B1,...> "<reason>"` so silent rechecks pause while the wait remains visible in chat, `/goals`, and `tt room brief`.
+- **Overdue-blocker sweep**: Any blocker left open past 15 minutes triggers one combined recheck to the room's designated keeper, and `tt keeper inbox` lists overdue open blockers (`overdue_blockers`). After asking the operator, the operator or designated keeper can defer reminders with `tt blocker wait <B<N>> --until <duration|ISO> --asked-operator "<reason>"` (or `/blockers wait` in chat); the blocker stays open and the wait reason is visible only to the operator shell and the designated keeper. Blockers raised before upgrading to `0.52.0` do not trigger overdue reminders.
+- Both intervals restart after a room is reopened, resumed, restored, or moved, and stay quiet on both ends of a move until it finishes.
 
 ### Running, held and stale workers
 
@@ -359,8 +368,14 @@ controls. Codex sends changes on the next new turn and requires harness
 evidence before marking a change applied. No prompt is sent to force that
 turn. Stopped, held and external sessions are skipped. Plans never restart
 workers, switch providers outside the current policy or create sessions.
-A replacement generation invalidates a queued plan. The single-worker
-`tt server model` command retains its separate explicit restart confirmations.
+A replacement generation invalidates a queued plan.
+
+For a single worker, `tt server model <worker>` shows the thread, last-turn, and configured models plus the live model list, and `tt server model <worker> <model>|--default|--cancel [--mode next-turn|restart|fresh] [--yes]` queues, resets, or cancels a switch (`restart` and `fresh` require `--yes`; `fresh` starts a new conversation). Per-harness timing and gates:
+
+- **Claude, Grok, and Antigravity**: switch a running session **Now** when idle. Antigravity still rejects `--model` at worker add; switch its model after it starts.
+- **Codex**: applies model and effort changes on the next new turn (`next-turn`) and requires harness evidence before marking applied.
+- **OpenCode**: takes `provider/model` with the default variant only; live switches are restricted to providers permitted by the worker's OAuth subscription policy.
+- Model switching is not available on Windows.
 
 ### Reload model choices
 
@@ -387,7 +402,9 @@ support it. Repeat with `--confirm ID` after inspecting the preview. Use
 one account, so check the exceptions before confirming.
 
 Catalogs come from each running harness on start and resume. Codex also
-refreshes its model list after 15 minutes when idle. Its effort choices and
+refreshes its model list after 15 minutes when idle, fenced by session and
+account, giving reloads time to verify the account and distinguishing reload
+failures from valid empty catalogs while keeping prior choices visible. Its effort choices and
 default come from the model list. Antigravity only supports effort when the
 live model IDs and configuration options prove a matching combination.
 Its independent effort reset is unavailable. Claude, Grok and OpenCode

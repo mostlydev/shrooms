@@ -92,7 +92,11 @@ Wait for the join to appear in chat, then send your task.
 | `rooms move ../new-checkout` | Move the current room to another checkout and carry its logbook. |
 | `rooms room brief` | Read the room’s latest handoff, blockers, and recent messages. |
 | `rooms server status` | See worker generations, desired states, and holds. |
+| `rooms server models <worker>` | Inspect live model/effort catalogs, or preview and confirm model/effort changes across sessions. |
 | `rooms server steer <worker> <text>` | Send a new direction to a headless worker. In chat, use `/worker steer <worker> <text>`. |
+| `rooms keeper inbox` | Read a registered keeper session's unacknowledged notices, visitor replies, delivery gaps, and overdue blockers. |
+| `rooms blocker wait <B<N>> --until 2h --asked-operator "…"` | Defer overdue reminders for an open blocker after asking the operator. |
+| `rooms room detach <room> <agent_id>` | Remove a foreign-hosted managed member from this room without stopping its worker. |
 | `rooms gc --dry-run` | See which old records and legacy backups could be removed. `rooms gc` removes them. |
 | `rooms update` | Update an installed copy. Reopen any running chat or agent sessions afterwards. |
 
@@ -102,9 +106,10 @@ In chat, address an agent with `@name`. The commands you will use most:
 |---|---|
 | `/rooms` | Switch rooms. Press `m` on a room for its actions. Archived rooms have their own group. |
 | `/who` | See members and worker status. `/who actions` manages them. |
-| `/blockers` | Answer decisions the room needs from you. |
+| `/blockers` | Answer decisions the room needs from you. Use `/blockers wait` to defer overdue reminders. |
+| `/model` | Inspect worker model/effort catalogs and preview or confirm changes across sessions. |
 | `/handoff` | Read the room’s logbook. |
-| `/keeper` | See the room’s keeper. `/keeper actions` unassigns it. |
+| `/keeper` | See the room’s keeper. `/keeper set` previews moves; `/keeper place` moves map patches; `/keeper inbox` shows routing guidance. |
 | `/archive`, `/restore`, `/delete` | Close and archive a room, restore it, or delete it and its history. |
 | `/help` | List every chat command. |
 
@@ -118,11 +123,13 @@ rooms portal
 
 ![The portal: rooms on their keepers' rings, each member's state on its room, and one decision waiting for you.](docs/images/portal-orrery.png)
 
-- See which rooms are waiting on you, and answer a blocker or resume a held worker in place.
+- See every keeper region on the dark **Regions** map, inspect **Messages** traffic history, and open Focus directly on any room.
+- Use the compact room header's **Goals**, **Needs you** / **Notices**, and **Members** badges to inspect room work without leaving Chat, and answer blockers or resume held workers in place.
+- Edit room roles and model/effort choices inline or across harnesses from the top-gear **Settings** grid.
 - Message a room, one member, or its keeper privately.
 - Start a room from the dashed plus on a ring, or add a headless member to an existing room.
-- Start a keeper on the rooms server, or open one in Claude or Codex desktop.
-- Close or delete a whole room in one step, restore it, and stop or remove workers.
+- Start a keeper on the rooms server, place its map patch, or open one in Claude or Codex desktop.
+- Close or delete a whole room in one step, restore it, detach foreign-hosted members, and stop or remove workers.
 
 Run it from your own terminal. Orrery is the active portal theme. Lens is shelved for now and remains available only with `--theme lens`.
 [Portal guide](docs/portal.md)

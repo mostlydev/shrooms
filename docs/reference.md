@@ -58,6 +58,8 @@ tt keeper set <alias> [--in ROOM] | show [--in ROOM] | clear [--in ROOM]
 tt keeper set <alias> --set SET | show --set SET | clear --set SET
 tt msg reply <request-id> <body...> [--stdin]             # answer a visitor's question
 tt room adopt [path] [--name NAME]                        # declare an existing nested room, keeping its id
+tt room detach <room> <agent_id> [--confirm TOKEN]        # remove a foreign-hosted member without stopping its worker
+tt room idle-wait --episode <key> --goals <G1,...> --blockers <B1,...> <reason>  # pause silent idle rechecks while waiting on unchanged human decisions
 tt room remove [room] [--confirm TOKEN]                   # close and delete a room and its declaration
 tt join [path] [--in ROOM] [--force-new]                  # join the room for path (--force-new is deprecated)
 tt leave [path]                                           # leave the room for path
@@ -68,7 +70,7 @@ tt state [path] [--all]                                   # compact room state; 
 tt health [path] [--verbose|--all]                        # concise safety/action check
 tt status [path] [--verbose|--all]                        # alias for health
 tt status <set> | tt status --set <set> [--json]          # read-only live view of every room in a saved set
-tt events [path] [--all] [--after N] [--limit N] [--wait|--follow] [--event TYPE[,TYPE]] [--target self|any|agent]
+tt events [path] [--all] [--after N] [--limit N] [--wait|--follow] [--read] [--event TYPE[,TYPE]] [--target self|any|agent]
 tt chat [path] [--in ROOM] [--history N] [--events] [--fullscreen] [--mouse|--no-mouse] [--theme lantern|tide|dusk]
 tt up [--agents claude,codex,grok,agy,opencode [--save [--room]] | --choose] [--path DIR] [--in ROOM] [--new-tab|--new-workspace] [--print] [--timeout 120s] [--json] # experimental Herdr/tmux launcher
 tt up --headless [DIR] [--path DIR] [--agents claude,codex,grok,agy,opencode] [--prefix NAME] [--restricted] [--print] [--json] # headless workers on the rooms server
@@ -107,7 +109,8 @@ tt handoff clear [--in ROOM]                              # clear the active roo
 tt handoff export <new-directory> [--in ROOM] [--snapshot ID] # write CONTEXT.md and separate per-member Markdown files to a new directory
 tt handoff import <directory> [--in ROOM]                 # import an exported handoff bundle into this room
 tt blocker add <facts and question> [--goal G<N>] [--stdin] [--in ROOM]  # raise a decision for the room
-tt blocker list [--all] [--in ROOM]                        # open items by default
+tt blocker list [--all] [--in ROOM]                        # open items by default (includes age and wait state)
+tt blocker wait <B<N>> --until <duration|ISO> --asked-operator "<reason>" [--in ROOM]  # defer overdue reminders after asking the operator
 tt blocker withdraw <id> <reason> [--stdin] [--in ROOM]    # clear a stale item
 tt msg send room --resolves <id> <answer>                  # close an item from inside
 tt room send <room> --resolves <id> <answer> [--stdin]     # close an item without joining
@@ -115,6 +118,10 @@ tt install <harness...|herdr> | --all [--print] [--copy] [--link] [--replace] [-
 tt uninstall <harness...|agents|herdr> | --all | --shared [--print]
 tt update [--print] [--manager npm|pnpm|yarn|bun]
 tt server status | approvals [show <approval-id>] | logs [--lines N]
+tt server model <worker> [<model>|--default|--cancel] [--mode next-turn|restart|fresh] [--yes]
+tt server models (<worker> | --harness H) [--model ID] [--effort LEVEL] [--reset-model] [--reset-effort] [--except W1,W2] [--retry OLD] [--confirm NEW]
+tt server models <worker> --refresh-catalog
+tt server models --result ID
 tt server gc --dry-run
 tt server add <worker> --harness claude|codex|grok|agy|opencode --cwd PATH [options]
 tt server pause|resume|stop|remove <worker>
@@ -257,10 +264,10 @@ choose explicitly (`--pane` refuses outside a pane host). The command refuses
 when the room is closing, down, or closed, or when that harness already has a
 live member or an active/starting headless worker in the room.
 
-In chat, use `/invite <harness>` to invite directly, or choose **Invite…** in
+In chat, use `/invite <harness> [--model M] [--headless | --pane] [--restricted]` to invite directly, or choose **Invite…** in
 `/members` and select a harness. The invite starts immediately using the same
-pane or headless selection as the CLI. Headless invites use the CLI default
-permissions. Use the CLI if you need to choose the mode, model, or permissions.
+pane or headless selection as the CLI unless overridden by `--headless` or `--pane`.
+Headless Grok workers accept `--model`; Antigravity still rejects `--model` at add (switch its model after it starts).
 
 ### Saved sets
 
@@ -683,8 +690,10 @@ asked outside those rooms. It excludes private operator conversations. It reads 
 The wait checks at 500 ms intervals plus database and process-check time.
 After reading each item, use `tt ack <token>` and read again if `has_more` is true.
 Check later corrections and current blocker state before acting. A delayed push with
-the same token represents the same work. Check failed pushes through `tt room brief`
-and `tt room replies`. In human chat, `/keeper inbox` shows routing and receipt guidance.
+the same token represents the same work. `tt keeper inbox` also reports `delivery_gaps`
+(failed pushes per room) and `overdue_blockers` (open blockers past the 15-minute recheck
+threshold). Check failed pushes through `tt room brief` and `tt room replies`. In human
+chat, `/keeper inbox` shows routing and receipt guidance.
 
 A working Desktop session can appear as `notLoaded` on the supported control socket.
 Use inbox catch-up at tool boundaries even when no notification arrives. If an operator
@@ -723,9 +732,11 @@ naming them and `rooms keeper unregister <alias>` for the operator shell.
 `--json` prints `{ "keepers": [...] }` with `alias`, `agent_id`, `harness`,
 `transport`, `reachable`, `last_acknowledged_at`, `rooms` (`room_id`, `path`,
 `name`) and `sets`. In chat, `/keeper list` prints the same lines and
-`/keeper set` without an alias opens a picker: ↑/↓ choose, Enter designates the
-inbox for the current room, `u` on an unreachable inbox asks `y` to unregister
-it, Esc closes.
+`/keeper set` without an alias opens a picker: ↑/↓ choose, Enter previews the
+move (listing pending deliveries that will fail and in-flight deliveries staying
+with the previous keeper), `y` confirms the move (stale moves are rejected if the
+keeper or pending deliveries changed), `u` on an unreachable inbox asks `y` to
+unregister it, and Esc closes.
 
 #### Set keeper (`rooms keeper set <alias> --set <set>`)
 
@@ -1245,8 +1256,9 @@ it. Scrolling, selection, and copying stay with the terminal.
 | `/restore [room]` | Restore an archived room, or choose from the archive |
 | `/delete [room]` | Open **Delete room** for the named room. One confirmation lists the workers that are stopped and removed, the other members that are removed, and the history that cannot be brought back |
 | `/who actions [member-or-worker]` | Open the room's member and worker actions |
-| `/keeper [list\|set [alias]\|clear\|start <alias>\|stop <alias>\|restart <alias>\|rename <alias> <new-alias>]` | Show this room's keeper. `list` prints every registered inbox and marks the ones the server runs. `start <alias> [--restricted\|--full] [--no-remote]` starts a Claude keeper on the server, `stop` ends it and removes its inbox, `restart` restarts it in the same session, and `rename` renames any keeper with its rooms and conversation carried over. `set <alias>` designates one; `set` alone opens a picker that marks the current keeper and labels unreachable inboxes: ↑/↓ choose, Enter designates, `u` then `y` unregisters an unreachable inbox, Esc closes. `clear` removes the designation |
-| `/invite [harness]` | Add a harness to this room. With no harness, open the picker. Uses a pane in Herdr or tmux and starts headless elsewhere |
+| `/keeper [list\|set [alias]\|clear\|place [<alias> <x> <y>]\|inbox\|start <alias>\|stop <alias>\|restart <alias>\|rename <alias> <new-alias>]` | Show this room's keeper. `list` prints every registered inbox and marks the ones the server runs. `place` lists keeper map patches or moves `<alias>` to `<x> <y>` (refusing overlaps and stale maps). `inbox` explains keeper routing and acknowledgement. `start <alias> [--restricted\|--full] [--no-remote]` starts a Claude keeper on the server, `stop` ends it and removes its inbox, `restart` restarts it in the same session, and `rename` renames any keeper with its rooms and conversation carried over. `set <alias>` previews pending/in-flight deliveries and asks `y` to confirm (rejecting stale moves); `set` alone opens a picker that marks the current keeper and labels unreachable inboxes (`u` then `y` unregisters an unreachable inbox, Esc closes). `clear` previews and removes the designation |
+| `/invite [harness] [--model M] [--headless\|--pane] [--restricted]` | Add a harness to this room. With no harness, open the picker. Uses a pane in Herdr or tmux and starts headless elsewhere unless `--headless` or `--pane` is given |
+| `/model (<worker> \| --harness H) [options]`, `/model --result ID` | Inspect live model/effort catalogs and pins, or preview and confirm model/effort changes across sessions with Tab completion (same options as `tt server models`, operator-only) |
 | `/kick [--force] <agent> [reason]` | Remove one exact ID or unique prefix from the room. Live or unconfirmed processes require `--force`; consoles cannot be kicked. A kicked native session cannot rejoin this room. Use `/kick --stop <agent>` to preview and confirm a stop |
 | `/events` | Toggle turn and handoff events, hidden by default |
 | `/gc [apply\|vacuum]` | Preview profile cleanup, apply it, or apply it and compact the databases |
@@ -1254,7 +1266,7 @@ it. Scrolling, selection, and copying stay with the terminal.
 | `/older` | Print an earlier page of saved messages; in fullscreen, scroll into older history |
 | `/clear` | Clear the pane and remember a resume marker for this human in this room |
 | Ctrl+V, `/attach <file>` | Attach an image: Ctrl+V reads the clipboard (macOS `osascript`; Linux `wl-paste` or `xclip`), and a pasted or dragged-in image path does the same. The draft shows `[Image #N]`; delete the marker to drop the image. See [Images](#images) |
-| `/blockers` | Use ↑/↓ to select and read a blocker below the list, Page Up/Page Down to scroll its text, and Enter to draft a resolution. In a short terminal, Enter opens the reader, `r` drafts a resolution, and Esc returns to the list. |
+| `/blockers [wait <B<N>> --until <duration\|ISO> --asked-operator "<reason>"]` | Use ↑/↓ to select and read a blocker below the list (showing age and wait state), Page Up/Page Down to scroll its text, and Enter to draft a resolution. In a short terminal, Enter opens the reader, `r` drafts a resolution, and Esc returns to the list. `/blockers wait` defers overdue reminders after asking the operator without closing or hiding the blocker |
 | `/roles` | Edit roles: arrows select, Space toggles, Tab switches room assignments / harness defaults, Enter applies, Esc closes (confirms a draft). `e` edits a role, `n` adds one, `i` edits project instructions, `p` previews, `v` lists notifications, `?` shows all keys. `/roles set <agent|harness> <roles|none|clear>` and `/roles default <harness> <roles|none|clear>` work as text. For Antigravity, `agy` and `antigravity` name the same harness. An exact `agy:<id>` assignment applies only to that session |
 | `/set [name]` | Live view of a saved set (see [Set status](#set-status-rooms-status-set)): open set goals + rollup (`g` opens the scrollable set-goals view), ↑/↓ select a room, Enter opens it, Esc closes. Without a terminal, prints the same text as `rooms status <set>` |
 | `/goals [all]` | List this room's open goals (or all goals with `all`), including any `→ SG<N>` set-goal link |
