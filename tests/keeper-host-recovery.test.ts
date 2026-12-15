@@ -1485,6 +1485,64 @@ describe("single legacy keeper notice review", () => {
     return { ...h, caller, seq, other, close, key };
   }
 
+  test.each(["attempted_at", "error"])("a different %s restores the gap and needs a separate review", async field => {
+    const { service: s, caller, seq, roomId } = await fixture();
+    const mark = (proof: string) => s.keeperNotice(caller, seq, proof);
+    const first = mark(s.keeperNotice(caller, seq).fingerprint);
+    expect(s.getRoomKeeper(roomId)?.failed).toBe(2);
+    s.db.prepare(`UPDATE keeper_deliveries SET ${field} = ? WHERE event_seq = ?`).run("changed", seq);
+    expect(s.getRoomKeeper(roomId)?.failed).toBe(3);
+    const inbox = s.keeperInboxCatchUp(caller);
+    expect(inbox.delivery_gaps?.legacy_failed_notices).toBe(3);
+    expect(inbox.reviewable_notices).toContainEqual({ event_seq: seq, event_type: "goal_closed" });
+    expect(() => mark(first.fingerprint)).toThrow(/changed/);
+    const next = s.keeperNotice(caller, seq);
+    expect(next.reviewed_at).toBeNull();
+    const second = mark(next.fingerprint);
+    expect(second.reviewed_at).toBeTruthy();
+    expect(mark(next.fingerprint)).toEqual(second);
+    expect(s.getRoomKeeper(roomId)?.failed).toBe(2);
+    expect(s.db.prepare("SELECT fingerprint FROM keeper_notice_reviews WHERE event_seq = ? ORDER BY rowid").all(seq))
+      .toEqual([{ fingerprint: first.fingerprint }, { fingerprint: second.fingerprint }]);
+  });
+
+  test.each(["type", "evidence"])("rejects contradictory event %s even with an otherwise matching closed goal", async field => {
+    const { service: s, caller, seq, other } = await fixture();
+    const proof = s.keeperNotice(caller, seq).fingerprint;
+    if (field === "type") {
+      s.db.prepare("UPDATE room_events SET event_type = 'blocker_added' WHERE event_seq = ?").run(seq);
+    } else {
+      s.db.prepare("UPDATE room_events SET payload_json = json_set(payload_json, '$.evidence', 'different') WHERE event_seq = ?").run(seq);
+    }
+    expect(s.keeperInboxCatchUp(caller).reviewable_notices).toEqual([{ event_seq: other, event_type: "goal_closed" }]);
+    expect(() => s.keeperNotice(caller, seq)).toThrow(/No matching/);
+    expect(() => s.keeperNotice(caller, seq, proof)).toThrow(/No matching/);
+  });
+
+  test("reattaching the same keeper session invalidates its earlier inspection", async () => {
+    const { service: s, caller, seq, live, key, pidKey, endpointFor, callerFor } = await fixture();
+    const proof = s.keeperNotice(caller, seq).fingerprint;
+    const started = "Mon Dec 14 02:00:00 2026";
+    live.delete(key);
+    live.add(pidKey(9202, started));
+    s.registerKeeper({ alias: "review", agent_id: KEEPER_A, endpoint: endpointFor(THREAD_A, 9202, started) });
+    const replacement = callerFor(KEEPER_A, THREAD_A, 9202, started);
+    expect(() => s.keeperNotice(replacement, seq, proof)).toThrow(/changed/);
+    const fresh = s.keeperNotice(replacement, seq);
+    expect(fresh.reviewed_at).toBeNull();
+    expect(s.keeperNotice(replacement, seq, fresh.fingerprint).reviewed_at).toBeTruthy();
+  });
+
+  test("a different host cannot inspect or mark even with identical session and process metadata", async () => {
+    const { service: s, caller, seq, dataDir } = await fixture();
+    const proof = s.keeperNotice(caller, seq).fingerprint;
+    const remote = new TalkingStickService({ dataDir, hostId: "other-host", processLivenessChecker: () => "alive" });
+    cleanup.push(() => remote.close());
+    expect(() => remote.keeperNotice(caller, seq)).toThrow(/No matching/);
+    expect(() => remote.keeperNotice(caller, seq, proof)).toThrow(/No matching/);
+    expect(s.keeperNotice(caller, seq).reviewed_at).toBeNull();
+  });
+
   test("only the inspected closure leaves actionable counts, without ACK, replay or losing failure history", async () => {
     const h = await fixture();
     const { service: s, caller, seq, other } = h;

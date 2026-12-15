@@ -1309,7 +1309,7 @@ const migrations: Migration[] = [
     id: 68,
     name: "keeper_notice_reviews",
     up: `CREATE TABLE keeper_notice_reviews (
-      event_seq INTEGER PRIMARY KEY REFERENCES keeper_deliveries(event_seq) ON DELETE CASCADE,
+      event_seq INTEGER NOT NULL REFERENCES keeper_deliveries(event_seq) ON DELETE CASCADE,
       inbox_id TEXT NOT NULL,
       agent_id TEXT NOT NULL,
       harness_session_id TEXT NOT NULL,
@@ -1318,7 +1318,8 @@ const migrations: Migration[] = [
       attempted_at TEXT,
       error TEXT,
       fingerprint TEXT NOT NULL,
-      reviewed_at TEXT NOT NULL
+      reviewed_at TEXT NOT NULL,
+      PRIMARY KEY (event_seq, fingerprint)
     );`
   }
 ];

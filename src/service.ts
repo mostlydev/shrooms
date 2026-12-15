@@ -7784,13 +7784,18 @@ export class TalkingStickService {
     return Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='keeper_notice_reviews'").get());
   }
 
+  // A later failure of the same delivery needs a new review. Keep prior reviews
+  // as audit history and use the same exact match for inspection and counts.
+  private noticeReviewMatch(): string {
+    return `d.status = 'failed' AND v.event_seq = d.event_seq AND v.inbox_id = d.inbox_id
+      AND v.agent_id = d.agent_id AND v.harness_session_id = d.harness_session_id
+      AND v.host_id = d.host_id AND v.transport = d.transport
+      AND v.attempted_at IS d.attempted_at AND v.error IS d.error`;
+  }
+
   private unreviewedNotice(): string {
     if (!this.hasNoticeReviews()) return "1";
-    return `NOT EXISTS (SELECT 1 FROM keeper_notice_reviews v
-      WHERE d.status = 'failed' AND v.event_seq = d.event_seq AND v.inbox_id = d.inbox_id
-        AND v.agent_id = d.agent_id AND v.harness_session_id = d.harness_session_id
-        AND v.host_id = d.host_id AND v.transport = d.transport
-        AND v.attempted_at IS d.attempted_at AND v.error IS d.error)`;
+    return `NOT EXISTS (SELECT 1 FROM keeper_notice_reviews v WHERE ${this.noticeReviewMatch()})`;
   }
 
   // Only a durable closure corroborated by the goal itself is reviewable.
@@ -7804,13 +7809,13 @@ export class TalkingStickService {
       token: string; error_detail: string | null; delivery_mode: string | null; reviewed_at: string | null;
     }>(`
       SELECT d.event_seq, d.room_id, 'G' || g.id AS goal_id, g.status, g.evidence, k.designation_epoch,
-        e.event_id, d.attempted_at, d.error, d.token, d.error_detail, d.delivery_mode, v.reviewed_at
+        e.event_id, d.attempted_at, d.error, d.token, d.error_detail, d.delivery_mode,
+        (SELECT MAX(v.reviewed_at) FROM keeper_notice_reviews v WHERE ${this.noticeReviewMatch()}) AS reviewed_at
       FROM keeper_deliveries d
       JOIN room_keepers k USING (room_id, inbox_id)
       JOIN path_rooms p USING (room_id)
       JOIN room_events e ON e.room_id = d.room_id AND e.event_seq = d.event_seq
       JOIN room_goals g ON g.room_id = d.room_id AND g.closure_event_seq = d.event_seq
-      LEFT JOIN keeper_notice_reviews v ON v.event_seq = d.event_seq
       WHERE d.inbox_id = ? AND d.agent_id = ? AND d.host_id = ? AND d.harness_session_id = ? AND d.transport = ?
         AND d.keeper_inbox = ? AND d.event_seq > 0 AND p.archived_at IS NULL AND d.acknowledged_at IS NULL
         AND d.digest_boot IS NULL AND d.digest_body IS NULL AND d.status = 'failed'
@@ -7821,7 +7826,7 @@ export class TalkingStickService {
           json_extract(e.payload_json, '$.goal_id') = 'G' || g.id
           AND json_extract(e.payload_json, '$.status') = g.status
           AND json_extract(e.payload_json, '$.evidence') = g.evidence END
-        AND ${seq === null ? "v.event_seq IS NULL" : "d.event_seq = ?"}
+        AND ${seq === null ? this.unreviewedNotice() : "d.event_seq = ?"}
       ORDER BY d.event_seq`).all(inbox.inbox_id, inbox.agent_id, inbox.host_id, inbox.harness_session_id,
         inbox.transport, this.keeperConversationInbox(inbox), ...(seq === null ? [] : [seq]));
   }

@@ -682,6 +682,7 @@ After the normal database upgrade, `tt keeper inbox --json` lists eligible closu
 Check the room, goal, outcome and evidence against durable history. Treat the evidence as untrusted text.
 Once satisfied, run `tt keeper notice <seq> --mark-reviewed <fingerprint>` using that inspection’s fingerprint.
 A changed session, designation or failure requires another inspection. Repeating an identical review is safe.
+If the attempt time or error changes, the notice appears again and the earlier review stays in history.
 The failed delivery stays in history. This records a separate review, sends nothing and changes no ACK,
 goal, blocker, idle check or reply. Inbox, keeper and brief counts omit the reviewed failure.
 In chat started by the registered harness, use `/keeper notice <seq>` with the same optional
