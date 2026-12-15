@@ -88,13 +88,18 @@ button:disabled, textarea, input { cursor: default; color: var(--muted); }
 /* A choice that is off reads as off: dimmed, with a dashed outline. */
 button:disabled { opacity: 0.55; border-style: dashed; }
 
-textarea, input {
+textarea, input, select {
   font: inherit;
   color: var(--ink);
-  background: transparent;
+  background: var(--bg);
   border: 1px solid var(--line);
   border-radius: 0.4rem;
   padding: 0.35rem 0.6rem;
+  max-width: 100%;
+}
+
+textarea, input {
+  background: transparent;
   width: min(100%, 24rem);
 }
 
@@ -147,4 +152,90 @@ li { margin: 0.35rem 0; }
 .management-stopped {
   border: 1px dashed currentColor;
   padding-inline: .35rem;
+}
+
+.model-inline-btn {
+  margin-inline-start: 0.35rem;
+  font-size: 0.9rem;
+}
+
+.model-editor, .model-panel, .model-group {
+  display: grid;
+  gap: 0.5rem;
+  margin-block: 0.45rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+}
+
+.model-controls, .model-group-head, .model-group-controls, .model-footer, .model-drift {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.65rem;
+}
+
+.model-field {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  max-width: 100%;
+}
+
+.model-row {
+  display: grid;
+  gap: 0.3rem;
+  padding-block: 0.4rem;
+  border-top: 1px solid var(--line);
+}
+
+.model-row:first-child {
+  border-top: 0;
+  padding-top: 0;
+}
+
+.model-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 0.5rem;
+}
+
+.model-drift {
+  padding: 0.45rem 0.6rem;
+  border: 1px solid var(--mark);
+  border-radius: 0.4rem;
+}
+
+.model-error {
+  color: var(--mark);
+  font-weight: 600;
+  margin: 0;
+}
+
+.model-outcome {
+  margin: 0;
+}
+
+.model-outcome.is-applied {
+  font-weight: 600;
+}
+
+.model-outcome.is-queued {
+  color: var(--muted);
+}
+
+.model-outcome.is-failed {
+  color: var(--mark);
+  font-weight: 600;
+}
+
+.model-list {
+  display: grid;
+  gap: 0.35rem;
+}
+
+.model-note {
+  margin: 0;
 }
