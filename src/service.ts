@@ -9051,7 +9051,7 @@ export class TalkingStickService {
     try {
       const keeper = this.verifiedRegisteredKeeper(input);
       if (!keeper || keeper.row.host_id !== this.hostId) {
-        throw new ProtocolError("invalid_input", "Read this inbox from its registered keeper session.");
+        throw new ProtocolError("invalid_input", "Read this inbox from its registered keeper session. Check rooms keeper list for an unreachable registration and recovery steps.");
       }
       const rows = this.keeperCatchUpRows(keeper.row, limit + 1);
       const items = rows.slice(0, limit).map(row => {
