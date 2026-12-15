@@ -1289,6 +1289,16 @@ test.skipIf(process.platform !== "darwin")("G26 scratch Codex keeper: portal sta
   };
   const history = async () => JSON.parse((await rawRequest(portal.port, { headers, path: "/api/v1/keepers/atlas/messages" })).body);
   expect(await post("start", { harness: "codex" })).toMatchObject({ status: "sign_in_needed" });
+  const cwd = JSON.parse(store.worker("keeper-atlas")!.spec_json).cwd;
+  const unexpected = path.join(cwd, "unexpected");
+  fs.writeFileSync(unexpected, "");
+  const refused = await rawRequest(portal.port, { method: "POST", path: "/api/v1/actions/keeper.start", headers,
+    body: JSON.stringify({ request_id: "tampered-profile", args: { alias: "atlas", harness: "codex", full: false }, confirmed: true }) });
+  expect(refused.status).toBe(400);
+  expect(JSON.parse(refused.body)).toMatchObject({ ok: false, code: "invalid_input", message: expect.stringContaining("intact private profile") });
+  expect(refused.body).not.toContain(cwd);
+  expect(store.worker("keeper-atlas")?.hold_reason).toBe("auth_required");
+  fs.unlinkSync(unexpected);
   // A synthetic provider, no sign-in. A real disposable child gives the portal independent process evidence.
   const adapter = new FakeAdapter("codex");
   adapter.start = async (spec, generation, spawned) => {

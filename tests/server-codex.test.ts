@@ -1,3 +1,5 @@
+import { CodexKeeperSession } from "../src/server/adapters/codex-keeper-session.js";
+import { CodexKeeperTurn } from "../src/server/adapters/codex-keeper-turn.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -541,3 +543,31 @@ test("reports session_update for non-tool notifications, thread-scoped updates, 
   expect(JSON.stringify(activity)).not.toContain("unattributed-secret");
   expect(events.filter(event => event.type === "request_refused")).toHaveLength(3);
 });
+
+test.each(["thread/closed", "thread/status/changed", "error", "turn/completed"])(
+  "keeper aborts the pending answer on %s without ordinary catalog recovery", async method => {
+    const f = fixture();
+    const handle = await f.start();
+    const threadId = handle.sessionId()!;
+    // Use the fixture RPC connection with an already submitted private turn.
+    const session = new CodexKeeperSession(f.spec, async () => { throw new Error("unexpected RPC"); });
+    const pending = new CodexKeeperTurn(threadId, "question");
+    pending.accept("active", () => true);
+    Object.assign(session, { pending });
+    const rpc = Object.assign(handle, { keeperSession: session }) as unknown as { receive(line: string): void };
+    const error = { message: "authentication required" };
+    const notify = (id: string) => rpc.receive(JSON.stringify({ method, params: {
+      threadId: id, status: { type: "notLoaded" }, error, turn: { id: "active", status: "failed", error }
+    } }));
+    notify("unrelated");
+    expect(await Promise.race([pending.result, Promise.resolve("open")])).toBe("open");
+    const before = f.messages().length;
+    notify(threadId);
+    expect(await Promise.race([pending.result, Promise.resolve("open")])).toBeNull();
+    await expect(handle.refreshModelCatalog!()).rejects.toThrow("model/list:unsent");
+    if (method === "error" || method === "turn/completed") {
+      expect(f.events).toContainEqual({ type: "state", state: "auth_required" });
+      expect(await handle.probe()).toBe("unknown");
+    }
+    expect(f.messages()).toHaveLength(before);
+  });

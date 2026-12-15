@@ -387,6 +387,7 @@ class CodexHandle implements WorkerHandle {
   }
 
   refreshModelCatalog(): Promise<WorkerModelCatalog> {
+    if (this.keeperSession) return Promise.reject(new CatalogFailure("model/list:unsent"));
     // Idle and explicit reloads can wait longer than startup and liveness probes.
     return this.loadCatalog(false, this.catalogRequestTimeoutMs);
   }
@@ -613,6 +614,12 @@ class CodexHandle implements WorkerHandle {
     this.turnModels.set(id, entry);
     if (this.turnModels.size > 64) this.turnModels.delete(this.turnModels.keys().next().value!);
   }
+  private requireAuthentication(): void {
+    this.keeperSession?.close();
+    this.authRequired = true;
+    this.emit({ type: "state", state: "auth_required" });
+  }
+
   private notification(message: Json): void {
     const method = message.method as string;
     const params = object(message.params);
@@ -678,7 +685,7 @@ class CodexHandle implements WorkerHandle {
       if (!alreadyCompleted) {
         this.emit({ type: "turn_completed", native_turn_id: turn.id, outcome });
       }
-      if (authenticationError(turn.error)) { this.authRequired = true; this.emit({ type: "state", state: "auth_required" }); }
+      if (authenticationError(turn.error)) this.requireAuthentication();
     } else if (method === "thread/settings/updated") {
       const updatedModel = object(params.threadSettings).model;
       const effort = object(params.threadSettings).effort;
@@ -707,10 +714,11 @@ class CodexHandle implements WorkerHandle {
       this.pendingApprovals.delete(key);
       this.emit({ type: "approval_resolved", native_request_id: key });
     } else if (method === "thread/closed" || (method === "thread/status/changed" && object(params.status).type === "notLoaded")) {
+      this.keeperSession?.close();
       this.disconnected = true;
       this.emit({ type: "state", state: "disconnected" });
     } else if (method === "error") {
-      if (authenticationError(params.error)) { this.authRequired = true; this.emit({ type: "state", state: "auth_required" }); }
+      if (authenticationError(params.error)) this.requireAuthentication();
       else this.observeActivity(method, params);
     } else {
       this.observeActivity(method, params);
@@ -783,7 +791,7 @@ class CodexHandle implements WorkerHandle {
       }
       return "accepted";
     } catch (error) {
-      if (error instanceof RpcError && error.auth) { this.authRequired = true; this.emit({ type: "state", state: "auth_required" }); }
+      if (error instanceof RpcError && error.auth) this.requireAuthentication();
       return error instanceof RpcError && error.unsent ? "rejected" : "uncertain";
     }
     finally { this.inputStarting = null; }
@@ -834,6 +842,7 @@ class CodexHandle implements WorkerHandle {
     if (this.resumeFailed) return "unknown";
     try {
       if (this.authRequired) {
+        if (this.keeperSession) return "unknown";
         if (await this.checkAuthentication() !== "ok") return "alive";
         this.discoverCatalog(true);
       }

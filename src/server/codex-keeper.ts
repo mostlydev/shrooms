@@ -54,13 +54,13 @@ export async function pumpCodexKeeper(ctx: Context): Promise<void> {
   if (!question) return;
   const id = question.request_id;
   let bound: string | undefined;
-  const valid = () => current() && !!store.db.prepare(`SELECT 1 FROM inputs WHERE input_id=? AND worker_id=?
+  const dispatching = () => current() && !!store.db.prepare(`SELECT 1 FROM inputs WHERE input_id=? AND worker_id=?
     AND generation=? AND source=? AND state='dispatching' AND native_turn_id IS NULL`)
-    .get(id, workerId, generation, "keeper:" + inbox) && question.check();
+    .get(id, workerId, generation, "keeper:" + inbox);
   const reply = await handle.askKeeper({
-    threadId: session, requestId: id, text: question.body, current: valid,
+    threadId: session, requestId: id, text: question.body, current: () => dispatching() && question.canSend(),
     bind: turn => store.transaction(() => {
-      if (bound || !valid()) return false;
+      if (bound || !dispatching() || !question.check()) return false;
       const recorded = store.db.prepare(`UPDATE inputs SET native_turn_id=?, state='accepted', updated_at=?
         WHERE input_id=? AND worker_id=? AND generation=? AND source=? AND state='dispatching' AND native_turn_id IS NULL
         AND NOT EXISTS (SELECT 1 FROM inputs WHERE worker_id=? AND generation=? AND native_turn_id=?)`)

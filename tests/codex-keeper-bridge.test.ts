@@ -134,3 +134,44 @@ it("only the daemon reads assigned references and never wakes a personal queue o
   expect(sent).not.toContain(row.token);
   expect(f.deliver).not.toHaveBeenCalled();
 });
+
+it.each(["traffic", "unassigned before send", "unassigned after send"])("checks room scope only before submission: %s", async mode => {
+  const f = fixture();
+  const first = f.start(1);
+  await first.pump();
+  const context_path = path.join(f.dataDir, "room");
+  fs.mkdirSync(context_path);
+  fs.writeFileSync(path.join(context_path, "package.json"), "{}");
+  const agent_id = "claude:member";
+  const { room_id } = f.service.joinPath({ agent_id, context_path });
+  const assign = (alias: string | null) => f.service.setRoomKeeper({ room_id, agent_id: "human:operator", alias });
+  assign("atlas");
+  const notice = async (brief: string) => {
+    const { goal_id } = f.service.addGoal({ room_id, agent_id, brief, completion_criterion: "Done" });
+    f.service.closeGoal({ room_id, goal_id, agent_id, status: "done", evidence: "Done" });
+    await f.service.flushWakes();
+  };
+  await notice("original");
+  await f.send("pending?");
+  first.askKeeper.mockImplementation(async q => {
+    expect(q.text).toContain(room_id);
+    if (mode === "unassigned before send") {
+      assign(null);
+      expect(q.current()).toBe(false);
+      return null;
+    }
+    await notice("during preflight");
+    expect(q.current()).toBe(true);
+    if (mode === "unassigned after send") assign(null);
+    else await notice("during turn/start");
+    expect(q.bind("turn")).toBe(true);
+    return "answer";
+  });
+  if (mode === "unassigned before send") {
+    await expect(first.pump()).rejects.toThrow(/unconfirmed/);
+    expect(f.read().messages.map(m => m.delivery)).toEqual(["held"]);
+  } else {
+    await first.pump();
+    expect(f.read().messages.map(m => m.body)).toEqual(["pending?", "answer"]);
+  }
+});

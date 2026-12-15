@@ -7213,12 +7213,12 @@ export class TalkingStickService {
 
   // Only typed references. Never pass through raw events, native wake text,
   // addresses, private reasons, or acknowledgement tokens.
-  private codexInboxView(inbox: KeeperInboxRow): string {
+  private codexInboxView(inbox: KeeperInboxRow) {
     const items = this.keeperCatchUpRows(inbox, 20).map(({ room_id, event_seq, request_id }) =>
       ({ room_id, event_seq, kind: request_id ? "reply" : "notice" }));
     const overdue = this.listOverdueBlockers({ inbox_id: inbox.inbox_id, include_active_waits: false })
       .slice(0, 20).map(({ room_id, blocker_id }) => ({ room_id, blocker_id }));
-    return items.length || overdue.length ? JSON.stringify({ items, overdue }) : "";
+    return { items, overdue };
   }
 
   claimCodexQuestion(owner: CodexKeeperOwner) {
@@ -7233,15 +7233,19 @@ export class TalkingStickService {
       // Do not replay on crash or ambiguous submit. The operator can still see the held question.
       this.db.prepare("UPDATE keeper_conversation_messages SET delivery='held' WHERE seq=?").run(row.seq);
       const view = this.codexInboxView(inbox);
+      const rooms = new Set([...view.items, ...view.overdue].map(item => item.room_id));
       return {
         request_id: row.request_id,
-        body: view ? row.body + "\n\nRead-only inbox references (up to 20 each): " + view : row.body,
-        check: (reply?: string) => this.checkCodexQuestion(owner, row.request_id, view, reply)
+        body: rooms.size ? row.body + "\n\nRead-only inbox references (up to 20 each): " + JSON.stringify(view) : row.body,
+        // Revalidate scope immediately before sending. Once sent, bind only
+        // to the held question and owner, regardless of later inbox traffic.
+        canSend: () => this.checkCodexQuestion(owner, row.request_id, rooms),
+        check: (reply?: string) => this.checkCodexQuestion(owner, row.request_id, undefined, reply)
       };
     });
   }
 
-  private checkCodexQuestion(owner: CodexKeeperOwner, requestId: string, view: string, reply?: string): boolean {
+  private checkCodexQuestion(owner: CodexKeeperOwner, requestId: string, rooms?: Set<string>, reply?: string): boolean {
     return this.writeTransaction(() => {
       const inbox = this.ownedCodexKeeper(owner);
       const row = this.db.prepare<unknown[], { seq: number }>(
@@ -7250,7 +7254,10 @@ export class TalkingStickService {
           AND NOT EXISTS (SELECT 1 FROM keeper_conversation_messages r WHERE r.request_id=q.request_id AND r.direction='reply')`)
         .get(inbox.inbox_id, inbox.agent_id, inbox.harness_session_id, inbox.host_id, requestId);
       if (!row) return false;
-      if (reply === undefined) return this.codexInboxView(inbox) === view;
+      if (rooms) {
+        for (const room of rooms) if (this.designatedKeeper(room)?.inbox_id !== inbox.inbox_id) return false;
+      }
+      if (reply === undefined) return true;
       if (!reply.trim()) return false;
       this.assertVisitorBody(reply);
       this.db.prepare(`INSERT INTO keeper_conversation_messages

@@ -64,7 +64,7 @@ export interface RoomBridge {
     endpoint_address: string }): boolean;
   codexKeeper?: {
     attach(owner: CodexKeeperOwner): void;
-    claim(owner: CodexKeeperOwner): { request_id: string; body: string; check(reply?: string): boolean } | null;
+    claim(owner: CodexKeeperOwner): { request_id: string; body: string; canSend(): boolean; check(reply?: string): boolean } | null;
   };
   /** Whether a keeper the server runs has registered its inbox from this native session. */
   keeperRegistered?(input: { alias: string; session_id: string; pid: number; process_started_at: string }): boolean;

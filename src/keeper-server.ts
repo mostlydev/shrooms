@@ -8,7 +8,7 @@ import path from "node:path";
 import { ProtocolError } from "./errors.js";
 import { readKeeperRegistrations, registeredByProcess, type KeeperProcess, type KeeperRegistration } from "./keeper-link.js";
 import { keeperOpenAlias, keeperRemoteTitle, planKeeperOpen } from "./keeper-open.js";
-import type { Harness, WorkerSpec } from "./server/adapter.js";
+import { StartProtocolError, type Harness, type WorkerSpec } from "./server/adapter.js";
 import { preflightWorkerExecutable } from "./server/executable.js";
 import { prepareServerRoot, workerStateDirectory } from "./server/root.js";
 import { hasUnrestrictedPermissions, readServerSnapshot } from "./server/snapshot.js";
@@ -203,6 +203,15 @@ export interface StartServerKeeperInput {
   now?: () => string;
 }
 
+function privateProfile<T>(operation: () => T): T {
+  try {
+    return operation();
+  } catch (error) {
+    if (error instanceof StartProtocolError) throw new ProtocolError("invalid_input", error.message);
+    throw error;
+  }
+}
+
 /**
  * Starts a keeper the server keeps alive, or continues one it already has.
  * An alias some other live session holds is refused. One whose record the
@@ -215,7 +224,7 @@ export function startServerKeeper(dataDir: string, input: StartServerKeeperInput
     if (!input.actor.startsWith("human:")) throw new ProtocolError("operator_only", "Only an operator can start a Codex keeper.");
     if (input.full || input.remote) throw new ProtocolError("invalid_input", "Codex keepers do not support full access or remote control.");
     if (process.platform !== "darwin") throw new ProtocolError("invalid_input", "Codex keeper isolation requires macOS.");
-    requireKeeperConfinement();
+    privateProfile(requireKeeperConfinement);
   } else if ((input.harness ?? "claude") !== "claude") {
     throw new ProtocolError("invalid_input", "Choose claude or codex.");
   }
@@ -239,7 +248,8 @@ function startInStore(store: ServerStore, dataDir: string, input: StartServerKee
         throw new ProtocolError("keeper_alias_in_use", "That name already belongs to another harness.");
       if (existing.harness === "codex" && (existing.hold_reason === "auth_required" || existing.hold_reason === "wrong_auth_mode")) {
         const profile = (JSON.parse(store.worker(existing.worker_id)!.spec_json) as WorkerSpec).keeper?.profile_id;
-        if (!profile || inspectKeeperProfile(workerStateDirectory(prepareServerRoot(dataDir, env)), profile).signInNeeded)
+        if (!profile) throw new ProtocolError("invalid_input", "Missing private profile.");
+        if (privateProfile(() => inspectKeeperProfile(workerStateDirectory(prepareServerRoot(dataDir, env)), profile)).signInNeeded)
           return { status: "sign_in_needed", keeper: existing };
       }
       if (existing.desired === "stopped") {
@@ -272,7 +282,7 @@ function startInStore(store: ServerStore, dataDir: string, input: StartServerKee
       const state = workerStateDirectory(prepareServerRoot(dataDir, env));
       if (input.roomCovers(state)) throw new ProtocolError("invalid_input", "The private keeper folder cannot be inside a room.");
       const profile = randomBytes(16).toString("hex");
-      const cwd = createKeeperProfile(state, profile);
+      const cwd = privateProfile(() => createKeeperProfile(state, profile));
       store.addWorker({ worker_id: workerId, harness: "codex", cwd, env: [],
         permissions: { harness: "codex", sandbox: "read-only", approval: "on-request" },
         keeper: { alias, profile_id: profile, remote_control: false } }, input.actor, at);
@@ -410,7 +420,7 @@ export function renameKeeperRecord(dataDir: string, input: {
 export function signInServerKeeper(dataDir: string, alias: string, actor: string): void {
   if (!actor.startsWith("human:") || !process.stdin.isTTY || !process.stdout.isTTY)
     throw new ProtocolError("operator_only", "Sign in from an interactive operator terminal.");
-  requireKeeperConfinement();
+  privateProfile(requireKeeperConfinement);
   const env = process.env;
   const wanted = keeperOpenAlias(alias);
   const state = workerStateDirectory(prepareServerRoot(dataDir, env));
@@ -423,7 +433,7 @@ export function signInServerKeeper(dataDir: string, alias: string, actor: string
     const spec = JSON.parse(store.worker(keeper.worker_id)!.spec_json) as WorkerSpec;
     const profile = spec.keeper?.profile_id;
     if (!profile) throw new ProtocolError("invalid_input", "Missing private profile.");
-    const launch = confinedKeeperCommand(state, profile, resolveCodexExecutable(env));
+    const launch = privateProfile(() => confinedKeeperCommand(state, profile, resolveCodexExecutable(env)));
     if (launch.cwd !== spec.cwd) throw new ProtocolError("invalid_input", "The private keeper folder changed.");
     const lock = path.join(path.dirname(launch.cwd), "sign-in");
     fs.writeFileSync(lock, "", { flag: "wx", mode: 0o600 });
@@ -441,7 +451,7 @@ export function signInServerKeeper(dataDir: string, alias: string, actor: string
       if (login.status !== 0)
         throw new ProtocolError("invalid_input", "Private sign-in did not complete. The keeper is still held.");
     } finally { fs.unlinkSync(lock); }
-    if (inspectKeeperProfile(state, profile).signInNeeded) throw new ProtocolError("invalid_input", "Sign-in still needed.");
+    if (privateProfile(() => inspectKeeperProfile(state, profile)).signInNeeded) throw new ProtocolError("invalid_input", "Sign-in still needed.");
     process.stdout.write(`Run rooms keeper start ${wanted} --harness codex to continue.\n`);
   } finally { store.close(); }
 }
