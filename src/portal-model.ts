@@ -4,6 +4,7 @@ import { DOWN_ROOM_WORKER_REASON, downRoomRecoveryCommand } from "./server/down-
 import { heldDeliveryLabel, heldDeliveryRemedy } from "./held-delivery.js";
 import { closeNote, isActiveRoomCloseWorker, roomCloseFingerprint, roomCloseWorkerScope } from "./portal/room-management.js";
 import { getForeignHostedWorkers, resolveForeignHostedMembers } from "./portal/foreign-hosted.js";
+import { buildPortalRoomRoles } from "./portal/room-roles.js";
 import { shortMemberLabel } from "./service.js";
 import fs from "node:fs";
 import { resolveDataDir } from "./config.js";
@@ -433,11 +434,12 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
     // The confirmation is for this shutdown; another one after it is a different question.
     const downAttempt = room.lifecycle === "down" ? service.getRoomDown(room.room_id)?.attempt_id ?? null : null;
     const state = read.move === "moving" ? "moving" : room.state === "closed" || room.lifecycle === "down" ? "down" : "open";
+    const roles = buildPortalRoomRoles(service, room.room_id, room.canonical_path, read.members, service.getDataDir());
     return {
       id: room.room_id, name, path: room.canonical_path, state, room_state: room.state,
       keeper: read.keeper?.alias ?? null,
       keeper_move: service.getRoomKeeperMoveState(room.room_id),
-      stick_holder: room.owner, agents: agentsWithMenus, goals, blockers,
+      stick_holder: room.owner, agents: agentsWithMenus, roles, goals, blockers,
       menu: inviteMenu(read, read.move, server, availability, resolve),
       // A room that was shut down is opened again from here. It starts nobody.
       management_menu: [...(room.lifecycle === "down" && !read.move && downAttempt ? [menuItem("room.reopen",

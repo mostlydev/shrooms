@@ -984,6 +984,10 @@ export class TalkingStickService {
   private readonly hostId: string;
   /** Where stored message attachments live; messages may name only files there. */
   private readonly dataDir: string;
+
+  getDataDir(): string {
+    return this.dataDir;
+  }
   private readonly wakeTransport: WakeTransport | null;
   private readonly nativeWakeTransport: NativeWakeTransport | null;
   private readonly keeperSessionProof: KeeperSessionProofVerifier;
@@ -13306,7 +13310,14 @@ export class TalkingStickService {
    */
   setRoomRolesBatch(input: {
     agent_id: AgentId;
-    rooms: Array<{ room_id: string; expected_version?: number; changes: Array<{ subject: RoleSubject; roles: string[] | null }>; notify: RoleNotifier }>;
+    rooms: Array<{
+      room_id: string;
+      expected_version?: number;
+      require_open?: boolean;
+      expected_members?: Array<{ agent_id: string; joined_at: string }>;
+      changes: Array<{ subject: RoleSubject; roles: string[] | null }>;
+      notify: RoleNotifier;
+    }>;
     process_metadata?: ProcessMetadata;
   }): Array<{ room_id: string; version: number; event_seq: number | null; recipients: AgentId[] }> {
     assertNonEmpty(input.agent_id, "agent_id");
@@ -13320,10 +13331,32 @@ export class TalkingStickService {
     }
     const timestamp = this.now().toISOString();
     return this.writeTransaction(() => input.rooms.map((room) => {
-      this.requireRoom(room.room_id);
+      const pathRoom = this.requireRoom(room.room_id);
       const keeperAlias = this.verifiedKeeperAlias(room.room_id, input);
       if (!input.agent_id.startsWith("human:") && !keeperAlias) {
         throw new ProtocolError("operator_only", "Only the operator or designated keeper assigns roles.");
+      }
+      if (room.require_open) {
+        if (pathRoom.archived_at) throw new ProtocolError("room_archived", "This room is archived.");
+        const down = this.getRoomDown(room.room_id);
+        if (down && (down.phase === "closing" || down.phase === "stopping" || down.phase === "down")) {
+          throw new ProtocolError("room_down", "This room is down or closing.");
+        }
+        const move = this.roomMoves.retainRoom(room.room_id);
+        if (move) {
+          throw new ProtocolError("room_closing", "This room is moving. Try again once the move finishes.");
+        }
+      }
+      if (room.expected_members?.length) {
+        const findMember = this.db.prepare<[string, string], { joined_at: string }>(
+          "SELECT joined_at FROM room_members WHERE room_id = ? AND agent_id = ?"
+        );
+        for (const expected of room.expected_members) {
+          const live = findMember.get(room.room_id, expected.agent_id);
+          if (!live || live.joined_at !== expected.joined_at) {
+            throw new ProtocolError("stale_roles", "Room membership changed since the editor opened; reopen roles.");
+          }
+        }
       }
       // The notification must compare against the state protected by this
       // write transaction, including changes committed by another process.

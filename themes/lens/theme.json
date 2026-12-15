@@ -36,6 +36,11 @@
       "room.restore",
       "member.remove",
       "member.detach",
+      "room.set_roles",
+      "models.preview",
+      "models.apply",
+      "models.result",
+      "models.refresh",
       "keeper.unassign"
     ]
   }

@@ -4208,3 +4208,422 @@ body.is-placing-patch .orbit-group {
     max-width: none;
   }
 }
+
+/* G54.3 + G55: In-place room roles, catalog-driven settings/effort slider, top-gear Settings grid, honest undo toast */
+.settings-gear-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  border: 1px solid var(--glass-edge);
+  background: var(--surface-1);
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+.settings-gear-btn:hover,
+.settings-gear-btn:focus-visible {
+  background: var(--surface-2);
+  color: var(--text);
+  border-color: var(--glass-edge-hi);
+}
+
+.member-role-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  max-width: var(--caption-max-w, 152px);
+  min-height: 20px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--glass-edge);
+  background: rgba(16, 26, 40, 0.84);
+  color: var(--text-2);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.member-role-btn:hover,
+.member-role-btn:focus-visible {
+  background: var(--surface-2);
+  color: var(--text);
+  border-color: var(--glass-edge-hi);
+}
+.member-role-btn .role-chev {
+  flex: 0 0 auto;
+  opacity: 0.72;
+}
+.member-row-role-btn {
+  flex: 0 1 auto;
+  max-width: 132px;
+  min-height: 26px;
+  padding: 2px 8px;
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.model-pop-missing-pin {
+  padding: 5px 8px;
+  border-radius: var(--r-control);
+  background: rgba(255, 190, 107, 0.14);
+  color: var(--held);
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+.model-pop-refresh {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: var(--r-control);
+  background: var(--surface-1);
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+.model-pop-refresh.is-warn {
+  background: rgba(255, 190, 107, 0.14);
+  color: var(--held);
+}
+.model-pop-setting {
+  border-top: 1px solid var(--glass-edge);
+  margin-top: 6px;
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.model-pop-setting-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+.model-pop-setting-out {
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.model-pop-slider {
+  width: 100%;
+  appearance: none;
+  -webkit-appearance: none;
+  height: 4px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent) var(--done, 0%), rgba(160, 190, 215, 0.25) var(--done, 0%));
+  outline: none;
+  cursor: pointer;
+}
+.model-pop-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: var(--accent);
+  border: 2px solid var(--bg-a);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+.model-pop-levels {
+  display: flex;
+  justify-content: space-between;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.model-pop-level-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 10.5px;
+  padding: 2px 5px;
+  border-radius: var(--r-tag);
+  cursor: pointer;
+}
+.model-pop-level-btn.is-chosen {
+  color: var(--accent);
+  font-weight: 600;
+  background: var(--surface-2);
+}
+.model-pop-readonly {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: var(--r-tag);
+  background: var(--surface-1);
+  color: var(--text-2);
+  font-size: 11.5px;
+}
+.model-pop-cap {
+  font-size: 11px;
+  color: var(--text-2);
+  padding: 2px 2px 0;
+}
+
+.role-popover,
+.settings-popover {
+  position: fixed;
+  z-index: 64;
+  min-width: 224px;
+  max-width: min(300px, calc(100vw - 16px));
+  max-height: min(440px, calc(100dvh - 16px));
+  overflow-y: auto;
+  padding: 8px;
+  border-radius: var(--r-popover);
+  border: 1px solid var(--glass-edge-hi);
+  background: var(--glass-strong);
+  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
+  box-shadow: var(--shadow-float);
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.role-popover[hidden],
+.settings-popover[hidden] { display: none; }
+.role-pop-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 6px 2px;
+  font-size: 12.5px;
+}
+.role-pop-head .grow { flex: 1; }
+.role-pop-head small { color: var(--text-2); font-size: 11px; }
+.role-pop-cap {
+  padding: 2px 6px 4px;
+  font-size: 11px;
+  color: var(--text-2);
+}
+.role-pick {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: var(--r-control);
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.role-pick:hover:not(:disabled),
+.role-pick:focus-visible { background: var(--surface-2); }
+.role-pick.is-on { background: rgba(124, 224, 195, 0.12); color: var(--accent); font-weight: 550; }
+.role-pick:disabled { opacity: 0.45; cursor: not-allowed; }
+.role-divider { height: 1px; background: var(--glass-edge); margin: 4px 4px; }
+.role-inline-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  margin-top: 2px;
+  border-top: 1px solid var(--glass-edge);
+}
+.role-default-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  font-size: 11.5px;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.settings-shade {
+  position: fixed;
+  inset: 0;
+  z-index: 56;
+  background: rgba(5, 10, 18, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.settings-shade[hidden] { display: none; }
+.settings-grid {
+  width: min(920px, calc(100vw - 24px));
+  max-height: min(86dvh, 760px);
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--r-dialog);
+  border: 1px solid var(--glass-edge-hi);
+  background: var(--bg-a);
+  box-shadow: var(--shadow-float);
+  color: var(--text);
+  overflow: hidden;
+}
+.settings-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--glass-edge);
+}
+.settings-bar h2 { margin: 0; font-size: 15px; font-weight: 600; }
+.settings-bar small { color: var(--text-2); font-size: 12px; }
+.settings-bar .grow { flex: 1; }
+.settings-drift {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 16px;
+  background: rgba(255, 190, 107, 0.14);
+  border-bottom: 1px solid rgba(255, 190, 107, 0.35);
+  color: var(--held);
+  font-size: 12px;
+}
+.settings-drift[hidden] { display: none; }
+.settings-scroll {
+  flex: 1;
+  overflow: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.settings-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.settings-table th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg-b, #0d1726);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  text-align: left;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--glass-edge);
+}
+.settings-table td {
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--glass-edge);
+  vertical-align: middle;
+}
+.settings-table tr.is-group td {
+  background: rgba(255, 255, 255, 0.03);
+  font-weight: 600;
+}
+.settings-group-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+  padding: 2px 4px;
+  border-radius: var(--r-tag);
+  cursor: pointer;
+}
+.settings-group-btn span {
+  font-size: 11px;
+  color: var(--text-2);
+  font-weight: 500;
+}
+.settings-cell-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 190px;
+  min-height: 28px;
+  padding: 3px 8px;
+  border-radius: var(--r-control);
+  border: 1px solid var(--glass-edge);
+  background: var(--surface-1);
+  color: var(--text);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.settings-cell-btn.is-dirty {
+  border-color: var(--accent);
+  background: rgba(124, 224, 195, 0.14);
+  color: var(--accent);
+}
+.settings-cell-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.settings-cell-sub {
+  display: block;
+  font-size: 10.5px;
+  color: var(--text-2);
+  padding: 2px 0 0 6px;
+}
+.settings-status { font-size: 11.5px; color: var(--text-2); }
+.settings-status.is-changed { color: var(--accent); font-weight: 550; }
+.settings-status.is-error { color: var(--blocker); }
+.settings-status .model-inline-btn { margin-left: 8px; vertical-align: middle; }
+.settings-bottom {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 16px;
+  border-top: 1px solid var(--glass-edge);
+  background: var(--bg-b, #0d1726);
+}
+.settings-bottom small {
+  flex: 1;
+  color: var(--text-2);
+  font-size: 12px;
+}
+.settings-apply-btn {
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
+}
+.settings-apply-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+.portal-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  z-index: 70;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(440px, calc(100vw - 24px));
+  padding: 9px 14px;
+  border-radius: var(--r-popover);
+  border: 1px solid var(--glass-edge-hi);
+  background: var(--glass-strong);
+  box-shadow: var(--shadow-float);
+  color: var(--text);
+  font-size: 12.5px;
+}
+.portal-toast[hidden] { display: none; }
+
+@media (max-width: 764px) {
+  .settings-shade { padding: 6px; }
+  .settings-grid {
+    width: calc(100vw - 12px);
+    max-height: 94dvh;
+  }
+  .settings-table th,
+  .settings-table td { padding: 6px 8px; }
+  .settings-cell-btn { max-width: 132px; font-size: 11.5px; }
+}

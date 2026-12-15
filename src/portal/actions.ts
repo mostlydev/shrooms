@@ -4,6 +4,17 @@ import { stopAndRemovePortalWorker, workerStartFingerprint, type WorkerRemoval }
 import type { DerivedIdentity } from "../identity.js";
 import { changeRoomArchive, reopenDownRoom } from "../room-archive.js";
 import { closePortalRoom, detachPortalForeignMember, retirePortalRoom } from "./room-management.js";
+import { applyPortalRoomRoles, type PortalRoomRolesBatchItem } from "./room-roles.js";
+import {
+  applyPortalModels,
+  portalModelResults,
+  previewPortalModels,
+  refreshPortalModelCatalog,
+  type PortalModelEdit
+} from "./model-plans.js";
+import type { ModelScope } from "../server/model-plan.js";
+import type { Harness } from "../server/adapter.js";
+import type { RoleSubject } from "../roles.js";
 import { steerHeldDeliveryFromPortal } from "./held-delivery.js";
 import { startPortalRoom } from "./room-start.js";
 import { inviteHeadlessFromPortal } from "../cli/room-invite.js";
@@ -43,6 +54,11 @@ const actionInfo = {
   "room.restore": false,
   "room.invite": false,
   "room.start": false,
+  "room.set_roles": false,
+  "models.preview": false,
+  "models.apply": false,
+  "models.result": false,
+  "models.refresh": false,
   "keeper.message": false,
   "keeper.assign": false,
   "keeper.open": false,
@@ -118,6 +134,11 @@ type ActionInput =
   | { name: "room.delete"; args: { room_id: string; name: string } }
   | { name: "room.close"; args: { room_id: string; name: string; then: "archive" | "delete"; members: string } }
   | { name: "room.up"; args: { room_id: string; worker_id: string } }
+  | { name: "room.set_roles"; args: { rooms: PortalRoomRolesBatchItem[] } }
+  | { name: "models.preview"; args: { scope: ModelScope; edit?: PortalModelEdit } }
+  | { name: "models.apply"; args: { scope: ModelScope; edit: PortalModelEdit; confirmation: string } }
+  | { name: "models.result"; args: { confirmation: string } }
+  | { name: "models.refresh"; args: { worker_id: string; fence: string } }
   | { name: "keeper.message"; args: { alias: string; body: string; inbox?: string } }
   | { name: "keeper.assign"; args: { room_id: string; alias: string | null; if_unassigned?: true; inbox?: string; move_fence?: RoomKeeperMoveFence } }
   | { name: "keeper.open"; args: { alias: string; harness: string } }
@@ -560,6 +581,143 @@ function parseRequest(name: ActionName, value: unknown): Request {
       };
       break;
     }
+    case "room.set_roles": {
+      const args = object(root.args, ["rooms"]);
+      if (!Array.isArray(args.rooms) || args.rooms.length === 0 || args.rooms.length > 64) {
+        throw new ProtocolError("invalid_input", "rooms must be a non-empty array of at most 64 rooms.");
+      }
+      const rooms: PortalRoomRolesBatchItem[] = args.rooms.map((entry) => {
+        const roomObj = object(entry, ["room_id", "expected_version", "changes"]);
+        const room_id = string(roomObj, "room_id", 128);
+        if (typeof roomObj.expected_version !== "number" || !Number.isSafeInteger(roomObj.expected_version) || roomObj.expected_version < 0) {
+          throw new ProtocolError("invalid_input", "expected_version must be a non-negative integer.");
+        }
+        if (!Array.isArray(roomObj.changes) || roomObj.changes.length === 0 || roomObj.changes.length > 64) {
+          throw new ProtocolError("invalid_input", "changes must be a non-empty array of at most 64 role edits.");
+        }
+        const changes = roomObj.changes.map((rawChange) => {
+          const ch = object(rawChange, ["subject", "roles", "expected_joined_at"]);
+          const subject = string(ch, "subject", 256);
+          if (!/^(agent|harness):\S+$/.test(subject)) {
+            throw new ProtocolError("invalid_input", `Invalid role subject ${subject}.`);
+          }
+          let roles: string[] | null;
+          if (ch.roles === null) {
+            roles = null;
+          } else if (Array.isArray(ch.roles) && ch.roles.length <= 24) {
+            roles = ch.roles.map((r) => {
+              if (typeof r !== "string" || !r.length || r.length > 64 || r.includes("\0")) {
+                throw new ProtocolError("invalid_input", "Each role name must be a non-empty string.");
+              }
+              return r;
+            });
+          } else {
+            throw new ProtocolError("invalid_input", "roles must be null or an array of up to 24 strings.");
+          }
+          const expected_joined_at = ch.expected_joined_at === undefined ? undefined : string(ch, "expected_joined_at", 64);
+          if (subject.startsWith("agent:") && !expected_joined_at) {
+            throw new ProtocolError("invalid_input", `expected_joined_at is required for ${subject}.`);
+          }
+          return { subject: subject as RoleSubject, roles, ...(expected_joined_at ? { expected_joined_at } : {}) };
+        });
+        return { room_id, expected_version: roomObj.expected_version, changes };
+      });
+      input = { name, args: { rooms } };
+      break;
+    }
+    case "models.preview":
+    case "models.apply": {
+      const parseModelScope = (rawScope: unknown): ModelScope => {
+        const s = object(rawScope, ["worker", "harness"]);
+        const hasWorker = s.worker !== undefined;
+        const hasHarness = s.harness !== undefined;
+        if (hasWorker === hasHarness) throw new ProtocolError("invalid_input", "scope must specify exactly one of worker or harness.");
+        if (hasWorker) {
+          const worker = string(s, "worker", 64);
+          if (!/^[a-z0-9][a-z0-9._-]*$/.test(worker)) throw new ProtocolError("invalid_input", "Invalid worker id.");
+          return { worker };
+        }
+        const harness = string(s, "harness", 32);
+        if (!["claude", "codex", "grok", "antigravity", "opencode"].includes(harness)) {
+          throw new ProtocolError("invalid_input", "Invalid harness.");
+        }
+        return { harness: harness as Harness };
+      };
+      const parseModelEdit = (rawEdit: unknown): PortalModelEdit => {
+        const e = object(rawEdit, ["model", "effort", "except", "retry", "expected"]);
+        const out: PortalModelEdit = {};
+        for (const key of ["model", "effort"] as const) {
+          if (e[key] === null) out[key] = null;
+          else if (e[key] !== undefined) {
+            const val = string(e, key, 256);
+            if (val.trim() !== val || /[\x00-\x1f\x7f]/.test(val)) {
+              throw new ProtocolError("invalid_input", `Invalid ${key}.`);
+            }
+            out[key] = val;
+          }
+        }
+        if (e.except !== undefined) {
+          if (!Array.isArray(e.except) || e.except.length > 128) {
+            throw new ProtocolError("invalid_input", "except must be an array of at most 128 worker ids.");
+          }
+          out.except = e.except.map((id) => {
+            if (typeof id !== "string" || !id || id.length > 64 || !/^[a-z0-9][a-z0-9._-]*$/.test(id)) {
+              throw new ProtocolError("invalid_input", "Invalid except worker id.");
+            }
+            return id;
+          });
+        }
+        if (e.retry !== undefined) {
+          const retry = string(e, "retry", 128);
+          if (!/^[0-9a-f]{16,128}$/.test(retry)) throw new ProtocolError("invalid_input", "Invalid retry id.");
+          out.retry = retry;
+        }
+        if (e.expected !== undefined) {
+          const exp = object(e.expected, ["worker_id", "fence", "room_id", "keeper_inbox"]);
+          const worker_id = string(exp, "worker_id", 64);
+          if (!/^[a-z0-9][a-z0-9._-]*$/.test(worker_id)) throw new ProtocolError("invalid_input", "Invalid expected.worker_id.");
+          const fence = string(exp, "fence", 64);
+          if (!/^[0-9a-f]{16,64}$/.test(fence)) throw new ProtocolError("invalid_input", "Invalid expected.fence.");
+          out.expected = {
+            worker_id,
+            fence,
+            ...(exp.room_id === undefined ? {} : { room_id: string(exp, "room_id", 128) }),
+            ...(exp.keeper_inbox === undefined ? {} : { keeper_inbox: string(exp, "keeper_inbox", 128) })
+          };
+        }
+        return out;
+      };
+      if (name === "models.preview") {
+        const args = object(root.args, ["scope", "edit"]);
+        const scopeVal = parseModelScope(args.scope);
+        const editVal = args.edit === undefined ? undefined : parseModelEdit(args.edit);
+        input = { name, args: { scope: scopeVal, ...(editVal === undefined ? {} : { edit: editVal }) } };
+      } else {
+        const args = object(root.args, ["scope", "edit", "confirmation"]);
+        const scopeVal = parseModelScope(args.scope);
+        const editVal = parseModelEdit(args.edit);
+        const confirmation = string(args, "confirmation", 128);
+        if (!/^[0-9a-f]{16,128}$/.test(confirmation)) throw new ProtocolError("invalid_input", "Invalid confirmation token.");
+        input = { name, args: { scope: scopeVal, edit: editVal, confirmation } };
+      }
+      break;
+    }
+    case "models.result": {
+      const args = object(root.args, ["confirmation"]);
+      const confirmation = string(args, "confirmation", 128);
+      if (!/^[0-9a-f]{16,128}$/.test(confirmation)) throw new ProtocolError("invalid_input", "Invalid confirmation token.");
+      input = { name, args: { confirmation } };
+      break;
+    }
+    case "models.refresh": {
+      const args = object(root.args, ["worker_id", "fence"]);
+      const worker_id = string(args, "worker_id", 64);
+      if (!/^[a-z0-9][a-z0-9._-]*$/.test(worker_id)) throw new ProtocolError("invalid_input", "Invalid worker_id.");
+      const fence = string(args, "fence", 64);
+      if (!/^[0-9a-f]{16,64}$/.test(fence)) throw new ProtocolError("invalid_input", "Invalid fence.");
+      input = { name, args: { worker_id, fence } };
+      break;
+    }
     default: {
       const args = object(root.args, name === "worker.stop" ? ["worker_id", "room_id", "desired_version"]
         : name === "worker.resume" ? ["worker_id", "room_id", "desired_version", "record"]
@@ -840,6 +998,22 @@ export class PortalActions {
     if (input.name === "room.up") {
       return bringWorkerRoomUp(this.roomCommands(), this.dataDir, { worker_id: input.args.worker_id,
         expected_room_id: input.args.room_id, actor: this.operator.agent_id, at: new Date(this.now()).toISOString() });
+    }
+    if (input.name === "room.set_roles") {
+      return applyPortalRoomRoles(this.roomCommands(), this.dataDir, this.operator, input.args.rooms);
+    }
+    if (input.name === "models.preview") {
+      return previewPortalModels(this.roomCommands(), this.dataDir, input.args.scope, input.args.edit);
+    }
+    if (input.name === "models.apply") {
+      return applyPortalModels(this.roomCommands(), this.dataDir, this.operator, input.args.scope, input.args.edit,
+        input.args.confirmation, new Date(this.now()).toISOString());
+    }
+    if (input.name === "models.result") {
+      return portalModelResults(this.dataDir, input.args.confirmation);
+    }
+    if (input.name === "models.refresh") {
+      return refreshPortalModelCatalog(this.dataDir, this.operator, input.args.worker_id, input.args.fence);
     }
     if ("worker_id" in input.args) {
       const store = new ServerStore(serverDatabasePath(prepareServerRoot(this.dataDir).dir));

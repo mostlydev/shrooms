@@ -1563,6 +1563,10 @@
     inviteViews: new Map(),
     modelViews: new Map(),
     modelPopover: null,
+    rolePopover: null,
+    settingsOpen: false,
+    settingsState: null,
+    settingsPopover: null,
     keeperOpen: false,
     keeperPanelEl: null,
     keeperOpenView: {},
@@ -3733,6 +3737,7 @@
   function closeAll() {
     ui.placePatch = null;
     closeModelPopover(false);
+    closeRolePopover(false);
     var activeRoomId = ui.focusTransition && ui.focusTransition.roomId
       ? ui.focusTransition.roomId
       : ui.roomId;
@@ -4144,6 +4149,45 @@
   modelPopoverEl.setAttribute("role", "dialog");
   modelPopoverEl.setAttribute("aria-label", "Model choices");
   body.appendChild(modelPopoverEl);
+  var rolePopoverEl = el("section", "role-popover");
+  rolePopoverEl.id = "role-popover";
+  rolePopoverEl.hidden = true;
+  rolePopoverEl.setAttribute("role", "dialog");
+  rolePopoverEl.setAttribute("aria-label", "Room roles");
+  body.appendChild(rolePopoverEl);
+  var settingsShadeEl = el("div", "settings-shade");
+  settingsShadeEl.id = "settings-shade";
+  settingsShadeEl.hidden = true;
+  var settingsGridEl = el("section", "settings-grid");
+  settingsGridEl.id = "settings-grid";
+  settingsGridEl.setAttribute("role", "dialog");
+  settingsGridEl.setAttribute("aria-modal", "true");
+  settingsGridEl.setAttribute("aria-label", "Settings");
+  settingsShadeEl.appendChild(settingsGridEl);
+  body.appendChild(settingsShadeEl);
+  var settingsPopoverEl = el("section", "settings-popover");
+  settingsPopoverEl.id = "settings-popover";
+  settingsPopoverEl.hidden = true;
+  settingsPopoverEl.setAttribute("role", "dialog");
+  settingsPopoverEl.setAttribute("aria-label", "Settings picker");
+  body.appendChild(settingsPopoverEl);
+  var portalToastEl = el("div", "portal-toast");
+  portalToastEl.id = "portal-toast";
+  portalToastEl.setAttribute("role", "status");
+  portalToastEl.setAttribute("aria-live", "polite");
+  portalToastEl.hidden = true;
+  body.appendChild(portalToastEl);
+  var settingsGearBtn = typeof doc.getElementById === "function" ? doc.getElementById("settings-gear") : null;
+  if (settingsGearBtn) {
+    keep(settingsGearBtn, "settings-gear");
+    settingsGearBtn.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+      openSettingsGrid();
+    });
+  }
+  settingsShadeEl.addEventListener("click", function (event) {
+    if (event && event.target === settingsShadeEl) requestCloseSettingsGrid();
+  });
   var managementNotice = el("p", "management-notice");
   managementNotice.setAttribute("role", "status");
   managementNotice.hidden = true;
@@ -5294,6 +5338,9 @@
     renderPlacePatchBar();
     renderManagement();
     renderModelPopover();
+    renderRolePopover();
+    renderSettingsGrid();
+    renderSettingsPopover();
     renderMovePreview();
     // The field that had the focus may have been rebuilt: the node now kept under its key is the one to focus.
     if (previous && keyed.get(previous) !== doc.activeElement) {
@@ -8159,18 +8206,357 @@
     };
   }
 
+  var portalToastTimer = null;
+  function showPortalToast(message, undoFn) {
+    if (!portalToastEl) return;
+    if (portalToastTimer) {
+      clearTimeout(portalToastTimer);
+      portalToastTimer = null;
+    }
+    portalToastEl.textContent = "";
+    if (!message) {
+      portalToastEl.hidden = true;
+      return;
+    }
+    portalToastEl.appendChild(el("span", "portal-toast-text", message));
+    if (typeof undoFn === "function") {
+      var undoBtn = el("button", "pill-btn portal-toast-undo", "Undo");
+      undoBtn.type = "button";
+      keep(undoBtn, "portal-toast:undo");
+      undoBtn.addEventListener("click", function (event) {
+        if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+        showPortalToast("");
+        undoFn();
+      });
+      portalToastEl.appendChild(undoBtn);
+    }
+    portalToastEl.hidden = false;
+    portalToastTimer = setTimeout(function () {
+      portalToastTimer = null;
+      portalToastEl.hidden = true;
+      portalToastEl.textContent = "";
+    }, 5000);
+  }
+
+  function catalogMetaOf(model) {
+    if (!model || typeof model !== "object" || !model.catalog || typeof model.catalog !== "object") return null;
+    return model.catalog;
+  }
+
+  function catalogDigestOf(model) {
+    var meta = catalogMetaOf(model);
+    if (meta && typeof meta.digest === "string" && meta.digest) return meta.digest;
+    return model && typeof model.fence === "string" ? model.fence : "";
+  }
+
+  function catalogFailureDetail(model) {
+    var meta = catalogMetaOf(model);
+    if (!meta || !meta.refresh_error) return "";
+    var detail = str(meta.refresh_error).trim();
+    if (!list(model && model.choices).length) {
+      detail = detail.replace(/\s*Showing last known catalog\.?/gi, "").trim();
+    }
+    return detail;
+  }
+
+  function catalogWriteBlockedReason(model) {
+    var meta = catalogMetaOf(model);
+    if (!meta) return null;
+    if (meta.refresh_status === "failed") {
+      var detail = catalogFailureDetail(model);
+      return detail
+        ? "Catalog refresh failed (" + detail + "). Refresh before applying."
+        : "Catalog refresh failed. Refresh before applying.";
+    }
+    if (meta.refresh_status === "stale") {
+      return "Catalog is stale. Refresh before applying.";
+    }
+    return null;
+  }
+
+  function activeChoiceForModel(model) {
+    if (!model) return null;
+    var choices = list(model.choices);
+    var observed = (model.thread && model.thread_source === "observed") ? str(model.thread) : "";
+    var configured = model.configured ? str(model.configured) : "";
+    var defId = model.default_model ? str(model.default_model) : "";
+    var candidates = [observed, configured, defId].filter(Boolean);
+    for (var i = 0; i < candidates.length; i += 1) {
+      var target = candidates[i];
+      var match = choices.find(function (c) { return str(c.id) === target || str(c.resolved_model) === target; });
+      if (match) return match;
+    }
+    return choices[0] || null;
+  }
+
+  function settingsForModel(model, choice) {
+    var out = [];
+    var seen = new Set();
+    var add = function (entry) {
+      if (!entry || typeof entry !== "object" || typeof entry.id !== "string" || !entry.id || seen.has(entry.id)) return;
+      seen.add(entry.id);
+      out.push(entry);
+    };
+    list(choice && choice.settings).forEach(add);
+    var meta = catalogMetaOf(model);
+    list(meta && meta.settings).forEach(add);
+    // Back-compat with #571 snapshots that expose choice.efforts without catalog.settings
+    if (!seen.has("effort") && choice && Array.isArray(choice.efforts) && choice.efforts.length > 0) {
+      add({
+        id: "effort",
+        label: "Effort",
+        kind: "ordered",
+        writable: true,
+        values: choice.efforts.map(function (v) { return { id: str(v), label: str(v) }; }),
+        default_id: choice.default_effort ? str(choice.default_effort) : null,
+        current_id: observedEffortOf(model) || null
+      });
+    }
+    return out;
+  }
+
+  function effortSettingForModel(model, choice) {
+    return settingsForModel(model, choice || activeChoiceForModel(model)).find(function (s) { return s.id === "effort"; }) || null;
+  }
+
+  function missingPinsOf(model) {
+    if (!model || typeof model !== "object") return { model: null, effort: null };
+    var choices = list(model.choices);
+    var missingModel = null;
+    if (model.configured && choices.length > 0) {
+      var cfg = str(model.configured);
+      var found = choices.some(function (c) { return str(c.id) === cfg || str(c.resolved_model) === cfg; });
+      if (!found) missingModel = cfg;
+    }
+    var missingEffort = null;
+    if (model.configured_effort) {
+      var cfgEff = str(model.configured_effort);
+      var effSetting = effortSettingForModel(model, activeChoiceForModel(model));
+      if (effSetting && Array.isArray(effSetting.values) && effSetting.values.length > 0) {
+        var foundEff = effSetting.values.some(function (v) { return str(v.id) === cfgEff; });
+        if (!foundEff) missingEffort = cfgEff;
+      }
+    }
+    return { model: missingModel, effort: missingEffort };
+  }
+
+  function choiceDisplayLabel(model, id) {
+    if (!id) return "unknown";
+    var choices = list(model && model.choices);
+    var hit = choices.find(function (c) { return str(c.id) === id || str(c.resolved_model) === id; });
+    return hit ? str(hit.label || hit.id) : str(id);
+  }
+
+  function settingValueLabel(setting, valueId) {
+    if (!valueId) return "unknown";
+    var vals = list(setting && setting.values);
+    var hit = vals.find(function (v) { return str(v.id) === valueId; });
+    return hit ? str(hit.label || hit.id) : str(valueId);
+  }
+
+  function canUseModelPlanActions(model) {
+    return Boolean(actionAvailable("models.preview") && actionAvailable("models.apply") &&
+      (catalogMetaOf(model) || Boolean(effortSettingForModel(model, activeChoiceForModel(model)))));
+  }
+
+  function extractWorkerModelReceipt(answer, workerId) {
+    if (!answer || !answer.ok || !answer.result || !Array.isArray(answer.result.results)) return null;
+    var row = answer.result.results.find(function (entry) { return entry && entry.worker === workerId; }) || null;
+    if (!row) return null;
+    return {
+      id: str(answer.result.id),
+      worker: str(row.worker),
+      status: str(row.status),
+      error: str(row.error)
+    };
+  }
+
+  function eligibleRestartSameSessionMode(model) {
+    if (!model || !model.supported) return null;
+    return list(model.modes).find(function (m) {
+      return m && m.mode === "restart_same_session" && m.enabled === true;
+    }) || null;
+  }
+
+  function submitModelPlanInline(state, target, edit, undoEdit) {
+    if (!target || !target.workerId || !target.model || !target.model.fence) return;
+    if (state.pending) return;
+    var blocked = catalogWriteBlockedReason(target.model);
+    if (blocked) {
+      state.error = blocked;
+      render();
+      return;
+    }
+    state.pending = true;
+    state.error = "";
+    state.note = "Previewing change…";
+    render();
+    var expected = {
+      worker_id: target.workerId,
+      fence: str(target.model.fence)
+    };
+    if (target.roomId) expected.room_id = target.roomId;
+    if (target.inbox) expected.keeper_inbox = target.inbox;
+    var scopedEdit = Object.assign({}, edit, { expected: expected });
+    var scope = { worker: target.workerId };
+    Promise.resolve(Portal.act("models.preview", { scope: scope, edit: scopedEdit })).then(function (prev) {
+      if (!prev || !prev.ok) {
+        state.pending = false;
+        state.note = "";
+        state.error = str(prev && prev.message) || "Could not preview model change.";
+        render();
+        return;
+      }
+      var plan = prev.result || {};
+      var row = list(plan.targets).find(function (t) { return t.worker === target.workerId; }) || null;
+      if (!plan.confirmation) {
+        state.pending = false;
+        state.note = "";
+        state.error = (row && row.reason) ? str(row.reason) : "No eligible change to apply.";
+        render();
+        return;
+      }
+      state.note = (row && row.timing === "when_idle") ? "Applying when idle…" : "Queueing for next turn…";
+      render();
+      var appliedConfirmation = str(plan.confirmation);
+      var appliedGeneration = row && typeof row.generation === "number" ? row.generation : null;
+      var appliedSession = row && row.session ? str(row.session) : null;
+      return Promise.resolve(Portal.act("models.apply", {
+        scope: scope,
+        edit: scopedEdit,
+        confirmation: appliedConfirmation
+      })).then(function (applied) {
+        state.pending = false;
+        var receipt = extractWorkerModelReceipt(applied, target.workerId);
+        var receiptFailed = !applied || !applied.ok || !receipt ||
+          receipt.status === "failed" || receipt.status === "superseded";
+        if (!receiptFailed) {
+          state.error = "";
+          var timingLabel = row && row.timing === "when_idle" ? "when idle" : "next turn";
+          var isApplied = receipt.status === "applied";
+          state.note = isApplied ? "Applied." : ("Queued (" + timingLabel + ").");
+          var desc = edit.effort !== undefined
+            ? target.label + " · effort " + (edit.effort === null ? "default" : str(edit.effort)) + (isApplied ? " (applied)" : " (queued · " + timingLabel + ")")
+            : target.label + " · " + (edit.model === null ? "default" : choiceDisplayLabel(target.model, str(edit.model))) + (isApplied ? " (applied)" : " (queued · " + timingLabel + ")");
+          var canUndo = Boolean(undoEdit && (undoEdit.model !== undefined || undoEdit.effort !== undefined));
+          var appliedId = receipt.id || appliedConfirmation;
+          var origAgentId = target.agentId || null;
+          var origJoinedAt = str(target.joinedAt);
+          showPortalToast(desc, canUndo ? function () {
+            var latestTarget = null;
+            if (target.roomId) {
+              var r = roomById(target.roomId);
+              var a = r ? list(r.agents).find(function (entry) { return workerIdOfAgent(entry) === target.workerId; }) : null;
+              var mRole = r && r.roles && r.roles.members && a ? r.roles.members[a.id] : null;
+              var liveJoinedAt = mRole ? str(mRole.joined_at) : "";
+              if (r && a && a.model && a.model.fence &&
+                  (!origAgentId || a.id === origAgentId) &&
+                  (!origJoinedAt || liveJoinedAt === origJoinedAt)) {
+                latestTarget = {
+                  workerId: target.workerId,
+                  roomId: r.id,
+                  agentId: a.id,
+                  joinedAt: liveJoinedAt,
+                  alias: null,
+                  inbox: "",
+                  label: target.label,
+                  model: a.model
+                };
+              }
+            } else if (target.alias) {
+              var k = data.keepers.get(target.alias);
+              if (k && workerIdOfKeeper(k) === target.workerId && (!target.inbox || str(k.inbox) === target.inbox) && k.model && k.model.fence) {
+                latestTarget = { workerId: target.workerId, roomId: null, agentId: null, joinedAt: "", alias: target.alias, inbox: str(k.inbox), label: target.label, model: k.model };
+              }
+            }
+            if (!latestTarget) {
+              showPortalToast("Cannot undo — target session changed.");
+              return;
+            }
+            var liveChange = latestTarget.model && latestTarget.model.change ? latestTarget.model.change : null;
+            if (!liveChange || str(liveChange.request_id) !== appliedId) {
+              showPortalToast("Cannot undo — model change was superseded or replaced.");
+              return;
+            }
+            if (liveChange.plan) {
+              if (appliedGeneration !== null && typeof liveChange.plan.generation === "number" && liveChange.plan.generation !== appliedGeneration) {
+                showPortalToast("Cannot undo — worker incarnation changed.");
+                return;
+              }
+              if (appliedSession && liveChange.plan.session && str(liveChange.plan.session) !== appliedSession) {
+                showPortalToast("Cannot undo — worker session changed.");
+                return;
+              }
+            }
+            if (liveChange.status !== "applied") {
+              showPortalToast(liveChange.status === "queued" || liveChange.status === "applying"
+                ? "Cannot undo while the model change is still queued."
+                : "Cannot undo — model change did not complete.");
+              return;
+            }
+            var latestState = modelViewState("worker:" + latestTarget.workerId, latestTarget.model, latestTarget.workerId);
+            submitModelPlanInline(latestState, latestTarget, undoEdit, null);
+          } : null);
+        } else {
+          state.note = "";
+          state.error = (receipt && receipt.error) ||
+            (receipt && receipt.status === "superseded" ? "Model change was superseded." : "") ||
+            str(applied && applied.message) ||
+            "Could not apply model change.";
+        }
+        render();
+      });
+    }, function (error) {
+      state.pending = false;
+      state.note = "";
+      state.error = str(error && error.message) || "Could not update model.";
+      render();
+    });
+  }
+
+  function submitCatalogRefresh(state, workerId, fence) {
+    if (!workerId || !fence || state.pending || !actionAvailable("models.refresh")) return;
+    state.pending = true;
+    state.error = "";
+    state.note = "Refreshing harness catalog…";
+    render();
+    Promise.resolve(Portal.act("models.refresh", { worker_id: workerId, fence: fence })).then(function (answer) {
+      state.pending = false;
+      if (answer && answer.ok) {
+        state.error = "";
+        state.note = "Catalog refresh requested.";
+      } else {
+        state.note = "";
+        state.error = str(answer && answer.message) || "Could not refresh catalog.";
+      }
+      render();
+    }, function (error) {
+      state.pending = false;
+      state.note = "";
+      state.error = str(error && error.message) || "Could not refresh catalog.";
+      render();
+    });
+  }
+
   var modelPopoverState = {
     scope: null,
     workerId: null,
+    renderedDigest: null,
     headEl: null,
     titleEl: null,
     subEl: null,
     closeBtn: null,
+    missingPinEl: null,
+    refreshEl: null,
+    refreshTextEl: null,
+    refreshEntry: null,
     statusEl: null,
     statusTextEl: null,
     cancelQueuedEntry: null,
     listEl: null,
     choiceEntries: new Map(),
+    settingsEl: null,
+    timingCapEl: null,
     emptyEl: null,
     confirmEntry: null,
     noteEl: null,
@@ -8180,6 +8566,7 @@
   function clearModelPopoverState() {
     modelPopoverState.scope = null;
     modelPopoverState.workerId = null;
+    modelPopoverState.renderedDigest = null;
     modelPopoverState.choiceEntries.forEach(function (entry) { entry.active = false; });
     modelPopoverState.choiceEntries.clear();
     if (modelPopoverState.confirmEntry) {
@@ -8190,13 +8577,22 @@
       modelPopoverState.cancelQueuedEntry.active = false;
       modelPopoverState.cancelQueuedEntry = null;
     }
+    if (modelPopoverState.refreshEntry) {
+      modelPopoverState.refreshEntry.active = false;
+      modelPopoverState.refreshEntry = null;
+    }
     modelPopoverState.headEl = null;
     modelPopoverState.titleEl = null;
     modelPopoverState.subEl = null;
     modelPopoverState.closeBtn = null;
+    modelPopoverState.missingPinEl = null;
+    modelPopoverState.refreshEl = null;
+    modelPopoverState.refreshTextEl = null;
     modelPopoverState.statusEl = null;
     modelPopoverState.statusTextEl = null;
     modelPopoverState.listEl = null;
+    modelPopoverState.settingsEl = null;
+    modelPopoverState.timingCapEl = null;
     modelPopoverState.emptyEl = null;
     modelPopoverState.noteEl = null;
     modelPopoverState.errorEl = null;
@@ -8351,9 +8747,12 @@
       if (!room) return null;
       var agent = list(room.agents).find(function (a) { return workerIdOfAgent(a) === pop.workerId; }) || null;
       if (!agent) return null;
+      var mRole = room.roles && room.roles.members ? room.roles.members[agent.id] : null;
       return {
         workerId: pop.workerId,
         roomId: room.id,
+        agentId: agent.id,
+        joinedAt: mRole ? str(mRole.joined_at) : "",
         alias: null,
         inbox: "",
         label: Portal.memberLabel(agent, room),
@@ -8542,14 +8941,93 @@
       showEmptyMessage(str(model.unsupported_reason) || "Model switching is not supported for this session.");
       return;
     }
-    if (!model.fence || !actionAvailable("worker.set_model")) {
+    var canWriteModel = Boolean(model.fence && (actionAvailable("worker.set_model") || canUseModelPlanActions(model)));
+    if (!canWriteModel) {
       showEmptyMessage("Model changes are currently read-only.");
       return;
     }
 
     var choices = list(model.choices);
     var currentFence = str(model.fence);
+    var currentDigest = catalogDigestOf(model);
     var currentDefault = model.default_model ? str(model.default_model) : null;
+    var catalogMeta = catalogMetaOf(model);
+    var writeBlockedReason = catalogWriteBlockedReason(model);
+
+    if (modelPopoverState.renderedDigest && currentDigest && modelPopoverState.renderedDigest !== currentDigest) {
+      invalidateModelSelection(state, "Live model catalog changed — review updated options before applying.");
+    }
+    modelPopoverState.renderedDigest = currentDigest;
+
+    var missingPins = missingPinsOf(model);
+    if (missingPins.model || missingPins.effort) {
+      var missingParts = [];
+      if (missingPins.model) missingParts.push("model " + missingPins.model);
+      if (missingPins.effort) missingParts.push("effort " + missingPins.effort);
+      var missingMsg = "Saved pin missing from live catalog: " + missingParts.join(", ") + " (kept untouched).";
+      if (!modelPopoverState.missingPinEl) modelPopoverState.missingPinEl = el("div", "model-pop-missing-pin", missingMsg);
+      else setNodeTextIfChanged(modelPopoverState.missingPinEl, missingMsg);
+      desiredChildren.push(modelPopoverState.missingPinEl);
+    }
+
+    if (catalogMeta) {
+      var refreshCls = "model-pop-refresh" + (writeBlockedReason ? " is-warn" : "");
+      var refreshInfo = writeBlockedReason
+        ? writeBlockedReason
+        : catalogMeta.refresh_status === "pending"
+          ? "Refreshing catalog…"
+          : catalogMeta.refresh_mode === "restart_same_session"
+            ? "Catalog reloads on same-session restart"
+            : "Catalog live";
+      if (!modelPopoverState.refreshEl) {
+        modelPopoverState.refreshEl = el("div", refreshCls);
+        modelPopoverState.refreshTextEl = el("span", "model-pop-refresh-text", refreshInfo);
+      }
+      if (modelPopoverState.refreshEl.className !== refreshCls) modelPopoverState.refreshEl.className = refreshCls;
+      setNodeTextIfChanged(modelPopoverState.refreshTextEl, refreshInfo);
+      var refreshChildren = [modelPopoverState.refreshTextEl];
+      if (catalogMeta.refresh_mode === "live" && actionAvailable("models.refresh") && currentFence) {
+        var refEntry = modelPopoverState.refreshEntry;
+        if (!refEntry) {
+          var refBtn = el("button", "pill-btn model-inline-btn", "Refresh");
+          refBtn.type = "button";
+          refEntry = { node: refBtn, active: true, ctx: { scope: nextScope, workerId: workerId, renderedFence: currentFence } };
+          refBtn.addEventListener("pointerdown", function (event) {
+            if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+          });
+          refBtn.addEventListener("click", function (event) {
+            if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+            if (!isMountedModelPopoverControl(refEntry.ctx.scope, refEntry, refBtn)) return;
+            var live = resolveModelPopoverTarget();
+            var liveModel = live && live.model;
+            var liveMeta = catalogMetaOf(liveModel);
+            if (!live || modelPopoverScopeOf(live) !== refEntry.ctx.scope || live.workerId !== refEntry.ctx.workerId ||
+                !liveModel || str(liveModel.fence) !== refEntry.ctx.renderedFence ||
+                !liveMeta || liveMeta.refresh_mode !== "live" || liveMeta.refresh_status === "pending" ||
+                !actionAvailable("models.refresh")) {
+              renderModelPopover();
+              return;
+            }
+            submitCatalogRefresh(modelViewState("worker:" + live.workerId, liveModel, live.workerId), live.workerId, str(liveModel.fence));
+          });
+          modelPopoverState.refreshEntry = refEntry;
+        }
+        refEntry.active = true;
+        refEntry.ctx.workerId = workerId;
+        refEntry.ctx.renderedFence = currentFence;
+        refEntry.node.disabled = state.pending || catalogMeta.refresh_status === "pending";
+        keep(refEntry.node, "model-pop:" + workerId + ":refresh");
+        refreshChildren.push(refEntry.node);
+      } else if (modelPopoverState.refreshEntry) {
+        modelPopoverState.refreshEntry.active = false;
+        modelPopoverState.refreshEntry = null;
+      }
+      reconcileChildren(modelPopoverState.refreshEl, refreshChildren);
+      desiredChildren.push(modelPopoverState.refreshEl);
+    } else if (modelPopoverState.refreshEntry) {
+      modelPopoverState.refreshEntry.active = false;
+      modelPopoverState.refreshEntry = null;
+    }
 
     if (state.targetWorkerId && state.targetWorkerId !== workerId) {
       state.targetWorkerId = workerId;
@@ -8594,7 +9072,13 @@
     });
 
     if (!options.length) {
-      showEmptyMessage("Waiting for live model list…");
+      showEmptyMessage(
+        writeBlockedReason
+          ? "No live model options available."
+          : catalogMeta && catalogMeta.refresh_status === "pending"
+            ? "Refreshing live model list…"
+            : "Waiting for live model list…"
+      );
       return;
     }
 
@@ -8625,6 +9109,7 @@
             scope: nextScope,
             choiceValue: opt.value,
             renderedFence: currentFence,
+            renderedDigest: currentDigest,
             renderedResolved: resolvedModelForChoice(model, opt.value),
             renderedAppliesLive: modelChoiceAppliesLive(model, opt.value),
             renderedVariant: modelChoiceVariant(model, opt.value),
@@ -8639,21 +9124,30 @@
           if (!isMountedModelPopoverControl(entry.ctx.scope, entry, btn)) return;
           var live = resolveModelPopoverTarget();
           var liveModel = live && live.model;
-          if (!live || modelPopoverScopeOf(live) !== entry.ctx.scope || !liveModel || !liveModel.supported ||
-              !liveModel.fence || !actionAvailable("worker.set_model")) {
+          var liveWritable = Boolean(liveModel && liveModel.supported && liveModel.fence &&
+            (actionAvailable("worker.set_model") || canUseModelPlanActions(liveModel)));
+          if (!live || modelPopoverScopeOf(live) !== entry.ctx.scope || !liveWritable) {
             renderModelPopover();
             return;
           }
+          var liveBlocked = catalogWriteBlockedReason(liveModel);
           var liveState = modelViewState("worker:" + live.workerId, liveModel, live.workerId);
+          if (liveBlocked) {
+            liveState.error = liveBlocked;
+            renderModelPopover();
+            return;
+          }
           if (liveState.pending) return;
           var liveFence = str(liveModel.fence);
+          var liveDigest = catalogDigestOf(liveModel);
           var liveDefault = liveModel.default_model ? str(liveModel.default_model) : null;
           var val = entry.ctx.choiceValue;
           var liveResolved = resolvedModelForChoice(liveModel, val);
           var liveAppliesLive = modelChoiceAppliesLive(liveModel, val);
           var liveVariant = modelChoiceVariant(liveModel, val);
-          // Pre-paint drift guard: if fence, catalog binding, default, or choice changed before click, invalidate with zero POSTs.
+          // Pre-paint drift guard: if fence, catalog digest, binding, default, or choice changed before click, invalidate with zero POSTs.
           if (liveFence !== entry.ctx.renderedFence ||
+              liveDigest !== entry.ctx.renderedDigest ||
               !modelChoiceExists(liveModel, val) ||
               liveResolved !== entry.ctx.renderedResolved ||
               liveAppliesLive !== entry.ctx.renderedAppliesLive ||
@@ -8679,6 +9173,11 @@
             liveState.mode = directMode.mode;
             liveState.confirmation = null;
             var modelArg = val === MODEL_DEFAULT_VALUE ? null : val;
+            if (canUseModelPlanActions(liveModel)) {
+              var prevModelVal = liveModel.configured !== undefined ? liveModel.configured : (liveModel.thread_source === "observed" ? liveModel.thread : null);
+              submitModelPlanInline(liveState, live, { model: modelArg }, prevModelVal !== undefined ? { model: prevModelVal } : null);
+              return;
+            }
             submitModelChange(liveState, "model-pop:" + live.workerId, live.workerId, live.roomId, liveFence, modelArg, directMode.mode, false, liveTiming);
             return;
           }
@@ -8707,13 +9206,14 @@
       entry.active = true;
       entry.key = key;
       entry.ctx.renderedFence = currentFence;
+      entry.ctx.renderedDigest = currentDigest;
       entry.ctx.renderedResolved = resolvedModelForChoice(model, opt.value);
       entry.ctx.renderedAppliesLive = modelChoiceAppliesLive(model, opt.value);
       entry.ctx.renderedVariant = modelChoiceVariant(model, opt.value);
       entry.ctx.renderedDefault = currentDefault;
       var cls = "model-pop-choice" + (opt.isCurrent ? " is-current" : "");
       if (entry.node.className !== cls) entry.node.className = cls;
-      entry.node.disabled = state.pending;
+      entry.node.disabled = state.pending || Boolean(writeBlockedReason);
       setNodeAttrIfChanged(entry.node, "aria-checked", opt.isCurrent ? "true" : "false");
       setNodeTextIfChanged(entry.labelEl, opt.label);
       reconcileChildren(entry.node, opt.isCurrent ? [entry.labelEl, entry.tagEl] : [entry.labelEl]);
@@ -8729,6 +9229,164 @@
     });
     reconcileChildren(modelPopoverState.listEl, desiredChoiceNodes);
     desiredChildren.push(modelPopoverState.listEl);
+
+    // Dynamic catalog setting descriptors: ordered -> release-to-commit slider, choice -> menu, unknown/non-writable -> read-only.
+    var activeChoice = activeChoiceForModel(model);
+    var activeSettings = settingsForModel(model, activeChoice);
+    if (activeSettings.length > 0) {
+      var settingsWrap = el("div", "model-pop-settings");
+      var canPlanApply = Boolean(actionAvailable("models.preview") && actionAvailable("models.apply"));
+      activeSettings.forEach(function (setting) {
+        var sBlock = el("div", "model-pop-setting");
+        sBlock.setAttribute("data-setting-id", setting.id);
+        var values = list(setting.values);
+        var currentValId = setting.id === "effort"
+          ? (observedEffortOf(model) || str(setting.current_id) || "")
+          : str(setting.current_id);
+        var writableEffort = Boolean(setting.id === "effort" && setting.writable === true && canPlanApply && !writeBlockedReason && values.length > 0);
+        if (setting.kind === "ordered" && setting.writable === true && values.length > 0) {
+          var currentIdx = values.findIndex(function (v) { return str(v.id) === currentValId; });
+          var safeIdx = currentIdx >= 0 ? currentIdx : 0;
+          var headRow = el("div", "model-pop-setting-head");
+          headRow.appendChild(el("label", "model-pop-setting-label", str(setting.label || setting.id)));
+          var outEl = el("output", "model-pop-setting-out", currentIdx >= 0 ? str(values[currentIdx].label || values[currentIdx].id) : (currentValId || "unknown"));
+          headRow.appendChild(outEl);
+          sBlock.appendChild(headRow);
+          var range = el("input", "model-pop-slider");
+          range.type = "range";
+          range.min = "0";
+          range.max = String(Math.max(0, values.length - 1));
+          range.step = "1";
+          range.value = String(safeIdx);
+          range.disabled = state.pending || !writableEffort;
+          range.setAttribute("aria-label", str(setting.label || setting.id));
+          range.setAttribute("aria-valuetext", currentIdx >= 0 ? str(values[currentIdx].label || values[currentIdx].id) : "unknown");
+          var pct = values.length > 1 ? Math.round((safeIdx / (values.length - 1)) * 100) : 0;
+          range.style.setProperty("--done", pct + "%");
+          keep(range, "model-pop:" + workerId + ":setting:" + setting.id);
+          var levelsRow = el("div", "model-pop-levels");
+          var levelBtns = [];
+          var renderFenceSnap = currentFence;
+          var renderDigestSnap = currentDigest;
+          var renderScopeSnap = nextScope;
+          var commitSettingValue = function (valObj) {
+            if (!valObj || !writableEffort) return;
+            var live = resolveModelPopoverTarget();
+            var liveModel = live && live.model;
+            if (!live || modelPopoverScopeOf(live) !== renderScopeSnap || !liveModel ||
+                str(liveModel.fence) !== renderFenceSnap || catalogDigestOf(liveModel) !== renderDigestSnap ||
+                catalogWriteBlockedReason(liveModel)) {
+              renderModelPopover();
+              return;
+            }
+            var liveState = modelViewState("worker:" + live.workerId, liveModel, live.workerId);
+            if (liveState.pending) return;
+            var prevEff = liveModel.configured_effort !== undefined ? liveModel.configured_effort : (observedEffortOf(liveModel) || null);
+            submitModelPlanInline(liveState, live, { effort: str(valObj.id) }, prevEff ? { effort: str(prevEff) } : null);
+          };
+          var syncPreview = function (idx) {
+            var item = values[idx];
+            if (!item) return;
+            outEl.textContent = str(item.label || item.id);
+            range.setAttribute("aria-valuetext", str(item.label || item.id));
+            var p = values.length > 1 ? Math.round((idx / (values.length - 1)) * 100) : 0;
+            range.style.setProperty("--done", p + "%");
+            levelBtns.forEach(function (b, bIdx) { b.classList.toggle("is-chosen", bIdx === idx); });
+          };
+          range.addEventListener("pointerdown", function (event) {
+            if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+          });
+          // Dragging/keyboard input updates readout ONLY; commits strictly on release (change).
+          range.addEventListener("input", function () {
+            syncPreview(Number(range.value) || 0);
+          });
+          range.addEventListener("change", function () {
+            var idx = Number(range.value) || 0;
+            syncPreview(idx);
+            commitSettingValue(values[idx]);
+          });
+          values.forEach(function (valObj, vIdx) {
+            var lvlBtn = el("button", "model-pop-level-btn" + (vIdx === currentIdx ? " is-chosen" : ""), str(valObj.label || valObj.id));
+            lvlBtn.type = "button";
+            lvlBtn.disabled = state.pending || !writableEffort;
+            if (valObj.description) lvlBtn.title = str(valObj.description);
+            keep(lvlBtn, "model-pop:" + workerId + ":setting:" + setting.id + ":" + str(valObj.id));
+            lvlBtn.addEventListener("pointerdown", function (event) {
+              if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+            });
+            lvlBtn.addEventListener("click", function (event) {
+              if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+              range.value = String(vIdx);
+              syncPreview(vIdx);
+              commitSettingValue(valObj);
+            });
+            levelBtns.push(lvlBtn);
+            levelsRow.appendChild(lvlBtn);
+          });
+          sBlock.appendChild(range);
+          sBlock.appendChild(levelsRow);
+        } else if (setting.kind === "choice" && setting.writable === true && values.length > 0) {
+          var cHead = el("div", "model-pop-setting-head");
+          cHead.appendChild(el("span", "model-pop-setting-label", str(setting.label || setting.id)));
+          sBlock.appendChild(cHead);
+          var cList = el("div", "model-pop-list");
+          cList.setAttribute("role", "menu");
+          var cFenceSnap = currentFence;
+          var cDigestSnap = currentDigest;
+          var cScopeSnap = nextScope;
+          values.forEach(function (valObj) {
+            var isCur = str(valObj.id) === currentValId;
+            var cBtn = el("button", "model-pop-choice is-setting-choice" + (isCur ? " is-current" : ""));
+            cBtn.type = "button";
+            cBtn.setAttribute("role", "menuitemradio");
+            cBtn.setAttribute("aria-checked", isCur ? "true" : "false");
+            cBtn.disabled = state.pending || !writableEffort;
+            if (valObj.description) cBtn.title = str(valObj.description);
+            cBtn.appendChild(el("span", "model-pop-choice-label", str(valObj.label || valObj.id)));
+            if (isCur) cBtn.appendChild(el("span", "model-pop-choice-tag", "✓"));
+            keep(cBtn, "model-pop:" + workerId + ":setting:" + setting.id + ":" + str(valObj.id));
+            cBtn.addEventListener("pointerdown", function (event) {
+              if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+            });
+            cBtn.addEventListener("click", function (event) {
+              if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+              if (!writableEffort) return;
+              var live = resolveModelPopoverTarget();
+              var liveModel = live && live.model;
+              if (!live || modelPopoverScopeOf(live) !== cScopeSnap || !liveModel ||
+                  str(liveModel.fence) !== cFenceSnap || catalogDigestOf(liveModel) !== cDigestSnap ||
+                  catalogWriteBlockedReason(liveModel)) {
+                renderModelPopover();
+                return;
+              }
+              var liveState = modelViewState("worker:" + live.workerId, liveModel, live.workerId);
+              if (liveState.pending) return;
+              var prevEff = liveModel.configured_effort !== undefined ? liveModel.configured_effort : (observedEffortOf(liveModel) || null);
+              submitModelPlanInline(liveState, live, { effort: str(valObj.id) }, prevEff ? { effort: str(prevEff) } : null);
+            });
+            cList.appendChild(cBtn);
+          });
+          sBlock.appendChild(cList);
+        } else {
+          // Unknown or non-writable setting: strictly read-only, zero write permission.
+          var roRow = el("div", "model-pop-readonly");
+          roRow.setAttribute("data-readonly", "true");
+          roRow.appendChild(el("span", "model-pop-setting-label", str(setting.label || setting.id)));
+          roRow.appendChild(el("span", "model-pop-setting-out", settingValueLabel(setting, currentValId) + " (read-only)"));
+          sBlock.appendChild(roRow);
+        }
+        settingsWrap.appendChild(sBlock);
+      });
+      modelPopoverState.settingsEl = settingsWrap;
+      desiredChildren.push(settingsWrap);
+    }
+
+    if (catalogMeta && catalogMeta.timing) {
+      var capMsg = catalogMeta.timing === "when_idle" ? "Applies when idle" : "Applies next turn";
+      if (!modelPopoverState.timingCapEl) modelPopoverState.timingCapEl = el("div", "model-pop-cap", capMsg);
+      else setNodeTextIfChanged(modelPopoverState.timingCapEl, capMsg);
+      desiredChildren.push(modelPopoverState.timingCapEl);
+    }
 
     if (state.confirmation && state.confirmation.workerId === workerId) {
       var confirmModes = modelEffectiveModes(model, state.confirmation.selectedModel);
@@ -8834,6 +9492,1795 @@
     reconcileChildren(modelPopoverEl, desiredChildren);
     modelPopoverEl.scrollTop = savedScroll;
     positionModelPopover();
+  }
+
+  // ---- G55: In-place Room Role Multi-Select Popover ----
+  function rolePaletteForRoom(room) {
+    var r = room && room.roles;
+    if (r && Array.isArray(r.palette) && r.palette.length > 0) return r.palette;
+    return [];
+  }
+
+  function roleDisplayLabel(room, roleId) {
+    var pal = rolePaletteForRoom(room);
+    var entry = pal.find(function (p) { return p.id === roleId; });
+    if (entry && entry.label) return str(entry.label);
+    return roleId === "visual-designer" ? "Visual Designer" : str(roleId);
+  }
+
+  function shortRoleSummary(room, roleList) {
+    var items = list(roleList);
+    if (!items.length) return "No roles";
+    var labels = items.map(function (id) { return roleDisplayLabel(room, id); });
+    if (labels.length === 1) return labels[0];
+    var lead = labels.indexOf("Visual Designer") >= 0 ? "Designer" : labels[0];
+    return lead + " +" + (labels.length - 1);
+  }
+
+  function fullRoleText(room, roleList) {
+    var items = list(roleList);
+    return items.length ? items.map(function (id) { return roleDisplayLabel(room, id); }).join(", ") : "None";
+  }
+
+  function inheritedSourceLabel(source) {
+    if (source === "room") return "Room default";
+    if (source === "user") return "User default";
+    if (source === "bundled") return "Built-in default";
+    return "Inherited";
+  }
+
+  function roleSourceCaption(room, selected, memberState) {
+    if (selected === null) {
+      var inhText = fullRoleText(room, memberState && memberState.inherited);
+      return inheritedSourceLabel(memberState && memberState.inherited_source) + " · " + inhText;
+    }
+    if (!selected.length) return "Individual · No roles";
+    return "Individual · " + selected.length + " selected";
+  }
+
+  function sameRoleSelection(a, b) {
+    if (a === null || b === null) return a === b;
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    var sa = a.slice().sort();
+    var sb = b.slice().sort();
+    for (var i = 0; i < sa.length; i += 1) {
+      if (sa[i] !== sb[i]) return false;
+    }
+    return true;
+  }
+
+  function closeRolePopover(restoreFocus) {
+    var prev = ui.rolePopover;
+    ui.rolePopover = null;
+    if (prev && prev.openerKey) {
+      var btn = keyed.get(prev.openerKey);
+      if (btn) setNodeAttrIfChanged(btn, "aria-expanded", "false");
+    }
+    if (rolePopoverEl) {
+      rolePopoverEl.hidden = true;
+      rolePopoverEl.textContent = "";
+    }
+    if (restoreFocus && prev && prev.openerKey) {
+      focusKey(prev.openerKey);
+    }
+  }
+
+  function openRolePopover(opts) {
+    if (!opts || !opts.roomId || !opts.agentId) return;
+    if (ui.rolePopover && ui.rolePopover.roomId === opts.roomId && ui.rolePopover.agentId === opts.agentId &&
+        ui.rolePopover.openerKey === opts.openerKey) {
+      closeRolePopover(true);
+      return;
+    }
+    closeModelPopover(false);
+    closeManagement();
+    if (ui.rolePopover && ui.rolePopover.openerKey) {
+      var oldBtn = keyed.get(ui.rolePopover.openerKey);
+      if (oldBtn) setNodeAttrIfChanged(oldBtn, "aria-expanded", "false");
+    }
+    var room = roomById(opts.roomId);
+    var mState = room && room.roles && room.roles.members ? room.roles.members[opts.agentId] : null;
+    if (!room || !room.roles || !mState) return;
+    ui.rolePopover = {
+      roomId: room.id,
+      agentId: opts.agentId,
+      openerKey: opts.openerKey || null,
+      baseVersion: room.roles.version,
+      baseJoinedAt: str(mState.joined_at),
+      originalAssigned: mState.assigned === null ? null : mState.assigned.slice(),
+      selected: mState.assigned === null ? null : mState.assigned.slice(),
+      pending: false,
+      error: ""
+    };
+    if (opts.openerKey) {
+      var opener = keyed.get(opts.openerKey);
+      if (opener) setNodeAttrIfChanged(opener, "aria-expanded", "true");
+    }
+    renderRolePopover();
+    var firstBtn = rolePopoverEl.querySelector ? (rolePopoverEl.querySelector(".role-pick.is-on") || rolePopoverEl.querySelector(".role-pick")) : null;
+    if (firstBtn && typeof firstBtn.focus === "function") firstBtn.focus({ preventScroll: true });
+  }
+
+  function positionAnchoredPopover(popEl, openerKey, fallbackW) {
+    if (!popEl || popEl.hidden) return;
+    var vp = viewport();
+    var pad = 8;
+    var opener = openerKey ? keyed.get(openerKey) : null;
+    var anchor = opener && typeof opener.getBoundingClientRect === "function" ? opener.getBoundingClientRect() : null;
+    var rect = typeof popEl.getBoundingClientRect === "function" ? popEl.getBoundingClientRect() : null;
+    var w = rect && rect.width > 0 ? rect.width : Math.min(fallbackW || 256, Math.max(180, vp.w - 2 * pad));
+    var h = rect && rect.height > 0 ? rect.height : 260;
+    var left = anchor ? anchor.left : Math.round((vp.w - w) / 2);
+    var top = anchor ? anchor.bottom + 6 : 80;
+    if (anchor && top + h > vp.h - pad && anchor.top - h - 6 >= pad) top = anchor.top - h - 6;
+    left = Math.max(pad, Math.min(left, vp.w - w - pad));
+    top = Math.max(pad, Math.min(top, vp.h - h - pad));
+    popEl.style.setProperty("left", px(Math.round(left)));
+    popEl.style.setProperty("top", px(Math.round(top)));
+  }
+
+  function submitInlineRoleChange(pop, room, agentLabel) {
+    if (!pop || pop.pending || !room || !room.roles) return;
+    var liveMember = room.roles.members ? room.roles.members[pop.agentId] : null;
+    if (!liveMember || room.roles.version !== pop.baseVersion || str(liveMember.joined_at) !== pop.baseJoinedAt) {
+      pop.error = "Room roles or membership changed — reopen roles to review before applying.";
+      renderRolePopover();
+      return;
+    }
+    if (!actionAvailable("room.set_roles") || roomState(room) !== "open") {
+      pop.error = "Room roles cannot be edited right now.";
+      renderRolePopover();
+      return;
+    }
+    var oldAssigned = pop.originalAssigned === null ? null : pop.originalAssigned.slice();
+    var nextAssigned = pop.selected === null ? null : pop.selected.slice();
+    var targetRoomId = room.id;
+    var targetAgentId = pop.agentId;
+    var targetJoinedAt = pop.baseJoinedAt;
+    pop.pending = true;
+    pop.error = "";
+    renderRolePopover();
+    Promise.resolve(Portal.act("room.set_roles", {
+      rooms: [{
+        room_id: targetRoomId,
+        expected_version: pop.baseVersion,
+        changes: [{
+          subject: "agent:" + targetAgentId,
+          roles: nextAssigned,
+          expected_joined_at: targetJoinedAt
+        }]
+      }]
+    })).then(function (answer) {
+      if (answer && answer.ok) {
+        var appliedRoom = answer.result && Array.isArray(answer.result.rooms) ? answer.result.rooms[0] : null;
+        var nextVersion = appliedRoom && typeof appliedRoom.version === "number" ? appliedRoom.version : null;
+        closeRolePopover(true);
+        showPortalToast(agentLabel + " · Roles updated", nextVersion !== null ? function () {
+          var r = roomById(targetRoomId);
+          var m = r && r.roles && r.roles.members ? r.roles.members[targetAgentId] : null;
+          if (!r || !r.roles || !m || str(m.joined_at) !== targetJoinedAt) {
+            showPortalToast("Cannot undo — room membership changed.");
+            return;
+          }
+          if (typeof r.roles.version === "number" && r.roles.version > nextVersion) {
+            showPortalToast("Cannot undo — roles changed since this edit.");
+            return;
+          }
+          if (r.roles.version === nextVersion && !sameRoleSelection(m.assigned, nextAssigned)) {
+            showPortalToast("Cannot undo — roles changed since this edit.");
+            return;
+          }
+          Promise.resolve(Portal.act("room.set_roles", {
+            rooms: [{
+              room_id: targetRoomId,
+              expected_version: nextVersion,
+              changes: [{
+                subject: "agent:" + targetAgentId,
+                roles: oldAssigned,
+                expected_joined_at: targetJoinedAt
+              }]
+            }]
+          })).then(function (undoAns) {
+            if (!undoAns || !undoAns.ok) {
+              showPortalToast(str(undoAns && undoAns.message) || "Undo refused — roles changed.");
+            } else {
+              showPortalToast(agentLabel + " · Roles restored");
+            }
+          });
+        } : null);
+        render();
+      } else {
+        pop.pending = false;
+        pop.error = str(answer && answer.message) || "Could not update roles.";
+        renderRolePopover();
+      }
+    }, function (error) {
+      pop.pending = false;
+      pop.error = str(error && error.message) || "Could not update roles.";
+      renderRolePopover();
+    });
+  }
+
+  function renderRolePopover() {
+    if (!rolePopoverEl) return;
+    var pop = ui.rolePopover;
+    if (!pop) {
+      rolePopoverEl.hidden = true;
+      rolePopoverEl.textContent = "";
+      return;
+    }
+    var room = roomById(pop.roomId);
+    if (!room || ui.roomId !== pop.roomId || !room.roles || !room.roles.members || !room.roles.members[pop.agentId]) {
+      closeRolePopover(false);
+      return;
+    }
+    var agent = list(room.agents).find(function (a) { return a.id === pop.agentId; }) || null;
+    if (!agent) {
+      closeRolePopover(false);
+      return;
+    }
+    var memberState = room.roles.members[pop.agentId];
+    var agentLabel = Portal.memberLabel(agent, room);
+    var drifted = room.roles.version !== pop.baseVersion || str(memberState.joined_at) !== pop.baseJoinedAt;
+    var palette = rolePaletteForRoom(room);
+    var currentEffective = pop.selected === null ? list(memberState.inherited) : pop.selected;
+    var canWrite = Boolean(actionAvailable("room.set_roles") && roomState(room) === "open" && !drifted);
+
+    rolePopoverEl.textContent = "";
+    rolePopoverEl.hidden = false;
+    setNodeAttrIfChanged(rolePopoverEl, "aria-label", "Edit roles for " + agentLabel + " in " + str(room.name));
+
+    var head = el("div", "role-pop-head");
+    head.appendChild(harnessMark(agent));
+    head.appendChild(el("b", null, agentLabel));
+    head.appendChild(el("span", "grow"));
+    head.appendChild(el("small", null, str(room.name)));
+    rolePopoverEl.appendChild(head);
+
+    var cap = el("div", "role-pop-cap", roleSourceCaption(room, pop.selected, memberState));
+    cap.id = "role-source-label";
+    rolePopoverEl.appendChild(cap);
+
+    palette.forEach(function (entry) {
+      var on = currentEffective.indexOf(entry.id) >= 0;
+      var btn = el("button", "role-pick" + (on ? " is-on" : ""));
+      btn.type = "button";
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+      btn.setAttribute("data-role-id", entry.id);
+      if (entry.description) btn.title = str(entry.description);
+      btn.disabled = pop.pending || !canWrite;
+      btn.appendChild(el("span", "grow", str(entry.label || entry.id)));
+      if (on) btn.appendChild(el("span", "role-tick", "✓"));
+      keep(btn, "role-pop:" + pop.agentId + ":role:" + entry.id);
+      btn.addEventListener("pointerdown", function (event) {
+        if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+      });
+      btn.addEventListener("click", function (event) {
+        if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+        if (pop.pending || !canWrite) return;
+        var baseList = pop.selected === null ? list(memberState.inherited).slice() : pop.selected.slice();
+        var idx = baseList.indexOf(entry.id);
+        if (idx >= 0) baseList.splice(idx, 1);
+        else baseList.push(entry.id);
+        pop.selected = baseList;
+        pop.error = "";
+        renderRolePopover();
+        focusKey("role-pop:" + pop.agentId + ":role:" + entry.id);
+      });
+      rolePopoverEl.appendChild(btn);
+    });
+
+    rolePopoverEl.appendChild(el("div", "role-divider"));
+
+    var noRolesOn = pop.selected !== null && pop.selected.length === 0;
+    var noRolesBtn = el("button", "role-pick" + (noRolesOn ? " is-on" : ""));
+    noRolesBtn.type = "button";
+    noRolesBtn.setAttribute("aria-pressed", noRolesOn ? "true" : "false");
+    noRolesBtn.disabled = pop.pending || !canWrite;
+    noRolesBtn.appendChild(el("span", "grow", "No roles"));
+    if (noRolesOn) noRolesBtn.appendChild(el("span", "role-tick", "✓"));
+    keep(noRolesBtn, "role-pop:" + pop.agentId + ":none");
+    noRolesBtn.addEventListener("pointerdown", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+    });
+    noRolesBtn.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+      if (pop.pending || !canWrite) return;
+      pop.selected = [];
+      pop.error = "";
+      renderRolePopover();
+      focusKey("role-pop:" + pop.agentId + ":none");
+    });
+    rolePopoverEl.appendChild(noRolesBtn);
+
+    var inheritOn = pop.selected === null;
+    var inheritBtn = el("button", "role-pick" + (inheritOn ? " is-on" : ""));
+    inheritBtn.type = "button";
+    inheritBtn.setAttribute("aria-pressed", inheritOn ? "true" : "false");
+    inheritBtn.disabled = pop.pending || !canWrite;
+    inheritBtn.appendChild(el("span", "grow", "Use inherited roles"));
+    if (inheritOn) inheritBtn.appendChild(el("span", "role-tick", "✓"));
+    keep(inheritBtn, "role-pop:" + pop.agentId + ":inherit");
+    inheritBtn.addEventListener("pointerdown", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+    });
+    inheritBtn.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+      if (pop.pending || !canWrite) return;
+      pop.selected = null;
+      pop.error = "";
+      renderRolePopover();
+      focusKey("role-pop:" + pop.agentId + ":inherit");
+    });
+    rolePopoverEl.appendChild(inheritBtn);
+
+    if (drifted) {
+      rolePopoverEl.appendChild(el("p", "reason", "Room roles or membership changed — reopen to review."));
+    } else if (pop.error) {
+      rolePopoverEl.appendChild(el("p", "reason", pop.error));
+    }
+
+    var foot = el("div", "role-inline-foot");
+    var cancelBtn = el("button", "pill-btn", "Cancel");
+    cancelBtn.type = "button";
+    cancelBtn.disabled = pop.pending;
+    keep(cancelBtn, "role-pop:" + pop.agentId + ":cancel");
+    cancelBtn.addEventListener("pointerdown", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+    });
+    cancelBtn.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+      closeRolePopover(true);
+    });
+    var applyBtn = el("button", "pill-btn settings-apply-btn", pop.pending ? "Applying…" : "Apply");
+    applyBtn.type = "button";
+    applyBtn.disabled = pop.pending || !canWrite || sameRoleSelection(pop.originalAssigned, pop.selected);
+    keep(applyBtn, "role-pop:" + pop.agentId + ":apply");
+    applyBtn.addEventListener("pointerdown", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+    });
+    applyBtn.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+      submitInlineRoleChange(pop, room, agentLabel);
+    });
+    foot.appendChild(cancelBtn);
+    foot.appendChild(applyBtn);
+    rolePopoverEl.appendChild(foot);
+
+    positionAnchoredPopover(rolePopoverEl, pop.openerKey, 256);
+  }
+
+  // ---- G54.3 + G55: Single Top-Gear Settings Modal Grid ----
+  function canonicalHarnessKey(name) {
+    var h = str(name).trim().toLowerCase();
+    return h === "agy" ? "antigravity" : h;
+  }
+
+  function settingsHarnessLabel(harness) {
+    var h = canonicalHarnessKey(harness);
+    if (h === "claude") return "Claude";
+    if (h === "codex") return "Codex";
+    if (h === "grok") return "Grok";
+    if (h === "antigravity") return "Antigravity";
+    if (h === "opencode") return "OpenCode";
+    return h ? h.charAt(0).toUpperCase() + h.slice(1) : "Harness";
+  }
+
+  function buildLiveSettingsSnapshot() {
+    var groupsMap = new Map();
+    var ensureGroup = function (rawHarness) {
+      var h = canonicalHarnessKey(rawHarness);
+      if (!groupsMap.has(h)) {
+        groupsMap.set(h, { harness: h, label: settingsHarnessLabel(h), rows: [] });
+      }
+      return groupsMap.get(h);
+    };
+    roomsList().forEach(function (room) {
+      var agents = orderedSeats(room);
+      var harnessCount = new Map();
+      agents.forEach(function (a) {
+        var hk = canonicalHarnessKey(a.harness);
+        harnessCount.set(hk, (harnessCount.get(hk) || 0) + 1);
+      });
+      agents.forEach(function (agent) {
+        var hk = canonicalHarnessKey(agent.harness);
+        var group = ensureGroup(hk);
+        var wid = workerIdOfAgent(agent);
+        var model = agent.model || null;
+        var mRole = room.roles && room.roles.members ? room.roles.members[agent.id] : null;
+        var roomDef = room.roles && room.roles.room_defaults && Object.prototype.hasOwnProperty.call(room.roles.room_defaults, hk)
+          ? room.roles.room_defaults[hk]
+          : null;
+        var isExternal = !wid || !model || !model.supported;
+        var multi = (harnessCount.get(hk) || 0) > 1;
+        var rowId = "room:" + room.id + ":agent:" + agent.id;
+        group.rows.push({
+          rowId: rowId,
+          kind: "room_member",
+          harness: hk,
+          roomId: room.id,
+          roomName: str(room.name) + (multi ? " · " + Portal.memberLabel(agent, room) : ""),
+          roomObj: room,
+          agentId: agent.id,
+          agentLabel: Portal.memberLabel(agent, room),
+          workerId: wid || null,
+          keeperAlias: null,
+          keeperInbox: "",
+          isExternal: isExternal,
+          stateText: isExternal ? "External" : agentState(agent),
+          modelSnapshot: model,
+          catalogDigest: catalogDigestOf(model),
+          workerFence: model && model.fence ? str(model.fence) : "",
+          observedModel: model && model.thread_source === "observed" ? str(model.thread) : "",
+          configuredModel: model && model.configured ? str(model.configured) : "",
+          observedEffort: observedEffortOf(model),
+          configuredEffort: model && model.configured_effort ? str(model.configured_effort) : "",
+          rolesVersion: room.roles ? room.roles.version : null,
+          joinedAt: mRole ? str(mRole.joined_at) : "",
+          assignedRoles: mRole ? (mRole.assigned === null ? null : mRole.assigned.slice()) : null,
+          inheritedRoles: mRole ? list(mRole.inherited).slice() : [],
+          inheritedSource: mRole ? str(mRole.inherited_source) : "none",
+          roomDefaultRoles: roomDef === null ? null : roomDef.slice()
+        });
+      });
+    });
+    Array.from(data.keepers.values()).forEach(function (keeper) {
+      if (!keeper) return;
+      var hk = canonicalHarnessKey(keeper.harness);
+      var group = ensureGroup(hk);
+      var wid = workerIdOfKeeper(keeper);
+      var model = keeper.model || null;
+      var isExternal = !wid || !model || !model.supported;
+      var rowId = "keeper:" + keeper.alias + ":" + str(keeper.inbox);
+      group.rows.push({
+        rowId: rowId,
+        kind: "keeper",
+        harness: hk,
+        roomId: null,
+        roomName: "Keeper · " + str(keeper.alias),
+        roomObj: null,
+        agentId: null,
+        agentLabel: str(keeper.alias),
+        workerId: wid || null,
+        keeperAlias: str(keeper.alias),
+        keeperInbox: str(keeper.inbox),
+        isExternal: isExternal,
+        stateText: isExternal ? "External" : (keeper.server ? str(keeper.server.state) : "idle"),
+        modelSnapshot: model,
+        catalogDigest: catalogDigestOf(model),
+        workerFence: model && model.fence ? str(model.fence) : "",
+        observedModel: model && model.thread_source === "observed" ? str(model.thread) : "",
+        configuredModel: model && model.configured ? str(model.configured) : "",
+        observedEffort: observedEffortOf(model),
+        configuredEffort: model && model.configured_effort ? str(model.configured_effort) : "",
+        rolesVersion: null,
+        joinedAt: "",
+        assignedRoles: null,
+        inheritedRoles: [],
+        inheritedSource: "none",
+        roomDefaultRoles: null
+      });
+    });
+    var groups = Array.from(groupsMap.values());
+    groups.sort(function (a, b) { return a.label.localeCompare(b.label); });
+    return groups;
+  }
+
+  function setSettingsBackgroundInert(inert) {
+    ["stage", "focus-layer", "sheet", "needs"].forEach(function (id) {
+      var node = typeof doc.getElementById === "function" ? doc.getElementById(id) : null;
+      if (node) node.inert = Boolean(inert);
+    });
+    var hdr = typeof doc.querySelector === "function" ? doc.querySelector(".top-bar") : null;
+    if (hdr) hdr.inert = Boolean(inert);
+  }
+
+  function initSettingsDraft(groups) {
+    var drafts = new Map();
+    groups.forEach(function (g) {
+      g.rows.forEach(function (r) {
+        drafts.set(r.rowId, {
+          baseCatalogDigest: r.catalogDigest,
+          baseWorkerFence: r.workerFence,
+          baseRolesVersion: r.rolesVersion,
+          baseJoinedAt: r.joinedAt,
+          baseAssignedRoles: r.assignedRoles === null ? null : r.assignedRoles.slice(),
+          baseRoomDefaultRoles: r.roomDefaultRoles === null ? null : r.roomDefaultRoles.slice(),
+          model: undefined, // undefined = untouched, null = default, string = model id
+          effort: undefined, // undefined = untouched, null = default, string = effort id
+          roles: r.assignedRoles === null ? null : r.assignedRoles.slice(),
+          rolesTouched: false,
+          roomDefault: r.roomDefaultRoles === null ? null : r.roomDefaultRoles.slice(),
+          roomDefaultTouched: false,
+          preview: null, // { confirmation, timing, reason, requiresRestart, error }
+          applyError: ""
+        });
+      });
+    });
+    return {
+      folded: new Set(),
+      drafts: drafts,
+      confirmExit: false,
+      confirmRestart: false,
+      driftDetected: false,
+      driftReason: "",
+      previewPending: false,
+      applying: false,
+      applyError: "",
+      previewSeq: 0
+    };
+  }
+
+  function rowHasRoleEdit(d) {
+    if (!d) return false;
+    return Boolean((d.rolesTouched && !sameRoleSelection(d.roles, d.baseAssignedRoles)) ||
+      (d.roomDefaultTouched && !sameRoleSelection(d.roomDefault, d.baseRoomDefaultRoles)));
+  }
+
+  function rowHasModelEdit(d) {
+    return Boolean(d && (d.model !== undefined || d.effort !== undefined));
+  }
+
+  function rowIsDirty(d) {
+    return rowHasRoleEdit(d) || rowHasModelEdit(d);
+  }
+
+  function openSettingsGrid() {
+    closeModelPopover(false);
+    closeRolePopover(false);
+    closeManagement();
+    var groups = buildLiveSettingsSnapshot();
+    ui.settingsOpen = true;
+    ui.settingsState = initSettingsDraft(groups);
+    ui.settingsPopover = null;
+    if (settingsGearBtn) setNodeAttrIfChanged(settingsGearBtn, "aria-expanded", "true");
+    setSettingsBackgroundInert(true);
+    renderSettingsGrid();
+    focusKey("settings:close");
+  }
+
+  function closeSettingsPopover(restoreFocus) {
+    var prev = ui.settingsPopover;
+    ui.settingsPopover = null;
+    if (settingsPopoverEl) {
+      settingsPopoverEl.hidden = true;
+      settingsPopoverEl.textContent = "";
+    }
+    if (restoreFocus && prev && prev.openerKey) {
+      focusKey(prev.openerKey);
+    }
+  }
+
+  function closeSettingsGrid() {
+    closeSettingsPopover(false);
+    ui.settingsOpen = false;
+    ui.settingsState = null;
+    if (settingsShadeEl) settingsShadeEl.hidden = true;
+    if (settingsGearBtn) setNodeAttrIfChanged(settingsGearBtn, "aria-expanded", "false");
+    setSettingsBackgroundInert(false);
+    focusKey("settings-gear");
+  }
+
+  function requestCloseSettingsGrid() {
+    var st = ui.settingsState;
+    if (!st || st.applying) return;
+    var hasDirty = false;
+    st.drafts.forEach(function (d) { if (rowIsDirty(d)) hasDirty = true; });
+    if (hasDirty && !st.confirmExit) {
+      st.confirmExit = true;
+      renderSettingsGrid();
+      return;
+    }
+    closeSettingsGrid();
+  }
+
+  function syncSettingsDrift(groups, st) {
+    if (!st) return;
+    var seenIds = new Set();
+    groups.forEach(function (g) {
+      g.rows.forEach(function (r) {
+        seenIds.add(r.rowId);
+        var d = st.drafts.get(r.rowId);
+        if (!d) {
+          st.drafts.set(r.rowId, {
+            baseCatalogDigest: r.catalogDigest,
+            baseWorkerFence: r.workerFence,
+            baseRolesVersion: r.rolesVersion,
+            baseJoinedAt: r.joinedAt,
+            baseAssignedRoles: r.assignedRoles === null ? null : r.assignedRoles.slice(),
+            baseRoomDefaultRoles: r.roomDefaultRoles === null ? null : r.roomDefaultRoles.slice(),
+            model: undefined,
+            effort: undefined,
+            roles: r.assignedRoles === null ? null : r.assignedRoles.slice(),
+            rolesTouched: false,
+            roomDefault: r.roomDefaultRoles === null ? null : r.roomDefaultRoles.slice(),
+            roomDefaultTouched: false,
+            preview: null,
+            applyError: ""
+          });
+          return;
+        }
+        if (rowHasModelEdit(d)) {
+          if (d.baseCatalogDigest !== r.catalogDigest || d.baseWorkerFence !== r.workerFence) {
+            st.driftDetected = true;
+            st.driftReason = "Live model catalog or worker state changed — refresh preview before applying.";
+            d.preview = null;
+            st.confirmRestart = false;
+          }
+        } else {
+          d.baseCatalogDigest = r.catalogDigest;
+          d.baseWorkerFence = r.workerFence;
+        }
+        if (rowHasRoleEdit(d)) {
+          if (d.baseRolesVersion !== r.rolesVersion || d.baseJoinedAt !== r.joinedAt) {
+            st.driftDetected = true;
+            st.driftReason = "Room roles or membership changed — refresh preview before applying.";
+          }
+        } else {
+          d.baseRolesVersion = r.rolesVersion;
+          d.baseJoinedAt = r.joinedAt;
+          d.baseAssignedRoles = r.assignedRoles === null ? null : r.assignedRoles.slice();
+          d.roles = r.assignedRoles === null ? null : r.assignedRoles.slice();
+          d.baseRoomDefaultRoles = r.roomDefaultRoles === null ? null : r.roomDefaultRoles.slice();
+          d.roomDefault = r.roomDefaultRoles === null ? null : r.roomDefaultRoles.slice();
+        }
+      });
+    });
+    st.drafts.forEach(function (d, rowId) {
+      if (!seenIds.has(rowId) && rowIsDirty(d)) {
+        st.driftDetected = true;
+        st.driftReason = "A staged target session left — refresh preview before applying.";
+        d.preview = null;
+      }
+    });
+  }
+
+  function refreshSettingsPreviews(resetDrift) {
+    var st = ui.settingsState;
+    if (!ui.settingsOpen || !st) return;
+    var groups = buildLiveSettingsSnapshot();
+    if (resetDrift) {
+      st.driftDetected = false;
+      st.driftReason = "";
+      st.confirmRestart = false;
+      groups.forEach(function (g) {
+        g.rows.forEach(function (r) {
+          var d = st.drafts.get(r.rowId);
+          if (!d) return;
+          d.baseCatalogDigest = r.catalogDigest;
+          d.baseWorkerFence = r.workerFence;
+          d.baseRolesVersion = r.rolesVersion;
+          d.baseJoinedAt = r.joinedAt;
+          d.preview = null;
+          d.applyError = "";
+        });
+      });
+    }
+    var toPreview = [];
+    groups.forEach(function (g) {
+      g.rows.forEach(function (r) {
+        var d = st.drafts.get(r.rowId);
+        if (!d || !rowHasModelEdit(d) || r.isExternal || !r.workerId) return;
+        toPreview.push({ row: r, draft: d });
+      });
+    });
+    if (!toPreview.length) {
+      st.previewPending = false;
+      renderSettingsGrid();
+      return;
+    }
+    var seq = ++st.previewSeq;
+    st.previewPending = true;
+    renderSettingsGrid();
+    Promise.all(toPreview.map(function (item) {
+      var r = item.row;
+      var d = item.draft;
+      var blocked = catalogWriteBlockedReason(r.modelSnapshot);
+      if (blocked) {
+        d.preview = { confirmation: null, timing: null, reason: blocked, requiresRestart: false, error: blocked };
+        return Promise.resolve();
+      }
+      var edit = {};
+      if (d.model !== undefined) edit.model = d.model;
+      if (d.effort !== undefined) edit.effort = d.effort;
+      var expected = { worker_id: r.workerId, fence: r.workerFence };
+      if (r.roomId) expected.room_id = r.roomId;
+      if (r.keeperInbox) expected.keeper_inbox = r.keeperInbox;
+      edit.expected = expected;
+      if (!actionAvailable("models.preview")) {
+        d.preview = { confirmation: null, timing: null, reason: "Model preview unavailable", requiresRestart: false, error: "Model preview unavailable" };
+        return Promise.resolve();
+      }
+      return Promise.resolve(Portal.act("models.preview", { scope: { worker: r.workerId }, edit: edit })).then(function (ans) {
+        if (st.previewSeq !== seq) return;
+        if (!ans || !ans.ok) {
+          var err = str(ans && ans.message) || "Preview failed";
+          d.preview = { confirmation: null, timing: null, reason: err, requiresRestart: false, error: err };
+          return;
+        }
+        var plan = ans.result || {};
+        var target = list(plan.targets).find(function (t) { return t.worker === r.workerId; }) || null;
+        var nonLiveReason = "Requires a provider change outside the live session";
+        var targetReason = target && target.reason ? str(target.reason) : null;
+        var isNonLiveProviderChange = Boolean(
+          !plan.confirmation &&
+          target &&
+          targetReason === nonLiveReason &&
+          d.model !== undefined &&
+          d.model !== null &&
+          r.modelSnapshot &&
+          !modelChoiceAppliesLive(r.modelSnapshot, str(d.model)) &&
+          eligibleRestartSameSessionMode(r.modelSnapshot)
+        );
+        var requiresRestart = Boolean(isNonLiveProviderChange && d.effort === undefined);
+        var effectiveReason = targetReason;
+        if (isNonLiveProviderChange && d.effort !== undefined) {
+          effectiveReason = "Restart model separately before changing effort";
+        }
+        d.preview = {
+          confirmation: plan.confirmation ? str(plan.confirmation) : null,
+          timing: target && target.timing ? str(target.timing) : null,
+          reason: effectiveReason,
+          requiresRestart: requiresRestart,
+          restartTarget: requiresRestart ? {
+            worker_id: r.workerId,
+            model: str(d.model),
+            fence: r.workerFence,
+            room_id: r.roomId || null,
+            keeper_alias: r.keeperAlias || null,
+            keeper_inbox: r.keeperInbox || null
+          } : null,
+          error: ""
+        };
+      }, function (error) {
+        if (st.previewSeq !== seq) return;
+        var msg = str(error && error.message) || "Preview failed";
+        d.preview = { confirmation: null, timing: null, reason: msg, requiresRestart: false, error: msg };
+      });
+    })).then(function () {
+      if (ui.settingsState !== st || st.previewSeq !== seq) return;
+      st.previewPending = false;
+      renderSettingsGrid();
+    });
+  }
+
+  function settingsGroupChoices(group) {
+    var map = new Map();
+    group.rows.forEach(function (r) {
+      if (r.isExternal || !r.modelSnapshot) return;
+      list(r.modelSnapshot.choices).forEach(function (c) {
+        var cid = str(c.id);
+        if (!map.has(cid)) map.set(cid, { id: cid, label: str(c.label || c.id) });
+      });
+    });
+    return Array.from(map.values());
+  }
+
+  function settingsGroupEffortSetting(group) {
+    for (var i = 0; i < group.rows.length; i += 1) {
+      var r = group.rows[i];
+      if (r.isExternal || !r.modelSnapshot) continue;
+      var eff = effortSettingForModel(r.modelSnapshot, activeChoiceForModel(r.modelSnapshot));
+      if (eff && Array.isArray(eff.values) && eff.values.length > 0) return eff;
+    }
+    return null;
+  }
+
+  function settingsEffectiveValueKey(row, draft, field) {
+    if (field === "model") {
+      if (draft && draft.model !== undefined) {
+        return draft.model === null ? "staged:default" : "staged:" + str(draft.model);
+      }
+      if (row.observedModel) return "obs:" + row.observedModel;
+      if (row.configuredModel) return "cfg:" + row.configuredModel;
+      return "unknown";
+    }
+    if (draft && draft.effort !== undefined) {
+      return draft.effort === null ? "staged:default" : "staged:" + str(draft.effort);
+    }
+    if (row.observedEffort) return "obs:" + row.observedEffort;
+    if (row.configuredEffort) return "cfg:" + row.configuredEffort;
+    return "unknown";
+  }
+
+  function settingsDisplayedModel(row, draft) {
+    if (draft && draft.model !== undefined) {
+      return draft.model === null ? "Default" : choiceDisplayLabel(row.modelSnapshot, str(draft.model));
+    }
+    if (row.observedModel) return choiceDisplayLabel(row.modelSnapshot, row.observedModel);
+    if (row.configuredModel) return "Pinned: " + choiceDisplayLabel(row.modelSnapshot, row.configuredModel);
+    return "unknown";
+  }
+
+  function settingsDisplayedEffort(row, draft) {
+    var effSetting = effortSettingForModel(row.modelSnapshot, activeChoiceForModel(row.modelSnapshot));
+    if (draft && draft.effort !== undefined) {
+      return draft.effort === null ? "Default" : settingValueLabel(effSetting, str(draft.effort));
+    }
+    if (row.observedEffort) return settingValueLabel(effSetting, row.observedEffort);
+    if (row.configuredEffort) return "Pinned: " + settingValueLabel(effSetting, row.configuredEffort);
+    return "unknown";
+  }
+
+  function settingsGroupSummaryValue(group, drafts, field) {
+    var managed = group.rows.filter(function (r) { return !r.isExternal; });
+    if (!managed.length) return "—";
+    var keys = managed.map(function (r) {
+      return settingsEffectiveValueKey(r, drafts.get(r.rowId), field);
+    });
+    var firstKey = keys[0];
+    if (!keys.every(function (k) { return k === firstKey; })) return "Mixed";
+    var firstRow = managed[0];
+    var firstDraft = drafts.get(firstRow.rowId);
+    return field === "model" ? settingsDisplayedModel(firstRow, firstDraft) : settingsDisplayedEffort(firstRow, firstDraft);
+  }
+
+  function settingsGroupActiveValueId(group, drafts, field) {
+    var managed = group.rows.filter(function (r) { return !r.isExternal; });
+    if (!managed.length) return null;
+    var keys = managed.map(function (r) {
+      return settingsEffectiveValueKey(r, drafts.get(r.rowId), field);
+    });
+    var firstKey = keys[0];
+    if (!keys.every(function (k) { return k === firstKey; })) return null;
+    var firstRow = managed[0];
+    var d = drafts.get(firstRow.rowId);
+    if (field === "model") {
+      if (d && d.model !== undefined) return d.model === null ? null : str(d.model);
+      return firstRow.observedModel || firstRow.configuredModel || null;
+    }
+    if (d && d.effort !== undefined) return d.effort === null ? null : str(d.effort);
+    return firstRow.observedEffort || firstRow.configuredEffort || null;
+  }
+
+  function settingsRowImpact(row, draft) {
+    if (!draft) return "";
+    var parts = [];
+    if (rowHasModelEdit(draft)) {
+      if (draft.applyError) parts.push("Error: " + draft.applyError);
+      else if (draft.preview) {
+        if (draft.preview.requiresRestart) parts.push("Restart · same chat");
+        else if (draft.preview.reason) parts.push(draft.preview.reason);
+        else if (draft.preview.timing === "when_idle") parts.push("When idle");
+        else parts.push("Next turn");
+      } else {
+        parts.push("Previewing…");
+      }
+    }
+    if (draft.rolesTouched && !sameRoleSelection(draft.roles, draft.baseAssignedRoles)) parts.push("Roles");
+    if (draft.roomDefaultTouched && !sameRoleSelection(draft.roomDefault, draft.baseRoomDefaultRoles)) parts.push("Room default");
+    return parts.join(" + ");
+  }
+
+  function settingsTargetBindingOf(r) {
+    return {
+      rowId: r.rowId,
+      kind: r.kind,
+      harness: r.harness,
+      roomId: r.roomId || null,
+      agentId: r.agentId || null,
+      joinedAt: str(r.joinedAt),
+      rolesVersion: r.rolesVersion,
+      workerId: r.workerId || null,
+      keeperAlias: r.keeperAlias || null,
+      keeperInbox: str(r.keeperInbox),
+      workerFence: str(r.workerFence),
+      catalogDigest: str(r.catalogDigest)
+    };
+  }
+
+  function settingsRowMatchesBinding(r, b, field) {
+    if (!r || !b || r.rowId !== b.rowId || r.kind !== b.kind || r.harness !== b.harness) return false;
+    if (field === "roles") {
+      return r.kind === "room_member" &&
+        r.roomId === b.roomId &&
+        r.agentId === b.agentId &&
+        str(r.joinedAt) === b.joinedAt &&
+        r.rolesVersion === b.rolesVersion;
+    }
+    return !r.isExternal &&
+      !catalogWriteBlockedReason(r.modelSnapshot) &&
+      r.workerId === b.workerId &&
+      r.roomId === b.roomId &&
+      r.keeperAlias === b.keeperAlias &&
+      str(r.keeperInbox) === b.keeperInbox &&
+      str(r.workerFence) === b.workerFence &&
+      str(r.catalogDigest) === b.catalogDigest;
+  }
+
+  function resolveSettingsPopoverTargets(pop) {
+    if (!pop) return null;
+    var groups = buildLiveSettingsSnapshot();
+    var group = groups.find(function (g) { return g.harness === pop.harness; }) || null;
+    if (!group) return null;
+    var bound = Array.isArray(pop.boundTargets) ? pop.boundTargets : [];
+    if (pop.rowId) {
+      if (bound.length !== 1 || bound[0].rowId !== pop.rowId) return null;
+      var row = group.rows.find(function (r) { return r.rowId === pop.rowId; }) || null;
+      if (!row || !settingsRowMatchesBinding(row, bound[0], pop.field)) return null;
+      return { group: group, row: row, targetRows: [row] };
+    }
+    var eligible = group.rows.filter(function (r) {
+      if (pop.field === "roles") return r.kind === "room_member";
+      return !r.isExternal && !catalogWriteBlockedReason(r.modelSnapshot);
+    });
+    if (eligible.length === 0 || eligible.length !== bound.length) return null;
+    var byId = new Map();
+    eligible.forEach(function (r) { byId.set(r.rowId, r); });
+    var matched = [];
+    for (var i = 0; i < bound.length; i += 1) {
+      var candidate = byId.get(bound[i].rowId) || null;
+      if (!settingsRowMatchesBinding(candidate, bound[i], pop.field)) return null;
+      matched.push(candidate);
+    }
+    return { group: group, row: null, targetRows: matched };
+  }
+
+  function openSettingsPopover(opts) {
+    if (!ui.settingsOpen || !ui.settingsState) return;
+    if (ui.settingsPopover && ui.settingsPopover.openerKey === opts.openerKey) {
+      closeSettingsPopover(true);
+      return;
+    }
+    var groups = buildLiveSettingsSnapshot();
+    var group = groups.find(function (g) { return g.harness === opts.harness; }) || null;
+    if (!group) return;
+    var initialTargets = [];
+    if (opts.rowId) {
+      var r = group.rows.find(function (entry) { return entry.rowId === opts.rowId; }) || null;
+      if (!r) return;
+      if (opts.field === "roles" && r.kind !== "room_member") return;
+      if (opts.field !== "roles" && (r.isExternal || catalogWriteBlockedReason(r.modelSnapshot))) return;
+      initialTargets = [r];
+    } else {
+      initialTargets = group.rows.filter(function (entry) {
+        if (opts.field === "roles") return entry.kind === "room_member";
+        return !entry.isExternal && !catalogWriteBlockedReason(entry.modelSnapshot);
+      });
+      if (!initialTargets.length) return;
+    }
+    ui.settingsPopover = Object.assign({
+      editDefault: false,
+      boundTargets: initialTargets.map(settingsTargetBindingOf)
+    }, opts);
+    renderSettingsPopover();
+    var firstBtn = settingsPopoverEl.querySelector ? settingsPopoverEl.querySelector("button:not([disabled]), input:not([disabled])") : null;
+    if (firstBtn && typeof firstBtn.focus === "function") firstBtn.focus({ preventScroll: true });
+  }
+
+  function renderSettingsPopover() {
+    if (!settingsPopoverEl) return;
+    var pop = ui.settingsPopover;
+    var st = ui.settingsState;
+    if (!ui.settingsOpen || !st || !pop) {
+      settingsPopoverEl.hidden = true;
+      settingsPopoverEl.textContent = "";
+      return;
+    }
+    var resolved = resolveSettingsPopoverTargets(pop);
+    if (!resolved) {
+      closeSettingsPopover(false);
+      return;
+    }
+    var group = resolved.group;
+    var row = resolved.row;
+    var targetRows = resolved.targetRows;
+    var recheckLive = function () {
+      if (ui.settingsPopover !== pop || ui.settingsState !== st || !ui.settingsOpen) return null;
+      var fresh = resolveSettingsPopoverTargets(pop);
+      if (!fresh) {
+        closeSettingsPopover(false);
+        renderSettingsGrid();
+        return null;
+      }
+      return fresh;
+    };
+    settingsPopoverEl.textContent = "";
+    settingsPopoverEl.hidden = false;
+    setNodeAttrIfChanged(settingsPopoverEl, "aria-label", group.label + " " + pop.field);
+
+    if (pop.field === "roles") {
+      var capText = row ? (row.roomName + " · " + row.agentLabel) : ("All " + group.label + " · " + targetRows.length + " seats");
+      settingsPopoverEl.appendChild(el("div", "role-pop-cap", capText));
+      var paletteMap = new Map();
+      targetRows.forEach(function (tr) {
+        rolePaletteForRoom(tr.roomObj).forEach(function (entry) {
+          if (!paletteMap.has(entry.id)) paletteMap.set(entry.id, entry);
+        });
+      });
+      var palette = Array.from(paletteMap.values());
+      var currentLists = targetRows.map(function (tr) {
+        var d = st.drafts.get(tr.rowId);
+        if (pop.editDefault && row) {
+          return d && d.roomDefault !== null ? d.roomDefault : (tr.roomDefaultRoles || tr.inheritedRoles);
+        }
+        return d && d.roles !== null ? d.roles : tr.inheritedRoles;
+      });
+      palette.forEach(function (entry) {
+        var count = currentLists.filter(function (l) { return l.indexOf(entry.id) >= 0; }).length;
+        var stateAttr = count === 0 ? "false" : count === targetRows.length ? "true" : "mixed";
+        var btn = el("button", "role-pick" + (count > 0 ? " is-on" : ""));
+        btn.type = "button";
+        btn.setAttribute("aria-pressed", stateAttr);
+        if (entry.description) btn.title = str(entry.description);
+        btn.appendChild(el("span", "grow", str(entry.label || entry.id)));
+        if (count > 0) btn.appendChild(el("span", "role-tick", count === targetRows.length ? "✓" : "−"));
+        keep(btn, "settings-pop:role:" + entry.id);
+        btn.addEventListener("pointerdown", function (ev) { if (ev && ev.stopPropagation) ev.stopPropagation(); });
+        btn.addEventListener("click", function (ev) {
+          if (ev && ev.stopPropagation) ev.stopPropagation();
+          var live = recheckLive();
+          if (!live) return;
+          var liveLists = live.targetRows.map(function (tr) {
+            var d = st.drafts.get(tr.rowId);
+            if (pop.editDefault && live.row) {
+              return d && d.roomDefault !== null ? d.roomDefault : (tr.roomDefaultRoles || tr.inheritedRoles);
+            }
+            return d && d.roles !== null ? d.roles : tr.inheritedRoles;
+          });
+          var liveCount = liveLists.filter(function (l) { return l.indexOf(entry.id) >= 0; }).length;
+          var clear = liveCount === live.targetRows.length;
+          live.targetRows.forEach(function (tr, idx) {
+            var d = st.drafts.get(tr.rowId);
+            if (!d) return;
+            var next = liveLists[idx].slice();
+            if (clear) next = next.filter(function (x) { return x !== entry.id; });
+            else if (next.indexOf(entry.id) < 0) next.push(entry.id);
+            if (pop.editDefault && live.row) {
+              d.roomDefault = next;
+              d.roomDefaultTouched = true;
+            } else {
+              d.roles = next;
+              d.rolesTouched = true;
+            }
+          });
+          st.folded.delete(live.group.harness);
+          st.confirmExit = false;
+          renderSettingsGrid();
+          renderSettingsPopover();
+          focusKey("settings-pop:role:" + entry.id);
+        });
+        settingsPopoverEl.appendChild(btn);
+      });
+      settingsPopoverEl.appendChild(el("div", "role-divider"));
+      if (row) {
+        var defLabel = el("label", "role-default-toggle");
+        var cb = el("input");
+        cb.type = "checkbox";
+        cb.checked = Boolean(pop.editDefault);
+        keep(cb, "settings-pop:edit-default");
+        cb.addEventListener("change", function () {
+          if (!recheckLive()) return;
+          pop.editDefault = Boolean(cb.checked);
+          renderSettingsPopover();
+        });
+        defLabel.appendChild(cb);
+        defLabel.appendChild(el("span", null, "Edit room default"));
+        settingsPopoverEl.appendChild(defLabel);
+      }
+      var noneBtn = el("button", "role-pick", "No roles");
+      noneBtn.type = "button";
+      keep(noneBtn, "settings-pop:roles-none");
+      noneBtn.addEventListener("click", function (ev) {
+        if (ev && ev.stopPropagation) ev.stopPropagation();
+        var live = recheckLive();
+        if (!live) return;
+        live.targetRows.forEach(function (tr) {
+          var d = st.drafts.get(tr.rowId);
+          if (!d) return;
+          if (pop.editDefault && live.row) { d.roomDefault = []; d.roomDefaultTouched = true; }
+          else { d.roles = []; d.rolesTouched = true; }
+        });
+        st.folded.delete(live.group.harness);
+        st.confirmExit = false;
+        renderSettingsGrid();
+        closeSettingsPopover(true);
+      });
+      settingsPopoverEl.appendChild(noneBtn);
+      if (!pop.editDefault) {
+        var inhBtn = el("button", "role-pick", "Use inherited roles");
+        inhBtn.type = "button";
+        keep(inhBtn, "settings-pop:roles-inherit");
+        inhBtn.addEventListener("click", function (ev) {
+          if (ev && ev.stopPropagation) ev.stopPropagation();
+          var live = recheckLive();
+          if (!live) return;
+          live.targetRows.forEach(function (tr) {
+            var d = st.drafts.get(tr.rowId);
+            if (!d) return;
+            d.roles = null;
+            d.rolesTouched = true;
+          });
+          st.folded.delete(live.group.harness);
+          st.confirmExit = false;
+          renderSettingsGrid();
+          closeSettingsPopover(true);
+        });
+        settingsPopoverEl.appendChild(inhBtn);
+      }
+      var doneBtn = el("button", "pill-btn", "Done");
+      doneBtn.type = "button";
+      keep(doneBtn, "settings-pop:done");
+      doneBtn.addEventListener("click", function () { closeSettingsPopover(true); });
+      settingsPopoverEl.appendChild(doneBtn);
+    } else if (pop.field === "model") {
+      var choices = row && row.modelSnapshot
+        ? list(row.modelSnapshot.choices).map(function (c) { return { id: str(c.id), label: str(c.label || c.id) }; })
+        : settingsGroupChoices(group);
+      var currentModelId = row
+        ? (st.drafts.get(row.rowId)?.model !== undefined
+          ? (st.drafts.get(row.rowId).model === null ? null : str(st.drafts.get(row.rowId).model))
+          : (row.observedModel || row.configuredModel || null))
+        : settingsGroupActiveValueId(group, st.drafts, "model");
+      if (!choices.length) {
+        settingsPopoverEl.appendChild(el("p", "role-pop-cap", "No live model choices discovered."));
+      } else {
+        choices.forEach(function (c) {
+          var on = currentModelId !== null && currentModelId === c.id;
+          var btn = el("button", "role-pick" + (on ? " is-on" : ""));
+          btn.type = "button";
+          btn.setAttribute("aria-pressed", on ? "true" : "false");
+          btn.appendChild(el("span", "grow", c.label));
+          if (on) btn.appendChild(el("span", "role-tick", "✓"));
+          keep(btn, "settings-pop:model:" + c.id);
+          btn.addEventListener("click", function (ev) {
+            if (ev && ev.stopPropagation) ev.stopPropagation();
+            var live = recheckLive();
+            if (!live) return;
+            live.targetRows.forEach(function (tr) {
+              var d = st.drafts.get(tr.rowId);
+              if (!d) return;
+              d.model = c.id;
+              d.preview = null;
+              d.applyError = "";
+            });
+            st.folded.delete(live.group.harness);
+            st.confirmExit = false;
+            st.confirmRestart = false;
+            closeSettingsPopover(true);
+            refreshSettingsPreviews(false);
+          });
+          settingsPopoverEl.appendChild(btn);
+        });
+      }
+    } else if (pop.field === "effort") {
+      var effSetting = row && row.modelSnapshot
+        ? effortSettingForModel(row.modelSnapshot, activeChoiceForModel(row.modelSnapshot))
+        : settingsGroupEffortSetting(group);
+      var effVals = list(effSetting && effSetting.values);
+      if (!effSetting || !effVals.length) {
+        settingsPopoverEl.appendChild(el("p", "role-pop-cap", "Effort is not supported for this selection."));
+      } else if (!effSetting.writable || effSetting.kind === "unknown") {
+        settingsPopoverEl.appendChild(el("p", "role-pop-cap", str(effSetting.label || "Effort") + " is read-only."));
+      } else if (effSetting.kind === "ordered") {
+        var curEffId = row
+          ? (st.drafts.get(row.rowId)?.effort !== undefined
+            ? (st.drafts.get(row.rowId).effort === null ? null : str(st.drafts.get(row.rowId).effort))
+            : (row.observedEffort || row.configuredEffort || null))
+          : settingsGroupActiveValueId(group, st.drafts, "effort");
+        var curIdx = curEffId !== null ? effVals.findIndex(function (v) { return str(v.id) === curEffId; }) : -1;
+        var safeIdx = curIdx >= 0 ? curIdx : 0;
+        var head = el("div", "model-pop-setting-head");
+        head.appendChild(el("label", "model-pop-setting-label", str(effSetting.label || "Effort")));
+        var out = el("output", "model-pop-setting-out", curIdx >= 0 ? str(effVals[curIdx].label || effVals[curIdx].id) : (curEffId || "Mixed"));
+        head.appendChild(out);
+        settingsPopoverEl.appendChild(head);
+        var slider = el("input", "model-pop-slider");
+        slider.type = "range";
+        slider.min = "0";
+        slider.max = String(Math.max(0, effVals.length - 1));
+        slider.step = "1";
+        slider.value = String(safeIdx);
+        slider.setAttribute("aria-label", str(effSetting.label || "Effort"));
+        slider.setAttribute("aria-valuetext", curIdx >= 0 ? str(effVals[curIdx].label || effVals[curIdx].id) : "unknown");
+        slider.style.setProperty("--done", (effVals.length > 1 ? Math.round((safeIdx / (effVals.length - 1)) * 100) : 0) + "%");
+        keep(slider, "settings-pop:effort-slider");
+        var lvlWrap = el("div", "model-pop-levels");
+        var lvlBtns = [];
+        var sync = function (idx) {
+          var v = effVals[idx];
+          if (!v) return;
+          out.textContent = str(v.label || v.id);
+          slider.setAttribute("aria-valuetext", str(v.label || v.id));
+          slider.style.setProperty("--done", (effVals.length > 1 ? Math.round((idx / (effVals.length - 1)) * 100) : 0) + "%");
+          lvlBtns.forEach(function (b, bIdx) { b.classList.toggle("is-chosen", bIdx === idx); });
+        };
+        var stageEff = function (valObj) {
+          if (!valObj) return;
+          var live = recheckLive();
+          if (!live) return;
+          live.targetRows.forEach(function (tr) {
+            var d = st.drafts.get(tr.rowId);
+            if (!d) return;
+            d.effort = str(valObj.id);
+            d.preview = null;
+            d.applyError = "";
+          });
+          st.folded.delete(live.group.harness);
+          st.confirmExit = false;
+          st.confirmRestart = false;
+          closeSettingsPopover(true);
+          refreshSettingsPreviews(false);
+        };
+        slider.addEventListener("input", function () { sync(Number(slider.value) || 0); });
+        slider.addEventListener("change", function () {
+          var idx = Number(slider.value) || 0;
+          sync(idx);
+          stageEff(effVals[idx]);
+        });
+        effVals.forEach(function (v, idx) {
+          var b = el("button", "model-pop-level-btn" + (idx === curIdx ? " is-chosen" : ""), str(v.label || v.id));
+          b.type = "button";
+          keep(b, "settings-pop:effort:" + str(v.id));
+          b.addEventListener("click", function (ev) {
+            if (ev && ev.stopPropagation) ev.stopPropagation();
+            slider.value = String(idx);
+            sync(idx);
+            stageEff(v);
+          });
+          lvlBtns.push(b);
+          lvlWrap.appendChild(b);
+        });
+        settingsPopoverEl.appendChild(slider);
+        settingsPopoverEl.appendChild(lvlWrap);
+      } else {
+        effVals.forEach(function (v) {
+          var btn = el("button", "role-pick", str(v.label || v.id));
+          btn.type = "button";
+          keep(btn, "settings-pop:effort:" + str(v.id));
+          btn.addEventListener("click", function (ev) {
+            if (ev && ev.stopPropagation) ev.stopPropagation();
+            var live = recheckLive();
+            if (!live) return;
+            live.targetRows.forEach(function (tr) {
+              var d = st.drafts.get(tr.rowId);
+              if (!d) return;
+              d.effort = str(v.id);
+              d.preview = null;
+              d.applyError = "";
+            });
+            st.folded.delete(live.group.harness);
+            st.confirmExit = false;
+            st.confirmRestart = false;
+            closeSettingsPopover(true);
+            refreshSettingsPreviews(false);
+          });
+          settingsPopoverEl.appendChild(btn);
+        });
+      }
+    }
+    positionAnchoredPopover(settingsPopoverEl, pop.openerKey, 260);
+  }
+
+  function applySettingsGrid() {
+    var st = ui.settingsState;
+    if (!ui.settingsOpen || !st || st.applying || st.previewPending) return;
+    var groups = buildLiveSettingsSnapshot();
+    syncSettingsDrift(groups, st);
+    if (st.driftDetected) {
+      renderSettingsGrid();
+      return;
+    }
+    var roleByRoom = new Map();
+    var modelRows = [];
+    var restartCount = 0;
+    groups.forEach(function (g) {
+      g.rows.forEach(function (r) {
+        var d = st.drafts.get(r.rowId);
+        if (!d) return;
+        if (rowHasRoleEdit(d) && r.roomId) {
+          var entry = roleByRoom.get(r.roomId) || { room_id: r.roomId, expected_version: r.rolesVersion, changes: [], rows: [] };
+          if (d.rolesTouched && !sameRoleSelection(d.roles, d.baseAssignedRoles)) {
+            entry.changes.push({
+              subject: "agent:" + r.agentId,
+              roles: d.roles === null ? null : d.roles.slice(),
+              expected_joined_at: r.joinedAt
+            });
+            entry.rows.push({ row: r, draft: d, kind: "agent" });
+          }
+          if (d.roomDefaultTouched && !sameRoleSelection(d.roomDefault, d.baseRoomDefaultRoles)) {
+            var subj = "harness:" + r.harness;
+            if (!entry.changes.some(function (c) { return c.subject === subj; })) {
+              entry.changes.push({
+                subject: subj,
+                roles: d.roomDefault === null ? null : d.roomDefault.slice()
+              });
+            }
+            entry.rows.push({ row: r, draft: d, kind: "default" });
+          }
+          if (entry.changes.length) roleByRoom.set(r.roomId, entry);
+        }
+        if (rowHasModelEdit(d) && !r.isExternal && r.workerId) {
+          if (d.preview && d.preview.requiresRestart) restartCount += 1;
+          modelRows.push({ row: r, draft: d });
+        }
+      });
+    });
+    if (restartCount > 0 && !st.confirmRestart) {
+      st.confirmRestart = true;
+      renderSettingsGrid();
+      focusKey("settings:apply");
+      return;
+    }
+    st.applying = true;
+    st.applyError = "";
+    renderSettingsGrid();
+    var failures = 0;
+    var appliedCount = 0;
+    var queuedCount = 0;
+    var tasks = [];
+    if (roleByRoom.size > 0 && actionAvailable("room.set_roles")) {
+      var roleBatch = Array.from(roleByRoom.values());
+      tasks.push(Promise.resolve(Portal.act("room.set_roles", {
+        rooms: roleBatch.map(function (b) {
+          return { room_id: b.room_id, expected_version: b.expected_version, changes: b.changes };
+        })
+      })).then(function (ans) {
+        if (ans && ans.ok) {
+          roleBatch.forEach(function (b) {
+            b.rows.forEach(function (item) {
+              if (item.kind === "agent") {
+                item.draft.baseAssignedRoles = item.draft.roles === null ? null : item.draft.roles.slice();
+                item.draft.rolesTouched = false;
+              } else {
+                item.draft.baseRoomDefaultRoles = item.draft.roomDefault === null ? null : item.draft.roomDefault.slice();
+                item.draft.roomDefaultTouched = false;
+              }
+              item.draft.applyError = "";
+              appliedCount += 1;
+            });
+          });
+        } else {
+          failures += roleBatch.length;
+          var msg = str(ans && ans.message) || "Role update failed";
+          roleBatch.forEach(function (b) {
+            b.rows.forEach(function (item) { item.draft.applyError = msg; });
+          });
+        }
+      }));
+    }
+    modelRows.forEach(function (item) {
+      var r = item.row;
+      var d = item.draft;
+      var rt = d.preview && d.preview.requiresRestart ? d.preview.restartTarget : null;
+      if (d.preview && d.preview.requiresRestart && rt && actionAvailable("worker.set_model") && d.model !== undefined) {
+        var restartStillValid = Boolean(
+          d.effort === undefined &&
+          rt.worker_id === r.workerId &&
+          rt.model === str(d.model) &&
+          rt.fence === r.workerFence &&
+          rt.room_id === (r.roomId || null) &&
+          rt.keeper_inbox === (r.keeperInbox || null) &&
+          !catalogWriteBlockedReason(r.modelSnapshot) &&
+          eligibleRestartSameSessionMode(r.modelSnapshot)
+        );
+        if (!restartStillValid) {
+          failures += 1;
+          d.preview = null;
+          d.applyError = "Restart target or eligibility changed — refresh preview.";
+          return;
+        }
+        var args = { worker_id: rt.worker_id, model: rt.model, mode: "restart_same_session", fence: rt.fence };
+        if (rt.room_id) args.room_id = rt.room_id;
+        tasks.push(Promise.resolve(Portal.act("worker.set_model", args, { confirmed: true })).then(function (ans) {
+          if (ans && ans.ok) {
+            d.model = undefined;
+            d.preview = null;
+            d.applyError = "";
+            queuedCount += 1;
+          } else {
+            failures += 1;
+            d.applyError = str(ans && ans.message) || "Restart failed";
+          }
+        }));
+        return;
+      }
+      if (!d.preview || !d.preview.confirmation || !actionAvailable("models.apply")) {
+        failures += 1;
+        d.applyError = (d.preview && d.preview.reason) || "No valid confirmation — refresh preview.";
+        return;
+      }
+      var edit = {};
+      if (d.model !== undefined) edit.model = d.model;
+      if (d.effort !== undefined) edit.effort = d.effort;
+      var expected = { worker_id: r.workerId, fence: r.workerFence };
+      if (r.roomId) expected.room_id = r.roomId;
+      if (r.keeperInbox) expected.keeper_inbox = r.keeperInbox;
+      edit.expected = expected;
+      tasks.push(Promise.resolve(Portal.act("models.apply", {
+        scope: { worker: r.workerId },
+        edit: edit,
+        confirmation: d.preview.confirmation
+      })).then(function (ans) {
+        if (!ans || !ans.ok) {
+          failures += 1;
+          d.preview = null;
+          d.applyError = str(ans && ans.message) || "Apply failed";
+          return;
+        }
+        var receipt = extractWorkerModelReceipt(ans, r.workerId);
+        var finalizeReceipt = function (rec) {
+          if (!rec || rec.status === "failed" || rec.status === "superseded") {
+            failures += 1;
+            d.preview = null;
+            d.applyError = (rec && rec.error) ||
+              (rec && rec.status === "superseded" ? "Model change was superseded." : "Model change failed.");
+            return;
+          }
+          d.model = undefined;
+          d.effort = undefined;
+          d.preview = null;
+          d.applyError = "";
+          if (rec.status === "applied") {
+            appliedCount += 1;
+          } else {
+            queuedCount += 1;
+          }
+        };
+        if (receipt && (receipt.status === "queued" || receipt.status === "applying") &&
+            receipt.id && actionAvailable("models.result")) {
+          return Promise.resolve(Portal.act("models.result", { confirmation: receipt.id })).then(function (resAns) {
+            var tracked = extractWorkerModelReceipt(resAns, r.workerId);
+            finalizeReceipt(tracked || receipt);
+          }, function () {
+            finalizeReceipt(receipt);
+          });
+        }
+        finalizeReceipt(receipt);
+      }));
+    });
+    Promise.all(tasks).then(function () {
+      if (ui.settingsState !== st) return;
+      st.applying = false;
+      st.confirmRestart = false;
+      if (failures === 0) {
+        closeSettingsGrid();
+        var summaryParts = [];
+        if (appliedCount > 0) summaryParts.push(plural(appliedCount, "change applied", "changes applied"));
+        if (queuedCount > 0) summaryParts.push(plural(queuedCount, "change queued", "changes queued"));
+        showPortalToast(summaryParts.length ? summaryParts.join(", ") : "No changes applied");
+        render();
+      } else {
+        var extraParts = [];
+        if (appliedCount > 0) extraParts.push(appliedCount + " applied");
+        if (queuedCount > 0) extraParts.push(queuedCount + " queued");
+        var needsRePreview = false;
+        st.drafts.forEach(function (d) {
+          if (rowHasModelEdit(d) && !d.preview) needsRePreview = true;
+        });
+        if (needsRePreview) {
+          st.driftDetected = true;
+          st.driftReason = "Refresh preview before retrying outstanding model changes.";
+        }
+        st.applyError = failures + " failed" + (extraParts.length ? " (" + extraParts.join(", ") + ")" : "") +
+          " — only outstanding targets remain staged for retry.";
+        renderSettingsGrid();
+      }
+    });
+  }
+
+  function renderSettingsGrid() {
+    if (!settingsShadeEl || !settingsGridEl) return;
+    var st = ui.settingsState;
+    if (!ui.settingsOpen || !st) {
+      settingsShadeEl.hidden = true;
+      return;
+    }
+    var groups = buildLiveSettingsSnapshot();
+    syncSettingsDrift(groups, st);
+    settingsShadeEl.hidden = false;
+    settingsGridEl.textContent = "";
+
+    var totalRows = groups.reduce(function (n, g) { return n + g.rows.length; }, 0);
+    var bar = el("div", "settings-bar");
+    bar.appendChild(el("h2", null, "Settings"));
+    bar.appendChild(el("small", null, plural(groups.length, "harness", "harnesses") + " · " + plural(totalRows, "session", "sessions")));
+    bar.appendChild(el("div", "grow"));
+    var closeBtn = el("button", "icon-btn", "✕");
+    closeBtn.type = "button";
+    closeBtn.setAttribute("aria-label", "Close settings");
+    keep(closeBtn, "settings:close");
+    closeBtn.addEventListener("click", requestCloseSettingsGrid);
+    bar.appendChild(closeBtn);
+    settingsGridEl.appendChild(bar);
+
+    var driftEl = el("div", "settings-drift");
+    driftEl.id = "settings-drift";
+    driftEl.hidden = !st.driftDetected;
+    if (st.driftDetected) {
+      driftEl.appendChild(el("span", null, st.driftReason || "Live options changed — refresh preview before applying."));
+      var refBtn = el("button", "pill-btn", "Refresh preview");
+      refBtn.type = "button";
+      keep(refBtn, "settings:refresh-preview");
+      refBtn.addEventListener("click", function () { refreshSettingsPreviews(true); });
+      driftEl.appendChild(refBtn);
+    }
+    settingsGridEl.appendChild(driftEl);
+
+    var scrollWrap = el("div", "settings-scroll");
+    var table = el("table", "settings-table");
+    var thead = el("thead");
+    var hRow = el("tr");
+    ["Harness / Room", "Roles", "Model", "Effort", "Session"].forEach(function (col) {
+      hRow.appendChild(el("th", null, col));
+    });
+    thead.appendChild(hRow);
+    table.appendChild(thead);
+
+    var tbody = el("tbody");
+    tbody.id = "settings-rows";
+    var changedCount = 0;
+    var restartCount = 0;
+    groups.forEach(function (group) {
+      var groupDirtyCount = 0;
+      var managedCount = 0;
+      var externalCount = 0;
+      group.rows.forEach(function (r) {
+        if (r.isExternal) externalCount += 1;
+        else managedCount += 1;
+        var d = st.drafts.get(r.rowId);
+        if (rowIsDirty(d)) {
+          groupDirtyCount += 1;
+          changedCount += 1;
+          if (d && d.preview && d.preview.requiresRestart) restartCount += 1;
+        }
+      });
+      var isFolded = st.folded.has(group.harness);
+      var gTr = el("tr", "is-group");
+      var tdName = el("td");
+      var foldBtn = el("button", "settings-group-btn");
+      foldBtn.type = "button";
+      foldBtn.setAttribute("aria-expanded", isFolded ? "false" : "true");
+      keep(foldBtn, "settings:fold:" + group.harness);
+      foldBtn.appendChild(harnessMark({ harness: group.harness }));
+      foldBtn.appendChild(el("span", null, group.label + " (" + group.rows.length + ")"));
+      foldBtn.addEventListener("click", function () {
+        if (st.folded.has(group.harness)) st.folded.delete(group.harness);
+        else st.folded.add(group.harness);
+        renderSettingsGrid();
+        focusKey("settings:fold:" + group.harness);
+      });
+      tdName.appendChild(foldBtn);
+      gTr.appendChild(tdName);
+
+      var tdGRole = el("td");
+      var roomRows = group.rows.filter(function (r) { return r.kind === "room_member"; });
+      if (roomRows.length > 0) {
+        var gRoleKey = "settings:cell:" + group.harness + ":group:roles";
+        var gRoleBtn = el("button", "settings-cell-btn", "All roles ▾");
+        gRoleBtn.type = "button";
+        gRoleBtn.setAttribute("aria-haspopup", "dialog");
+        keep(gRoleBtn, gRoleKey);
+        gRoleBtn.addEventListener("click", function (ev) {
+          if (ev && ev.stopPropagation) ev.stopPropagation();
+          openSettingsPopover({ harness: group.harness, rowId: null, field: "roles", openerKey: gRoleKey });
+        });
+        tdGRole.appendChild(gRoleBtn);
+      } else {
+        tdGRole.appendChild(el("span", "settings-status", "—"));
+      }
+      gTr.appendChild(tdGRole);
+
+      var tdGModel = el("td");
+      var writableManagedCount = group.rows.filter(function (r) { return !r.isExternal && !catalogWriteBlockedReason(r.modelSnapshot); }).length;
+      if (managedCount > 0) {
+        var gModelKey = "settings:cell:" + group.harness + ":group:model";
+        var gModelVal = settingsGroupSummaryValue(group, st.drafts, "model");
+        var gModelBtn = el("button", "settings-cell-btn", gModelVal + " ▾");
+        gModelBtn.type = "button";
+        gModelBtn.setAttribute("aria-haspopup", "dialog");
+        if (writableManagedCount === 0) {
+          gModelBtn.disabled = true;
+          gModelBtn.title = "Refresh failed or stale catalogs before editing models.";
+        }
+        keep(gModelBtn, gModelKey);
+        gModelBtn.addEventListener("click", function (ev) {
+          if (ev && ev.stopPropagation) ev.stopPropagation();
+          if (writableManagedCount === 0) return;
+          openSettingsPopover({ harness: group.harness, rowId: null, field: "model", openerKey: gModelKey });
+        });
+        tdGModel.appendChild(gModelBtn);
+      } else {
+        tdGModel.appendChild(el("span", "settings-status", "—"));
+      }
+      gTr.appendChild(tdGModel);
+
+      var tdGEffort = el("td");
+      var gEffSetting = settingsGroupEffortSetting(group);
+      if (managedCount > 0 && gEffSetting) {
+        var gEffKey = "settings:cell:" + group.harness + ":group:effort";
+        var gEffVal = settingsGroupSummaryValue(group, st.drafts, "effort");
+        var gEffBtn = el("button", "settings-cell-btn", gEffVal + " ▾");
+        gEffBtn.type = "button";
+        gEffBtn.setAttribute("aria-haspopup", "dialog");
+        if (writableManagedCount === 0) {
+          gEffBtn.disabled = true;
+          gEffBtn.title = "Refresh failed or stale catalogs before editing effort.";
+        }
+        keep(gEffBtn, gEffKey);
+        gEffBtn.addEventListener("click", function (ev) {
+          if (ev && ev.stopPropagation) ev.stopPropagation();
+          if (writableManagedCount === 0) return;
+          openSettingsPopover({ harness: group.harness, rowId: null, field: "effort", openerKey: gEffKey });
+        });
+        tdGEffort.appendChild(gEffBtn);
+      } else {
+        tdGEffort.appendChild(el("span", "settings-status", "—"));
+      }
+      gTr.appendChild(tdGEffort);
+
+      var gStatusText = groupDirtyCount
+        ? groupDirtyCount + " edited"
+        : [managedCount ? managedCount + " managed" : "", externalCount ? externalCount + " external" : ""].filter(Boolean).join(" · ");
+      gTr.appendChild(el("td", "settings-status" + (groupDirtyCount ? " is-changed" : ""), gStatusText));
+      tbody.appendChild(gTr);
+
+      if (!isFolded) {
+        group.rows.forEach(function (r) {
+          var d = st.drafts.get(r.rowId);
+          var tr = el("tr");
+          tr.appendChild(el("td", null, r.roomName));
+
+          var tdRole = el("td");
+          if (r.kind === "room_member") {
+            var rRoleKey = "settings:cell:" + r.rowId + ":roles";
+            var rEffRoles = d && d.roles !== null ? d.roles : r.inheritedRoles;
+            var rRoleDirty = rowHasRoleEdit(d);
+            var rRoleBtn = el("button", "settings-cell-btn" + (rRoleDirty ? " is-dirty" : ""), fullRoleText(r.roomObj, rEffRoles) + " ▾");
+            rRoleBtn.type = "button";
+            rRoleBtn.setAttribute("aria-haspopup", "dialog");
+            keep(rRoleBtn, rRoleKey);
+            rRoleBtn.addEventListener("click", function (ev) {
+              if (ev && ev.stopPropagation) ev.stopPropagation();
+              openSettingsPopover({ harness: group.harness, rowId: r.rowId, field: "roles", openerKey: rRoleKey });
+            });
+            tdRole.appendChild(rRoleBtn);
+            if (!d || d.roles === null) {
+              tdRole.appendChild(el("small", "settings-cell-sub", inheritedSourceLabel(r.inheritedSource)));
+            }
+          } else {
+            tdRole.appendChild(el("span", "settings-status", "—"));
+          }
+          tr.appendChild(tdRole);
+
+          var rCatalogMeta = !r.isExternal ? catalogMetaOf(r.modelSnapshot) : null;
+          var rCatalogBlocked = !r.isExternal ? catalogWriteBlockedReason(r.modelSnapshot) : null;
+
+          var tdModel = el("td");
+          if (r.isExternal) {
+            tdModel.appendChild(el("span", "settings-status", "—"));
+          } else {
+            var rModelKey = "settings:cell:" + r.rowId + ":model";
+            var rModelDirty = Boolean(d && d.model !== undefined);
+            var rModelBtn = el("button", "settings-cell-btn" + (rModelDirty ? " is-dirty" : ""), settingsDisplayedModel(r, d) + " ▾");
+            rModelBtn.type = "button";
+            rModelBtn.setAttribute("aria-haspopup", "dialog");
+            if (rCatalogBlocked) {
+              rModelBtn.disabled = true;
+              rModelBtn.title = rCatalogBlocked;
+            }
+            keep(rModelBtn, rModelKey);
+            rModelBtn.addEventListener("click", function (ev) {
+              if (ev && ev.stopPropagation) ev.stopPropagation();
+              if (rCatalogBlocked) return;
+              openSettingsPopover({ harness: group.harness, rowId: r.rowId, field: "model", openerKey: rModelKey });
+            });
+            tdModel.appendChild(rModelBtn);
+            if (!rModelDirty && r.observedModel && r.configuredModel && r.configuredModel !== r.observedModel) {
+              tdModel.appendChild(el("small", "settings-cell-sub", "Pinned: " + choiceDisplayLabel(r.modelSnapshot, r.configuredModel)));
+            }
+          }
+          tr.appendChild(tdModel);
+
+          var tdEff = el("td");
+          var rEffSetting = !r.isExternal && r.modelSnapshot ? effortSettingForModel(r.modelSnapshot, activeChoiceForModel(r.modelSnapshot)) : null;
+          if (r.isExternal || !rEffSetting) {
+            tdEff.appendChild(el("span", "settings-status", "—"));
+          } else {
+            var rEffKey = "settings:cell:" + r.rowId + ":effort";
+            var rEffDirty = Boolean(d && d.effort !== undefined);
+            var rEffBtn = el("button", "settings-cell-btn" + (rEffDirty ? " is-dirty" : ""), settingsDisplayedEffort(r, d) + " ▾");
+            rEffBtn.type = "button";
+            rEffBtn.setAttribute("aria-haspopup", "dialog");
+            if (rCatalogBlocked) {
+              rEffBtn.disabled = true;
+              rEffBtn.title = rCatalogBlocked;
+            }
+            keep(rEffBtn, rEffKey);
+            rEffBtn.addEventListener("click", function (ev) {
+              if (ev && ev.stopPropagation) ev.stopPropagation();
+              if (rCatalogBlocked) return;
+              openSettingsPopover({ harness: group.harness, rowId: r.rowId, field: "effort", openerKey: rEffKey });
+            });
+            tdEff.appendChild(rEffBtn);
+            if (!rEffDirty && r.observedEffort && r.configuredEffort && r.configuredEffort !== r.observedEffort) {
+              tdEff.appendChild(el("small", "settings-cell-sub", "Pinned: " + settingValueLabel(rEffSetting, r.configuredEffort)));
+            }
+          }
+          tr.appendChild(tdEff);
+
+          var info = settingsRowImpact(r, d);
+          var hasErr = Boolean((d && d.applyError) || rCatalogBlocked);
+          var rFailDetail = rCatalogBlocked ? catalogFailureDetail(r.modelSnapshot) : "";
+          var statusLabel = info
+            ? info
+            : rCatalogBlocked
+              ? (rCatalogMeta && rCatalogMeta.refresh_status === "failed"
+                ? ("Catalog failed" + (rFailDetail ? ": " + rFailDetail : ""))
+                : "Catalog stale")
+              : (rCatalogMeta && rCatalogMeta.refresh_status === "pending")
+                ? "Refreshing catalog…"
+                : r.stateText;
+          var tdStatus = el("td", "settings-status" + (hasErr ? " is-error" : info ? " is-changed" : ""));
+          tdStatus.appendChild(el("span", null, statusLabel));
+          if (rCatalogMeta && rCatalogMeta.refresh_mode === "live" &&
+              (rCatalogBlocked || rCatalogMeta.refresh_status === "pending") &&
+              actionAvailable("models.refresh") && r.workerId && r.modelSnapshot && r.modelSnapshot.fence) {
+            var sRefBtn = el("button", "pill-btn model-inline-btn", "Refresh");
+            sRefBtn.type = "button";
+            sRefBtn.disabled = st.applying || rCatalogMeta.refresh_status === "pending";
+            keep(sRefBtn, "settings:refresh:" + r.workerId);
+            var sRefWorkerId = r.workerId;
+            var sRefFence = str(r.modelSnapshot.fence);
+            sRefBtn.addEventListener("click", function (ev) {
+              if (ev && ev.stopPropagation) ev.stopPropagation();
+              if (st.applying) return;
+              Promise.resolve(Portal.act("models.refresh", { worker_id: sRefWorkerId, fence: sRefFence })).then(function (ans) {
+                if (!ans || !ans.ok) {
+                  st.applyError = str(ans && ans.message) || "Could not refresh catalog.";
+                  renderSettingsGrid();
+                }
+              });
+            });
+            tdStatus.appendChild(sRefBtn);
+          }
+          tr.appendChild(tdStatus);
+          tbody.appendChild(tr);
+        });
+      }
+    });
+    table.appendChild(tbody);
+    scrollWrap.appendChild(table);
+    settingsGridEl.appendChild(scrollWrap);
+
+    var bottom = el("footer", "settings-bottom");
+    bottom.id = "settings-bottom";
+    var summaryMsg = st.confirmExit
+      ? "Close again to discard pending changes."
+      : st.applyError
+        ? st.applyError
+        : st.driftDetected
+          ? "Live options changed — refresh preview before applying."
+          : st.confirmRestart
+            ? "Confirm restarting " + plural(restartCount, "session", "sessions") + " (same chat) to apply changes."
+            : changedCount
+              ? changedCount + " changed · " + plural(restartCount, "restart", "restarts") + " · Same chats"
+              : "Group edits affect existing sessions only.";
+    bottom.appendChild(el("small", null, summaryMsg));
+    var discardBtn = el("button", "pill-btn", changedCount ? "Discard" : "Close");
+    discardBtn.type = "button";
+    discardBtn.disabled = st.applying;
+    keep(discardBtn, "settings:discard");
+    discardBtn.addEventListener("click", function () {
+      if (!changedCount) {
+        closeSettingsGrid();
+        return;
+      }
+      ui.settingsState = initSettingsDraft(buildLiveSettingsSnapshot());
+      closeSettingsPopover(false);
+      renderSettingsGrid();
+    });
+    var applyLabel = st.applying ? "Applying…"
+      : st.confirmRestart ? "Confirm restart & apply"
+      : changedCount ? "Apply to " + changedCount : "Apply";
+    var applyBtn = el("button", "pill-btn settings-apply-btn", applyLabel);
+    applyBtn.type = "button";
+    applyBtn.disabled = st.applying || st.previewPending || st.driftDetected || changedCount === 0;
+    keep(applyBtn, "settings:apply");
+    applyBtn.addEventListener("click", applySettingsGrid);
+    bottom.appendChild(discardBtn);
+    bottom.appendChild(applyBtn);
+    settingsGridEl.appendChild(bottom);
   }
 
   function memberLine(agent) {
@@ -9005,6 +11452,35 @@
       orb.appendChild(disc);
       orb.addEventListener("click", function () { selectMember(agent.id); });
       seat.appendChild(orb);
+
+      var seatRoleState = room.roles && room.roles.members ? room.roles.members[agent.id] : null;
+      if (seatRoleState) {
+        var seatRoleKey = "focus-role:" + room.id + ":" + agent.id;
+        var seatRoleShort = shortRoleSummary(room, seatRoleState.effective);
+        var seatRoleFull = fullRoleText(room, seatRoleState.effective);
+        var seatRoleBtn = el("button", "member-role-btn");
+        seatRoleBtn.type = "button";
+        seatRoleBtn.appendChild(el("span", "member-role-text", seatRoleShort));
+        seatRoleBtn.appendChild(el("span", "role-chev", "▾"));
+        seatRoleBtn.title = label + " · Edit roles · " + seatRoleFull;
+        seatRoleBtn.setAttribute("aria-label", label + " roles in " + str(room.name) + ": " + seatRoleFull);
+        seatRoleBtn.setAttribute("aria-haspopup", "dialog");
+        seatRoleBtn.setAttribute("aria-expanded", Boolean(ui.rolePopover && ui.rolePopover.roomId === room.id && ui.rolePopover.agentId === agent.id && ui.rolePopover.openerKey === seatRoleKey) ? "true" : "false");
+        keep(seatRoleBtn, seatRoleKey);
+        seatRoleBtn.addEventListener("pointerdown", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+        });
+        seatRoleBtn.addEventListener("keydown", function (event) {
+          if (event && (event.key === "Enter" || event.key === " ") && typeof event.stopPropagation === "function") {
+            event.stopPropagation();
+          }
+        });
+        seatRoleBtn.addEventListener("click", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+          openRolePopover({ roomId: room.id, agentId: agent.id, openerKey: seatRoleKey });
+        });
+        seat.appendChild(seatRoleBtn);
+      }
 
       var seatWorkerId = workerIdOfAgent(agent);
       if (seatWorkerId) {
@@ -9855,6 +12331,32 @@
       wireManagement(row, target);
       var line = el("div", "management-member");
       line.appendChild(row);
+      var rowRoleState = room.roles && room.roles.members ? room.roles.members[agent.id] : null;
+      if (rowRoleState) {
+        var rowRoleKey = "row-role:" + room.id + ":" + agent.id;
+        var rowRoleShort = shortRoleSummary(room, rowRoleState.effective);
+        var rowRoleFull = fullRoleText(room, rowRoleState.effective);
+        var rowRoleBtn = el("button", "pill-btn member-row-role-btn", rowRoleShort + " ▾");
+        rowRoleBtn.type = "button";
+        rowRoleBtn.title = Portal.memberLabel(agent, room) + " · Edit roles · " + rowRoleFull;
+        rowRoleBtn.setAttribute("aria-label", Portal.memberLabel(agent, room) + " roles in " + str(room.name) + ": " + rowRoleFull);
+        rowRoleBtn.setAttribute("aria-haspopup", "dialog");
+        rowRoleBtn.setAttribute("aria-expanded", Boolean(ui.rolePopover && ui.rolePopover.roomId === room.id && ui.rolePopover.agentId === agent.id && ui.rolePopover.openerKey === rowRoleKey) ? "true" : "false");
+        keep(rowRoleBtn, rowRoleKey);
+        rowRoleBtn.addEventListener("pointerdown", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+        });
+        rowRoleBtn.addEventListener("keydown", function (event) {
+          if (event && (event.key === "Enter" || event.key === " ") && typeof event.stopPropagation === "function") {
+            event.stopPropagation();
+          }
+        });
+        rowRoleBtn.addEventListener("click", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+          openRolePopover({ roomId: room.id, agentId: agent.id, openerKey: rowRoleKey });
+        });
+        line.appendChild(rowRoleBtn);
+      }
       var rowWorkerId = workerIdOfAgent(agent);
       if (rowWorkerId) {
         var rowModelInfo = compactModelSummary(agent.model || null, Portal.memberLabel(agent, room));
@@ -11965,6 +14467,18 @@
     });
   }
   doc.addEventListener("pointerdown", function (event) {
+    if (ui.settingsPopover) {
+      var spOpener = ui.settingsPopover.openerKey ? keyed.get(ui.settingsPopover.openerKey) : null;
+      if (!containsNode(settingsPopoverEl, event.target) && !containsNode(spOpener, event.target)) {
+        closeSettingsPopover(false);
+      }
+    }
+    if (ui.rolePopover) {
+      var rpOpener = ui.rolePopover.openerKey ? keyed.get(ui.rolePopover.openerKey) : null;
+      if (!containsNode(rolePopoverEl, event.target) && !containsNode(rpOpener, event.target)) {
+        closeRolePopover(true);
+      }
+    }
     if (ui.modelPopover) {
       var popOpener = ui.modelPopover.openerKey ? keyed.get(ui.modelPopover.openerKey) : null;
       if (!containsNode(modelPopoverEl, event.target) && !containsNode(popOpener, event.target)) {
@@ -12028,7 +14542,39 @@
   }
 
   doc.addEventListener("keydown", function (event) {
-    if (event.defaultPrevented || event.key !== "Escape" || ui.dragging) return;
+    if (event.defaultPrevented || ui.dragging) return;
+    if (event.key === "Tab" && (ui.settingsPopover || ui.rolePopover || ui.settingsOpen)) {
+      var trapRoot = ui.settingsPopover ? settingsPopoverEl : ui.rolePopover ? rolePopoverEl : settingsGridEl;
+      if (trapRoot && typeof trapRoot.querySelectorAll === "function") {
+        var focusables = Array.from(trapRoot.querySelectorAll("button:not([disabled]), input:not([disabled])"));
+        if (focusables.length > 0) {
+          if (event.shiftKey && doc.activeElement === focusables[0]) {
+            if (typeof event.preventDefault === "function") event.preventDefault();
+            focusables[focusables.length - 1].focus();
+            return;
+          }
+          if (!event.shiftKey && doc.activeElement === focusables[focusables.length - 1]) {
+            if (typeof event.preventDefault === "function") event.preventDefault();
+            focusables[0].focus();
+            return;
+          }
+        }
+      }
+    }
+    if ((event.key === "ArrowDown" || event.key === "ArrowUp") && (ui.rolePopover || ui.settingsPopover)) {
+      var listRoot = ui.settingsPopover ? settingsPopoverEl : rolePopoverEl;
+      if (listRoot && typeof listRoot.querySelectorAll === "function" && containsNode(listRoot, event.target)) {
+        var picks = Array.from(listRoot.querySelectorAll(".role-pick:not([disabled])"));
+        var idx = picks.indexOf(event.target);
+        if (idx >= 0 && picks.length > 0) {
+          if (typeof event.preventDefault === "function") event.preventDefault();
+          var nextIdx = (idx + (event.key === "ArrowDown" ? 1 : picks.length - 1)) % picks.length;
+          if (typeof picks[nextIdx].focus === "function") picks[nextIdx].focus();
+          return;
+        }
+      }
+    }
+    if (event.key !== "Escape") return;
     if (openSnippet?.dialog?.open) {
       if (typeof event.preventDefault === "function") event.preventDefault();
       if (typeof event.stopPropagation === "function") event.stopPropagation();
@@ -12070,6 +14616,21 @@
         if (typeof event.preventDefault === "function") event.preventDefault();
         closeMovePreview(true);
       }
+      return;
+    }
+    if (ui.settingsPopover) {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      closeSettingsPopover(true);
+      return;
+    }
+    if (ui.settingsOpen) {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      requestCloseSettingsGrid();
+      return;
+    }
+    if (ui.rolePopover) {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      closeRolePopover(true);
       return;
     }
     if (ui.modelPopover) {

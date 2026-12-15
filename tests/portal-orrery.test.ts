@@ -57,7 +57,7 @@ test("orrery manifest validates and declares only what it reads", () => {
   expect(theme.manifest.optional.actions).toEqual([
     "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "keeper.open",
     "keeper.start", "keeper.restart", "keeper.stop", "keeper.remove", "keeper.rename", "map.place_patch", "goal.confirm", "goal.close",
-    "worker.resume", "worker.restart", "worker.set_model", "worker.ack_reminder", "room.up", "room.reopen", "room.invite", "room.start", "worker.pause", "worker.stop", "worker.remove", "worker.stop_remove",
+    "worker.resume", "worker.restart", "worker.set_model", "models.preview", "models.apply", "models.result", "models.refresh", "room.set_roles", "worker.ack_reminder", "room.up", "room.reopen", "room.invite", "room.start", "worker.pause", "worker.stop", "worker.remove", "worker.stop_remove",
     "room.delete", "room.close", "room.archive", "room.restore", "member.remove", "member.detach", "keeper.unassign", "portal.restart",
     "portal.update.check", "portal.update.build", "portal.update.install", "portal.update.discard"
   ]);
@@ -10308,4 +10308,956 @@ test("G56 Orrery desktop and phone expose confirmed member.detach and reversible
     expect(calls).toHaveLength(1);
     expect(calls[0]).toEqual({ name: "member.detach", args: detachArgs, confirmed: true });
   }
+});
+
+test("G55 in-place room role multi-select from Focus sibling and Members row, with Visual Designer, custom roles, distinct None vs Inherit, stale drift refusal, and honest Undo", async () => {
+  const base = fixtureSnapshot();
+  const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const roomRoles = {
+    version: 3,
+    palette: [
+      { id: "architect", label: "architect", description: "architecture" },
+      { id: "implementer", label: "implementer", description: "precise implementation" },
+      { id: "reviewer", label: "reviewer", description: "independent review" },
+      { id: "tester", label: "tester", description: "tests and verification" },
+      { id: "scribe", label: "scribe", description: "notes and docs" },
+      { id: "visual-designer", label: "Visual Designer", description: "visual hierarchy, layout, typography, color, iconography, and accessible responsive states" },
+      { id: "custom-qa", label: "custom-qa", description: "custom QA", custom: true }
+    ],
+    room_defaults: {},
+    user_defaults: { codex: ["implementer"] },
+    bundled_defaults: { claude: ["architect"], codex: ["implementer"] },
+    members: {
+      "codex:r1": {
+        assigned: null,
+        effective: ["implementer"],
+        source: "user",
+        inherited: ["implementer"],
+        inherited_source: "user",
+        joined_at: "2026-12-14T20:00:00.000Z"
+      }
+    }
+  };
+  const room = {
+    ...base.rooms[0]!,
+    id: "room-g55",
+    name: "room-g55",
+    state: "open",
+    roles: roomRoles,
+    agents: [
+      {
+        id: "codex:r1",
+        harness: "codex",
+        display_name: "codex-r1",
+        state: "idle",
+        hold: null,
+        worker_id: "w-r1",
+        doing: null,
+        since: null,
+        model: null
+      }
+    ],
+    counts: { agents: 1, working: 0, held: 0, stale: 0, folder_missing: 0, lost: 0, open_goals: 0, open_blockers: 0 }
+  };
+
+  let nextVer = 4;
+  const t = await loadTheme({
+    width: 1360,
+    snapshot: { ...base, needs: [], rooms: [room], keepers: [] } as unknown as ReturnType<typeof fixtureSnapshot>,
+    actions: () => [{ name: "room.set_roles", confirm: false }],
+    act: (name, args) => {
+      calls.push({ name: String(name), args: args as Record<string, unknown> });
+      return { ok: true, result: { rooms: [{ room_id: "room-g55", version: nextVer++, event_seq: 99, recipients: ["codex:r1"] }] } };
+    }
+  });
+
+  await t.click(t.byKey("room:room-g55")!);
+
+  // 1. Focus role button is a sibling of .member-orb (NOT nested inside .member-orb), and clicking orb still inspects member.
+  const orb = t.byKey("member:codex:r1")!;
+  const seatRoleBtn = t.byKey("focus-role:room-g55:codex:r1")!;
+  expect(orb).toBeDefined();
+  expect(seatRoleBtn).toBeDefined();
+  expect(findAll([orb], hasClass("member-role-btn"))).toHaveLength(0);
+
+  // Open in-place popover from Focus sibling (no Settings dialog opened!)
+  await t.click(seatRoleBtn);
+  const rolePop = findAll(t.roots(), hasClass("role-popover"))[0]!;
+  expect(rolePop.hidden).toBe(false);
+  expect(findAll(t.roots(), hasClass("settings-shade"))[0]!.hidden).toBe(true);
+  const vdBtn = t.byKey("role-pop:codex:r1:role:visual-designer")!;
+  expect(vdBtn.textContent).toContain("Visual Designer");
+  expect(vdBtn.title).toContain("visual hierarchy");
+  expect(t.byKey("role-pop:codex:r1:role:custom-qa")).toBeDefined();
+
+  // Toggle Visual Designer, then Cancel / Escape -> zero writes
+  await t.click(vdBtn);
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
+  await sleep(10);
+  expect(rolePop.hidden).toBe(true);
+  expect(calls).toHaveLength(0);
+
+  // Reopen from Members row sibling role button, choose "No roles" ([]), then Apply -> ONE room.set_roles POST
+  await t.click(t.byKey("tab-members")!);
+  const rowRoleBtn = t.byKey("row-role:room-g55:codex:r1")!;
+  expect(rowRoleBtn).toBeDefined();
+  await t.click(rowRoleBtn);
+  await t.click(t.byKey("role-pop:codex:r1:none")!);
+  expect(t.byKey("role-pop:codex:r1:none")!.getAttribute("aria-pressed")).toBe("true");
+  expect(t.byKey("role-pop:codex:r1:inherit")!.getAttribute("aria-pressed")).toBe("false");
+  await t.click(t.byKey("role-pop:codex:r1:apply")!);
+  await sleep(10);
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toEqual({
+    name: "room.set_roles",
+    args: {
+      rooms: [{
+        room_id: "room-g55",
+        expected_version: 3,
+        changes: [{
+          subject: "agent:codex:r1",
+          roles: [],
+          expected_joined_at: "2026-12-14T20:00:00.000Z"
+        }]
+      }]
+    }
+  });
+
+  // Honest Undo toast sends a fresh room.set_roles against the NEW version (4) restoring original null (inherit)
+  await t.pushFrame("room", {
+    ...room,
+    roles: {
+      ...roomRoles,
+      version: 4,
+      members: {
+        "codex:r1": { ...roomRoles.members["codex:r1"]!, assigned: [], effective: [], source: "agent" }
+      }
+    }
+  });
+  const undoBtn = t.byKey("portal-toast:undo")!;
+  expect(undoBtn).toBeDefined();
+  await t.click(undoBtn);
+  await sleep(10);
+  expect(calls).toHaveLength(2);
+  expect(calls[1]).toEqual({
+    name: "room.set_roles",
+    args: {
+      rooms: [{
+        room_id: "room-g55",
+        expected_version: 4,
+        changes: [{
+          subject: "agent:codex:r1",
+          roles: null,
+          expected_joined_at: "2026-12-14T20:00:00.000Z"
+        }]
+      }]
+    }
+  });
+
+  // Drift guard: if room.roles.version moves while popover is open, Apply is disabled and sends zero POSTs
+  await t.click(t.byKey("row-role:room-g55:codex:r1")!);
+  await t.click(t.byKey("role-pop:codex:r1:role:visual-designer")!);
+  await t.pushFrame("room", { ...room, roles: { ...roomRoles, version: 5 } });
+  const applyAfterDrift = t.byKey("role-pop:codex:r1:apply")!;
+  expect(applyAfterDrift.disabled).toBe(true);
+  await t.click(applyAfterDrift);
+  expect(calls).toHaveLength(2);
+});
+
+test("G54.3 catalog-driven inline popover: release-to-commit effort slider, read-only unknown setting, missing pin, and two-catalog open-picker swap on unchanged code", async () => {
+  const base = fixtureSnapshot();
+  const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+
+  const catalogA = {
+    version: 1,
+    digest: "digest-cat-a",
+    fetched_at: "2026-12-14T22:00:00.000Z",
+    refresh_status: "fresh",
+    refresh_error: null,
+    refresh_mode: "live",
+    timing: "next_turn",
+    reset_model: true,
+    reset_effort: true,
+    settings: [
+      {
+        id: "trace_depth",
+        label: "Trace Depth",
+        kind: "unknown",
+        writable: false,
+        values: [{ id: "auto", label: "Auto" }],
+        default_id: "auto",
+        current_id: "auto"
+      }
+    ]
+  };
+  const modelCatA = {
+    worker_id: "w-dyn-1",
+    configured: "retired-legacy-model",
+    configured_effort: "balanced",
+    thread: "model-x",
+    thread_source: "observed",
+    thread_effort: "quiet",
+    last_turn: null,
+    last_turn_source: null,
+    default_model: "model-x",
+    catalog: catalogA,
+    choices: [
+      {
+        id: "model-x",
+        label: "Model X",
+        resolved_model: "model-x",
+        settings: [{
+          id: "effort",
+          label: "Reasoning",
+          kind: "ordered",
+          writable: true,
+          values: [
+            { id: "quiet", label: "Quiet" },
+            { id: "balanced", label: "Balanced" },
+            { id: "deep", label: "Deep" }
+          ],
+          default_id: "balanced",
+          current_id: "quiet"
+        }]
+      },
+      { id: "model-y", label: "Model Y", resolved_model: "model-y", settings: [] }
+    ],
+    catalog_fetched_at: "2026-12-14T22:00:00.000Z",
+    supported: true,
+    unsupported_reason: null,
+    modes: [{ mode: "next_turn", applies: "next_turn", label: "Next turn", timing: "Next turn", continuity: "same session", enabled: true, reason: null, requires_confirmation: false, warning: null }],
+    change: null,
+    fence: "aaaa1111bbbb2222cccc3333",
+    revision: 1
+  };
+  const room = {
+    ...base.rooms[0]!,
+    id: "room-dyn",
+    name: "room-dyn",
+    state: "open",
+    agents: [{
+      id: "grok:dyn1",
+      harness: "grok",
+      display_name: "grok-dyn1",
+      state: "idle",
+      hold: null,
+      worker_id: "w-dyn-1",
+      doing: null,
+      since: null,
+      model: modelCatA
+    }],
+    counts: { agents: 1, working: 0, held: 0, stale: 0, folder_missing: 0, lost: 0, open_goals: 0, open_blockers: 0 }
+  };
+
+  const t = await loadTheme({
+    width: 1360,
+    snapshot: { ...base, needs: [], rooms: [room], keepers: [] } as unknown as ReturnType<typeof fixtureSnapshot>,
+    actions: () => [
+      { name: "models.preview", confirm: false },
+      { name: "models.apply", confirm: false },
+      { name: "models.refresh", confirm: false },
+      { name: "worker.set_model", confirm: false }
+    ],
+    act: (name, args) => {
+      calls.push({ name: String(name), args: args as Record<string, unknown> });
+      if (name === "models.preview") {
+        return {
+          ok: true,
+          result: {
+            confirmation: "a".repeat(64),
+            targets: [{ worker: "w-dyn-1", timing: "next_turn", reason: null }]
+          }
+        };
+      }
+      return { ok: true, result: { id: "a".repeat(64), results: [{ worker: "w-dyn-1", status: "queued" }] } };
+    }
+  });
+
+  await t.click(t.byKey("room:room-dyn")!);
+  await t.click(t.byKey("focus-model:worker:w-dyn-1")!);
+  const pop = findAll(t.roots(), hasClass("model-popover"))[0]!;
+
+  // 1. Missing current pin shown honestly without silently replacing it; unknown setting strictly read-only!
+  expect(findAll([pop], hasClass("model-pop-missing-pin"))[0]!.textContent).toContain("retired-legacy-model");
+  const roNodes = findAll([pop], hasClass("model-pop-readonly"));
+  expect(roNodes).toHaveLength(1);
+  expect(roNodes[0]!.getAttribute("data-readonly")).toBe("true");
+  expect(roNodes[0]!.textContent).toContain("Trace Depth");
+
+  // 2. Ordered effort slider: dragging (input) updates readout ONLY with ZERO POSTs; release (change) commits ONCE preserving untouched model axis!
+  const slider = t.byKey("model-pop:w-dyn-1:setting:effort")!;
+  expect(slider).toBeDefined();
+  slider.value = "2";
+  for (const fn of slider.listeners.input ?? []) fn({});
+  await sleep(10);
+  expect(slider.getAttribute("aria-valuetext")).toBe("Deep");
+  expect(calls).toHaveLength(0);
+
+  for (const fn of slider.listeners.change ?? []) fn({});
+  await sleep(20);
+  expect(calls.map((c) => c.name)).toEqual(["models.preview", "models.apply"]);
+  expect(calls[0]!.args).toEqual({
+    scope: { worker: "w-dyn-1" },
+    edit: {
+      effort: "deep",
+      expected: { worker_id: "w-dyn-1", fence: "aaaa1111bbbb2222cccc3333", room_id: "room-dyn" }
+    }
+  });
+  // Untouched model axis is NOT sent!
+  expect((calls[0]!.args.edit as Record<string, unknown>).model).toBeUndefined();
+
+  // 3. Live refresh button calls models.refresh
+  calls.length = 0;
+  await t.click(t.byKey("model-pop:w-dyn-1:refresh")!);
+  await sleep(10);
+  expect(calls).toEqual([{ name: "models.refresh", args: { worker_id: "w-dyn-1", fence: "aaaa1111bbbb2222cccc3333" } }]);
+
+  // 4. Two-catalog swap under an OPEN picker: pre-paint stale click sends ZERO POSTs; after paint unseen Catalog B model-z + unordered choice effort work on the unchanged code!
+  calls.length = 0;
+  const staleChoiceY = t.byKey("model-pop:w-dyn-1:choice:model-y")!;
+  const catalogB = { ...catalogA, digest: "digest-cat-b", timing: "when_idle" };
+  const modelCatB = {
+    ...modelCatA,
+    fence: "bbbb2222cccc3333dddd4444",
+    catalog: catalogB,
+    choices: [
+      {
+        id: "model-x",
+        label: "Model X Renamed",
+        resolved_model: "model-x",
+        settings: [{
+          id: "effort",
+          label: "Mode",
+          kind: "choice",
+          writable: true,
+          values: [{ id: "turbo", label: "Turbo" }, { id: "quiet", label: "Quiet" }],
+          default_id: "quiet",
+          current_id: "quiet"
+        }]
+      },
+      { id: "model-z", label: "Model Z (Brand New)", resolved_model: "model-z", settings: [] }
+    ]
+  };
+  for (const fn of t.dom.documentListeners.pointerdown ?? []) fn({ target: pop, pointerId: 301 });
+  await t.pushFrame("room", {
+    ...room,
+    agents: [{ ...room.agents[0]!, model: modelCatB }]
+  });
+  await t.click(staleChoiceY);
+  expect(calls).toHaveLength(0);
+  for (const fn of t.dom.documentListeners.pointerup ?? []) fn({ target: pop, pointerId: 301 });
+  await sleep(15);
+
+  // Brand-new Catalog B ID "model-z" is now rendered and applies cleanly!
+  const newChoiceZ = t.byKey("model-pop:w-dyn-1:choice:model-z")!;
+  expect(newChoiceZ.textContent).toContain("Model Z (Brand New)");
+  expect(t.byKey("model-pop:w-dyn-1:setting:effort:turbo")).toBeDefined();
+  await t.click(newChoiceZ);
+  await sleep(20);
+  expect(calls.map((c) => c.name)).toEqual(["models.preview", "models.apply"]);
+  expect((calls[0]!.args.edit as Record<string, unknown>).model).toBe("model-z");
+  expect((calls[0]!.args.edit as Record<string, unknown>).effort).toBeUndefined();
+});
+
+test("G54.3 + G55 top-gear Settings grid: grouped by harness, mixed selections, Edit room default, live preview/impact, staged catalog drift rejection, explicit restart confirmation, partial failure retry, and zero room/draft/camera disruption", async () => {
+  const base = fixtureSnapshot();
+  const calls: Array<{ name: string; args: Record<string, unknown>; opts?: unknown }> = [];
+  const makeModel = (wid: string, thread: string, fence: string, digest: string, appliesLive = true) => ({
+    worker_id: wid,
+    configured: thread,
+    configured_effort: "low",
+    thread,
+    thread_source: "observed",
+    thread_effort: "low",
+    last_turn: null,
+    last_turn_source: null,
+    default_model: "m-one",
+    catalog: {
+      version: 1,
+      digest,
+      fetched_at: "2026-12-14T22:00:00.000Z",
+      refresh_status: "fresh",
+      refresh_error: null,
+      refresh_mode: "live",
+      timing: "next_turn",
+      reset_model: true,
+      reset_effort: true,
+      settings: []
+    },
+    choices: [
+      { id: "m-one", label: "Model One", resolved_model: "m-one", applies_live: true },
+      { id: "m-two", label: "Model Two", resolved_model: "m-two", applies_live: appliesLive }
+    ],
+    catalog_fetched_at: "2026-12-14T22:00:00.000Z",
+    supported: true,
+    unsupported_reason: null,
+    modes: [
+      { mode: "next_turn", applies: "next_turn", label: "Next turn", timing: "Next turn", continuity: "same session", enabled: true, reason: null, requires_confirmation: false, warning: null },
+      { mode: "restart_same_session", applies: "restart_same_session", label: "Restart", timing: "Now", continuity: "same session", enabled: true, reason: null, requires_confirmation: true, warning: "Restarts session" }
+    ],
+    change: null,
+    fence,
+    revision: 1
+  });
+  const room1 = {
+    ...base.rooms[0]!,
+    id: "room-s1",
+    name: "room-s1",
+    state: "open",
+    roles: {
+      version: 1,
+      palette: [
+        { id: "architect", label: "architect", description: "arch" },
+        { id: "visual-designer", label: "Visual Designer", description: "ui" }
+      ],
+      room_defaults: {},
+      user_defaults: { codex: ["architect"] },
+      bundled_defaults: {},
+      members: {
+        "codex:s1": { assigned: null, effective: ["architect"], source: "user", inherited: ["architect"], inherited_source: "user", joined_at: "2026-12-14T20:00:00.000Z" }
+      }
+    },
+    agents: [{
+      id: "codex:s1", harness: "codex", display_name: "codex-s1", state: "idle", hold: null,
+      worker_id: "w-s1", doing: null, since: null, model: makeModel("w-s1", "m-one", "1111aaaa2222bbbb3333cccc", "dig-1", true)
+    }],
+    counts: { agents: 1, working: 0, held: 0, stale: 0, folder_missing: 0, lost: 0, open_goals: 0, open_blockers: 0 }
+  };
+  const room2 = {
+    ...base.rooms[0]!,
+    id: "room-s2",
+    name: "room-s2",
+    state: "open",
+    roles: {
+      version: 2,
+      palette: room1.roles.palette,
+      room_defaults: {},
+      user_defaults: { codex: ["architect"] },
+      bundled_defaults: {},
+      members: {
+        "codex:s2": { assigned: ["visual-designer"], effective: ["visual-designer"], source: "agent", inherited: ["architect"], inherited_source: "user", joined_at: "2026-12-14T20:01:00.000Z" }
+      }
+    },
+    agents: [{
+      id: "codex:s2", harness: "codex", display_name: "codex-s2", state: "idle", hold: null,
+      worker_id: "w-s2", doing: null, since: null, model: makeModel("w-s2", "m-two", "2222bbbb3333cccc4444dddd", "dig-2", false)
+    }],
+    counts: { agents: 1, working: 0, held: 0, stale: 0, folder_missing: 0, lost: 0, open_goals: 0, open_blockers: 0 }
+  };
+
+  let failFirstApply = true;
+  const t = await loadTheme({
+    width: 764,
+    snapshot: { ...base, needs: [], rooms: [room1, room2], keepers: [] } as unknown as ReturnType<typeof fixtureSnapshot>,
+    actions: () => [
+      { name: "room.set_roles", confirm: false },
+      { name: "models.preview", confirm: false },
+      { name: "models.apply", confirm: false },
+      { name: "worker.set_model", confirm: false }
+    ],
+    act: (name, args, opts) => {
+      calls.push({ name: String(name), args: args as Record<string, unknown>, opts });
+      if (name === "models.preview") {
+        const w = ((args as { scope?: { worker?: string } }).scope?.worker) ?? "";
+        return { ok: true, result: { confirmation: "b".repeat(64), targets: [{ worker: w, timing: "next_turn", reason: null }] } };
+      }
+      if (name === "models.apply" && failFirstApply) {
+        failFirstApply = false;
+        return { ok: false, code: "target_active", message: "Worker became busy" };
+      }
+      if (name === "models.apply") {
+        const w = ((args as { scope?: { worker?: string } }).scope?.worker) ?? "w-s1";
+        return { ok: true, result: { id: "b".repeat(64), results: [{ worker: w, status: "queued", error: null }] } };
+      }
+      return { ok: true, result: { rooms: [{ room_id: "room-s1", version: 2 }] } };
+    }
+  });
+
+  // Focus room-s1 and type an unsent composer draft -> opening Settings must preserve room & draft!
+  await t.click(t.byKey("room:room-s1")!);
+  const compose = t.dom.byId.get("compose-body")!;
+  compose.value = "unsent draft text";
+  for (const fn of compose.listeners.input ?? []) fn({});
+  await sleep(10);
+
+  await t.click(t.byKey("settings-gear")!);
+  const shade = findAll(t.roots(), hasClass("settings-shade"))[0]!;
+  expect(shade.hidden).toBe(false);
+  expect(compose.value).toBe("unsent draft text");
+
+  // Group model cell shows "Mixed" because w-s1 is m-one and w-s2 is m-two!
+  expect(t.byKey("settings:cell:codex:group:model")!.textContent).toContain("Mixed");
+
+  // Stage w-s1 -> m-two -> triggers models.preview, enables Apply
+  await t.click(t.byKey("settings:cell:room:room-s1:agent:codex:s1:model")!);
+  await t.click(t.byKey("settings-pop:model:m-two")!);
+  await sleep(25);
+  expect(calls.some((c) => c.name === "models.preview")).toBe(true);
+  expect(t.byKey("settings:apply")!.disabled).toBe(false);
+
+  // Staged bulk edit catalog swap via SSE -> drift banner appears, Apply is DISABLED, staged selection preserved by ID!
+  await t.pushFrame("room", {
+    ...room1,
+    agents: [{ ...room1.agents[0]!, model: makeModel("w-s1", "m-one", "9999eeee8888ffff7777aaaa", "dig-1-v2", true) }]
+  });
+  await sleep(15);
+  expect(t.dom.byId.get("settings-drift")?.hidden ?? false).toBe(false);
+  expect(t.byKey("settings:apply")!.disabled).toBe(true);
+
+  // Refresh preview clears drift and re-enables Apply
+  await t.click(t.byKey("settings:refresh-preview")!);
+  await sleep(25);
+  expect(t.byKey("settings:apply")!.disabled).toBe(false);
+
+  // Also stage "Edit room default" on room-s1 codex
+  await t.click(t.byKey("settings:cell:room:room-s1:agent:codex:s1:roles")!);
+  const editDefCb = t.byKey("settings-pop:edit-default")! as unknown as { checked: boolean; listeners: Record<string, Array<(e: unknown) => void>> };
+  editDefCb.checked = true;
+  for (const fn of editDefCb.listeners.change ?? []) fn({});
+  await sleep(10);
+  await t.click(t.byKey("settings-pop:role:visual-designer")!);
+  await t.click(t.byKey("settings-pop:done")!);
+
+  // Apply -> role update succeeds, model apply fails once -> partial failure keeps ONLY model row staged for retry!
+  calls.length = 0;
+  await t.click(t.byKey("settings:apply")!);
+  await sleep(30);
+  expect(calls.map((c) => c.name).sort()).toEqual(["models.apply", "room.set_roles"]);
+  expect(shade.hidden).toBe(false);
+  expect(t.byKey("settings:apply")!.textContent).toContain("Apply to 1");
+
+  // Retry requires fresh preview, then applies ONLY the outstanding model row, reports queued honestly, and closes Settings, preserving room & draft!
+  await t.click(t.byKey("settings:refresh-preview")!);
+  await sleep(25);
+  calls.length = 0;
+  await t.click(t.byKey("settings:apply")!);
+  await sleep(30);
+  expect(calls.map((c) => c.name)).toEqual(["models.apply"]);
+  expect(shade.hidden).toBe(true);
+  expect(compose.value).toBe("unsent draft text");
+});
+
+test("G54.3 honest catalog failure (zero choices) and pending refresh state in inline popover and Settings grid", async () => {
+  const base = fixtureSnapshot();
+  const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const makeFailedModel = (refresh_status: "failed" | "pending", fence: string) => ({
+    supported: true,
+    configured: null,
+    configured_effort: null,
+    default_model: null,
+    thread: "fixture-model-a",
+    thread_source: "observed",
+    thread_effort: "high",
+    thread_effort_source: "observed",
+    last_turn: "fixture-model-a",
+    last_turn_source: "observed",
+    fence,
+    catalog: {
+      schema_version: 1,
+      digest: "dig-empty-1",
+      fetched_at: "2026-12-15T00:33:21.000Z",
+      refresh_status,
+      refresh_mode: "live",
+      refresh_error: refresh_status === "failed" ? "Model discovery failed." : null,
+      capabilities: { timing: "next_turn", refresh_mode: "live", effort: "turn", reset: "concrete" }
+    },
+    choices: [],
+    modes: [{ mode: "next_turn", label: "Next turn", applies: "next_turn", enabled: true, requires_confirmation: false }],
+    change: null
+  });
+  const makeRoom = (refresh_status: "failed" | "pending", fence: string) => ({
+    ...base.rooms[0]!,
+    id: "room-failed-cat",
+    name: "room-failed-cat",
+    state: "open",
+    agents: [{
+      id: "codex:f1",
+      harness: "codex",
+      display_name: "codex-f1",
+      state: "idle",
+      hold: null,
+      worker_id: "w-f1",
+      doing: null,
+      since: null,
+      model: makeFailedModel(refresh_status, fence)
+    }],
+    counts: { agents: 1, working: 0, held: 0, stale: 0, folder_missing: 0, lost: 0, open_goals: 0, open_blockers: 0 }
+  });
+
+  const t = await loadTheme({
+    width: 1360,
+    snapshot: { ...base, needs: [], rooms: [makeRoom("failed", "fence-f1")], keepers: [] } as unknown as ReturnType<typeof fixtureSnapshot>,
+    actions: () => [
+      { name: "models.preview", confirm: false },
+      { name: "models.apply", confirm: false },
+      { name: "models.refresh", confirm: false }
+    ],
+    act: (name, args) => {
+      calls.push({ name: String(name), args: args as Record<string, unknown> });
+      return { ok: true, result: { status: "pending", worker_id: "w-f1" } };
+    }
+  });
+
+  await t.click(t.byKey("room:room-failed-cat")!);
+  await t.click(t.byKey("focus-model:worker:w-f1")!);
+  const pop = findAll(t.roots(), hasClass("model-popover"))[0]!;
+  expect(pop.hidden).toBe(false);
+  expect(pop.textContent).toContain("Model discovery failed.");
+  expect(pop.textContent).toContain("No live model options available.");
+  expect(pop.textContent).not.toContain("Waiting for live model list");
+
+  // Refresh button stays mounted across an unrelated SSE frame and posts models.refresh with exact fence.
+  const refBtnBefore = t.byKey("model-pop:w-f1:refresh")!;
+  expect(refBtnBefore.disabled).toBe(false);
+  await t.pushFrame("needs", []);
+  await sleep(10);
+  expect(t.byKey("model-pop:w-f1:refresh")).toBe(refBtnBefore);
+  await t.click(refBtnBefore);
+  await sleep(20);
+  expect(calls).toEqual([{ name: "models.refresh", args: { worker_id: "w-f1", fence: "fence-f1" } }]);
+
+  // Pending SSE frame updates copy and disables Refresh honestly.
+  await t.pushFrame("room", makeRoom("pending", "fence-f1"));
+  await sleep(10);
+  expect(pop.textContent).toContain("Refreshing catalog");
+  expect(pop.textContent).toContain("Refreshing live model list");
+  expect(t.byKey("model-pop:w-f1:refresh")!.disabled).toBe(true);
+
+  // Back to failed (with misleading legacy "Showing last known catalog." string on empty choices)
+  // -> both inline popover and Settings grid strip "last known" when choices is empty, disable model cell, and expose inline Refresh.
+  const failedEmptyLegacyRoom = makeRoom("failed", "fence-f2");
+  failedEmptyLegacyRoom.agents[0]!.model.catalog.refresh_error = "Reload failed. Showing last known catalog.";
+  await t.pushFrame("room", failedEmptyLegacyRoom);
+  await sleep(10);
+  expect(pop.textContent).toContain("Reload failed.");
+  expect(pop.textContent.toLowerCase()).not.toContain("last known");
+  await t.click(t.byKey("settings-gear")!);
+  const grid = findAll(t.roots(), hasClass("settings-grid"))[0]!;
+  expect(grid.textContent).toContain("Catalog failed: Reload failed.");
+  expect(grid.textContent.toLowerCase()).not.toContain("last known");
+  expect(t.byKey("settings:cell:room:room-failed-cat:agent:codex:f1:model")!.disabled).toBe(true);
+  const sRef = t.byKey("settings:refresh:w-f1")!;
+  expect(sRef.disabled).toBe(false);
+  calls.length = 0;
+  await t.click(sRef);
+  await sleep(20);
+  expect(calls).toEqual([{ name: "models.refresh", args: { worker_id: "w-f1", fence: "fence-f2" } }]);
+});
+
+test("G54.3 + G55 adversarial guards: Settings picker target loss/pre-paint drift, role/model Undo drift, per-worker receipt + models.result tracking, restart proof & unsent effort preservation, and ID-based distinct configured/observed display", async () => {
+  const base = fixtureSnapshot();
+  const makeModel = (wid: string, opts: {
+    thread?: string | null;
+    threadSource?: string | null;
+    configured?: string | null;
+    effort?: string | null;
+    configuredEffort?: string | null;
+    fence: string;
+    digest: string;
+    choices?: Array<Record<string, unknown>>;
+    restartEnabled?: boolean;
+    change?: Record<string, unknown> | null;
+  }) => ({
+    worker_id: wid,
+    configured: opts.configured ?? null,
+    configured_effort: opts.configuredEffort ?? null,
+    thread: opts.thread ?? null,
+    thread_source: opts.threadSource ?? null,
+    thread_effort: opts.effort ?? null,
+    thread_effort_source: opts.effort ? "observed" : null,
+    last_turn: null,
+    last_turn_source: null,
+    default_model: "m-one",
+    catalog: {
+      version: 1,
+      digest: opts.digest,
+      fetched_at: "2026-12-15T01:00:00.000Z",
+      refresh_status: "fresh",
+      refresh_error: null,
+      refresh_mode: "live",
+      timing: "next_turn",
+      reset_model: true,
+      reset_effort: true,
+      settings: []
+    },
+    choices: opts.choices ?? [
+      {
+        id: "m-one", label: "Model One", resolved_model: "m-one", applies_live: true,
+        efforts: ["low", "high"], default_effort: "low",
+        settings: [{ id: "effort", label: "Effort", kind: "ordered", writable: true, default_id: "low", values: [{ id: "low", label: "Low" }, { id: "high", label: "High" }] }]
+      },
+      {
+        id: "m-nonlive", label: "Other Provider", resolved_model: "m-nonlive", applies_live: false,
+        efforts: ["low", "high"], default_effort: "low",
+        settings: [{ id: "effort", label: "Effort", kind: "ordered", writable: true, default_id: "low", values: [{ id: "low", label: "Low" }, { id: "high", label: "High" }] }]
+      }
+    ],
+    catalog_fetched_at: "2026-12-15T01:00:00.000Z",
+    supported: true,
+    unsupported_reason: null,
+    modes: [
+      { mode: "next_turn", applies: "next_turn", label: "Next turn", timing: "Next turn", continuity: "same session", enabled: true, reason: null, requires_confirmation: false, warning: null },
+      { mode: "restart_same_session", applies: "restart_same_session", label: "Restart", timing: "Now", continuity: "same session", enabled: opts.restartEnabled ?? true, reason: opts.restartEnabled === false ? "Disabled" : null, requires_confirmation: true, warning: "Restarts session" }
+    ],
+    change: opts.change ?? null,
+    fence: opts.fence,
+    revision: 1
+  });
+
+  const room1 = {
+    ...base.rooms[0]!,
+    id: "room-s1",
+    name: "room-s1",
+    state: "open",
+    roles: {
+      version: 3,
+      palette: [
+        { id: "architect", label: "architect", description: "arch" },
+        { id: "reviewer", label: "reviewer", description: "rev" }
+      ],
+      room_defaults: {},
+      user_defaults: { codex: ["reviewer"] },
+      bundled_defaults: {},
+      members: {
+        "codex:s1": { assigned: null, effective: ["reviewer"], source: "user", inherited: ["reviewer"], inherited_source: "user", joined_at: "2026-12-15T00:00:00.000Z" }
+      }
+    },
+    agents: [{
+      id: "codex:s1", harness: "codex", display_name: "codex-s1", state: "idle", hold: null,
+      worker_id: "w-s1", doing: null, since: null,
+      model: makeModel("w-s1", {
+        thread: "m-v1", threadSource: "observed", configured: "m-pin-only", effort: "low", fence: "f-s1", digest: "d-s1",
+        choices: [
+          { id: "m-v1", label: "Shared Label", resolved_model: "m-v1", applies_live: true, efforts: ["low", "high"], default_effort: "low", settings: [{ id: "effort", label: "Effort", kind: "ordered", writable: true, default_id: "low", values: [{ id: "low", label: "Low" }, { id: "high", label: "High" }] }] },
+          { id: "m-one", label: "Model One", resolved_model: "m-one", applies_live: true, efforts: ["low", "high"], default_effort: "low", settings: [{ id: "effort", label: "Effort", kind: "ordered", writable: true, default_id: "low", values: [{ id: "low", label: "Low" }, { id: "high", label: "High" }] }] },
+          { id: "m-nonlive", label: "Other Provider", resolved_model: "m-nonlive", applies_live: false, efforts: ["low", "high"], default_effort: "low", settings: [{ id: "effort", label: "Effort", kind: "ordered", writable: true, default_id: "low", values: [{ id: "low", label: "Low" }, { id: "high", label: "High" }] }] }
+        ]
+      })
+    }],
+    counts: { agents: 1, working: 0, held: 0, stale: 0, folder_missing: 0, lost: 0, open_goals: 0, open_blockers: 0 }
+  };
+
+  const room2 = {
+    ...base.rooms[0]!,
+    id: "room-s2",
+    name: "room-s2",
+    state: "open",
+    roles: {
+      version: 1,
+      palette: room1.roles.palette,
+      room_defaults: {},
+      user_defaults: { codex: ["reviewer"] },
+      bundled_defaults: {},
+      members: {
+        "codex:s2": { assigned: null, effective: ["reviewer"], source: "user", inherited: ["reviewer"], inherited_source: "user", joined_at: "2026-12-15T00:01:00.000Z" }
+      }
+    },
+    agents: [{
+      id: "codex:s2", harness: "codex", display_name: "codex-s2", state: "idle", hold: null,
+      worker_id: "w-s2", doing: null, since: null,
+      model: makeModel("w-s2", {
+        thread: "m-v2", threadSource: "observed", configured: null, effort: "low", fence: "f-s2", digest: "d-s2",
+        choices: [
+          { id: "m-v2", label: "Shared Label", resolved_model: "m-v2", applies_live: true, efforts: ["low", "high"], default_effort: "low", settings: [{ id: "effort", label: "Effort", kind: "ordered", writable: true, default_id: "low", values: [{ id: "low", label: "Low" }, { id: "high", label: "High" }] }] },
+          { id: "m-one", label: "Model One", resolved_model: "m-one", applies_live: true, efforts: ["low", "high"], default_effort: "low", settings: [{ id: "effort", label: "Effort", kind: "ordered", writable: true, default_id: "low", values: [{ id: "low", label: "Low" }, { id: "high", label: "High" }] }] },
+          { id: "m-nonlive", label: "Other Provider", resolved_model: "m-nonlive", applies_live: false, efforts: ["low", "high"], default_effort: "low", settings: [{ id: "effort", label: "Effort", kind: "ordered", writable: true, default_id: "low", values: [{ id: "low", label: "Low" }, { id: "high", label: "High" }] }] }
+        ]
+      })
+    }],
+    counts: { agents: 1, working: 0, held: 0, stale: 0, folder_missing: 0, lost: 0, open_goals: 0, open_blockers: 0 }
+  };
+
+  const calls: Array<{ name: string; args: Record<string, unknown>; opts?: unknown }> = [];
+  let previewBehavior: "ok" | "held" | "provider_restart" = "ok";
+  let applyBehavior: "queued" | "failed_receipt" | "result_failed" = "queued";
+  const t = await loadTheme({
+    width: 1360,
+    snapshot: { ...base, needs: [], rooms: [room1, room2], keepers: [] } as unknown as ReturnType<typeof fixtureSnapshot>,
+    actions: () => [
+      { name: "room.set_roles", confirm: false },
+      { name: "models.preview", confirm: false },
+      { name: "models.apply", confirm: false },
+      { name: "models.result", confirm: false },
+      { name: "worker.set_model", confirm: false }
+    ],
+    act: (name, args, opts) => {
+      calls.push({ name: String(name), args: args as Record<string, unknown>, opts });
+      if (name === "room.set_roles") {
+        return { ok: true, result: { rooms: [{ room_id: "room-s1", version: 4 }] } };
+      }
+      if (name === "models.preview") {
+        const w = ((args as { scope?: { worker?: string } }).scope?.worker) ?? "w-s1";
+        if (previewBehavior === "held") {
+          return { ok: true, result: { confirmation: null, targets: [{ worker: w, timing: null, reason: "Held: protocol_error" }] } };
+        }
+        if (previewBehavior === "provider_restart") {
+          return { ok: true, result: { confirmation: null, targets: [{ worker: w, timing: null, reason: "Requires a provider change outside the live session" }] } };
+        }
+        return { ok: true, result: { confirmation: "c".repeat(64), targets: [{ worker: w, timing: "next_turn", reason: null, generation: 1, session: "sess-s1" }] } };
+      }
+      if (name === "models.apply") {
+        const w = ((args as { scope?: { worker?: string } }).scope?.worker) ?? "w-s1";
+        if (applyBehavior === "failed_receipt") {
+          return { ok: true, result: { id: "c".repeat(64), results: [{ worker: w, status: "failed", error: "provider rejected" }] } };
+        }
+        return { ok: true, result: { id: "c".repeat(64), results: [{ worker: w, status: "queued", error: null }] } };
+      }
+      if (name === "models.result") {
+        return {
+          ok: true,
+          result: {
+            id: "c".repeat(64),
+            results: [{ worker: "w-s1", status: applyBehavior === "result_failed" ? "failed" : "queued", error: applyBehavior === "result_failed" ? "turn failed" : null }]
+          }
+        };
+      }
+      return { ok: true, result: { ok: true } };
+    }
+  });
+
+  // Polish #5 & #6: distinct IDs with identical labels ("Shared Label") MUST show "Mixed", and configured pin distinct from observed!
+  await t.click(t.byKey("settings-gear")!);
+  expect(t.byKey("settings:cell:codex:group:model")!.textContent).toContain("Mixed");
+  const gridEl = findAll(t.roots(), hasClass("settings-grid"))[0]!;
+  expect(gridEl.textContent).toContain("Pinned: m-pin-only");
+
+  // Finding #1: Settings single-row picker for w-s1 open -> room-s1 loses s1 -> clicking previously rendered m-one NEVER falls back to w-s2!
+  await t.click(t.byKey("settings:cell:room:room-s1:agent:codex:s1:model")!);
+  const pickOneBeforeLoss = t.byKey("settings-pop:model:m-one")!;
+  calls.length = 0;
+  await t.pushFrame("room", { ...room1, agents: [], roles: { ...room1.roles, members: {} } });
+  // Even clicking the captured button reference before/after paint MUST NOT preview w-s2!
+  await t.click(pickOneBeforeLoss);
+  await sleep(20);
+  expect(calls.filter((c) => c.name === "models.preview")).toEqual([]);
+  const settingsPop = findAll(t.roots(), hasClass("settings-popover"))[0]!;
+  expect(settingsPop.hidden).toBe(true);
+
+  // Restore room1 for remaining tests
+  await t.pushFrame("room", room1);
+  await sleep(10);
+
+  // Finding #4a: non-live choice refused by "Held: protocol_error" -> two Apply clicks send ZERO worker.set_model!
+  previewBehavior = "held";
+  await t.click(t.byKey("settings:cell:room:room-s1:agent:codex:s1:model")!);
+  await t.click(t.byKey("settings-pop:model:m-nonlive")!);
+  await sleep(25);
+  calls.length = 0;
+  await t.click(t.byKey("settings:apply")!);
+  await sleep(20);
+  await t.click(t.byKey("settings:apply")!);
+  await sleep(20);
+  expect(calls.filter((c) => c.name === "worker.set_model")).toEqual([]);
+
+  // Finding #4b: non-live choice with eligible provider restart + staged effort MUST NOT clear unsent effort or send restart!
+  previewBehavior = "provider_restart";
+  await t.click(t.byKey("settings:cell:room:room-s1:agent:codex:s1:effort")!);
+  await t.click(t.byKey("settings-pop:effort:high")!);
+  await sleep(25);
+  calls.length = 0;
+  await t.click(t.byKey("settings:apply")!);
+  await sleep(20);
+  expect(calls.filter((c) => c.name === "worker.set_model")).toEqual([]);
+  expect(t.byKey("settings:cell:room:room-s1:agent:codex:s1:effort")!.textContent).toContain("High");
+
+  // Finding #4c: discard effort, re-stage ONLY non-live model with eligible provider restart -> two Apply clicks send confirmed restart_same_session!
+  await t.click(t.byKey("settings:discard")!);
+  await sleep(10);
+  await t.click(t.byKey("settings:cell:room:room-s1:agent:codex:s1:model")!);
+  await t.click(t.byKey("settings-pop:model:m-nonlive")!);
+  await sleep(25);
+  calls.length = 0;
+  await t.click(t.byKey("settings:apply")!);
+  await sleep(10);
+  expect(calls.filter((c) => c.name === "worker.set_model")).toEqual([]);
+  await t.click(t.byKey("settings:apply")!);
+  await sleep(25);
+  expect(calls.filter((c) => c.name === "worker.set_model")).toEqual([{
+    name: "worker.set_model",
+    args: { worker_id: "w-s1", model: "m-nonlive", mode: "restart_same_session", fence: "f-s1", room_id: "room-s1" },
+    opts: { confirmed: true }
+  }]);
+
+  // Finding #3: models.apply ok:true with failed per-worker receipt keeps grid OPEN and retains draft; queued reports "queued" (never "applied") and calls models.result!
+  await t.click(t.byKey("settings-gear")!);
+  previewBehavior = "ok";
+  applyBehavior = "failed_receipt";
+  await t.click(t.byKey("settings:cell:room:room-s1:agent:codex:s1:model")!);
+  await t.click(t.byKey("settings-pop:model:m-one")!);
+  await sleep(25);
+  await t.click(t.byKey("settings:apply")!);
+  await sleep(25);
+  const shade = findAll(t.roots(), hasClass("settings-shade"))[0]!;
+  expect(shade.hidden).toBe(false);
+  expect(t.byKey("settings:cell:room:room-s1:agent:codex:s1:model")!.textContent).toContain("Model One");
+
+  // Also test models.result reporting failed -> keeps grid open & retains draft!
+  applyBehavior = "result_failed";
+  await t.click(t.byKey("settings:refresh-preview")!);
+  await sleep(25);
+  calls.length = 0;
+  await t.click(t.byKey("settings:apply")!);
+  await sleep(25);
+  expect(calls.map((c) => c.name)).toEqual(["models.apply", "models.result"]);
+  expect(shade.hidden).toBe(false);
+  expect(t.byKey("settings:cell:room:room-s1:agent:codex:s1:model")!.textContent).toContain("Model One");
+
+  // Also test queued receipt -> queries models.result and toasts "1 change queued" (not "applied")!
+  applyBehavior = "queued";
+  await t.click(t.byKey("settings:refresh-preview")!);
+  await sleep(25);
+  calls.length = 0;
+  await t.click(t.byKey("settings:apply")!);
+  await sleep(25);
+  expect(calls.map((c) => c.name)).toEqual(["models.apply", "models.result"]);
+  expect(shade.hidden).toBe(true);
+  const toast = findAll(t.roots(), hasClass("portal-toast"))[0]!;
+  expect(toast.textContent).toContain("1 change queued");
+  expect(toast.textContent).not.toContain("applied");
+
+  // Finding #2a: Role apply v3 -> returns v4 -> SSE v5 changes member to architect -> Undo MUST refuse drift with ZERO room.set_roles!
+  await t.click(t.byKey("room:room-s1")!);
+  await t.click(t.byKey("focus-role:room-s1:codex:s1")!);
+  await t.click(t.byKey("role-pop:codex:s1:role:architect")!);
+  calls.length = 0;
+  await t.click(t.byKey("role-pop:codex:s1:apply")!);
+  await sleep(25);
+  expect(calls.map((c) => c.name)).toEqual(["room.set_roles"]);
+  await t.pushFrame("room", {
+    ...room1,
+    roles: {
+      ...room1.roles,
+      version: 5,
+      members: {
+        "codex:s1": { assigned: ["architect"], effective: ["architect"], source: "agent", inherited: ["reviewer"], inherited_source: "user", joined_at: "2026-12-15T00:00:00.000Z" }
+      }
+    }
+  });
+  await sleep(10);
+  calls.length = 0;
+  await t.click(t.byKey("portal-toast:undo")!);
+  await sleep(20);
+  expect(calls).toEqual([]);
+
+  // Finding #2b: Inline model apply -> SSE shows a different request_id ("other-req") -> Model Undo MUST refuse with ZERO preview/apply!
+  await t.click(t.byKey("focus-model:worker:w-s1")!);
+  calls.length = 0;
+  await t.click(t.byKey("model-pop:w-s1:choice:m-one")!);
+  await sleep(25);
+  expect(calls.map((c) => c.name)).toEqual(["models.preview", "models.apply"]);
+  await t.pushFrame("room", {
+    ...room1,
+    agents: [{
+      ...room1.agents[0]!,
+      model: makeModel("w-s1", {
+        thread: "m-one", threadSource: "observed", fence: "f-s1-2", digest: "d-s1",
+        change: { request_id: "other-req", status: "applied", plan: { generation: 1, session: "sess-s1" } }
+      })
+    }]
+  });
+  await sleep(10);
+  calls.length = 0;
+  await t.click(t.byKey("portal-toast:undo")!);
+  await sleep(20);
+  expect(calls).toEqual([]);
 });
