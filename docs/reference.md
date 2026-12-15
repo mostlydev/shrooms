@@ -119,7 +119,8 @@ tt uninstall <harness...|agents|herdr> | --all | --shared [--print]
 tt update [--print] [--manager npm|pnpm|yarn|bun]
 tt server status | approvals [show <approval-id>] | logs [--lines N]
 tt server model <worker> [<model>|--default|--cancel] [--mode next-turn|restart|fresh] [--yes]
-tt server models (<worker> | --harness H) [--model ID] [--effort LEVEL] [--reset-model] [--reset-effort] [--except W1,W2] [--confirm ID | --retry ID | --refresh-catalog]
+tt server models (<worker> | --harness H) [--model ID] [--effort LEVEL] [--reset-model] [--reset-effort] [--except W1,W2] [--retry OLD] [--confirm NEW]
+tt server models <worker> --refresh-catalog
 tt server models --result ID
 tt server gc --dry-run
 tt server add <worker> --harness claude|codex|grok|agy|opencode --cwd PATH [options]
