@@ -1522,36 +1522,72 @@
     name.setAttribute("spellcheck", "false");
     if (retainFocus) retainFocus(name, "name");
     picker.appendChild(name);
+    var serverWays = ways.filter(function (w) { return w.server; });
+    function harnessDisplay(h) { return h === "codex" ? "Codex" : "Claude"; }
+    var activeHarness = null;
+    if (intent && (intent.way === "server" || intent.way === "server-codex")) {
+      activeHarness = intent.harness;
+    } else if (serverWays.length > 0) {
+      if (view.serverHarness && serverWays.some(function (w) { return w.harness === view.serverHarness; })) {
+        activeHarness = view.serverHarness;
+      } else {
+        if (view.serverHarness && view.serverHarness !== serverWays[0].harness) {
+          view.model = "";
+          if (serverWays[0].harness !== "claude") view.full = false;
+        }
+        activeHarness = serverWays[0].harness;
+        view.serverHarness = activeHarness;
+      }
+    }
+    var activeServerWay = activeHarness
+      ? serverWays.find(function (w) { return w.harness === activeHarness; }) || null
+      : null;
+    var harnessSelect = null;
     var modelInput = null;
     var modelSelect = null;
-    if (startMenu && startMenu.choices.length > 0) {
+    if (serverWays.length > 0 && activeHarness) {
       var modelWrap = doc.createElement("div");
       modelWrap.className = "keeper-open-model";
+      if (serverWays.length > 1) {
+        harnessSelect = doc.createElement("select");
+        harnessSelect.className = "keeper-open-harness-select";
+        harnessSelect.setAttribute("aria-label", "Server keeper harness");
+        harnessSelect.title = "Select which server harness the model choice and Enter apply to. Switching harness clears any typed or selected model.";
+        serverWays.forEach(function (sw) {
+          var opt = doc.createElement("option");
+          opt.value = sw.harness;
+          opt.textContent = "Server harness: " + harnessDisplay(sw.harness);
+          harnessSelect.appendChild(opt);
+        });
+        harnessSelect.value = activeHarness;
+        harnessSelect.disabled = Boolean(view.pending || intent);
+        if (retainFocus) retainFocus(harnessSelect, "harness");
+        modelWrap.appendChild(harnessSelect);
+      }
+      var activeLabel = harnessDisplay(activeHarness);
       var advisoryOptions = [];
       var seenAdvisory = new Set();
-      startMenu.choices.forEach(function (startChoice) {
-        var list = Array.isArray(startChoice.model_choices) ? startChoice.model_choices : [];
-        var prefix = startChoice.args && startChoice.args.harness === "codex" ? "Codex" : "Claude";
-        list.forEach(function (entry) {
-          if (!entry || typeof entry.id !== "string" || !entry.id || invalidKeeperModel(entry.id)) return;
-          var dedupKey = prefix + ":" + entry.id;
-          if (seenAdvisory.has(dedupKey)) return;
-          seenAdvisory.add(dedupKey);
-          advisoryOptions.push({
-            id: entry.id,
-            label: prefix + " · " + (typeof entry.label === "string" && entry.label ? entry.label : entry.id)
-          });
+      var activeList = activeServerWay && Array.isArray(activeServerWay.choice.model_choices)
+        ? activeServerWay.choice.model_choices
+        : [];
+      activeList.forEach(function (entry) {
+        if (!entry || typeof entry.id !== "string" || !entry.id || invalidKeeperModel(entry.id)) return;
+        if (seenAdvisory.has(entry.id)) return;
+        seenAdvisory.add(entry.id);
+        advisoryOptions.push({
+          id: entry.id,
+          label: typeof entry.label === "string" && entry.label ? entry.label : entry.id
         });
       });
       var displayedModel = intent ? (intent.model || "") : (view.model || "");
       if (advisoryOptions.length > 0) {
         modelSelect = doc.createElement("select");
         modelSelect.className = "keeper-open-model-select";
-        modelSelect.setAttribute("aria-label", "Suggested model (advisory)");
-        modelSelect.title = "Advisory suggestions from fresh same-harness catalogs; leave default or type any model ID below.";
+        modelSelect.setAttribute("aria-label", "Suggested " + activeLabel + " model (advisory)");
+        modelSelect.title = "Advisory " + activeLabel + " suggestions from fresh catalogs; leave default or type any model ID below.";
         var defaultOpt = doc.createElement("option");
         defaultOpt.value = "";
-        defaultOpt.textContent = "Harness default (advisory suggestions)";
+        defaultOpt.textContent = activeLabel + " default (advisory suggestions)";
         modelSelect.appendChild(defaultOpt);
         advisoryOptions.forEach(function (item) {
           var opt = doc.createElement("option");
@@ -1567,14 +1603,14 @@
       modelInput = doc.createElement("input");
       modelInput.type = "text";
       modelInput.className = "keeper-open-model-input";
-      modelInput.placeholder = "model ID (optional · harness default)";
+      modelInput.placeholder = activeLabel + " model ID (optional · harness default)";
       modelInput.value = displayedModel;
       modelInput.maxLength = 256;
       modelInput.disabled = Boolean(view.pending || intent);
-      modelInput.setAttribute("aria-label", "Keeper model (optional)");
+      modelInput.setAttribute("aria-label", activeLabel + " model (optional)");
       modelInput.setAttribute("autocomplete", "off");
       modelInput.setAttribute("spellcheck", "false");
-      modelInput.title = "Optional starting model ID for server-started keepers. Leave blank for the harness default.";
+      modelInput.title = "Optional starting model ID for " + activeLabel + " server keepers. Leave blank for the harness default.";
       if (retainFocus) retainFocus(modelInput, "model");
       modelWrap.appendChild(modelInput);
       picker.appendChild(modelWrap);
@@ -1585,7 +1621,7 @@
     status.className = "keeper-open-note";
     status.setAttribute("role", "status");
     var buttons = [];
-    var startEntry = null;
+    var serverEntries = {};
     function alias() { return String(name.value || "").trim().toLowerCase(); }
     function rawModel() { return modelInput ? String(modelInput.value || "") : String(view.model || ""); }
     function selectedModel() { return rawModel(); }
@@ -1605,16 +1641,38 @@
     function refresh() {
       var blocked = !alias() || Boolean(problem()) || Boolean(view.pending) || !offered;
       var badModel = Boolean(modelProblem());
+      var hasBoundModel = Boolean(!intent && selectedModel());
       buttons.forEach(function (entry) {
         var repeat = Boolean(intent && intent.retry && intent.way === entry.way.key);
-        entry.button.disabled = blocked || (entry.way.server && badModel) || !entry.way.catalogue
+        var boundElsewhere = Boolean(entry.way.server && hasBoundModel && activeHarness && entry.way.harness !== activeHarness);
+        entry.button.disabled = blocked || (entry.way.server && (badModel || boundElsewhere)) || !entry.way.catalogue
           || Boolean(entry.way.catalogue.confirm) || entry.choice.enabled !== true || Boolean(intent && !repeat);
+        if (boundElsewhere) {
+          entry.button.title = "Model is bound to " + harnessDisplay(activeHarness) + "; switch server harness to clear it first.";
+        } else if (entry.choice.reason || entry.choice.effect) {
+          entry.button.title = entry.choice.reason || entry.choice.effect;
+        }
       });
-      if (full) full.disabled = Boolean(view.pending || intent);
+      if (full) full.disabled = Boolean(view.pending || intent || (activeHarness && activeHarness !== "claude"));
+      if (harnessSelect) harnessSelect.disabled = Boolean(view.pending || intent);
       if (modelInput) modelInput.disabled = Boolean(view.pending || intent);
       if (modelSelect) modelSelect.disabled = Boolean(view.pending || intent);
       status.textContent = problem() || modelProblem() || view.note || "";
       status.hidden = !status.textContent;
+    }
+    if (harnessSelect) {
+      harnessSelect.addEventListener("change", function () {
+        if (isStaleControl(harnessSelect) || view.intent) return;
+        var nextHarness = harnessSelect.value;
+        if (!serverWays.some(function (sw) { return sw.harness === nextHarness; })) return;
+        if (nextHarness !== view.serverHarness) {
+          view.serverHarness = nextHarness;
+          view.model = "";
+          if (nextHarness !== "claude") view.full = false;
+          view.note = "";
+          redraw();
+        }
+      });
     }
     name.addEventListener("input", function () {
       if (isStaleControl(name) || view.intent) return;
@@ -1633,6 +1691,15 @@
         view.note = "";
         refresh();
       });
+      modelInput.addEventListener("keydown", function (event) {
+        if (isStaleControl(modelInput)) return;
+        if (!event || event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
+        if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || event.repeat) return;
+        var targetEntry = activeHarness ? serverEntries[activeHarness] : null;
+        if (!targetEntry || targetEntry.button.disabled) return;
+        if (typeof event.preventDefault === "function") event.preventDefault();
+        targetEntry.trigger();
+      });
     }
     if (modelSelect) {
       modelSelect.addEventListener("change", function () {
@@ -1647,9 +1714,10 @@
       if (isStaleControl(name)) return;
       if (!event || event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
       if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || event.repeat) return;
-      if (!startEntry || startEntry.button.disabled) return;
+      var targetEntry = activeHarness ? serverEntries[activeHarness] : null;
+      if (!targetEntry || targetEntry.button.disabled) return;
       if (typeof event.preventDefault === "function") event.preventDefault();
-      startEntry.trigger();
+      targetEntry.trigger();
     });
     var full = null;
     var desktopCaption = false;
@@ -1680,6 +1748,7 @@
         // for the first request and does not start or open a second session.
         if (isStaleControl(button) || button.disabled || view.pending || (held && !(held.retry && held.way === way.key))) return;
         if (way.server && !held && modelProblem()) return;
+        if (way.server && !held && selectedModel() && activeHarness && harness !== activeHarness) return;
         var wanted = held ? held.alias : alias();
         var wantFull = harness === "claude" && (held ? Boolean(held.full) : Boolean(view.full));
         var wantModel = way.server ? (held ? (held.model || null) : (selectedModel() || null)) : null;
@@ -1725,7 +1794,7 @@
         }
       };
       button.addEventListener("click", triggerWay);
-      if (way.server && !startEntry) startEntry = { button: button, trigger: triggerWay };
+      if (way.server && !serverEntries[harness]) serverEntries[harness] = { button: button, trigger: triggerWay };
       buttons.push({ button: button, choice: choice, way: way });
       choices.appendChild(button);
       if (way.server && harness === "claude") {
@@ -1735,7 +1804,11 @@
         full = doc.createElement("input");
         full.type = "checkbox";
         full.checked = intent ? Boolean(intent.full) : Boolean(view.full);
-        full.addEventListener("change", function () { if (!isStaleControl(full) && !view.intent) view.full = full.checked; });
+        full.addEventListener("change", function () {
+          if (!isStaleControl(full) && !view.intent && (!activeHarness || activeHarness === "claude")) {
+            view.full = full.checked;
+          }
+        });
         if (retainFocus) retainFocus(full, "full");
         full.setAttribute("aria-label", "Full access");
         access.appendChild(full);
@@ -1789,6 +1862,9 @@
         dismissRetry(view.intent.id);
         view.alias = view.intent.alias;
         view.model = view.intent.model || "";
+        if (view.intent.way === "server" || view.intent.way === "server-codex") {
+          view.serverHarness = view.intent.harness;
+        }
         view.intent = null;
         view.note = "";
         redraw();

@@ -45,8 +45,10 @@ export interface ServerKeeper {
   remote_url: string | null;
   /** The name the harness's session list is known to still show for it, when that is not its current name. */
   remote_title: string | null;
-  /** Requested starting model, or active override, when explicitly set. */
-  model?: string;
+  /** Stored configured/requested model (or active override), when explicitly set. Not live thread proof. */
+  configured_model?: string;
+  /** Current live generation's observed model, only when backed by observed generation evidence. */
+  observed_model?: string;
 }
 
 /** Validates an optional model ID for starting a server-run keeper. Omission returns undefined. */
@@ -74,6 +76,8 @@ interface KeeperRow {
   worker_id: string; spec_json: string; desired: ServerKeeper["desired"]; hold_reason: HoldReason | null;
   state: string | null; generation: number | null; remote_url: string | null; remote_error: string | null; remote_generation: number | null;
   remote_title?: string | null;
+  thread_model?: string | null;
+  thread_model_source?: string | null;
 }
 
 
@@ -91,7 +95,10 @@ function view(row: KeeperRow, registeredAs: string | null): ServerKeeper | null 
   const answered = row.desired === "running" && row.generation !== null && row.remote_generation === row.generation;
   const remote = !spec.keeper.remote_control ? "off"
     : !answered ? "pending" : row.remote_error ? "unavailable" : row.remote_url ? "on" : "pending";
-  const model = effectiveSpecModel(spec);
+  const configuredModel = effectiveSpecModel(spec);
+  const observedModel = row.generation !== null && row.thread_model_source === "observed" && catalogId(row.thread_model)
+    ? row.thread_model
+    : null;
   return {
     alias, harness: spec.harness, worker_id: row.worker_id, desired: row.desired, registered: registeredAs !== null,
     hold_reason: row.hold_reason, state: row.state,
@@ -99,12 +106,13 @@ function view(row: KeeperRow, registeredAs: string | null): ServerKeeper | null 
     remote, remote_url: remote === "on" ? row.remote_url : null,
     remote_title: spec.keeper.remote_control && row.remote_url && row.remote_title && row.remote_title !== keeperRemoteTitle(alias)
       ? row.remote_title : null,
-    ...(model ? { model } : {})
+    ...(configuredModel ? { configured_model: configuredModel } : {}),
+    ...(observedModel ? { observed_model: observedModel } : {})
   };
 }
 
 const KEEPER_ROWS = `SELECT w.worker_id, w.spec_json, w.desired, w.hold_reason, k.remote_url, k.remote_error, k.remote_title,
-  k.generation AS remote_generation, g.state, g.generation
+  k.generation AS remote_generation, g.state, g.generation, g.thread_model, g.thread_model_source
   FROM workers w LEFT JOIN keeper_sessions k ON k.worker_id = w.worker_id
   LEFT JOIN generations g ON g.worker_id = w.worker_id AND g.ended_at IS NULL
     AND g.generation = (SELECT MAX(generation) FROM generations WHERE worker_id = w.worker_id)
@@ -151,8 +159,10 @@ export function listServerKeepers(dataDir: string, env: NodeJS.ProcessEnv = proc
       try {
         rows = db.prepare<[], KeeperRow>(KEEPER_ROWS).all();
       } catch {
-        // A server that has not restarted since the update has no title column yet.
-        rows = db.prepare<[], KeeperRow>(KEEPER_ROWS.replace(" k.remote_title,", "")).all();
+        // A server that has not restarted since the update may lack newer title or model columns.
+        rows = db.prepare<[], KeeperRow>(
+          KEEPER_ROWS.replace(" k.remote_title,", "").replace(", g.thread_model, g.thread_model_source", "")
+        ).all();
       }
       return keeperViews(db, rows, readKeeperRegistrations(dataDir), hostId);
     } finally {
@@ -278,9 +288,15 @@ function startInStore(store: ServerStore, dataDir: string, input: StartServerKee
       const existingSpec = JSON.parse(store.worker(existing.worker_id)!.spec_json) as WorkerSpec;
       const storedModel = effectiveSpecModel(existingSpec);
       if (requestedModel !== undefined && requestedModel !== storedModel) {
+        const configuredLabel = storedModel
+          ? `configured model ${storedModel}`
+          : "the configured harness default model";
+        const observedSuffix = existing.observed_model && existing.observed_model !== storedModel
+          ? ` (observed live model ${existing.observed_model})`
+          : "";
         throw new ProtocolError(
           "invalid_input",
-          `Keeper ${alias} already uses ${storedModel ? `model ${storedModel}` : "the harness default model"}. ` +
+          `Keeper ${alias} already has ${configuredLabel}${observedSuffix}. ` +
           `Omit the model option to reuse it, or choose another keeper name.`
         );
       }

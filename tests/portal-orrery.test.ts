@@ -2431,11 +2431,17 @@ test("New keeper offers private Codex separately from desktop and keeps setup di
   expect(text).not.toContain("atlas · starting on the server");
 });
 
-test("New keeper advisory suggestions, custom model entry, frozen retry intent, stale button rejection, and desktop omission in Orrery", async () => {
+test("New keeper binds server harness to suggestions and custom model, resets on switch, routes Enter safely, freezes retry intent, rejects stale buttons, and omits model on keeper.open in Orrery", async () => {
   const menuWithSuggestions = [
     { action: "keeper.start", label: "Start", choices: [
-      { args: { harness: "claude" }, label: "Start", enabled: true, model_choices: [{ id: "claude-opus-4-6", label: "Opus 4.6" }] },
-      { args: { harness: "codex" }, label: "Start Codex", enabled: true, model_choices: [{ id: "gpt-5.3-codex", label: "GPT-5.3 Codex" }] }
+      { args: { harness: "claude" }, label: "Start", enabled: true, model_choices: [
+        { id: "shared-id", label: "Claude Shared" },
+        { id: "claude-opus-4-6", label: "Opus 4.6" }
+      ] },
+      { args: { harness: "codex" }, label: "Start Codex", enabled: true, model_choices: [
+        { id: "shared-id", label: "Codex Shared" },
+        { id: "gpt-5.3-codex", label: "GPT-5.3 Codex" }
+      ] }
     ] }, ...KEEPER_MENU];
   const snapshot = Object.assign(fixtureSnapshot(), { keeper_menu: menuWithSuggestions, starting_keepers: [] });
   const requests: unknown[][] = [];
@@ -2451,46 +2457,105 @@ test("New keeper advisory suggestions, custom model entry, frozen retry intent, 
   name.value = "atlas";
   for (const fn of name.listeners.input ?? []) fn();
 
-  // Advisory select AND custom text input are both present; selecting a suggestion updates the input.
-  const select = view.byKey("keeper-open:model-select")!;
-  const input = view.byKey("keeper-open:model")!;
-  select.value = "claude-opus-4-6";
-  for (const fn of select.listeners.change ?? []) fn();
-  expect(input.value).toBe("claude-opus-4-6");
+  // 1. Default harness is Claude: only Claude suggestions appear (same-ID provenance = Claude Shared).
+  const harnessSel1 = view.byKey("keeper-open:harness")!;
+  expect(harnessSel1.value).toBe("claude");
+  const claudeOpts = view.byKey("keeper-open:model-select")!.children.map(o => o._text);
+  expect(claudeOpts).toContain("Claude Shared");
+  expect(claudeOpts).not.toContain("Codex Shared");
 
-  // Invalid custom model blocks server start buttons while desktop keeper.open stays usable and never receives model.
-  input.value = "--bad-flag";
-  for (const fn of input.listeners.input ?? []) fn();
+  // Select Claude model & tick Full access: opposite Codex Start button MUST be disabled & produce zero wrong-harness calls!
+  const select1 = view.byKey("keeper-open:model-select")!;
+  select1.value = "shared-id";
+  for (const fn of select1.listeners.change ?? []) fn();
+  expect(view.byKey("keeper-open:model")!.value).toBe("shared-id");
+  const fullBox = view.byKey("keeper-open:full")! as unknown as { checked: boolean; listeners: Record<string, Array<() => void>> };
+  fullBox.checked = true;
+  for (const fn of fullBox.listeners.change ?? []) fn();
+  expect(view.byKey("keeper-open:start")?.disabled).toBe(false);
+  expect(view.byKey("keeper-open:start-codex")?.disabled).toBe(true);
+  await view.click(view.byKey("keeper-open:start-codex")!);
+  expect(requests).toHaveLength(0);
+
+  // 2. Deliberate harness switch Claude -> Codex resets model to "", disables Full access (Claude-only), and switches suggestions to Codex Shared!
+  harnessSel1.value = "codex";
+  for (const fn of harnessSel1.listeners.change ?? []) fn();
+  expect(view.byKey("keeper-open:model")!.value).toBe("");
+  expect(view.byKey("keeper-open:full")?.disabled).toBe(true);
+  expect((view.byKey("keeper-open:full") as unknown as { checked?: boolean })?.checked).toBe(false);
+  const codexOpts = view.byKey("keeper-open:model-select")!.children.map(o => o._text);
+  expect(codexOpts).toContain("Codex Shared");
+  expect(codexOpts).not.toContain("Claude Shared");
+
+  // Select same-ID suggestion "shared-id" under Codex + redraw -> provenance stays Codex Shared!
+  const select2 = view.byKey("keeper-open:model-select")!;
+  select2.value = "shared-id";
+  for (const fn of select2.listeners.change ?? []) fn();
+  await view.pushFrame("keeper_roster", { keeper_menu: menuWithSuggestions, starting_keepers: [] });
+  expect(view.byKey("keeper-open:harness")!.value).toBe("codex");
+  expect(view.byKey("keeper-open:model")!.value).toBe("shared-id");
+  expect(view.byKey("keeper-open:model-select")!.children.map(o => o._text)).toContain("Codex Shared");
+  // Opposite Claude button MUST be disabled & produce zero calls!
   expect(view.byKey("keeper-open:start")?.disabled).toBe(true);
+  await view.click(view.byKey("keeper-open:start")!);
+  expect(requests).toHaveLength(0);
+
+  // 3. Invalid custom model blocks server start buttons while desktop keeper.open stays usable.
+  const input2 = view.byKey("keeper-open:model")!;
+  input2.value = "--bad-flag";
+  for (const fn of input2.listeners.input ?? []) fn();
   expect(view.byKey("keeper-open:start-codex")?.disabled).toBe(true);
   expect(view.byKey("keeper-open:app:claude")?.disabled).toBe(false);
 
-  // Valid custom model ID (not in advisory suggestions!) works even when another profile has a catalog.
-  input.value = "custom-codex-model";
-  for (const fn of input.listeners.input ?? []) fn();
-  expect(select.value).toBe("");
-  expect(view.byKey("keeper-open:start-codex")?.disabled).toBe(false);
+  // 4. Custom model ID + deliberate switch Codex -> Claude resets custom model cleanly!
+  input2.value = "custom-codex-model";
+  for (const fn of input2.listeners.input ?? []) fn();
+  expect(view.byKey("keeper-open:model-select")!.value).toBe("");
+  const harnessSel2 = view.byKey("keeper-open:harness")!;
+  harnessSel2.value = "claude";
+  for (const fn of harnessSel2.listeners.change ?? []) fn();
+  expect(view.byKey("keeper-open:model")!.value).toBe("");
+  expect(view.byKey("keeper-open:full")?.disabled).toBe(false);
 
-  // Capture button from render N, force a rerender N+1, then click stale button -> zero calls!
+  // Switch back to Codex, enter custom-codex-model, verify disabled Codex blocks Enter (never falls back to Claude!).
+  const harnessSel3 = view.byKey("keeper-open:harness")!;
+  harnessSel3.value = "codex";
+  for (const fn of harnessSel3.listeners.change ?? []) fn();
+  const input3 = view.byKey("keeper-open:model")!;
+  input3.value = "custom-codex-model";
+  for (const fn of input3.listeners.input ?? []) fn();
+  const codexDisabledMenu = [
+    { action: "keeper.start", label: "Start", choices: [
+      { args: { harness: "claude" }, label: "Start", enabled: true, model_choices: [] },
+      { args: { harness: "codex" }, label: "Start Codex", enabled: false, reason: "Requires macOS isolation", model_choices: [] }
+    ] }, ...KEEPER_MENU];
+  await view.pushFrame("keeper_roster", { keeper_menu: codexDisabledMenu, starting_keepers: [] });
+  const nameDisabled = view.byKey("keeper-open:name")!;
+  for (const fn of nameDisabled.listeners.keydown ?? []) fn({ key: "Enter", preventDefault() {} });
+  expect(requests).toHaveLength(0);
+
+  // Re-enable Codex, verify stale button rejected, then press Enter in name -> routes ONLY to Codex (never Claude)!
+  await view.pushFrame("keeper_roster", { keeper_menu: menuWithSuggestions, starting_keepers: [] });
   const staleStartBtn = view.byKey("keeper-open:start-codex")!;
   await view.pushFrame("keeper_roster", { keeper_menu: menuWithSuggestions, starting_keepers: [] });
   await view.click(staleStartBtn);
   expect(requests).toHaveLength(0);
 
-  // Submit Codex start with custom model -> returns retryable outcome unknown, freezing alias/harness/full/model/requestId.
-  await view.click(view.byKey("keeper-open:start-codex")!);
+  const nameLive = view.byKey("keeper-open:name")!;
+  for (const fn of nameLive.listeners.keydown ?? []) fn({ key: "Enter", preventDefault() {} });
+  await new Promise(resolve => setImmediate(resolve));
   expect(requests).toEqual([["keeper.start", { alias: "atlas", harness: "codex", full: false, model: "custom-codex-model" }, undefined]]);
+  expect(view.byKey("keeper-open:harness")?.disabled).toBe(true);
   expect(view.byKey("keeper-open:model")?.disabled).toBe(true);
-  expect(view.byKey("keeper-open:model-select")?.disabled).toBe(true);
 
-  // Intervening SSE rerender with different advisory suggestions must NOT change the frozen retry payload!
+  // 5. Intervening SSE rerender with different suggestions keeps frozen retry payload & requestId!
   const changedMenu = [
     { action: "keeper.start", label: "Start", choices: [
       { args: { harness: "claude" }, label: "Start", enabled: true, model_choices: [{ id: "claude-other", label: "Other" }] },
       { args: { harness: "codex" }, label: "Start Codex", enabled: true, model_choices: [] }
     ] }, ...KEEPER_MENU];
   await view.pushFrame("keeper_roster", { keeper_menu: changedMenu, starting_keepers: [] });
-  reply = { ok: true, result: { alias: "atlas", harness: "codex", status: "sign_in_needed", restricted: true, model: "custom-codex-model" }, request_id: "req-frozen-1" };
+  reply = { ok: true, result: { alias: "atlas", harness: "codex", status: "sign_in_needed", restricted: true, configured_model: "custom-codex-model" }, request_id: "req-frozen-1" };
   await view.click(view.byKey("keeper-open:start-codex")!);
   expect(requests[1]).toEqual([
     "keeper.start",
@@ -2498,9 +2563,10 @@ test("New keeper advisory suggestions, custom model entry, frozen retry intent, 
     { requestId: "req-frozen-1" }
   ]);
 
-  // Start over restores both alias and model; clicking desktop keeper.open NEVER sends model!
+  // 6. Start over restores alias, harness, and model; desktop keeper.open NEVER sends model!
   await view.click(view.byKey("keeper-open:start-over")!);
   expect(view.byKey("keeper-open:name")?.value).toBe("atlas");
+  expect(view.byKey("keeper-open:harness")?.value).toBe("codex");
   expect(view.byKey("keeper-open:model")?.value).toBe("custom-codex-model");
   reply = { ok: true, result: { alias: "atlas", harness: "claude", app: "Claude", opened: false, line: "paste" } };
   await view.click(view.byKey("keeper-open:app:claude")!);

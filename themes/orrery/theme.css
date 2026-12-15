@@ -2763,13 +2763,14 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
 }
 .keeper-open-name::placeholder { color: var(--text-3); }
 .keeper-open-name:focus, .keeper-open-name:focus-visible,
+.keeper-open-harness-select:focus, .keeper-open-harness-select:focus-visible,
 .keeper-open-model-input:focus, .keeper-open-model-input:focus-visible,
 .keeper-open-model-select:focus, .keeper-open-model-select:focus-visible {
   outline: none;
   box-shadow: inset 0 0 0 1.5px var(--accent);
 }
 .keeper-open-model { display: grid; gap: 6px; }
-.keeper-open-model-input, .keeper-open-model-select {
+.keeper-open-harness-select, .keeper-open-model-input, .keeper-open-model-select {
   width: 100%;
   box-sizing: border-box;
   height: var(--h-control);

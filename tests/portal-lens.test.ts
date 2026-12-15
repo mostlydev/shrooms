@@ -1087,7 +1087,7 @@ test("lens renders the bottom theme switcher, carries the open room and draft, a
   expect(String(busy.ids["theme-bar"]!.textContent)).toContain("Wait for the current action");
 });
 
-test("lens New keeper uses shared portal.js model picker: custom model, advisory suggestions, frozen retry payload, stale button refusal, and no model on keeper.open", async () => {
+test("lens New keeper binds server harness to suggestions and custom model, resets on switch, routes Enter safely, freezes retry payload, rejects stale buttons, and omits model on keeper.open", async () => {
   const createNode = (tag: string) => {
     const node: Record<string, unknown> = {
       tag, children: [] as unknown[], className: "", attrs: {} as Record<string, string>,
@@ -1125,8 +1125,14 @@ test("lens New keeper uses shared portal.js model picker: custom model, advisory
     rooms: new Map(), archived_rooms: [], keepers: new Map(), needs: [], starting_keepers: [],
     keeper_menu: [
       { action: "keeper.start", label: "Start", choices: [
-        { args: { harness: "claude" }, label: "Start", enabled: true, model_choices: [{ id: "claude-opus-4-6", label: "Opus 4.6" }] },
-        { args: { harness: "codex" }, label: "Start Codex", enabled: true, model_choices: [] }
+        { args: { harness: "claude" }, label: "Start", enabled: true, model_choices: [
+          { id: "shared-id", label: "Claude Shared" },
+          { id: "claude-opus-4-6", label: "Opus 4.6" }
+        ] },
+        { args: { harness: "codex" }, label: "Start Codex", enabled: true, model_choices: [
+          { id: "shared-id", label: "Codex Shared" },
+          { id: "gpt-5.3-codex", label: "GPT-5.3 Codex" }
+        ] }
       ] },
       { action: "keeper.open", label: "New keeper", choices: [{ args: { harness: "claude" }, label: "Claude", enabled: true }] }
     ]
@@ -1171,43 +1177,90 @@ test("lens New keeper uses shared portal.js model picker: custom model, advisory
   const toggle = byFocus("keeper-open|toggle")!;
   for (const fn of (toggle.listeners as Record<string, Array<() => void>>).click ?? []) fn();
   await flush();
+  const harnessSel = byFocus("keeper-open|harness")!;
   const name = byFocus("keeper-open|name")!;
   const modelInput = byFocus("keeper-open|model")!;
   const modelSelect = byFocus("keeper-open|model-select")!;
-  expect(modelSelect).not.toBeNull();
-  expect((modelInput.attrs as Record<string, string>)["aria-label"]).toBe("Keeper model (optional)");
-  expect((modelSelect.attrs as Record<string, string>)["aria-label"]).toBe("Suggested model (advisory)");
+  expect((harnessSel.attrs as Record<string, string>)["aria-label"]).toBe("Server keeper harness");
+  expect((modelInput.attrs as Record<string, string>)["aria-label"]).toBe("Claude model (optional)");
+  expect((modelSelect.attrs as Record<string, string>)["aria-label"]).toBe("Suggested Claude model (advisory)");
+  expect((modelSelect.children as Array<{ textContent: string }>).map(o => o.textContent)).toContain("Claude Shared");
+  expect((modelSelect.children as Array<{ textContent: string }>).map(o => o.textContent)).not.toContain("Codex Shared");
+
+  // Type name + Claude custom ID: opposite Codex Start button disabled & zero wrong-harness calls.
   name.value = "lens-k";
   for (const fn of (name.listeners as Record<string, Array<() => void>>).input ?? []) fn();
   modelInput.value = "claude-custom-1";
   for (const fn of (modelInput.listeners as Record<string, Array<() => void>>).input ?? []) fn();
+  const codexBtn1 = byFocus("keeper-open|start-codex")!;
+  expect(codexBtn1.disabled).toBe(true);
+  for (const fn of (codexBtn1.listeners as Record<string, Array<() => void>>).click ?? []) fn();
+  await flush();
+  expect(requests).toHaveLength(0);
+
+  // Switch Claude -> Codex: resets model to "", disables Full access, switches suggestions to Codex Shared.
+  harnessSel.value = "codex";
+  for (const fn of (harnessSel.listeners as Record<string, Array<() => void>>).change ?? []) fn();
+  await flush();
+  expect(byFocus("keeper-open|model")!.value).toBe("");
+  expect(byFocus("keeper-open|full")!.disabled).toBe(true);
+  const codexModelSel = byFocus("keeper-open|model-select")!;
+  expect((codexModelSel.children as Array<{ textContent: string }>).map(o => o.textContent)).toContain("Codex Shared");
+  expect((codexModelSel.children as Array<{ textContent: string }>).map(o => o.textContent)).not.toContain("Claude Shared");
+
+  // Pick same-ID "shared-id" under Codex + redraw -> provenance stays Codex Shared, opposite Claude Start blocked!
+  codexModelSel.value = "shared-id";
+  for (const fn of (codexModelSel.listeners as Record<string, Array<() => void>>).change ?? []) fn();
+  onChange(state);
+  await flush();
+  expect(byFocus("keeper-open|harness")!.value).toBe("codex");
+  expect(byFocus("keeper-open|model")!.value).toBe("shared-id");
+  expect(byFocus("keeper-open|start")!.disabled).toBe(true);
+
+  // Switch Codex -> Claude resets model to "", re-enables Full access.
+  const harnessSel2 = byFocus("keeper-open|harness")!;
+  harnessSel2.value = "claude";
+  for (const fn of (harnessSel2.listeners as Record<string, Array<() => void>>).change ?? []) fn();
+  await flush();
+  expect(byFocus("keeper-open|model")!.value).toBe("");
+  expect(byFocus("keeper-open|full")!.disabled).toBe(false);
+
+  // Switch back to Codex, pick gpt-5.3-codex, press Enter in name -> routes ONLY to Codex (never Claude)!
+  const harnessSel3 = byFocus("keeper-open|harness")!;
+  harnessSel3.value = "codex";
+  for (const fn of (harnessSel3.listeners as Record<string, Array<() => void>>).change ?? []) fn();
+  await flush();
+  const codexInput = byFocus("keeper-open|model")!;
+  codexInput.value = "gpt-5.3-codex";
+  for (const fn of (codexInput.listeners as Record<string, Array<() => void>>).input ?? []) fn();
 
   // Stale button rejected after redraw.
-  const staleBtn = byFocus("keeper-open|start")!;
+  const staleBtn = byFocus("keeper-open|start-codex")!;
   onChange(state);
   await flush();
   for (const fn of (staleBtn.listeners as Record<string, Array<() => void>>).click ?? []) fn();
   await flush();
   expect(requests).toHaveLength(0);
 
-  // Live Start sends custom model and freezes retry intent across redraws.
-  const startBtn = byFocus("keeper-open|start")!;
-  for (const fn of (startBtn.listeners as Record<string, Array<() => void>>).click ?? []) fn();
+  // Enter routes strictly to active Codex harness and freezes retry intent across redraws.
+  const nameLive = byFocus("keeper-open|name")!;
+  for (const fn of (nameLive.listeners as Record<string, Array<(e?: unknown) => void>>).keydown ?? []) fn({ key: "Enter", preventDefault() {} });
   await flush();
-  expect(requests[0]).toEqual({ name: "keeper.start", args: { alias: "lens-k", full: false, model: "claude-custom-1" }, options: undefined });
+  expect(requests[0]).toEqual({ name: "keeper.start", args: { alias: "lens-k", harness: "codex", full: false, model: "gpt-5.3-codex" }, options: undefined });
   onChange(state);
   await flush();
-  reply = { ok: true, result: { alias: "lens-k", harness: "claude", status: "started", restricted: true, model: "claude-custom-1" }, request_id: "lens-retry-1" };
-  const retryBtn = byFocus("keeper-open|start")!;
+  reply = { ok: true, result: { alias: "lens-k", harness: "codex", status: "sign_in_needed", restricted: true, configured_model: "gpt-5.3-codex" }, request_id: "lens-retry-1" };
+  const retryBtn = byFocus("keeper-open|start-codex")!;
   for (const fn of (retryBtn.listeners as Record<string, Array<() => void>>).click ?? []) fn();
   await flush();
-  expect(requests[1]).toEqual({ name: "keeper.start", args: { alias: "lens-k", full: false, model: "claude-custom-1" }, options: { requestId: "lens-retry-1" } });
+  expect(requests[1]).toEqual({ name: "keeper.start", args: { alias: "lens-k", harness: "codex", full: false, model: "gpt-5.3-codex" }, options: { requestId: "lens-retry-1" } });
 
-  // Start over + desktop keeper.open never sends model.
+  // Start over restores harness + model; desktop keeper.open never sends model.
   const overBtn = byFocus("keeper-open|start-over")!;
   for (const fn of (overBtn.listeners as Record<string, Array<() => void>>).click ?? []) fn();
   await flush();
-  expect(byFocus("keeper-open|model")?.value).toBe("claude-custom-1");
+  expect(byFocus("keeper-open|harness")?.value).toBe("codex");
+  expect(byFocus("keeper-open|model")?.value).toBe("gpt-5.3-codex");
   reply = { ok: true, result: { alias: "lens-k", harness: "claude", app: "Claude", opened: false, line: "paste" } };
   const desktopBtn = byFocus("keeper-open|app:claude")!;
   for (const fn of (desktopBtn.listeners as Record<string, Array<() => void>>).click ?? []) fn();

@@ -4451,10 +4451,10 @@ describe("/keeper list and the /keeper set picker", () => {
       input.write("/keeper start lead --model\r");
       await until(() => state.out.includes("Usage: /keeper start <alias> [--harness claude|codex] [--model <id>]"));
       input.write("/keeper start lead --model claude-opus-4-6\r");
-      await until(() => state.out.includes("Keeper lead is starting on the server · model claude-opus-4-6."));
+      await until(() => state.out.includes("Keeper lead is starting on the server · configured model claude-opus-4-6."));
       expect(state.out).toContain("Then /keeper set lead gives it this room.");
       input.write("/keeper start lead --model claude-sonnet-4-6\r");
-      await until(() => state.out.includes("already uses model claude-opus-4-6"));
+      await until(() => state.out.includes("already has configured model claude-opus-4-6"));
       input.write("/keeper list\r");
       await until(() => state.out.includes("lead · not registered yet · server-run · starting · restricted · Remote Control pending"));
       input.write("/keeper restart lead\r");

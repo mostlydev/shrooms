@@ -1399,13 +1399,13 @@ test("keeper.start, keeper.restart and keeper.stop run a keeper on the rooms ser
   expect(await post("keeper.start", { alias: "Night-Keeper" })).toEqual({ status: 200, body: { ok: true, result: {
     alias: "night-keeper", harness: "claude", status: "started", restricted: true } } });
   expect(await post("keeper.start", { alias: "Model-Keeper", model: "claude-opus-4-6" })).toEqual({ status: 200, body: { ok: true, result: {
-    alias: "model-keeper", harness: "claude", status: "started", restricted: true, model: "claude-opus-4-6" } } });
+    alias: "model-keeper", harness: "claude", status: "started", restricted: true, configured_model: "claude-opus-4-6" } } });
   expect(JSON.parse(store.worker("keeper-model-keeper")!.spec_json).model).toBe("claude-opus-4-6");
   // Mismatched model on existing keeper is refused; omission preserves it.
   expect(await post("keeper.start", { alias: "model-keeper", model: "claude-sonnet-4-6" }))
     .toMatchObject({ status: 400, body: { ok: false, code: "invalid_input" } });
   expect(await post("keeper.start", { alias: "model-keeper" })).toEqual({ status: 200, body: { ok: true, result: {
-    alias: "model-keeper", harness: "claude", status: "running", restricted: true, model: "claude-opus-4-6" } } });
+    alias: "model-keeper", harness: "claude", status: "running", restricted: true, configured_model: "claude-opus-4-6" } } });
   store.removeWorker("keeper-model-keeper");
   expect(JSON.parse(store.worker("keeper-night-keeper")!.spec_json)).toMatchObject({
     cwd: path.join(homeDir, ".local", "share", "rooms-keepers"), permissions: { harness: "claude", mode: "default" },

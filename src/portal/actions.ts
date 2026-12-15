@@ -1136,7 +1136,8 @@ export class PortalActions {
           harness: started.keeper.harness,
           status: started.status,
           restricted: started.keeper.restricted,
-          ...(started.keeper.model ? { model: started.keeper.model } : {})
+          ...(started.keeper.configured_model ? { configured_model: started.keeper.configured_model } : {}),
+          ...(started.keeper.observed_model ? { observed_model: started.keeper.observed_model } : {})
         };
       }
       case "keeper.restart":

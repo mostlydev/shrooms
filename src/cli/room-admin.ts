@@ -438,10 +438,13 @@ export async function serverKeeper(
 
 export function serverKeeperStartLines(status: "started" | "resumed" | "running" | "sign_in_needed", keeper: ServerKeeper): string[] {
   if (status === "sign_in_needed") return [serverKeeperLine(keeper)];
-  const modelNote = keeper.model ? ` · model ${keeper.model}` : "";
+  const modelParts: string[] = [];
+  if (keeper.configured_model) modelParts.push(`configured model ${keeper.configured_model}`);
+  if (keeper.observed_model) modelParts.push(`observed model ${keeper.observed_model}`);
+  const modelNote = modelParts.length ? ` · ${modelParts.join(", ")}` : "";
   if (keeper.harness === "codex") return [`Codex keeper ${keeper.alias} · ${status}${modelNote} · private profile, read-only, no terminal or remote control.`];
-  const head = status === "running" ? `Keeper ${keeper.alias} is already running on the server.`
-    : status === "resumed" ? `Keeper ${keeper.alias} continues in its own session.`
+  const head = status === "running" ? `Keeper ${keeper.alias} is already running on the server${modelNote}.`
+    : status === "resumed" ? `Keeper ${keeper.alias} continues in its own session${modelNote}.`
       : `Keeper ${keeper.alias} is starting on the server${modelNote}. It registers itself within about a minute; rooms keeper list shows it.`;
   return [
     head,
