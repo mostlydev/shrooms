@@ -244,6 +244,8 @@ export class Server {
     key: string;
     attemptedCancel: boolean;
     cancelOutcome?: "interrupted" | "unconfirmed" | "unsupported";
+    cancelSessionId?: string;
+    cancelRoomId?: string;
     noticeSent: boolean;
   }>();
   private readonly activeTurn = new Map<string, string>();
@@ -1316,7 +1318,16 @@ export class Server {
           options?: { expectedSessionId?: string | null; expectedRoomId?: string; skipAudit?: boolean }
         ): boolean => {
           if (episode.noticeSent) return false;
-          const eligible = this.checkStallNoticeEligible(workerId, handle, turn, options);
+          const expectedSessionId = options?.expectedSessionId !== undefined
+            ? options.expectedSessionId
+            : episode.cancelSessionId;
+          const expectedRoomId = options?.expectedRoomId !== undefined
+            ? options.expectedRoomId
+            : episode.cancelRoomId;
+          const eligible = this.checkStallNoticeEligible(workerId, handle, turn, {
+            ...(expectedSessionId !== undefined ? { expectedSessionId } : {}),
+            ...(expectedRoomId !== undefined ? { expectedRoomId } : {})
+          });
           if (!eligible) return false;
           const queueNow = this.waitingInputsForNotice(workerId, generation, handle, bridge);
           const silentMs = ageMs(eligible.turn.lastProgressAt, this.now().getTime());
@@ -1408,7 +1419,11 @@ export class Server {
                   emitNoticeOnly();
                 } else {
                   episode.attemptedCancel = true;
-                  if (result.outcome !== "not_busy") episode.cancelOutcome = result.outcome;
+                  if (result.outcome !== "not_busy") {
+                    episode.cancelOutcome = result.outcome;
+                    episode.cancelSessionId = sessionId!;
+                    episode.cancelRoomId = safeRoom!.room_id;
+                  }
                   const queueNow = this.waitingInputsForNotice(workerId, generation, handle, bridge);
                   this.store.audit(this.at(), "server", "worker_stall_interrupt", workerId, {
                     generation,

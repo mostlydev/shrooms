@@ -977,6 +977,56 @@ describe("G10 model-silence notices and opt-in bounded auto-interrupt", () => {
         expect(f.wakes).toHaveLength(1);
       }
     }
+
+    // Scope drift across ticks (both session drift and room_id drift):
+    // zero notices while drifted for two ticks, then restoring original scope delivers ONE notice with ONE total interrupt.
+    for (const driftKind of ["session", "room"] as const) {
+      let drifted = false;
+      let originalSession!: string;
+      const f = createSetup({
+        autoInterrupt: true,
+        wrapRoomSafe: (orig) => (input) => {
+          const res = orig(input);
+          if (!res) return null;
+          return driftKind === "room" && drifted ? { room_id: "other-room-id" } : res;
+        },
+        handleBehavior: {
+          onInterrupt: async (h): Promise<"unconfirmed"> => {
+            drifted = true;
+            if (driftKind === "session") {
+              h.sessionId = () => (drifted ? "session-other" : originalSession);
+            }
+            return "unconfirmed";
+          }
+        }
+      });
+      await f.boot();
+      const h = f.getHandle();
+      originalSession = h.sessionId()!;
+
+      await f.server.submit(f.worker_id, "drifting turn", "start_turn", "operator");
+      const turnId = h.activeTurn!;
+      f.advance(5 * MINUTES);
+      await f.server.noticeWorkerAttention();
+      expect(h.interruptArgs).toEqual([turnId]);
+      expect(f.wakes).toEqual([]);
+
+      // Two subsequent ticks while drifted -> still ZERO wakes, ZERO second interrupt.
+      f.advance(1_000);
+      await f.server.noticeWorkerAttention();
+      f.advance(1_000);
+      await f.server.noticeWorkerAttention();
+      expect(h.interruptArgs).toEqual([turnId]);
+      expect(f.wakes).toEqual([]);
+
+      // Restoring original session/room scope delivers ONE notice preserving unconfirmed outcome with ONE total interrupt.
+      drifted = false;
+      f.advance(1_000);
+      await f.server.noticeWorkerAttention();
+      expect(h.interruptArgs).toEqual([turnId]);
+      expect(f.wakes).toHaveLength(1);
+      expect(f.wakes[0]).toContain("auto-interrupt was unconfirmed");
+    }
   });
 
   test("separate explicit --or-restart restarts on the exact same session, delivers queued room envelope once, and never replays uncertain work", async () => {
