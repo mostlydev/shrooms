@@ -3434,3 +3434,43 @@ test.each(["generation", "newer list", "exhausted"])("Codex busy retry is fenced
     if (scenario === "newer list") expect(readServerWorkers(store.db)[0]!.model.choices[0]?.id).toBe("new");
   } finally { spy.mockRestore(); warn.mockRestore(); }
 });
+
+test("Codex sign-in wait survives overdue ticks and the recovery probe owns the only discovery", async () => {
+  const { dataDir, roomDir, serverRoot, store } = makeRoot();
+  const trace = path.join(roomDir, "requests");
+  const account = path.join(roomDir, "fixture-account");
+  const count = (method: string) => readTraceJsonl(trace).filter(m => m.method === method).length;
+  fs.writeFileSync(account, JSON.stringify({ account: null }));
+  let now = Date.now();
+  store.addWorker(codexSpec("probe", roomDir, { env: [
+    { name: "FIXTURE_ACCOUNT", from: "literal", value: account },
+    { name: "FIXTURE_TRACE", from: "literal", value: trace },
+    { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify([{ model: "recovered" }]) }
+  ] }), OPERATOR, new Date(now).toISOString());
+  const adapter = new CodexAdapter({ command: process.execPath, argsPrefix: [FIXTURE] });
+  const start = vi.spyOn(adapter, "start");
+  const daemon = new Server({ store, adapters: { codex: adapter }, now: () => new Date(now),
+    dataDir, stateDir: serverRoot.dir, processLiveness: systemProcessLiveness() });
+  cleanups.push(() => daemon.shutdown());
+  daemon.reconcileStartup();
+  await daemon.tick();
+  const handle = await start.mock.results[0]!.value;
+  const refresh = vi.spyOn(handle, "refreshModelCatalog");
+  const read = () => readServerWorkers(store.db)[0]!.model;
+  now += 16 * 60_000;
+  await daemon.tick();
+  expect(read().catalog).toMatchObject({ refresh_status: "pending", refresh_error: "Waiting for sign-in [account/read:auth]." });
+  expect(read().choices).toEqual([]);
+  expect(count("model/list")).toBe(0);
+
+  // The probe reports idle while this tick still holds the pending sign-in snapshot.
+  // Treating it as an explicit request would supersede the probe's own discovery.
+  fs.writeFileSync(account, JSON.stringify({ account: "fixture" }));
+  await daemon.tick();
+  expect(store.latestGeneration("probe")?.state).toBe("idle");
+  expect(refresh).not.toHaveBeenCalled();
+  await waitFor(() => read().catalog?.refresh_status === "fresh");
+  expect(read().choices.map(c => c.id)).toEqual(["recovered"]);
+  expect(count("model/list")).toBe(1);
+  expect(count("turn/start")).toBe(0);
+});
