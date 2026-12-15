@@ -876,6 +876,38 @@ describe("Daemon, persistence, CLI/chat/portal, and reconnect behavior for ACP p
     expect(envAuth.store.latestGeneration("w-grok")!.state).toBe("auth_required");
     expect(envAuth.store.latestGeneration("w-grok")!.last_turn_outcome).toBe("error");
     expect(parseTurnErrorInfo(envAuth.store.latestGeneration("w-grok")!.last_turn_error_json)?.kind).toBe("auth_required");
+
+    // 6b. Direct-handle unjournalled turn with independent state: auth_required before turn_completed preserves
+    //     auth_required and leaves queued intake untouched WITHOUT trusting or persisting unproven error metadata!
+    const envDirectAuth = await makeEnv();
+    const directSubmits: string[] = [];
+    envDirectAuth.handle.submit = async (input) => {
+      directSubmits.push(input.input_id);
+      return "accepted";
+    };
+    envDirectAuth.handle.emit({ type: "turn_started", native_turn_id: "direct", input_id: "direct" });
+    envDirectAuth.seedBatch("direct-auth-b1", "Queued behind direct turn");
+    expect(envDirectAuth.server.acceptIntake({
+      type: "deliver", worker_id: "w-grok", generation: 1, token: envDirectAuth.deliveryToken,
+      batch_token: "direct-auth-b1", text: "Queued behind direct turn"
+    }).outcome).toBe("queued");
+    await settle(20);
+    expect(directSubmits).toHaveLength(0);
+    envDirectAuth.handle.emit({ type: "input", input_id: "direct", outcome: "uncertain", native_turn_id: "direct" });
+    envDirectAuth.handle.emit({ type: "state", state: "auth_required" });
+    envDirectAuth.handle.emit({
+      type: "turn_completed",
+      native_turn_id: "direct",
+      outcome: "error",
+      error: { kind: "auth_required", method: "session/prompt", phase: "rejected", code: -32000 }
+    });
+    await settle(60);
+    expect(directSubmits).toHaveLength(0);
+    const directGen = envDirectAuth.store.latestGeneration("w-grok")!;
+    expect(directGen.state).toBe("auth_required");
+    expect(directGen.last_turn_outcome).toBeNull();
+    expect(directGen.last_turn_error_json).toBeNull();
+    expect(envDirectAuth.store.db.prepare("SELECT state FROM inputs WHERE batch_token = 'direct-auth-b1'").get()).toEqual({ state: "journalled" });
   });
 
   test("generic/rate-limited errors stay unheld, display separately from idle across CLI/chat/portal/SSE reconnect, clear stale error on unclassified error, stay distinct after success, and never leak canary secrets", async () => {

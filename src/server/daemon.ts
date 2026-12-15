@@ -2532,7 +2532,7 @@ export class Server {
           this.stopHandle(workerId, handle).catch(() => {});
           break;
         }
-        if (sanitizedError?.kind === "auth_required") {
+        if (sanitizedError?.kind === "auth_required" || this.reportedState.get(workerId) === "auth_required") {
           report("auth_required", {
             last_model_activity_at: at, last_progress_at: null, turn_started_at: null, turn_phase: null, tool_started_at: null
           });
