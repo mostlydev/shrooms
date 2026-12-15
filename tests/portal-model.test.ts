@@ -1726,13 +1726,17 @@ test("keeper_menu advisory model_choices use fresh same-harness catalogs with sa
     fetched_at: AT
   });
 
-  const snap = buildPortalSnapshot(service, { kind: "ready", daemon: "running", workers: readServerWorkers(store.db) }, OPERATOR, new Date(AT));
+  const workers = readServerWorkers(store.db);
+  // P04: inject raw control/bidi chars after readServerWorkers so advisoryStartModels' own catalogLabel sanitization is pinned!
+  const freshClaude = workers.find(w => w.worker_id === "w-claude-fresh")!;
+  freshClaude.model!.choices[0]!.label = "Raw\u0007\u202eOpus 4.6";
+  const snap = buildPortalSnapshot(service, { kind: "ready", daemon: "running", workers }, OPERATOR, new Date(AT));
   const startMenu = snap.keeper_menu.find(entry => entry.action === "keeper.start")!;
   const claudeChoice = startMenu.choices.find(c => c.args.harness === "claude")!;
   const codexChoice = startMenu.choices.find(c => c.args.harness === "codex")!;
 
   expect(claudeChoice.model_choices).toEqual([
-    { id: "claude-opus-4-6", label: "Opus  4.6" },
+    { id: "claude-opus-4-6", label: "Raw  Opus 4.6" },
     { id: "claude-sonnet-4-6", label: "Sonnet 4.6" }
   ]);
   expect(codexChoice.model_choices).toEqual([

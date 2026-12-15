@@ -1119,7 +1119,7 @@ test("lens New keeper binds server harness to suggestions and custom model, rese
     stand: createNode("button"), page: createNode("main"), "theme-bar": createNode("footer")
   };
   const requests: Array<{ name: string; args: Record<string, unknown>; options?: Record<string, unknown> }> = [];
-  let reply: Record<string, unknown> = { ok: false, retry: true, request_id: "lens-retry-1" };
+  let reply: Record<string, unknown> | (() => Promise<Record<string, unknown>>) = { ok: false, retry: true, request_id: "lens-retry-1" };
   let onChange: (s: unknown) => void = () => {};
   const state = {
     rooms: new Map(), archived_rooms: [], keepers: new Map(), needs: [], starting_keepers: [],
@@ -1157,7 +1157,7 @@ test("lens New keeper binds server harness to suggestions and custom model, rese
     actions: () => [{ name: "keeper.start", confirm: false }, { name: "keeper.open", confirm: false }],
     act: async (name: string, args: Record<string, unknown>, options?: Record<string, unknown>) => {
       requests.push({ name, args, options });
-      return reply;
+      return typeof reply === "function" ? await reply() : reply;
     },
     connect: (handlers: { onChange: (s: unknown) => void }) => {
       onChange = handlers.onChange;
@@ -1234,19 +1234,38 @@ test("lens New keeper binds server harness to suggestions and custom model, rese
   codexInput.value = "gpt-5.3-codex";
   for (const fn of (codexInput.listeners as Record<string, Array<() => void>>).input ?? []) fn();
 
-  // Stale button rejected after redraw.
+  // Stale button rejected after redraw; disabled active harness rejects Enter in both name and model fields.
   const staleBtn = byFocus("keeper-open|start-codex")!;
+  const origMenu = state.keeper_menu;
+  state.keeper_menu = [
+    { action: "keeper.start", label: "Start", choices: [
+      { args: { harness: "claude" }, label: "Start", enabled: true, model_choices: [{ id: "shared-id", label: "Claude Shared" }] },
+      { args: { harness: "codex" }, label: "Start Codex", enabled: false, reason: "Requires macOS isolation", model_choices: [] }
+    ] },
+    origMenu[1]!
+  ] as unknown as typeof state.keeper_menu;
   onChange(state);
   await flush();
   for (const fn of (staleBtn.listeners as Record<string, Array<() => void>>).click ?? []) fn();
+  for (const fn of (byFocus("keeper-open|name")!.listeners as Record<string, Array<(e?: unknown) => void>>).keydown ?? []) fn({ key: "Enter", preventDefault() {} });
+  for (const fn of (byFocus("keeper-open|model")!.listeners as Record<string, Array<(e?: unknown) => void>>).keydown ?? []) fn({ key: "Enter", preventDefault() {} });
   await flush();
   expect(requests).toHaveLength(0);
-
-  // Enter routes strictly to active Codex harness and freezes retry intent across redraws.
-  const nameLive = byFocus("keeper-open|name")!;
-  for (const fn of (nameLive.listeners as Record<string, Array<(e?: unknown) => void>>).keydown ?? []) fn({ key: "Enter", preventDefault() {} });
+  state.keeper_menu = origMenu;
+  onChange(state);
   await flush();
+
+  // U06: hold first keeper.start response pending (before view.intent exists!) via model-field Enter and verify harness/model/model-select are ALL disabled!
+  let resolveFirst!: (val: Record<string, unknown>) => void;
+  reply = () => new Promise<Record<string, unknown>>(resolve => { resolveFirst = resolve; });
+  const modelLive = byFocus("keeper-open|model")!;
+  for (const fn of (modelLive.listeners as Record<string, Array<(e?: unknown) => void>>).keydown ?? []) fn({ key: "Enter", preventDefault() {} });
   expect(requests[0]).toEqual({ name: "keeper.start", args: { alias: "lens-k", harness: "codex", full: false, model: "gpt-5.3-codex" }, options: undefined });
+  expect(byFocus("keeper-open|harness")?.disabled).toBe(true);
+  expect(byFocus("keeper-open|model")?.disabled).toBe(true);
+  expect(byFocus("keeper-open|model-select")?.disabled).toBe(true);
+  resolveFirst({ ok: false, retry: true, request_id: "lens-retry-1" });
+  await flush();
   onChange(state);
   await flush();
   reply = { ok: true, result: { alias: "lens-k", harness: "codex", status: "sign_in_needed", restricted: true, configured_model: "gpt-5.3-codex" }, request_id: "lens-retry-1" };
@@ -1255,15 +1274,26 @@ test("lens New keeper binds server harness to suggestions and custom model, rese
   await flush();
   expect(requests[1]).toEqual({ name: "keeper.start", args: { alias: "lens-k", harness: "codex", full: false, model: "gpt-5.3-codex" }, options: { requestId: "lens-retry-1" } });
 
-  // Start over restores harness + model; desktop keeper.open never sends model.
+  // Start over restores harness + model; U03: desktop keeper.open NEVER sends or captures model (both initial & retry)!
   const overBtn = byFocus("keeper-open|start-over")!;
   for (const fn of (overBtn.listeners as Record<string, Array<() => void>>).click ?? []) fn();
   await flush();
   expect(byFocus("keeper-open|harness")?.value).toBe("codex");
   expect(byFocus("keeper-open|model")?.value).toBe("gpt-5.3-codex");
-  reply = { ok: true, result: { alias: "lens-k", harness: "claude", app: "Claude", opened: false, line: "paste" } };
+  reply = { ok: false, retry: true, request_id: "lens-open-retry-1" };
   const desktopBtn = byFocus("keeper-open|app:claude")!;
   for (const fn of (desktopBtn.listeners as Record<string, Array<() => void>>).click ?? []) fn();
   await flush();
   expect(requests[2]).toEqual({ name: "keeper.open", args: { alias: "lens-k", harness: "claude" }, options: undefined });
+  expect("model" in requests[2]!.args).toBe(false);
+  reply = { ok: true, result: { alias: "lens-k", harness: "claude", app: "Claude", opened: false, line: "paste" }, request_id: "lens-open-retry-1" };
+  const desktopRetryBtn = byFocus("keeper-open|app:claude")!;
+  for (const fn of (desktopRetryBtn.listeners as Record<string, Array<() => void>>).click ?? []) fn();
+  await flush();
+  expect(requests[3]).toEqual({ name: "keeper.open", args: { alias: "lens-k", harness: "claude" }, options: { requestId: "lens-open-retry-1" } });
+  expect("model" in requests[3]!.args).toBe(false);
+  const overBtn2 = byFocus("keeper-open|start-over")!;
+  for (const fn of (overBtn2.listeners as Record<string, Array<() => void>>).click ?? []) fn();
+  await flush();
+  expect(byFocus("keeper-open|model")?.value).toBe("");
 });

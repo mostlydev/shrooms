@@ -457,6 +457,31 @@ describe("rooms keeper start, stop and list", () => {
     expect(unknownOut).toContain("configured model claude-opus-4-6");
     expect(unknownOut).not.toContain("observed model");
 
+    // K11: non-null thread_model with source "configured" or "unknown" MUST NOT be surfaced as observed_model!
+    f.store.updateGeneration("keeper-desk", 1, { thread_model: "claude-configured-only", thread_model_source: "configured" });
+    expect(f.start("desk").keeper.observed_model).toBeUndefined();
+    f.store.updateGeneration("keeper-desk", 1, { thread_model: "claude-unknown-only", thread_model_source: "unknown" });
+    expect(f.start("desk").keeper.observed_model).toBeUndefined();
+
+    // K05/K06: effectiveSpecModel respects model_override_reset > model_override > spec.model on both view and existing-alias compare!
+    const baseDeskSpec = f.spec("desk");
+    f.store.db.prepare("UPDATE workers SET spec_json = ? WHERE worker_id = 'keeper-desk'")
+      .run(JSON.stringify({ ...baseDeskSpec, model: "claude-opus-4-6", model_override: "claude-override-1" }));
+    expect(f.start("desk").keeper.configured_model).toBe("claude-override-1");
+    expect(f.start("desk", { model: "claude-override-1" }).status).toBe("running");
+    expect(() => f.start("desk", { model: "claude-opus-4-6" }))
+      .toThrow("already has configured model claude-override-1");
+    f.store.db.prepare("UPDATE workers SET spec_json = ? WHERE worker_id = 'keeper-desk'")
+      .run(JSON.stringify({ ...baseDeskSpec, model: "claude-opus-4-6", model_override: "claude-override-1", model_override_reset: true }));
+    expect(f.start("desk").keeper.configured_model).toBeUndefined();
+    expect(() => f.start("desk", { model: "claude-override-1" }))
+      .toThrow("already has the configured harness default model");
+    expect(() => f.start("desk", { model: "claude-opus-4-6" }))
+      .toThrow("already has the configured harness default model");
+    // Restore original spec for subsequent assertions.
+    f.store.db.prepare("UPDATE workers SET spec_json = ? WHERE worker_id = 'keeper-desk'")
+      .run(JSON.stringify(baseDeskSpec));
+
     // Observed live model Y differs from configured X: reports both truthfully and names both on mismatch refusal!
     f.store.updateGeneration("keeper-desk", 1, { thread_model: "claude-live-actual", thread_model_source: "observed" });
     const reuseObserved = f.start("desk");

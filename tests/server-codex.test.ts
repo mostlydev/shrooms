@@ -1,5 +1,8 @@
 import { CodexKeeperSession } from "../src/server/adapters/codex-keeper-session.js";
 import { CodexKeeperTurn } from "../src/server/adapters/codex-keeper-turn.js";
+import { keeperCodexFlags } from "../src/server/adapters/codex-keeper-policy.js";
+import { createKeeperProfile, inspectKeeperProfile } from "../src/server/adapters/codex-keeper-profile.js";
+import type { ManagedProcess } from "../src/server/adapters/process.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -575,3 +578,129 @@ test.each(["thread/closed", "thread/status/changed", "error", "turn/completed"])
     }
     expect(f.messages()).toHaveLength(before);
   });
+
+test.skipIf(process.platform !== "darwin")(
+  "CodexHandle.initialize emits observed keeper session, model, source and effort into daemon latestGeneration",
+  async () => {
+    const f = fixture();
+    const seedHandle = await f.start();
+    const CodexHandleCtor = seedHandle.constructor as new (
+      spec: WorkerSpec,
+      generation: number,
+      options: { startTimeoutMs?: number }
+    ) => WorkerHandle & {
+      attach(child: ManagedProcess): void;
+      receive(line: string): void;
+      initialize(): Promise<void>;
+    };
+
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tt-codex-c01-")));
+    cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
+    const stateDir = path.join(root, "state");
+    fs.mkdirSync(stateDir, { recursive: true });
+    const profileId = "c".repeat(32);
+    const pCwd = createKeeperProfile(stateDir, profileId);
+    const dirs = inspectKeeperProfile(stateDir, profileId);
+    fs.writeFileSync(path.join(dirs.profile, "auth.json"), "{}", { mode: 0o600 });
+
+    const flags = keeperCodexFlags();
+    const features = flags.flatMap((name, i) => flags[i - 1] === "--disable" || flags[i - 1] === "--enable"
+      ? [{ name, enabled: flags[i - 1] === "--enable" || name === "unified_exec" }] : []);
+    const thread = { id: "thr-c01-obs", cwd: pCwd, status: { type: "idle" }, environments: [], model: "gpt-observed-c01" };
+    const open = {
+      thread, cwd: pCwd, reasoningEffort: "high",
+      approvalPolicy: "on-request", approvalsReviewer: "user",
+      instructionSources: [], runtimeWorkspaceRoots: [],
+      sandbox: { type: "readOnly", networkAccess: false }
+    };
+    const pages: Record<string, unknown> = {
+      initialize: {},
+      "config/read": {
+        config: { web_search: "disabled", cli_auth_credentials_store: "file" },
+        layers: [
+          { name: { type: "sessionFlags" }, config: {} },
+          { name: { type: "user", file: path.join(dirs.profile, "config.toml"), profile: null }, config: {} }
+        ]
+      },
+      "account/read": { account: { type: "chatgpt" } },
+      "mcpServerStatus/list": { data: [], nextCursor: null },
+      "app/list": { data: [], nextCursor: null },
+      "plugin/list": { marketplaces: [], marketplaceLoadErrors: [], featuredPluginIds: [] },
+      "experimentalFeature/list": { data: features, nextCursor: null },
+      "thread/start": open,
+      "thread/read": { thread },
+      "thread/name/set": {}
+    };
+    const seenStartParams: Array<Record<string, unknown>> = [];
+
+    const dataDir = path.join(root, "data");
+    const service = new TalkingStickService({ dataDir, hostId: "host-c01", processLivenessChecker: () => "alive" });
+    cleanup.push(() => service.close());
+    const store = new ServerStore(serverDatabasePath(stateDir));
+    cleanup.push(() => store.close());
+    const server = new Server({
+      store,
+      stateDir,
+      bridge: createRoomBridge(service, { dataDir, hostId: "host-c01" }),
+      bootstrap: true,
+      ownsKeeperServer: () => true,
+      adapters: {
+        codex: {
+          harness: "codex",
+          capabilities: () => ({ prompt: false, steer: false, interrupt: false, resume: true, approvals: false }),
+          async start(spec, generation, onSpawn) {
+            const handle = new CodexHandleCtor(spec, generation, { startTimeoutMs: 5_000 });
+            let alive = true;
+            const proc: ManagedProcess = {
+              pid: 44101,
+              pgid: 44101,
+              processStartedAt: "2026-12-15T14:00:00Z",
+              alive: () => alive,
+              async write(line: string) {
+                if (!alive) throw new Error("closed");
+                const msg = JSON.parse(line) as { id?: number; method?: string; params?: Record<string, unknown> };
+                if (msg.method === "thread/start" && msg.params) seenStartParams.push(msg.params);
+                if (msg.id !== undefined && msg.method && msg.method in pages) {
+                  queueMicrotask(() => handle.receive(JSON.stringify({ id: msg.id, result: pages[msg.method!] })));
+                }
+              },
+              async stop() { alive = false; }
+            };
+            onSpawn({ pid: proc.pid, pgid: proc.pgid, processStartedAt: proc.processStartedAt });
+            handle.attach(proc);
+            await handle.initialize();
+            return handle;
+          }
+        }
+      },
+      processLiveness: () => "alive",
+      now: () => new Date("2026-12-15T14:00:00.000Z")
+    });
+    cleanup.push(() => server.shutdown());
+    server.reconcileStartup();
+
+    const keeperSpec: WorkerSpec = {
+      worker_id: "keeper-c01",
+      harness: "codex",
+      cwd: pCwd,
+      model: "gpt-requested-c01",
+      permissions: { harness: "codex", sandbox: "read-only", approval: "on-request" },
+      env: [],
+      keeper: { alias: "c01", profile_id: profileId, remote_control: false }
+    };
+    store.addWorker(keeperSpec, "human:op", "2026-12-15T14:00:00.000Z");
+    await server.tick();
+    await new Promise(r => setTimeout(r, 80));
+    expect(store.worker("keeper-c01")?.hold_reason, JSON.stringify(store.auditRows("keeper-c01"))).toBeNull();
+    await until(() => store.latestGeneration("keeper-c01")?.thread_model === "gpt-observed-c01");
+
+    expect(seenStartParams).toHaveLength(1);
+    expect(seenStartParams[0]!.model).toBe("gpt-requested-c01");
+    expect(store.latestGeneration("keeper-c01")).toMatchObject({
+      session_id: "thr-c01-obs",
+      thread_model: "gpt-observed-c01",
+      thread_model_source: "observed",
+      thread_effort: "high"
+    });
+  }
+);

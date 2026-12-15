@@ -202,6 +202,50 @@ it.skipIf(process.platform !== "darwin")("passes starting model on fresh Codex k
     expect("model" in startParams2).toBe(false);
     s2.close();
 
+    // 4b. S04: Fresh start with spec.model actually present in outgoing thread/start and NEITHER result.model NOR thread.model returned -> unknown (never substitutes request!).
+    const p2b = mkProfile("e".repeat(32));
+    const openedNoModel = { ...open, cwd: p2b.pCwd, thread: { ...thread, cwd: p2b.pCwd } };
+    const f2b = fixture({
+      "config/read": { config, layers: [layers[0], { name: { type: "user", file: p2b.dirs.profile + "/config.toml", profile: null }, config: {} }] },
+      "account/read": { account: { type: "chatgpt" } }, "thread/start": openedNoModel,
+      "thread/read": { thread: openedNoModel.thread }, "thread/name/set": {}
+    });
+    const s2b = new CodexKeeperSession({
+      ...baseSpec, worker_id: "keeper-m2b", cwd: p2b.pCwd, model: "gpt-requested",
+      keeper: { alias: "m2b", profile_id: "e".repeat(32), remote_control: false }
+    }, f2b.request);
+    expect(await s2b.open()).toEqual({
+      threadId: "owned",
+      threadModel: null,
+      threadModelSource: "unknown",
+      threadEffort: null
+    });
+    expect((f2b.calls.find(([m]) => m === "thread/start")![1] as Record<string, unknown>).model).toBe("gpt-requested");
+    s2b.close();
+
+    // 4c. S05: Fresh start with top-level result.model omitted and ONLY thread.model supplied -> observed from thread.model!
+    const p2c = mkProfile("f".repeat(32));
+    const openedThreadOnly = {
+      ...open, cwd: p2c.pCwd, reasoningEffort: "medium",
+      thread: { ...thread, cwd: p2c.pCwd, model: "gpt-from-thread" }
+    };
+    const f2c = fixture({
+      "config/read": { config, layers: [layers[0], { name: { type: "user", file: p2c.dirs.profile + "/config.toml", profile: null }, config: {} }] },
+      "account/read": { account: { type: "chatgpt" } }, "thread/start": openedThreadOnly,
+      "thread/read": { thread: openedThreadOnly.thread }, "thread/name/set": {}
+    });
+    const s2c = new CodexKeeperSession({
+      ...baseSpec, worker_id: "keeper-m2c", cwd: p2c.pCwd, model: "gpt-requested",
+      keeper: { alias: "m2c", profile_id: "f".repeat(32), remote_control: false }
+    }, f2c.request);
+    expect(await s2c.open()).toEqual({
+      threadId: "owned",
+      threadModel: "gpt-from-thread",
+      threadModelSource: "observed",
+      threadEffort: "medium"
+    });
+    s2c.close();
+
     // 5. Rejection from thread/start propagates immediately with zero fallback/retry and zero extra discovery calls.
     const p3 = mkProfile("d".repeat(32));
     const calls3: string[] = [];

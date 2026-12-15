@@ -2445,12 +2445,12 @@ test("New keeper binds server harness to suggestions and custom model, resets on
     ] }, ...KEEPER_MENU];
   const snapshot = Object.assign(fixtureSnapshot(), { keeper_menu: menuWithSuggestions, starting_keepers: [] });
   const requests: unknown[][] = [];
-  let reply: Record<string, unknown> = { ok: false, retry: true, request_id: "req-frozen-1" };
+  let reply: Record<string, unknown> | (() => Promise<Record<string, unknown>>) = { ok: false, retry: true, request_id: "req-frozen-1" };
   const view = await loadTheme({ snapshot,
     actions: () => [{ name: "keeper.open", confirm: false }, { name: "keeper.start", confirm: false }],
     act: (...args) => {
       requests.push(args);
-      return reply;
+      return typeof reply === "function" ? reply() : reply;
     } });
   await view.click(view.byKey("keeper-plus")!);
   const name = view.byKey("keeper-open:name")!;
@@ -2532,6 +2532,8 @@ test("New keeper binds server harness to suggestions and custom model, resets on
   await view.pushFrame("keeper_roster", { keeper_menu: codexDisabledMenu, starting_keepers: [] });
   const nameDisabled = view.byKey("keeper-open:name")!;
   for (const fn of nameDisabled.listeners.keydown ?? []) fn({ key: "Enter", preventDefault() {} });
+  const modelDisabled = view.byKey("keeper-open:model")!;
+  for (const fn of modelDisabled.listeners.keydown ?? []) fn({ key: "Enter", preventDefault() {} });
   expect(requests).toHaveLength(0);
 
   // Re-enable Codex, verify stale button rejected, then press Enter in name -> routes ONLY to Codex (never Claude)!
@@ -2541,10 +2543,17 @@ test("New keeper binds server harness to suggestions and custom model, resets on
   await view.click(staleStartBtn);
   expect(requests).toHaveLength(0);
 
+  // U06: hold the first keeper.start response pending (before view.intent exists!) and verify harness/model/model-select are ALL disabled!
+  let resolveFirst!: (val: Record<string, unknown>) => void;
+  reply = () => new Promise<Record<string, unknown>>(resolve => { resolveFirst = resolve; });
   const nameLive = view.byKey("keeper-open:name")!;
   for (const fn of nameLive.listeners.keydown ?? []) fn({ key: "Enter", preventDefault() {} });
-  await new Promise(resolve => setImmediate(resolve));
   expect(requests).toEqual([["keeper.start", { alias: "atlas", harness: "codex", full: false, model: "custom-codex-model" }, undefined]]);
+  expect(view.byKey("keeper-open:harness")?.disabled).toBe(true);
+  expect(view.byKey("keeper-open:model")?.disabled).toBe(true);
+  expect(view.byKey("keeper-open:model-select")?.disabled).toBe(true);
+  resolveFirst({ ok: false, retry: true, request_id: "req-frozen-1" });
+  await new Promise(resolve => setImmediate(resolve));
   expect(view.byKey("keeper-open:harness")?.disabled).toBe(true);
   expect(view.byKey("keeper-open:model")?.disabled).toBe(true);
 
@@ -2563,14 +2572,22 @@ test("New keeper binds server harness to suggestions and custom model, resets on
     { requestId: "req-frozen-1" }
   ]);
 
-  // 6. Start over restores alias, harness, and model; desktop keeper.open NEVER sends model!
+  // 6. Start over restores alias, harness, and model; U03: desktop keeper.open NEVER sends or captures model (both initial & retry)!
   await view.click(view.byKey("keeper-open:start-over")!);
   expect(view.byKey("keeper-open:name")?.value).toBe("atlas");
   expect(view.byKey("keeper-open:harness")?.value).toBe("codex");
   expect(view.byKey("keeper-open:model")?.value).toBe("custom-codex-model");
-  reply = { ok: true, result: { alias: "atlas", harness: "claude", app: "Claude", opened: false, line: "paste" } };
+  reply = { ok: false, retry: true, request_id: "open-retry-1" };
   await view.click(view.byKey("keeper-open:app:claude")!);
   expect(requests[2]).toEqual(["keeper.open", { alias: "atlas", harness: "claude" }, undefined]);
+  expect("model" in (requests[2]![1] as Record<string, unknown>)).toBe(false);
+  reply = { ok: true, result: { alias: "atlas", harness: "claude", app: "Claude", opened: false, line: "paste" }, request_id: "open-retry-1" };
+  await view.click(view.byKey("keeper-open:app:claude")!);
+  expect(requests[3]).toEqual(["keeper.open", { alias: "atlas", harness: "claude" }, { requestId: "open-retry-1" }]);
+  expect("model" in (requests[3]![1] as Record<string, unknown>)).toBe(false);
+  // Start over after desktop keeper.open leaves model empty (proving keeper.open never stored wantModel in view.intent!).
+  await view.click(view.byKey("keeper-open:start-over")!);
+  expect(view.byKey("keeper-open:model")?.value).toBe("");
 });
 
 test("Start runs a keeper on the server, lists it until it registers, and shows its Remote Control link and menu", async () => {
