@@ -135,6 +135,7 @@ import {
   newDeliveryToken,
   NATIVE_EVENT_MAX_COUNT,
   NATIVE_EVENT_TEXT_MAX_BYTES,
+  type NativeWakeRequest,
   type NativeWakeReason,
   type NativeWakeResult,
   type NativeWakeState,
@@ -10166,7 +10167,7 @@ export class TalkingStickService {
           .run(row.event_seq, claimAt);
         return muted.changes > 0;
       };
-      const incarnation = transport === "codex_queue" ? this.keeperIncarnation(claimed.inbox) : null;
+      const hint = transport === "codex_queue" ? this.keeperHint(claimed.inbox, row) : null;
       const fence = () => this.writeTransaction(() => {
         if (this.activeDeliveryClaims.get(claimKey) !== claimToken) return false;
         if (this.getRoomRow(row.room_id)?.archived_at) {
@@ -10182,7 +10183,7 @@ export class TalkingStickService {
             AND EXISTS (SELECT 1 FROM room_keepers WHERE room_id = ? AND inbox_id = ?)`)
           .run(row.event_seq, claimAt, row.room_id, row.inbox_id).changes);
       });
-      const result = await this.deliverOutsideWake({ transport, address, secret, text: claimed.text }, incarnation, fence, () => {
+      const result = await this.deliverOutsideWake({ transport, address, secret, text: claimed.text }, hint, fence, () => {
         try {
           return this.writeTransaction(() => {
             if (this.activeDeliveryClaims.get(claimKey) !== claimToken) {
@@ -10248,19 +10249,47 @@ export class TalkingStickService {
     }
   }
 
+  private keeperHint(inbox: KeeperInboxRow, row: KeeperDeliveryRow | VisitorReplyDeliveryRow) {
+    const incarnation = this.keeperIncarnation(inbox);
+    return {
+      queue: this.keeperHints,
+      incarnation,
+      // Absence from catch-up alone is insufficient: a delivery can disappear
+      // or change owners without ever having been acknowledged.
+      acknowledged: () => "request_id" in row
+        ? Boolean(this.db.prepare(`SELECT 1 FROM visitor_reply_deliveries
+            WHERE request_id = ? AND event_seq = ? AND token = ? AND keeper_inbox = ? AND acknowledged_at IS NOT NULL`)
+            .get(row.request_id, row.event_seq, row.token, this.keeperConversationInbox(inbox)))
+        : Boolean(this.db.prepare(`SELECT 1 FROM keeper_deliveries
+            WHERE event_seq = ? AND token = ? AND inbox_id = ? AND acknowledged_at IS NOT NULL`)
+            .get(row.event_seq, row.token, inbox.inbox_id)),
+      canSkipStart: (allAcknowledged: () => boolean) => {
+        this.db.exec("BEGIN");
+        try {
+          const current = this.keeperInboxById(inbox.inbox_id);
+          return Boolean(current && this.keeperIncarnation(current) === incarnation && allAcknowledged() &&
+            !this.keeperCatchUpRows(current, 1).length && !this.readKeeperDeliveryGaps(current) &&
+            !this.listOverdueBlockers({ inbox_id: current.inbox_id, include_active_waits: false }).length);
+        } finally {
+          this.db.exec("ROLLBACK");
+        }
+      }
+    };
+  }
+
   private async deliverOutsideWake(
     input: { transport: VisitorReturnTransportName; address: string; secret: string | null; text: string },
-    keeperIncarnation: string | null,
+    hint: NativeWakeRequest["keeper_hint"] | null,
     onQueue: () => boolean,
     canSend?: () => boolean
   ): Promise<NativeWakeResult> {
-    const steer = keeperIncarnation !== null;
+    const steer = Boolean(hint);
     try {
       if (!this.nativeWakeTransport) return { outcome: "failed", error: "native_wake_unavailable" };
       // turn/steer bypasses the queue callbacks. Fence the same durable delivery
       // before either write, including fallback after a definite rejection.
       return await this.nativeWakeTransport.deliver({ ...input, interrupt: false, steer, start_queued: true,
-        ...(keeperIncarnation ? { keeper_hint: { queue: this.keeperHints, incarnation: keeperIncarnation },
+        ...(hint ? { keeper_hint: hint,
           on_steer_target: () => (!canSend || canSend()) && onQueue() } : {}),
         ...(canSend ? { can_send: canSend } : {}),
         ...(input.transport === "codex_queue" ? { on_queue: onQueue } : {}) });
@@ -10430,8 +10459,8 @@ export class TalkingStickService {
       });
       if (!claimed) return;
       const original = claimed.keeper;
-      const codexKeeperIncarnation = claimed.transport === "codex_queue" && original
-        ? this.keeperIncarnation(original)
+      const codexKeeperHint = claimed.transport === "codex_queue" && original
+        ? this.keeperHint(original, row)
         : null;
       let settledInCanSend = false;
       const muteIfArchived = (): boolean => {
@@ -10518,7 +10547,7 @@ export class TalkingStickService {
       } : undefined;
       const result = await this.deliverOutsideWake(
         { transport: claimed.transport, address: claimed.address, secret: claimed.secret, text: claimed.text },
-        codexKeeperIncarnation,
+        codexKeeperHint,
         fence,
         canSend
       );

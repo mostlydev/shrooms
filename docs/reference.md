@@ -676,7 +676,11 @@ as the room record. For an external Codex keeper, notices and visitor replies bo
 to that registration use `turn/steer` when the exact thread has an active turn.
 A definite non-send falls back to a fixed queue hint. Concurrent fallbacks to the same
 registration in one process can share that hint for 50 ms before spawn. A later
-delivery can wake again. Starting the hint leaves the items queued and unacknowledged.
+delivery can wake again. Just before requesting a start, Rooms checks the same
+registration in SQLite. It skips the explicit start only if every covered delivery
+has been acknowledged and the inbox has no unread items, delivery gaps or overdue
+blockers. A failed check preserves the wake. Codex can still consume the queued
+hint independently. Starting a hint never acknowledges an item.
 Uncertain writes stay fenced.
 Private operator chat and ordinary visitors keep their existing delivery routes. An
 envelope supplies its `tt ack` command, which records receipt. A queued or
