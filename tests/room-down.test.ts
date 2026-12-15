@@ -4,7 +4,8 @@ import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { afterEach, expect, test } from "vitest";
+import { PortalActions } from "../src/portal/actions.js";
+import { afterEach, expect, test, vi } from "vitest";
 import { TalkingStickService } from "../src/service.js";
 import { deliveryTokenHash } from "../src/server/membership-gc.js";
 import { createRoomBridge } from "../src/server/room-bridge.js";
@@ -305,4 +306,48 @@ test("a managed worker can finish the reopen before a later idle resume", () => 
   const resumed = service.getRoomReconfirmation(room);
   expect(resumed.restart_seq).toBeGreaterThan(before.restart_seq);
   expect(resumed).toMatchObject({ goals: [], blockers: [] });
+});
+
+test.skipIf(process.platform === "win32").each(["unchanged", "version", "moved"])(
+  "portal shutdown rechecks a managed generation after collection (%s)", async drift => {
+  const { project, dataDir, service, env, room } = setup();
+  const { pid, processStart, child } = await startTestProcess();
+  const paths = serverPaths(prepareServerRoot(dataDir, env).dir);
+  const store = new ServerStore(paths.database);
+  cleanup.push(() => store.close());
+  const workerId = "shutdown-test-joined";
+  const sessionId = "joined-fixture";
+  const token = "fixture-token";
+  const host = os.hostname();
+  const now = new Date().toISOString();
+  store.addWorker({ worker_id: workerId, harness: "claude", cwd: project, env: [],
+    permissions: { harness: "claude", mode: "default" } }, OPERATOR, now);
+  store.recordGeneration({ worker_id: workerId, generation: 1, state: "idle", started_at: now,
+    pid, pgid: pid, process_started_at: processStart, session_id: sessionId, delivery_token_hash: deliveryTokenHash(token) });
+  service.joinPath({ agent_id: WORKER, context_path: project, process_metadata: {
+    harness_name: "claude", harness_session_id: `harness:${sessionId}`, harness_pid: pid,
+    harness_host_id: host, harness_process_started_at: processStart, session_kind: "harness_cli"
+  } });
+  service.registerNativeWakeEndpoint({ room_id: room, agent_id: WORKER, transport: "server",
+    address: `${paths.legacySocket}#${workerId}@1`, secret: token, host_id: host, harness_session_id: `harness:${sessionId}` });
+
+  vi.stubEnv("TT_SERVER_STATE_DIR", env.TT_SERVER_STATE_DIR);
+  cleanup.push(() => { vi.unstubAllEnvs(); });
+  const actions = new PortalActions(dataDir, new Set(["room.down.preview", "room.down"]), Date.now, undefined, undefined,
+    { agent_id: OPERATOR, process_metadata: {} });
+  cleanup.push(() => actions.close());
+  const preview = await actions.run("room.down.preview", { request_id: "p", args: { room_id: room } });
+  expect(preview).toMatchObject({ status: 200, body: { result: { members: [{ worker: workerId, method: "server" }] } } });
+  if (!preview.body.ok) throw Error(preview.body.message);
+  const { confirmation } = preview.body.result as { confirmation: string };
+  expect(await actions.run("room.down", { request_id: "s", confirmed: true, args: { room_id: room, confirmation } }))
+    .toMatchObject({ status: 200 });
+  if (drift === "version") store.db.prepare("UPDATE workers SET desired_version = desired_version + 1").run();
+  if (drift === "moved") store.db.prepare("UPDATE workers SET spec_json = json_set(spec_json, '$.cwd', ?)").run(dataDir);
+  service.parkRoomDown({ room_id: room, agent_id: WORKER, attempt_id: service.getRoomDown(room)!.attempt_id,
+    report: { git_state: "clean", unpushed: [] } });
+  await expect.poll(() => service.getRoomDown(room)?.phase, { timeout: 5000 }).toBe("down");
+  expect(service.getRoomDown(room)?.members[0].stop_status).toBe(drift === "unchanged" ? "queued" : "unverified");
+  expect(store.worker(workerId)?.desired).toBe(drift === "unchanged" ? "stopped" : "running");
+  expect(child.exitCode).toBeNull();
 });

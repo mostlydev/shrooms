@@ -5264,7 +5264,34 @@ export class TalkingStickService {
     });
   }
 
-  startRoomDown(input: { room_id: string; agent_id: string; timeout_ms: number; handoff?: boolean; process_metadata?: ProcessMetadata }): RoomDownProgress {
+  /** Internal only. The portal hashes process proofs and never returns them to the browser. */
+  roomDownPlan(roomId: string, actor: string) {
+    const room = this.requireRoom(roomId);
+    return this.describeRoomDown(room, this.roomDownTargets(room, actor, this.now()));
+  }
+
+  private describeRoomDown(room: PathRoomRow, targets: RoomMemberRow[]) {
+    const roomId = room.room_id;
+    const previous = this.roomDown.progress(roomId);
+    const members = targets.map(member => ({
+      agent: member.agent_id, identity: memberStopProof(member),
+      endpoint: this.getNativeWakeEndpoint(roomId, member.agent_id, "server")?.address ?? null
+    })).sort((a, b) => a.agent.localeCompare(b.agent));
+    return {
+      id: roomId, path: room.canonical_path, owner: room.owner, turn: room.turn_id, lease: room.lease_id,
+      reserved: room.reserved_for, expires: room.claim_expires_at, state: room.state, archived: !!room.archived_at,
+      moving: !!this.roomMoves.source(roomId) || !!this.roomMoves.retainRoom(roomId),
+      previous: previous?.attempt_id ?? null, phase: previous?.phase ?? null, members
+    };
+  }
+
+  private roomDownTargets(room: PathRoomRow, actor: string, now: Date) {
+    return this.getMembers(room.room_id).filter(member => !isObserverMember(member) &&
+      (member.agent_id === room.owner || (member.agent_id !== actor && this.isMemberActive(member, now))));
+  }
+
+  startRoomDown(input: { room_id: string; agent_id: string; timeout_ms: number; handoff?: boolean; process_metadata?: ProcessMetadata;
+    verify?: (plan: ReturnType<TalkingStickService["roomDownPlan"]>) => void }): RoomDownProgress {
     if (!Number.isSafeInteger(input.timeout_ms) || input.timeout_ms < 0 || input.timeout_ms > 86_400_000) {
       throw new ProtocolError("invalid_input", "The shutdown timeout must be between zero and 24 hours.");
     }
@@ -5273,8 +5300,10 @@ export class TalkingStickService {
       const room = this.requireRoom(room_id);
       this.assertRoomNotArchived(room);
       const keeperAlias = this.requireRoomLifecycleOperator(room_id, agent_id, input.process_metadata);
-      if (this.roomDown.phase(room_id)) return this.roomDown.progress(room_id)!;
       const now = this.now();
+      const targets = this.roomDownTargets(room, agent_id, now);
+      input.verify?.(this.describeRoomDown(room, targets));
+      if (this.roomDown.phase(room_id)) return this.roomDown.progress(room_id)!;
       const attempt = randomUUID();
       this.roomDown.start({ attempt_id: attempt, room_id, actor: agent_id,
         started_at: now.toISOString(), deadline_at: this.expiresAt(now, input.timeout_ms) });
@@ -5289,9 +5318,7 @@ export class TalkingStickService {
       }
       this.db.prepare(`UPDATE path_rooms SET reserved_for = NULL, claim_expires_at = NULL,
         state = CASE WHEN owner IS NULL THEN 'idle' ELSE state END WHERE room_id = ?`).run(room_id);
-      for (const member of this.getMembers(room_id).filter(member => !isObserverMember(member) &&
-          (member.agent_id === room.owner || this.isMemberActive(member, now)))) {
-        if (member.agent_id === agent_id && member.agent_id !== room.owner) continue;
+      for (const member of targets) {
         const body = `Room shutdown requested. Finish or checkpoint in-flight work, then run tt park --in ${room_id} --attempt ${attempt} with --git-state clean, dirty, or unknown, and one --unpushed per ref (use --unpushed none if there are no refs). Add --status or --next-action if helpful. Release the stick when ready. Do not claim a new turn.`;
         const seq = this.roomLifecycleEvent(room, agent_id, "down_requested", now, member.agent_id, body, keeperAlias);
         const serverAddress = this.getNativeWakeEndpoint(room_id, member.agent_id, "server")?.address ?? null;
@@ -5334,11 +5361,15 @@ export class TalkingStickService {
     });
   }
 
-  cancelRoomDown(roomId: string, actor: string, processMetadata?: ProcessMetadata): RoomDownProgress {
+  cancelRoomDown(roomId: string, actor: string, processMetadata?: ProcessMetadata, expectedAttempt?: string): RoomDownProgress {
     return this.writeTransaction(() => {
       const room = this.requireRoom(roomId);
       const keeperAlias = this.requireRoomLifecycleOperator(roomId, actor, processMetadata);
       const progress = this.roomDown.progress(roomId);
+      if (expectedAttempt !== undefined && (progress?.attempt_id !== expectedAttempt ||
+          this.roomMoves.source(roomId) || this.roomMoves.retainRoom(roomId))) {
+        throw new ProtocolError("stale_down_attempt", "This stop changed. Check the room before cancelling.");
+      }
       if (!progress || progress.phase !== "closing") {
         throw new ProtocolError("down_not_cancellable", "There is no closing shutdown attempt to cancel.");
       }

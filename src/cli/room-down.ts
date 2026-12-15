@@ -34,8 +34,8 @@ function realDirectory(directory: string): string {
   catch { return path.resolve(directory); }
 }
 
-function unmatchedServerTargets(runtime: Runtime, room: PathRoom, agents: string[]): string[] {
-  const snapshot = readServerSnapshot(resolveDataDir());
+function unmatchedServerTargets(runtime: Pick<Runtime, "commands">, room: PathRoom, agents: string[], dataDir = resolveDataDir()): string[] {
+  const snapshot = readServerSnapshot(dataDir);
   if (snapshot.kind === "none") return [];
   if (snapshot.kind !== "ready") return ["server:census-unavailable"];
   const directory = realDirectory(room.canonical_path);
@@ -99,24 +99,28 @@ function stopOwnerAlive(owner: string, inspector: ReturnType<typeof createSystem
   catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
 }
 
-export async function finishRoomDown(runtime: Runtime, room: PathRoom, actor: string,
-  initial: RoomDownProgress, onProgress?: (progress: RoomDownProgress) => void, processMetadata?: ProcessMetadata): Promise<RoomDownProgress> {
+export async function finishRoomDown(runtime: Pick<Runtime, "commands">, room: PathRoom, actor: string,
+  initial: RoomDownProgress, onProgress?: (progress: RoomDownProgress) => void, processMetadata?: ProcessMetadata,
+  portal?: { dataDir: string; signal: AbortSignal; guard: (member: RoomDownMember) => import("./kick-stop.js").StopFence | null }
+): Promise<RoomDownProgress> {
   const inspector = createSystemProcessInspector({ cacheTtlMs: 0 });
   const owner = `${process.pid}:${getCurrentProcessStartedAt().trim()}`;
   const attempt = initial.attempt_id;
   let progress = initial;
   let lastStatus: string | null = null;
   while (progress.phase === "closing" || progress.phase === "stopping") {
+    if (portal?.signal.aborted) return progress;
     const status = roomDownStatusLine(progress);
     if (status !== lastStatus) onProgress?.(progress);
     lastStatus = status;
     if (progress.phase === "closing") {
       const targets = progress.members.filter(member => member.identity).map(member => member.agent_id);
       const ready = progress.members.every(member => member.park_status !== "requested") || Date.now() >= Date.parse(progress.deadline_at);
-      const unmatched = ready ? unmatchedServerTargets(runtime, room, targets) : [];
+      const unmatched = ready ? unmatchedServerTargets(runtime, room, targets, portal?.dataDir) : [];
       progress = runtime.commands.prepareRoomDownStops(room.room_id, actor, attempt, unmatched, processMetadata);
     } else {
       for (const member of progress.members.filter(member => member.stop_status === "pending")) {
+        if (portal?.signal.aborted) return progress;
         const target = member.agent_id;
         const record = (result: Awaited<ReturnType<typeof stopRoomMember>>, claimedBy: string) =>
           runtime.commands.recordRoomDownStop(room.room_id, actor, attempt, target, claimedBy, result.status, result.detail, processMetadata);
@@ -128,7 +132,9 @@ export async function finishRoomDown(runtime: Runtime, room: PathRoom, actor: st
         }
         if (!runtime.commands.claimRoomDownStop(room.room_id, actor, attempt, target, owner, processMetadata)) continue;
         try {
-          record(member.identity ? await stopRoomMember(runtime, room.room_id, target, actor, member.identity, member.server_address, attempt)
+          const fence = portal?.guard(member);
+          record(member.identity && fence !== null ? await stopRoomMember(runtime, room.room_id, target, actor,
+            member.identity, member.server_address, attempt, portal?.dataDir, fence)
             : { status: "unverified", detail: "No verified room membership for this server target. Check its status manually." }, owner);
         } catch {
           record({ status: "unverified", detail: "The stop could not be confirmed. Check the process before retrying." }, owner);

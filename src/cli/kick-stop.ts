@@ -163,14 +163,19 @@ function prepareOwnedPane(member: RoomMember, roomPath: string, dataDir: string,
   } catch { return null; }
 }
 
-function prepareKickStop(runtime: Runtime, roomId: string, agentId: string, actor: string,
-  inspector = createSystemProcessInspector({ cacheTtlMs: 0 }), reason: "kicked" | "room_down" = "kicked", currentAttempt: () => boolean = () => true): StopAction {
+export interface StopFence {
+  worker?: { id: string; generation: number; created: string; version: number; cwd: string };
+  method: Method;
+}
+
+function prepareKickStop(runtime: Pick<Runtime, "commands">, roomId: string, agentId: string, actor: string,
+  inspector = createSystemProcessInspector({ cacheTtlMs: 0 }), reason: "kicked" | "room_down" = "kicked", currentAttempt: () => boolean = () => true,
+  dataDir = resolveDataDir(), fence?: StopFence): StopAction {
   const evidence = runtime.commands.kickTarget(roomId, agentId);
   const member = evidence.member;
   if (!member) throw new Error("That member has left the room.");
   if (member.session_kind === HUMAN_CHAT_SESSION_KIND || agentId === actor) throw new Error("Choose another room member.");
   const ref = exactProcess(member);
-  const dataDir = resolveDataDir();
   const peers = () => ref ? runtime.commands.kickProcessPeers(ref.host, ref.pid, ref.process_started_at, roomId, agentId) : [];
   const affected = peers();
   const live = () => currentAttempt() && ref && inspector.inspect(ref.pid)?.startTime?.trim() === ref.process_started_at &&
@@ -213,6 +218,11 @@ function prepareKickStop(runtime: Runtime, roomId: string, agentId: string, acto
             g.process_started_at?.trim() !== ref.process_started_at ||
             member.harness_session_id !== `harness:${g.session_id}` ||
             g.delivery_token_hash !== deliveryTokenHash(endpoint.secret!)) return null;
+        if (fence) {
+          const pin = fence.worker;
+          if (!pin || pin.id !== workerId || pin.generation !== generationNumber || pin.created !== w.created_at ||
+              pin.version !== w.desired_version || pin.cwd !== JSON.parse(w.spec_json).cwd) return null;
+        }
         return { worker_id: workerId, generation: generationNumber, pid: ref.pid,
           process_started_at: ref.process_started_at, desired_version: w.desired_version };
       } finally { db.close(); }
@@ -282,8 +292,8 @@ function prepareKickStop(runtime: Runtime, roomId: string, agentId: string, acto
   });
 }
 
-export function previewKickStop(runtime: Runtime, roomId: string, target: string, actor: string): KickStopPlan {
-  return prepareKickStop(runtime, roomId, target, actor).plan;
+export function previewKickStop(runtime: Pick<Runtime, "commands">, roomId: string, target: string, actor: string, dataDir?: string): KickStopPlan {
+  return prepareKickStop(runtime, roomId, target, actor, undefined, "kicked", undefined, dataDir).plan;
 }
 
 export async function kickAndStop(runtime: Runtime, identity: DerivedIdentity, input: {
@@ -320,8 +330,8 @@ export async function kickAndStop(runtime: Runtime, identity: DerivedIdentity, i
 
 /** The shutdown proof was captured before park. A different worker or process
  * must never inherit an earlier shutdown's stop authority. */
-export async function stopRoomMember(runtime: Runtime, roomId: string, agentId: string, actor: string,
-  expected: KickMemberProof, serverAddress: string | null, attempt: string): Promise<StopResult> {
+export async function stopRoomMember(runtime: Pick<Runtime, "commands">, roomId: string, agentId: string, actor: string,
+  expected: KickMemberProof, serverAddress: string | null, attempt: string, dataDir?: string, fence?: StopFence): Promise<StopResult> {
   const inspector = createSystemProcessInspector({ cacheTtlMs: 0 });
   const { member, managed } = runtime.commands.kickTarget(roomId, agentId);
   const harness = Boolean(member?.harness_name || expected.harness_session_id);
@@ -341,8 +351,12 @@ export async function stopRoomMember(runtime: Runtime, roomId: string, agentId: 
   if (!sameProcess || (managed?.address ?? null) !== serverAddress) {
     return { status: "unverified", detail: "The recorded membership or process identity changed. Check it before stopping manually." };
   }
-  return prepareKickStop(runtime, roomId, agentId, actor, inspector, "room_down", () => {
+  const action = prepareKickStop(runtime, roomId, agentId, actor, inspector, "room_down", () => {
     const current = runtime.commands.getRoomDown(roomId);
     return current?.attempt_id === attempt && current.phase === "stopping";
-  }).stop();
+  }, dataDir, fence);
+  if (fence && (action.plan.method !== fence.method || action.plan.affected_members.length)) {
+    return { status: "unverified", detail: "The stop target changed or is shared." };
+  }
+  return action.stop();
 }
