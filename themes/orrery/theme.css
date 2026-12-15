@@ -3134,7 +3134,7 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
 /* The reader shares its space with the room controls until expanded. */
 .sheet.reading :is(#sheet-goals, .room-sheet-tools, .sheet-grip) { display: none; }
 .sheet.reading .sheet-body { overflow: hidden; }
-.sheet.reading .sheet-body > :not(.room-thread) { display: none; }
+.sheet.reading .sheet-body > :not(.room-thread):not(.room-fly) { display: none; }
 .room-thread { display: flex; flex-direction: column; min-width: 0; }
 .room-thread .room-messages { min-height: 0; height: auto; flex: 1; overscroll-behavior: contain; }
 .keeper-thread { flex: 0 0 46vh; }

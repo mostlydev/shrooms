@@ -12689,5 +12689,57 @@ test("G59 PR-C adversarial guards: sole-goal SSE add/replace keeps G1 draft, res
     expect(t.byKey("tab-notices")!.attributes.get("aria-expanded")).toBe("false");
     await t.click(t.byKey("tab-notices")!);
     expect(findAll([t.byKey("room-notice-row:blocker:room-a:b-1")!], n => n.tag === "textarea")).toHaveLength(0);
+    await t.click(t.byKey("room-fly-hide")!);
+
+    // 4. Expanded reading mode (.sheet.reading) MUST keep #room-fly visible over expanded Chat in both orders
+    //    (Expand -> Goals/Notices/Members and overlay -> Expand/Restore), preserving pause/draft/reading across Hide and Esc.
+    const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
+    expect(css).toMatch(/\.sheet\.reading \.sheet-body > :not\(\.room-thread\):not\(\.room-fly\) \{ display: none; \}/);
+    expect(css).not.toMatch(/\.sheet\.reading \.sheet-body > :not\(\.room-thread\) \{/);
+
+    t.type("Keep during expand");
+    await t.click(t.byKey("reader-follow")!);
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+
+    // 4a. Order 1: Expand first, then cycle Goals -> Notices -> Members, then Esc / Hide -> reading, pause & draft survive!
+    await t.click(t.byKey("reader-expand")!);
+    expect(t.dom.byId.get("sheet")!.classList.contains("reading")).toBe(true);
+    expect(t.byKey("reader-expand")!.textContent).toBe("Restore");
+    for (const tabKey of ["tab-goals", "tab-notices", "tab-members"] as const) {
+      await t.click(t.byKey(tabKey)!);
+      expect(t.byKey(tabKey)!.attributes.get("aria-expanded")).toBe("true");
+      expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("room-fly"))).toHaveLength(1);
+      expect(t.dom.byId.get("sheet")!.classList.contains("reading")).toBe(true);
+    }
+    for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+    expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("room-fly"))).toHaveLength(0);
+    expect(t.dom.byId.get("sheet")!.classList.contains("reading")).toBe(true);
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+    expect(t.body.value).toBe("Keep during expand");
+    await t.click(t.byKey("tab-goals")!);
+    await t.click(t.byKey("room-fly-hide")!);
+    expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("room-fly"))).toHaveLength(0);
+    expect(t.dom.byId.get("sheet")!.classList.contains("reading")).toBe(true);
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+    expect(t.body.value).toBe("Keep during expand");
+
+    // 4b. Order 2: Restore, open overlay first, then Expand -> Restore -> Esc preserves overlay/pause/draft cleanly.
+    await t.click(t.byKey("reader-expand")!);
+    expect(t.dom.byId.get("sheet")!.classList.contains("reading")).toBe(false);
+    await t.click(t.byKey("tab-notices")!);
+    expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("room-fly"))).toHaveLength(1);
+    await t.click(t.byKey("reader-expand")!);
+    expect(t.dom.byId.get("sheet")!.classList.contains("reading")).toBe(true);
+    expect(t.byKey("tab-notices")!.attributes.get("aria-expanded")).toBe("true");
+    expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("room-fly"))).toHaveLength(1);
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+    expect(t.body.value).toBe("Keep during expand");
+    await t.click(t.byKey("reader-expand")!);
+    expect(t.dom.byId.get("sheet")!.classList.contains("reading")).toBe(false);
+    expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("room-fly"))).toHaveLength(1);
+    for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+    expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("room-fly"))).toHaveLength(0);
+    expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
+    expect(t.body.value).toBe("Keep during expand");
   }
 });
