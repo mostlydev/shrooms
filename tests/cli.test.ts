@@ -2297,6 +2297,14 @@ describe("tt notes", () => {
       {
         argv: ["msg", "send", "room", "body", "--path", project, "--help"],
         usage: "Usage: tt msg"
+      },
+      {
+        argv: ["room", "--help"],
+        usage: "detach <room> <agent_id> [--confirm TOKEN]"
+      },
+      {
+        argv: ["room", "detach", "--help"],
+        usage: "detach <room> <agent_id> [--confirm TOKEN]"
       }
     ];
 
