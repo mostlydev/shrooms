@@ -545,4 +545,30 @@ describe("portal settings batch actions", () => {
       await daemon.shutdown();
     }
   });
+
+  it("removes worker-owned settings_batch_items on worker deletion while preserving replay identity and role items", () => {
+    const { store, env } = fleet(1);
+    const rows = [row(store, env, "w00", "a")];
+    const preview = previewModelBatch(store, env, rows);
+
+    // Single-worker batch: after w00 is removed, its item is deleted, recentSettingsBatches hides the empty batch,
+    // and settings_batches still enforces operation_id replay and payload conflict.
+    const soloInput = { items: applyRows(preview, rows) };
+    admitSettingsBatch(store, () => env, soloInput, "op-gc-solo", OPERATOR, AT);
+    // Role-only batch: removing w00 leaves room-scoped role items intact and visible.
+    admitSettingsBatch(store, () => env, {
+      items: [],
+      role_batches: [{ room_id: "a" }]
+    }, "op-gc-role", OPERATOR, AT);
+    expect(recentSettingsBatches(store, Date.parse(AT)).map(b => b.operation_id)).toEqual(["op-gc-role", "op-gc-solo"]);
+
+    expect(store.removeWorker("w00")).toBe(true);
+    expect(recentSettingsBatches(store, Date.parse(AT)).map(b => b.operation_id)).toEqual(["op-gc-role"]);
+    expect(admitSettingsBatch(store, () => env, soloInput, "op-gc-solo", OPERATOR, AT).replay).toBe(true);
+    expect(() => admitSettingsBatch(store, () => env, {
+      items: [],
+      role_batches: [{ room_id: "r-conflict" }]
+    }, "op-gc-solo", OPERATOR, AT)).toThrow(/different set of changes/);
+    expect(settingsBatchStatus(store, "op-gc-solo", AT)).toMatchObject({ status: "complete", counts: { total: 0 }, items: [] });
+  });
 });

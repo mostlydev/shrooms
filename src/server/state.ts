@@ -598,6 +598,7 @@ export class ServerStore {
       this.db.prepare("DELETE FROM control_requests WHERE worker_id = ?").run(workerId);
       this.db.prepare("DELETE FROM audit WHERE worker_id = ?").run(workerId);
       this.db.prepare("DELETE FROM keeper_sessions WHERE worker_id = ?").run(workerId);
+      this.db.prepare("DELETE FROM settings_batch_items WHERE worker_id = ?").run(workerId);
       return removed;
     });
   }
@@ -682,6 +683,9 @@ export class ServerStore {
           AND input_id NOT IN (SELECT input_id FROM bootstrap_sessions) LIMIT ?)`).run(limit).changes;
       deleted += this.db.prepare(`DELETE FROM audit WHERE id IN (
         SELECT id FROM audit WHERE worker_id IS NOT NULL AND worker_id NOT IN (SELECT worker_id FROM workers) LIMIT ?)`).run(limit).changes;
+      deleted += this.db.prepare(`DELETE FROM settings_batch_items WHERE rowid IN (
+        SELECT rowid FROM settings_batch_items WHERE worker_id IS NOT NULL
+          AND worker_id NOT IN (SELECT worker_id FROM workers) LIMIT ?)`).run(limit).changes;
       return deleted;
     });
   }

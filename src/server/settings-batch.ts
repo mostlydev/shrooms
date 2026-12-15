@@ -451,7 +451,9 @@ export function recentSettingsBatches(store: BatchReader, now: number): Settings
   const since = new Date(now - RECENT_BATCH_MS).toISOString();
   const table = store.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'settings_batches'").get();
   if (!table) return [];
-  const batches = store.db.prepare(`SELECT * FROM settings_batches WHERE status = 'active' OR updated_at >= ?
+  const batches = store.db.prepare(`SELECT * FROM settings_batches
+    WHERE (status = 'active' OR updated_at >= ?)
+      AND EXISTS (SELECT 1 FROM settings_batch_items i WHERE i.operation_id = settings_batches.operation_id)
     ORDER BY created_at DESC, operation_id LIMIT ?`).all(since, RECENT_BATCH_LIMIT) as BatchRow[];
   return batches
     .map(batch => project(store, batch, itemRows(store.db, batch.operation_id), now).status)
