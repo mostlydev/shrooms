@@ -1674,3 +1674,68 @@ test("G59 PR-A: bidirectional uniqueness rejects duplicate seats in both orders 
     expect(beta.agents.find(a => a.id === "claude:remote01")?.worker_id).toBeNull();
   }
 });
+
+test("keeper.remote_control menu disables uncertain re-enable, pending updates, and unsupported harnesses with exact reasons", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shrooms-portal-krc-menu-"));
+  cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const service = new TalkingStickService({ dataDir: dir, hostId: HOST, processLivenessChecker: () => "alive" });
+  cleanup.push(() => service.close());
+
+  const makeKeeper = (alias: string, overrides: Record<string, unknown>) => ({
+    alias, harness: "claude" as const, worker_id: `keeper-${alias}`, desired: "running" as const, desired_version: 2,
+    registered: true, hold_reason: null, state: "idle", generation: 1, session_id: `sess-${alias}`,
+    restricted: true, remote_desired: true, remote_supported: true, remote: "on" as const,
+    remote_url: null, remote_title: null, ...overrides
+  });
+
+  service.registerKeeper({
+    alias: "uncertain-on", agent_id: "claude:uon",
+    endpoint: { transport: "claude_inbox", address: "a1", secret: "sec-1", harness_session_id: "harness:sess-uncertain-on", host_id: HOST, pid: 701, process_started_at: AT }
+  });
+  service.registerKeeper({
+    alias: "uncertain-off", agent_id: "claude:uoff",
+    endpoint: { transport: "claude_inbox", address: "a2", secret: "sec-2", harness_session_id: "harness:sess-uncertain-off", host_id: HOST, pid: 702, process_started_at: AT }
+  });
+  service.registerKeeper({
+    alias: "pending-k", agent_id: "claude:pend",
+    endpoint: { transport: "claude_inbox", address: "a3", secret: "sec-3", harness_session_id: "harness:sess-pending-k", host_id: HOST, pid: 703, process_started_at: AT }
+  });
+  service.registerKeeper({
+    alias: "codex-k", agent_id: "codex:ck",
+    endpoint: { transport: "codex_queue", address: "sess-codex-k", secret: null, harness_session_id: "harness:sess-codex-k", host_id: HOST, pid: 704, process_started_at: AT }
+  });
+
+  const serverKeepers = [
+    makeKeeper("uncertain-on", { remote_desired: true, remote: "uncertain" }),
+    makeKeeper("uncertain-off", { remote_desired: false, remote: "uncertain" }),
+    makeKeeper("pending-k", { remote_desired: false, remote: "pending" }),
+    makeKeeper("codex-k", { harness: "codex" as const, remote_desired: false, remote_supported: false, remote: "off" })
+  ];
+
+  const snap = buildPortalSnapshot(service, { kind: "ready", daemon: "running", workers: [] }, OPERATOR, new Date(AT), new Map(), serverKeepers);
+  const itemFor = (alias: string) =>
+    snap.keepers.find(k => k.alias === alias)!.menu!.find(m => m.action === "keeper.remote_control")!;
+
+  // M01: uncertain re-enable is disabled with explicit restart reason; uncertain disable allows retry off.
+  expect(itemFor("uncertain-on")).toMatchObject({
+    enabled: false,
+    args: { mode: "on" },
+    reason: "Restart keeper before re-enabling remote control"
+  });
+  expect(itemFor("uncertain-off")).toMatchObject({
+    enabled: true,
+    label: "Retry turning remote control off",
+    args: { mode: "off" },
+    reason: null
+  });
+  // M02: pending update is disabled with waiting reason.
+  expect(itemFor("pending-k")).toMatchObject({
+    enabled: false,
+    reason: "Waiting for remote control update"
+  });
+  // M03: unsupported harness is disabled with unsupported reason.
+  expect(itemFor("codex-k")).toMatchObject({
+    enabled: false,
+    reason: "Not supported for this harness"
+  });
+});

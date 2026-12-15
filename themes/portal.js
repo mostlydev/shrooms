@@ -1830,8 +1830,13 @@
     var server = keeper && keeper.server;
     if (!server) return null;
     var state = server.state === "held" ? "held: " + (server.hold_reason || "unknown") : server.state;
-    var remote = server.remote === "on" ? "Remote Control on" : server.remote === "off" ? "Remote Control off"
-      : server.remote === "unavailable" ? "Remote Control unavailable" : "Remote Control pending";
+    var remote = server.remote === "on" ? "Remote Control on"
+      : server.remote === "off" ? "Remote Control off"
+        : server.remote === "uncertain"
+          ? (server.remote_desired === false ? "Remote Control disable uncertain" : "Remote Control uncertain")
+          : server.remote === "unavailable"
+            ? (server.remote_desired === false ? "Remote Control disable refused" : "Remote Control unavailable")
+            : (server.remote_desired === false ? "Remote Control pending (turning off)" : "Remote Control pending");
     var url = server.remote === "on" && typeof server.remote_url === "string" && /^https:\/\//.test(server.remote_url) ? server.remote_url : null;
     return { text: "server-run · " + state + " · " + (server.restricted ? "restricted" : "full access") + " · " + remote, url: url };
   }

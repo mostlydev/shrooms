@@ -18,6 +18,7 @@
       "keeper.start",
       "keeper.restart",
       "keeper.stop",
+      "keeper.remote_control",
       "keeper.remove",
       "keeper.rename",
       "goal.confirm",

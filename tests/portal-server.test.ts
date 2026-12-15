@@ -1315,7 +1315,7 @@ test("keeper.start, keeper.restart and keeper.stop run a keeper on the rooms ser
   expect(starting.keepers).toEqual([]);
   expect(starting.keeper_menu[0].choices[0]).toMatchObject({ enabled: true, reason: null });
   expect(starting.starting_keepers).toEqual([{ alias: "night-keeper", harness: "claude",
-    server: { state: "starting", hold_reason: null, restricted: true, remote: "pending", remote_url: null },
+    server: { state: "starting", hold_reason: null, restricted: true, remote_desired: true, remote_supported: true, remote: "pending", remote_url: null },
     menu: [
       { action: "keeper.restart", args: { alias: "night-keeper" }, label: "Restart", enabled: true, reason: null, effect: "Restart night-keeper in the same session" },
       { action: "keeper.stop", args: { alias: "night-keeper" }, label: "Remove keeper", enabled: true, reason: null, effect: "Stop and remove night-keeper",
@@ -1335,8 +1335,9 @@ test("keeper.start, keeper.restart and keeper.stop run a keeper on the rooms ser
   const registered = await snapshot();
   expect(registered.starting_keepers).toEqual([]);
   expect(registered.keepers).toMatchObject([{ alias: "night-keeper",
-    server: { state: "idle", restricted: true, remote: "on", remote_url: "https://remote.example/code/entry_1" },
+    server: { state: "idle", restricted: true, remote_desired: true, remote_supported: true, remote: "on", remote_url: "https://remote.example/code/entry_1" },
     menu: [{ action: "keeper.rename", label: "Rename", input: "new_alias", enabled: true },
+      { action: "keeper.remote_control", label: "Turn remote control off" },
       { action: "keeper.restart", label: "Restart" }, { action: "keeper.stop", label: "Remove keeper" }] }]);
 
   // Restart and Stop ask first; a stopping keeper offers neither again.
@@ -1346,9 +1347,84 @@ test("keeper.start, keeper.restart and keeper.stop run a keeper on the rooms ser
   expect((await post("keeper.stop", { alias: "night-keeper" }, true)).body).toEqual({ ok: true, result: { alias: "night-keeper", desired: "stopped" } });
   expect((await snapshot()).keepers[0].menu).toMatchObject([
     { action: "keeper.rename", enabled: false, reason: "Stopping" },
+    { action: "keeper.remote_control", enabled: false, reason: "Stopping" },
     { action: "keeper.restart", enabled: false, reason: "Stopping" }, { action: "keeper.stop", enabled: false, reason: "Stopping" }]);
   expect((await post("keeper.restart", { alias: "night-keeper" }, true)).body).toMatchObject({ ok: false, code: "target_active" });
   expect((await post("keeper.stop", { alias: "desk" }, true)).body).toMatchObject({ ok: false, code: "unknown_target" });
+});
+
+test("keeper.remote_control requires confirmation, fences alias/inbox/worker/generation/session/version, and rejects non-operator or replaced targets", async () => {
+  const { dataDir, root } = makeFixture();
+  const home = path.join(root, "home");
+  const bin = path.join(root, "bin");
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(bin, "claude"), "#!/bin/sh\n", { mode: 0o755 });
+  const env = { ...process.env, HOME: home, PATH: [bin, "/usr/bin", "/bin"].join(path.delimiter),
+    TALKING_STICK_DATA_DIR: dataDir, TT_SERVER_STATE_DIR: path.join(root, "state") };
+  const restoreEnv = Object.fromEntries(["HOME", "PATH", "TALKING_STICK_DATA_DIR", "TT_SERVER_STATE_DIR"].map(k => [k, process.env[k]]));
+  Object.assign(process.env, env);
+  cleanups.push(() => {
+    for (const [k, v] of Object.entries(restoreEnv)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  });
+  const paths = serverPaths(prepareServerRoot(dataDir, env).dir);
+  const store = new ServerStore(paths.database);
+  cleanups.push(() => store.close());
+  fs.writeFileSync(paths.lock, JSON.stringify({ pid: process.pid, process_started_at: getCurrentProcessStartedAt() }));
+  const AT = "2026-11-02T10:00:00.000Z";
+  store.addWorker({
+    worker_id: "keeper-alpha", harness: "claude", cwd: home,
+    permissions: { harness: "claude", mode: "default" }, env: [],
+    keeper: { alias: "alpha", remote_control: true }
+  }, "human:op", AT);
+  store.recordGeneration({
+    worker_id: "keeper-alpha", generation: 1, state: "idle", started_at: AT,
+    pid: 4242, pgid: 4242, process_started_at: "start-1", session_id: "sess-1", delivery_token_hash: null
+  });
+  store.recordKeeperRemote("keeper-alpha", "alpha", 1, AT, {
+    state: "on", remote_session_id: "rem-secret-1", remote_url: "https://remote.example/code/rem-secret-1", version: 1
+  });
+  const svc = new TalkingStickService({ dataDir, hostId: HOST, processLivenessChecker: () => "alive" });
+  cleanups.push(() => svc.close());
+  svc.registerKeeper({ alias: "alpha", agent_id: "claude:alpha", endpoint: {
+    transport: "claude_inbox", address: "alpha", secret: "secret-1", harness_session_id: "harness:sess-1",
+    host_id: HOST, pid: 4242, process_started_at: "start-1"
+  } });
+  const inbox = svc.listKeepers({ conversationTokens: true }).find(k => k.alias === "alpha")!.conversation_inbox!;
+  const declared = new Set(["keeper.remote_control"]);
+  const operatorActions = new PortalActions(dataDir, declared, Date.now, undefined, undefined, { agent_id: "human:op", process_metadata: {} });
+  const agentActions = new PortalActions(dataDir, declared, Date.now, undefined, undefined, { agent_id: "claude:other", process_metadata: {} });
+  cleanups.push(() => operatorActions.close());
+  cleanups.push(() => agentActions.close());
+
+  const args = {
+    alias: "alpha", mode: "off", worker_id: "keeper-alpha", generation: 1,
+    session_id: "sess-1", expected_version: 1, inbox
+  };
+  // Confirmation required.
+  expect(await operatorActions.run("keeper.remote_control", { request_id: "rc-1", args }))
+    .toMatchObject({ status: 409, body: { ok: false, code: "confirmation_required" } });
+  // Non-operator refused with 403.
+  expect(await agentActions.run("keeper.remote_control", { request_id: "rc-2", confirmed: true, args }))
+    .toMatchObject({ status: 403, body: { ok: false, code: "operator_only" } });
+  // Stale inbox token refused with 409 keeper_changed.
+  expect(await operatorActions.run("keeper.remote_control", {
+    request_id: "rc-3", confirmed: true, args: { ...args, inbox: "wrong-inbox-token" }
+  })).toMatchObject({ status: 409, body: { ok: false, code: "keeper_changed" } });
+  // Valid confirmed toggle succeeds with URL-free sanitized response and pending status.
+  const ok = await operatorActions.run("keeper.remote_control", { request_id: "rc-4", confirmed: true, args });
+  expect(ok).toMatchObject({
+    status: 200,
+    body: { ok: true, result: { alias: "alpha", worker_id: "keeper-alpha", generation: 1, desired_version: 2, remote_desired: false, remote: "pending" } }
+  });
+  expect(JSON.stringify(ok)).not.toContain("https://remote.example");
+  expect(JSON.stringify(ok)).not.toContain("rem-secret-1");
+  // Stale version fails on retry with fresh request_id.
+  const stale = await operatorActions.run("keeper.remote_control", { request_id: "rc-5", confirmed: true, args });
+  expect(stale).toMatchObject({ status: 409, body: { ok: false, code: "target_active" } });
+  expect(JSON.stringify(stale)).not.toContain("https://remote.example");
 });
 
 test("keeper.assign can require a room that still has no keeper and the registration that was shown", async () => {

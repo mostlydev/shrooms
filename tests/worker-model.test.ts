@@ -455,8 +455,9 @@ test("fencing catches worker incarnation recreation, busy workers, unproved defa
     endpoint: { harness_session_id: "harness:thr-keeper", host_id: HOST, pid: 1002, process_started_at: at, transport: "codex_queue", address: "thr-keeper", secret: "s" }
   });
   const portalSnap = buildPortalSnapshot(service, readServerSnapshot(dataDir), OPERATOR, new Date(), undefined, [{
-    worker_id: "keeper-ops", alias: "ops", harness: "codex", desired: "running", state: "idle",
-    hold_reason: null, restricted: true, remote: "off", remote_url: null, remote_title: null, registered: true
+    worker_id: "keeper-ops", alias: "ops", harness: "codex", desired: "running", desired_version: 0, state: "idle",
+    generation: 1, session_id: "ops-sess", hold_reason: null, restricted: true,
+    remote_desired: false, remote_supported: false, remote: "off", remote_url: null, remote_title: null, registered: true
   }]);
   const portalKeeper = portalSnap.keepers.find(k => k.alias === "ops")!;
   expect(portalKeeper.model.supported).toBe(true);
