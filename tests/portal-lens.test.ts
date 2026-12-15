@@ -2146,7 +2146,7 @@ test("lens fences late Check status across sequential applies, clears outcome on
   await harness.flush();
   expect(harness.clickFocus("model|apply|all")).toBe(true);
   await harness.flush();
-  expect(String(harness.ids.page!.textContent)).toContain("Unconfirmed model apply status");
+  expect(String(harness.ids.page!.textContent)).toContain("Unconfirmed model apply receipt");
   expect(harness.byFocus("model|select|member:r1:codex:1")!.value).toBe("gpt-beta");
 });
 
@@ -2206,4 +2206,108 @@ test("lens preserves incompatible staged effort on group model change until expl
   await harness.flush();
   expect(harness.byFocus("model|apply|all")!.disabled).toBe(false);
   expect(harness.byFocus("model|apply|all")!.textContent).toBe("Apply to 2");
+});
+
+test("lens rejects missing and crossed receipt IDs on apply, automatic follow-up, and manual result checks", async () => {
+  const m1 = makeWorkerModel({ worker_id: "w-1", fence: "111111111111111111111111" });
+  const confA = "1111222233334444";
+  const confOther = "9999888877776666";
+  let applyMode: "missing_id" | "crossed_id" | "valid_queued" = "missing_id";
+  let resultMode: "missing_id" | "crossed_id" | "valid_applied" = "missing_id";
+
+  const harness = createLensModelHarness({
+    rooms: [{
+      id: "r1",
+      name: "alpha",
+      state: "open",
+      agents: [{ id: "codex:1", harness: "codex", state: "idle", worker_id: "w-1", model: m1 }]
+    }],
+    act: async (name) => {
+      if (name === "models.preview") {
+        return { ok: true, result: { confirmation: confA, targets: [{ worker: "w-1", reason: null, timing: "next_turn" }] } };
+      }
+      if (name === "models.apply") {
+        if (applyMode === "missing_id") {
+          return { ok: true, result: { results: [{ worker: "w-1", status: "queued", error: null }] } };
+        }
+        if (applyMode === "crossed_id") {
+          return { ok: true, result: { id: confOther, results: [{ worker: "w-1", status: "queued", error: null }] } };
+        }
+        return { ok: true, result: { id: confA, results: [{ worker: "w-1", status: "queued", error: null }] } };
+      }
+      if (name === "models.result") {
+        if (resultMode === "missing_id") {
+          return { ok: true, result: { results: [{ worker: "w-1", status: "superseded", error: null }] } };
+        }
+        if (resultMode === "crossed_id") {
+          return { ok: true, result: { id: confOther, results: [{ worker: "w-1", status: "superseded", error: null }] } };
+        }
+        return { ok: true, result: { id: confA, results: [{ worker: "w-1", status: "applied", error: null }] } };
+      }
+      return { ok: true };
+    }
+  });
+
+  (harness.ids.models!.listeners as { click: () => void }).click();
+  harness.selectValue("model|select|member:r1:codex:1", "gpt-beta");
+  await harness.flush();
+
+  // 1. Missing result.id on models.apply: preserves staged edit, zero models.result calls!
+  expect(harness.clickFocus("model|apply|all")).toBe(true);
+  await harness.flush();
+  expect(harness.calls.filter(c => c.name === "models.result")).toHaveLength(0);
+  expect(harness.byFocus("model|select|member:r1:codex:1")!.value).toBe("gpt-beta");
+  expect(String(harness.ids.page!.textContent)).toContain("Unconfirmed model apply receipt");
+  expect(harness.byFocus("model|apply|all")!.disabled).toBe(true);
+
+  // 2. Crossed result.id on models.apply: preserves staged edit, zero models.result calls!
+  applyMode = "crossed_id";
+  expect(harness.clickFocus("model|refresh-preview|all")).toBe(true);
+  await harness.flush();
+  expect(harness.clickFocus("model|apply|all")).toBe(true);
+  await harness.flush();
+  expect(harness.calls.filter(c => c.name === "models.result")).toHaveLength(0);
+  expect(harness.byFocus("model|select|member:r1:codex:1")!.value).toBe("gpt-beta");
+  expect(String(harness.ids.page!.textContent)).toContain("Unconfirmed model apply receipt");
+
+  // 3. Valid apply (queued) + missing result.id on automatic models.result follow-up:
+  //    preserves last proven "Queued (next turn)" status!
+  applyMode = "valid_queued";
+  resultMode = "missing_id";
+  expect(harness.clickFocus("model|refresh-preview|all")).toBe(true);
+  await harness.flush();
+  expect(harness.clickFocus("model|apply|all")).toBe(true);
+  await harness.flush();
+  expect(harness.calls.filter(c => c.name === "models.result")).toHaveLength(1);
+  expect(harness.calls.filter(c => c.name === "models.result")[0]?.args).toEqual({ confirmation: confA });
+  expect(String(harness.ids.page!.textContent)).toContain("Queued (next turn)");
+  expect(String(harness.ids.page!.textContent)).not.toContain("Superseded");
+  expect(harness.byFocus("model|select|member:r1:codex:1")!.value).toBe("__keep__");
+
+  // 4. Manual Check status with missing result.id: preserves last proven "Queued (next turn)" status!
+  expect(harness.clickFocus("model|check|member:r1:codex:1")).toBe(true);
+  await harness.flush();
+  expect(String(harness.ids.page!.textContent)).toContain("Queued (next turn)");
+  expect(String(harness.ids.page!.textContent)).not.toContain("Superseded");
+
+  // 5. Manual Check status with crossed result.id: preserves last proven "Queued (next turn)" status!
+  resultMode = "crossed_id";
+  expect(harness.clickFocus("model|check|member:r1:codex:1")).toBe(true);
+  await harness.flush();
+  expect(String(harness.ids.page!.textContent)).toContain("Queued (next turn)");
+  expect(String(harness.ids.page!.textContent)).not.toContain("Superseded");
+
+  // 6. Valid apply + crossed result.id on automatic follow-up: preserves last proven "Queued (next turn)"!
+  harness.selectValue("model|effort|member:r1:codex:1", "high");
+  await harness.flush();
+  expect(harness.clickFocus("model|apply|all")).toBe(true);
+  await harness.flush();
+  expect(String(harness.ids.page!.textContent)).toContain("Queued (next turn)");
+  expect(String(harness.ids.page!.textContent)).not.toContain("Superseded");
+
+  // 7. Manual Check status with exact matching result.id finally transitions to Applied!
+  resultMode = "valid_applied";
+  expect(harness.clickFocus("model|check|member:r1:codex:1")).toBe(true);
+  await harness.flush();
+  expect(String(harness.ids.page!.textContent)).toContain("Applied");
 });

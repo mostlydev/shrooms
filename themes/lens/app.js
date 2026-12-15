@@ -833,8 +833,9 @@
 
   function extractWorkerReceipt(answer, workerId, expectedReceiptId) {
     if (!answer || !answer.ok || !answer.result || !Array.isArray(answer.result.results)) return null;
+    if (typeof expectedReceiptId !== "string" || !expectedReceiptId) return null;
     const answerId = typeof answer.result.id === "string" ? answer.result.id : "";
-    if (expectedReceiptId && answerId && answerId !== expectedReceiptId) return null;
+    if (!answerId || answerId !== expectedReceiptId) return null;
     const row = answer.result.results.find(entry => entry && entry.worker === workerId) || null;
     if (!row) return null;
     return {
@@ -1324,9 +1325,13 @@
           recordFailure((answer && (answer.message || answer.code)) || "Model apply failed.", "failed", null);
           return;
         }
-        let receipt = extractWorkerReceipt(answer, live.workerId, "");
-        const expectedReceiptId = (receipt && receipt.id) || preview.confirmation;
-        if (receipt && (receipt.status === "queued" || receipt.status === "applying") && expectedReceiptId && hasResultAction) {
+        const expectedReceiptId = preview.confirmation;
+        let receipt = extractWorkerReceipt(answer, live.workerId, expectedReceiptId);
+        if (!receipt || !KNOWN_RESULT_STATUSES.has(receipt.status)) {
+          recordFailure("Unconfirmed model apply receipt — staged edit preserved.", "failed", null);
+          return;
+        }
+        if ((receipt.status === "queued" || receipt.status === "applying") && hasResultAction) {
           try {
             const checked = await portal.act("models.result", { confirmation: expectedReceiptId }, {});
             if (checked && checked.code === "theme_changed") {
@@ -1337,18 +1342,14 @@
             const tracked = extractWorkerReceipt(checked, live.workerId, expectedReceiptId);
             if (tracked && KNOWN_RESULT_STATUSES.has(tracked.status)) receipt = tracked;
           } catch {
-            // Keep the apply receipt if follow-up result check fails.
+            // Keep the last proven apply receipt if follow-up result check fails.
           }
         }
         if (!stillOwned()) return;
-        if (!receipt || !KNOWN_RESULT_STATUSES.has(receipt.status)) {
-          recordFailure("Unconfirmed model apply status — staged edit preserved.", "failed", expectedReceiptId || null);
-          return;
-        }
         if (!ACCEPTED_APPLY_STATUSES.has(receipt.status)) {
           const msg = receipt.error
             || (receipt.status === "superseded" ? "Model change was superseded." : "Model change failed.");
-          recordFailure(msg, receipt.status, receipt.id || expectedReceiptId || null);
+          recordFailure(msg, receipt.status, expectedReceiptId);
           return;
         }
         draft.model = undefined;
@@ -1365,7 +1366,7 @@
           ...expectedIdentity,
           status: receipt.status,
           timing: preview.timing || null,
-          receiptId: receipt.id || expectedReceiptId,
+          receiptId: expectedReceiptId,
           error: ""
         };
         if (receipt.status === "applied") appliedCount += 1;
