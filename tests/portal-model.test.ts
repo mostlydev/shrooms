@@ -1607,3 +1607,70 @@ test("G59 truthful pairing: never infers external or running for lost, ended, or
   expect(unlinked.has("w-dup-1")).toBe(true);
   expect(unlinked.has("w-dup-2")).toBe(true);
 });
+
+test("G59 PR-A: bidirectional uniqueness rejects duplicate seats in both orders and checks local host and normalized harness", () => {
+  for (const seats of [["claude:paired01", "claude:alias02"], ["claude:alias02", "claude:paired01"]] as const) {
+    const { service, dataDir, makeRoomFolder } = fixture();
+    const roomA = makeRoomFolder("alpha");
+    let roomIdA = "";
+    for (const [idx, agentId] of seats.entries()) {
+      const joined = service.joinPath({
+        context_path: roomA,
+        agent_id: agentId,
+        process_metadata: {
+          ...member("claude-paired", 201),
+          harness_name: idx === 0 ? "claude" : " Claude ",
+          display_name: "claude"
+        }
+      });
+      roomIdA = joined.room_id;
+    }
+    // A remote-host member with identical session/pid must not collide with a single local worker pair.
+    const roomB = makeRoomFolder("beta");
+    const joinedB = service.joinPath({
+      context_path: roomB,
+      agent_id: "claude:local001",
+      process_metadata: { ...member("claude-local", 202), harness_name: "claude", display_name: "claude" }
+    });
+    service.joinPath({
+      context_path: roomB,
+      agent_id: "claude:remote01",
+      process_metadata: {
+        ...member("claude-local", 202),
+        harness_name: "claude",
+        harness_host_id: "other-host",
+        host_id: "other-host",
+        display_name: "claude"
+      }
+    });
+
+    const store = new ServerStore(serverPaths(prepareServerRoot(dataDir).dir).database);
+    cleanup.push(() => store.close());
+    store.addWorker({ worker_id: "w-paired", harness: "claude", cwd: roomA, permissions: { harness: "claude", mode: "default" }, env: [] }, OPERATOR, AT);
+    store.recordGeneration({
+      worker_id: "w-paired", generation: 1, pid: 201, process_started_at: AT, pgid: 201,
+      session_id: "claude-paired", state: "idle", started_at: AT
+    });
+    store.addWorker({ worker_id: "w-local", harness: "claude", cwd: roomB, permissions: { harness: "claude", mode: "default" }, env: [] }, OPERATOR, AT);
+    store.recordGeneration({
+      worker_id: "w-local", generation: 1, pid: 202, process_started_at: AT, pgid: 202,
+      session_id: "claude-local", state: "idle", started_at: AT
+    });
+
+    const snapshot = buildPortalSnapshot(service, { kind: "ready", daemon: "running", workers: readServerWorkers(store.db) }, OPERATOR, new Date(AT));
+    const alpha = snapshot.rooms.find(entry => entry.id === roomIdA)!;
+    for (const agentId of seats) {
+      const seat = alpha.agents.find(agent => agent.id === agentId)!;
+      expect(seat.pairing).toBe("unlinked");
+      expect(seat.worker_id).toBeNull();
+      expect(seat.menu).toEqual([]);
+      expect(seat.model?.unsupported_reason).toBe("Worker link unavailable");
+    }
+    expect(alpha.management_workers.map(w => w.id)).toContain("w-paired");
+
+    // In room B, the local seat pairs cleanly with w-local while the remote-host seat does not claim it.
+    const beta = snapshot.rooms.find(entry => entry.id === joinedB.room_id)!;
+    expect(beta.agents.find(a => a.id === "claude:local001")).toMatchObject({ pairing: "paired", worker_id: "w-local" });
+    expect(beta.agents.find(a => a.id === "claude:remote01")?.worker_id).toBeNull();
+  }
+});

@@ -11358,13 +11358,31 @@ test("G59 PR-A: compact 2-row room panel with 4 stable tabs, highlight-only clic
   expect(t.byKey("tab-goals")!.textContent).toBe("Goals2");
   expect(t.byKey("tab-notices")!.textContent).toContain("Notices");
 
-  // Draft preserved across tabs & highlight-only clicks.
+  // Draft, scroll, and expanded reading state preserved across highlight-only clicks and deselect.
   const compose = t.dom.byId.get("compose-body")!;
   compose.value = "keep draft";
   for (const fn of compose.listeners.input ?? []) fn({});
+  await t.click(t.byKey("reader-expand")!);
+  expect(t.byKey("reader-expand")!.textContent).toBe("Restore");
+  expect(t.dom.byId.get("sheet")!.classList.contains("reading")).toBe(true);
+  const sheetBody = t.dom.byId.get("sheet-body")!;
+  sheetBody.scrollTop = 48;
   await t.click(t.byKey("member:claude:1a2b9f00")!);
+  expect(t.byKey("reader-expand")!.textContent).toBe("Restore");
+  expect(t.dom.byId.get("sheet")!.classList.contains("reading")).toBe(true);
   expect(compose.value).toBe("keep draft");
-  expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("detail"))).toHaveLength(0);
+  expect(sheetBody.scrollTop).toBe(48);
+  expect(findAll([sheetBody], hasClass("detail"))).toHaveLength(0);
+  // Deselecting preserves expanded state, scroll, and draft too.
+  await t.click(t.byKey("member:claude:1a2b9f00")!);
+  expect(t.byKey("reader-expand")!.textContent).toBe("Restore");
+  expect(t.dom.byId.get("sheet")!.classList.contains("reading")).toBe(true);
+  expect(compose.value).toBe("keep draft");
+  expect(sheetBody.scrollTop).toBe(48);
+  // Select once more so orb selection carries over into Members tab check below.
+  await t.click(t.byKey("member:claude:1a2b9f00")!);
+  expect(t.byKey("reader-expand")!.textContent).toBe("Restore");
+  expect(findAll([sheetBody], hasClass("detail"))).toHaveLength(0);
 
   // Goals tab swaps in place and renders BOTH shared and local open goals.
   await t.click(t.byKey("tab-goals")!);

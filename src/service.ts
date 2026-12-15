@@ -988,6 +988,10 @@ export class TalkingStickService {
   getDataDir(): string {
     return this.dataDir;
   }
+
+  getHostId(): string {
+    return this.hostId;
+  }
   private readonly wakeTransport: WakeTransport | null;
   private readonly nativeWakeTransport: NativeWakeTransport | null;
   private readonly keeperSessionProof: KeeperSessionProofVerifier;

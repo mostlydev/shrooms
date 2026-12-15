@@ -302,6 +302,68 @@ function inviteMenu(read: GetRoomStateResult, move: string | undefined, server: 
   }) }];
 }
 
+function normalizeHarness(value: string | null | undefined): string {
+  return value?.trim().toLowerCase() ?? "";
+}
+
+function workerPairingKey(worker: ServerWorkerStatus, localHost: string): string | null {
+  if (worker.keeper) return null;
+  const generation = worker.generation;
+  const startedAt = worker.generation_process_started_at?.trim();
+  const harness = normalizeHarness(worker.harness);
+  if (!harness || !generation || generation.ended_at !== null || !generation.session_id || generation.pid === null || !startedAt) {
+    return null;
+  }
+  return JSON.stringify([localHost, harness, `harness:${generation.session_id}`, generation.pid, startedAt]);
+}
+
+function memberPairingKey(member: RoomMember, localHost: string): string | null {
+  if (human(member) || member.process_liveness !== "alive") return null;
+  const startedAt = member.harness_process_started_at?.trim();
+  const harness = normalizeHarness(member.harness_name);
+  if (!harness || member.harness_host_id !== localHost || !member.harness_session_id || member.harness_pid === null || !startedAt) {
+    return null;
+  }
+  return JSON.stringify([member.harness_host_id, harness, member.harness_session_id, member.harness_pid, startedAt]);
+}
+
+function pairRoomWorkersBidirectionally(
+  records: readonly ServerWorkerStatus[],
+  members: readonly RoomMember[],
+  routedByWorkerId: ReadonlyMap<string, RoutedWorker>,
+  localHost: string
+): { workerByAgent: Map<string, RoutedWorker>; ambiguousAgents: Set<string> } {
+  const workersByKey = new Map<string, ServerWorkerStatus[]>();
+  for (const worker of records) {
+    const key = workerPairingKey(worker, localHost);
+    if (!key) continue;
+    const bucket = workersByKey.get(key);
+    if (bucket) bucket.push(worker);
+    else workersByKey.set(key, [worker]);
+  }
+  const membersByKey = new Map<string, RoomMember[]>();
+  for (const member of members) {
+    const key = memberPairingKey(member, localHost);
+    if (!key) continue;
+    const bucket = membersByKey.get(key);
+    if (bucket) bucket.push(member);
+    else membersByKey.set(key, [member]);
+  }
+  const workerByAgent = new Map<string, RoutedWorker>();
+  const ambiguousAgents = new Set<string>();
+  for (const [key, matchingWorkers] of workersByKey) {
+    const matchingMembers = membersByKey.get(key) ?? [];
+    if (matchingWorkers.length === 1 && matchingMembers.length === 1) {
+      const routedWorker = routedByWorkerId.get(matchingWorkers[0]!.worker_id);
+      if (routedWorker) workerByAgent.set(matchingMembers[0]!.agent_id, routedWorker);
+    } else if (matchingMembers.length > 0) {
+      // Reject ambiguous duplicates in either direction: neither worker controls nor guessed external.
+      for (const member of matchingMembers) ambiguousAgents.add(member.agent_id);
+    }
+  }
+  return { workerByAgent, ambiguousAgents };
+}
+
 function buildRoomData(service: TalkingStickService, server: ServerSnapshot, availability: InviteAvailability, now: Date) {
   const roster = service.listRooms({ read_only: true }).rooms.map(room => ({
     ...service.getRoomState({ room_id: room.room_id, read_only: true }),
@@ -323,25 +385,29 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
       return { room_path: match.room_path, room_id: match.room?.room_id ?? null };
     }
   }).workers;
-  const workersByRoom = new Map<string, Map<string, RoutedWorker | null>>();
-  for (const worker of routed) {
-    if (!worker.room_id || !worker.agent_id) continue;
-    const group = workersByRoom.get(worker.room_id) ?? new Map<string, RoutedWorker | null>();
-    // Reject ambiguous duplicates: if two workers claim the same (room_id, agent_id), pair neither.
-    group.set(worker.agent_id, group.has(worker.agent_id) ? null : worker);
-    workersByRoom.set(worker.room_id, group);
-  }
+  const routedByWorkerId = new Map(routed.map(worker => [worker.worker_id, worker]));
+  const localHost = service.getHostId();
   const resolve = roomResolver(context_path => service.peekRoomForPath({ context_path }));
   const foreignWorkerRecords = server.kind === "ready" ? getForeignHostedWorkers(server) : null;
   const rooms = roster.map(read => {
     const room = read.room;
     const name = roomShortName(room);
-    const roomWorkerMap = workersByRoom.get(room.room_id) ?? new Map();
-    const agents = roomAgents(read, roomWorkerMap);
-    const roomWorkers = routed.filter(worker => worker.room_id === room.room_id);
     const records = server.kind === "ready"
       ? server.workers.filter(worker => workerBelongsToRoom(worker.cwd, room.canonical_path, resolve)) : [];
     const recordsById = new Map(records.map(worker => [worker.worker_id, worker]));
+    const candidateWorkers = [...records];
+    if (server.kind === "ready") {
+      for (const worker of server.workers) {
+        if (worker.keeper || recordsById.has(worker.worker_id)) continue;
+        if (routedByWorkerId.get(worker.worker_id)?.room_id !== room.room_id) continue;
+        const ownedElsewhere = roster.some(other =>
+          other.room.room_id !== room.room_id && workerBelongsToRoom(worker.cwd, other.room.canonical_path, resolve));
+        if (!ownedElsewhere) candidateWorkers.push(worker);
+      }
+    }
+    const { workerByAgent: roomWorkerMap, ambiguousAgents } = pairRoomWorkersBidirectionally(candidateWorkers, read.members, routedByWorkerId, localHost);
+    const agents = roomAgents(read, roomWorkerMap);
+    const roomWorkers = routed.filter(worker => worker.room_id === room.room_id);
     const foreignHosted = foreignWorkerRecords !== null
       ? resolveForeignHostedMembers(service.inspectForeignHostedCandidates(room.room_id), foreignWorkerRecords, room.canonical_path, resolve)
       : new Map();
@@ -386,7 +452,7 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
           };
         }
       }
-      const ambiguous = roomWorkerMap.has(agent.id) && roomWorkerMap.get(agent.id) === null;
+      const ambiguous = ambiguousAgents.has(agent.id);
       const provenExternal = Boolean(!workersUnavailable && !ambiguous && member && live(member) && !service.isManagedRoomMember(member));
       const menu = !ambiguous && member && !service.isManagedRoomMember(member)
         ? [menuItem("member.remove", { room_id: room.room_id, agent_id: member.agent_id, joined_at: member.joined_at },

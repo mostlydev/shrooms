@@ -3853,7 +3853,6 @@
   }
 
   function selectMember(memberId) {
-    ui.reading = null;
     var selecting = ui.memberId !== memberId;
     ui.memberId = selecting ? memberId : null;
     render();
