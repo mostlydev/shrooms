@@ -3,13 +3,14 @@ import fs from "node:fs";
 import type { TalkingStickCommands } from "../commands.js";
 import { isProtocolError, ProtocolError } from "../errors.js";
 import type { DerivedIdentity } from "../identity.js";
-import { acquireLaunchLock } from "../launch-record.js";
-import type { RoomDownProgress } from "../room-down.js";
+import { acquireLaunchLock, LaunchLockBusyError } from "../launch-record.js";
+import type { RoomDownProgress, StopFence } from "../room-down.js";
 import { readServerSnapshot } from "../server/snapshot.js";
-import { previewKickStop, type StopFence } from "../cli/kick-stop.js";
+import { previewKickStop } from "../cli/kick-stop.js";
 import { finishRoomDown } from "../cli/room-down.js";
 
 const TIMEOUT = 600_000;
+const CLOSE_TIMEOUT_MS = 2_000;
 type Plan = ReturnType<TalkingStickCommands["roomDownPlan"]>;
 
 function conflict(message: string): never {
@@ -28,6 +29,13 @@ function prepare(commands: TalkingStickCommands, dataDir: string, actor: string,
   }
   const folder = canonical(plan.path);
   if (!folder) conflict("Room folder unavailable. Check the room before stopping.");
+  if (plan.owner === actor || plan.members.some(member => member.agent === actor)) {
+    conflict("Release the stick before stopping this room.");
+  }
+  if (plan.owner?.startsWith("human:") ||
+      plan.members.some(member => member.agent.startsWith("human:") || member.session_kind === "human_guardian")) {
+    conflict("Another human session is active in this room. Wait for them to leave or release the stick before stopping.");
+  }
   const census = readServerSnapshot(dataDir);
   if (census.kind !== "ready" && census.kind !== "none") conflict("Worker status unavailable. Check the server first.");
   const workers = (census.kind === "ready" ? census.workers : [])
@@ -38,7 +46,9 @@ function prepare(commands: TalkingStickCommands, dataDir: string, actor: string,
   const matched = new Set<string>();
   const members = plan.members.map(({ agent, endpoint, identity }) => {
     const pid = identity.harness_pid ?? identity.pid;
-    const candidates = workers.filter(w => w.generation && !w.generation.ended_at && w.generation.pid === pid);
+    const candidates = pid !== null
+      ? workers.filter(w => w.generation && !w.generation.ended_at && w.generation.pid === pid)
+      : [];
     const worker = candidates[0];
     if (endpoint || worker) {
       const generation = worker?.generation;
@@ -56,7 +66,7 @@ function prepare(commands: TalkingStickCommands, dataDir: string, actor: string,
     if (stop.affected_members.length || (endpoint && stop.method !== "server")) {
       conflict("A process is shared or its worker could not be verified. Check Members first.");
     }
-    fences.set(agent, { method: stop.method, ...(worker ? { worker: {
+    fences.set(agent, { method: stop.method, owner_path: folder, ...(worker ? { worker: {
       id: worker.worker_id, generation: worker.generation!.generation, version: worker.desired_version,
       created: worker.created_at, cwd: worker.cwd
     } } : {}) });
@@ -99,17 +109,33 @@ export class PortalShutdown {
   start(commands: TalkingStickCommands, id: string, confirmation: string) {
     const actor = this.actor();
     const { room } = commands.getRoomState({ room_id: id, read_only: true });
-    const release = acquireLaunchLock(this.dataDir, room.canonical_path);
-    let initial: RoomDownProgress;
-    let fences = new Map<string, StopFence>();
+    let release: () => void;
     try {
-      initial = commands.startRoomDown({ room_id: id, agent_id: actor, timeout_ms: TIMEOUT,
+      release = acquireLaunchLock(this.dataDir, room.canonical_path, { timeoutMs: 0 });
+    } catch (error) {
+      if (error instanceof LaunchLockBusyError) {
+        throw new ProtocolError("target_active", "This room is currently starting or stopping. Wait a moment and try again.");
+      }
+      throw error;
+    }
+    let initial: RoomDownProgress;
+    try {
+      // Gather external worker/process/realpath evidence under the launch lock
+      // before entering SQLite's write transaction, then recheck DB facts inside it.
+      const plan = commands.roomDownPlan(id, actor);
+      if (plan.path !== room.canonical_path) conflict("Room moved. Preview again.");
+      const prepared = prepare(commands, this.dataDir, actor, plan);
+      if (prepared.preview.confirmation !== confirmation) conflict("Room or workers changed. Preview again.");
+      const expectedPlan = JSON.stringify(plan);
+      initial = commands.startRoomDown({
+        room_id: id, agent_id: actor, timeout_ms: TIMEOUT,
         process_metadata: this.operator.process_metadata,
-        verify: plan => {
-          if (plan.path !== room.canonical_path) conflict("Room moved. Preview again.");
-          const next = prepare(commands, this.dataDir, actor, plan);
-          if (next.preview.confirmation !== confirmation) conflict("Room or workers changed. Preview again.");
-          fences = next.fences;
+        fenced: true,
+        verify: livePlan => {
+          if (livePlan.path !== room.canonical_path || JSON.stringify(livePlan) !== expectedPlan) {
+            conflict("Room or workers changed. Preview again.");
+          }
+          return prepared.fences;
         }
       });
     } finally { release(); }
@@ -120,8 +146,7 @@ export class PortalShutdown {
       // Failed wake delivery does not abandon collection. Missing reports time out normally.
       try { await commands.flushWakes(id); } catch { console.warn("Room stop wake failed", key); }
       await finishRoomDown({ commands }, room, actor, initial, undefined, this.operator.process_metadata, {
-        dataDir: this.dataDir, signal: this.abort.signal,
-        guard: member => fences.get(member.agent_id) ?? null
+        dataDir: this.dataDir, signal: this.abort.signal
       });
     };
     this.jobs.set(key, run().catch(error => {
@@ -132,8 +157,23 @@ export class PortalShutdown {
     return shutdownStatus(initial);
   }
 
-  async close() {
+  async close(timeoutMs = CLOSE_TIMEOUT_MS) {
     this.abort.abort();
-    await Promise.all(this.jobs.values());
+    const pending = [...this.jobs.values()];
+    if (!pending.length) return;
+    // Bound portal shutdown against a stuck wake or stop; any claimed stop stays
+    // owned by this PID so CLI recovery marks it unverified instead of replaying.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled(pending),
+        new Promise<void>(resolve => {
+          timer = setTimeout(resolve, timeoutMs);
+          timer.unref?.();
+        })
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 }

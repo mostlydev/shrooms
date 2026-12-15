@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { memberStopProof, type StopStatus } from "../room-down.js";
+import { memberStopProof, type StopFence, type StopStatus } from "../room-down.js";
 import { resolveDataDir } from "../config.js";
 import { createSystemHerdrRunner, listHerdrAgents, readPaneProcesses, runHerdrJson, type HerdrRunner } from "../herdr.js";
 import { proveMemberInPane, proveOpencodeV2MemberInPane } from "../launch-identity.js";
@@ -163,9 +163,17 @@ function prepareOwnedPane(member: RoomMember, roomPath: string, dataDir: string,
   } catch { return null; }
 }
 
-export interface StopFence {
-  worker?: { id: string; generation: number; created: string; version: number; cwd: string };
-  method: Method;
+export type { StopFence };
+
+function canonicalDirectory(folder: string): string | null {
+  try { return fs.realpathSync(folder); } catch { return null; }
+}
+
+function parseWorkerCwd(specJson: string): string | null {
+  try {
+    const cwd = (JSON.parse(specJson) as { cwd?: unknown }).cwd;
+    return typeof cwd === "string" && cwd.length > 0 ? cwd : null;
+  } catch { return null; }
 }
 
 function prepareKickStop(runtime: Pick<Runtime, "commands">, roomId: string, agentId: string, actor: string,
@@ -192,6 +200,9 @@ function prepareKickStop(runtime: Pick<Runtime, "commands">, roomId: string, age
     stop
   });
   const blocked = (reason: string, shared = false) => action("none", reason, async () => ({ status: "manual", detail: reason }), shared);
+  if (member.agent_id.startsWith("human:") || member.session_kind === "human_guardian") {
+    return blocked("Human sessions are never stopped automatically.");
+  }
   if (!ref || !live()) return blocked("No matching local process can be safely stopped.");
 
   const state = inspectServerState(dataDir);
@@ -220,11 +231,17 @@ function prepareKickStop(runtime: Pick<Runtime, "commands">, roomId: string, age
             g.delivery_token_hash !== deliveryTokenHash(endpoint.secret!)) return null;
         if (fence) {
           const pin = fence.worker;
+          const workerCwd = parseWorkerCwd(w.spec_json);
+          const roomReal = canonicalDirectory(evidence.canonical_path);
+          const workerReal = workerCwd ? canonicalDirectory(workerCwd) : null;
           if (!pin || pin.id !== workerId || pin.generation !== generationNumber || pin.created !== w.created_at ||
-              pin.version !== w.desired_version || pin.cwd !== JSON.parse(w.spec_json).cwd) return null;
+              pin.version !== w.desired_version || pin.cwd !== workerCwd ||
+              !roomReal || !workerReal || roomReal !== fence.owner_path || workerReal !== fence.owner_path) return null;
         }
         return { worker_id: workerId, generation: generationNumber, pid: ref.pid,
-          process_started_at: ref.process_started_at, desired_version: w.desired_version };
+          process_started_at: ref.process_started_at, desired_version: w.desired_version,
+          ...(fence?.worker ? { created_at: fence.worker.created, cwd: fence.worker.cwd,
+            owner_path: fence.owner_path, room_path: evidence.canonical_path } : {}) };
       } finally { db.close(); }
     };
     let expected: ReturnType<typeof latest>;
@@ -333,7 +350,7 @@ export async function kickAndStop(runtime: Runtime, identity: DerivedIdentity, i
 export async function stopRoomMember(runtime: Pick<Runtime, "commands">, roomId: string, agentId: string, actor: string,
   expected: KickMemberProof, serverAddress: string | null, attempt: string, dataDir?: string, fence?: StopFence): Promise<StopResult> {
   const inspector = createSystemProcessInspector({ cacheTtlMs: 0 });
-  const { member, managed } = runtime.commands.kickTarget(roomId, agentId);
+  const { member, managed, canonical_path } = runtime.commands.kickTarget(roomId, agentId);
   const harness = Boolean(member?.harness_name || expected.harness_session_id);
   const host = harness ? expected.harness_host_id : expected.host_id;
   const pid = harness ? expected.harness_pid : expected.pid;
@@ -350,6 +367,9 @@ export async function stopRoomMember(runtime: Pick<Runtime, "commands">, roomId:
     : member.host_id === host && member.pid === pid && member.process_started_at?.trim() === started);
   if (!sameProcess || (managed?.address ?? null) !== serverAddress) {
     return { status: "unverified", detail: "The recorded membership or process identity changed. Check it before stopping manually." };
+  }
+  if (fence && canonicalDirectory(canonical_path) !== fence.owner_path) {
+    return { status: "unverified", detail: "The room folder changed or is unavailable." };
   }
   const action = prepareKickStop(runtime, roomId, agentId, actor, inspector, "room_down", () => {
     const current = runtime.commands.getRoomDown(roomId);

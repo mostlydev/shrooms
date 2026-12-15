@@ -5,7 +5,7 @@ import { RoomMoveStore, type RoomMove, type RoomMovePlan } from "./room-move.js"
 import { readHeldDeliveries, type HeldDelivery } from "./held-delivery.js";
 import { registeredByProcess } from "./keeper-link.js";
 import { parseSetGoalId, RoomSetStore, validateRoomSetName, type RoomSet, type SaveRoomSetInput } from "./room-sets.js";
-import { memberStopProof, RoomDownStore, type ParkReport, type RoomDownProgress, type StopStatus } from "./room-down.js";
+import { isValidStopFence, memberStopProof, PORTAL_SHUTDOWN_ATTEMPT_PREFIX, RoomDownStore, type ParkReport, type RoomDownProgress, type StopFence, type StopStatus } from "./room-down.js";
 import { enableRoomHandoff, RoomHandoffStore, type RoomHandoffDeclarationChange, type RoomHandoffLogbook, type RoomHandoffPointer } from "./room-handoff.js";
 import type {
   CreateRoomInviteInput,
@@ -5275,7 +5275,8 @@ export class TalkingStickService {
     const previous = this.roomDown.progress(roomId);
     const members = targets.map(member => ({
       agent: member.agent_id, identity: memberStopProof(member),
-      endpoint: this.getNativeWakeEndpoint(roomId, member.agent_id, "server")?.address ?? null
+      endpoint: this.getNativeWakeEndpoint(roomId, member.agent_id, "server")?.address ?? null,
+      session_kind: member.session_kind ?? null
     })).sort((a, b) => a.agent.localeCompare(b.agent));
     return {
       id: roomId, path: room.canonical_path, owner: room.owner, turn: room.turn_id, lease: room.lease_id,
@@ -5291,7 +5292,7 @@ export class TalkingStickService {
   }
 
   startRoomDown(input: { room_id: string; agent_id: string; timeout_ms: number; handoff?: boolean; process_metadata?: ProcessMetadata;
-    verify?: (plan: ReturnType<TalkingStickService["roomDownPlan"]>) => void }): RoomDownProgress {
+    fenced?: boolean; verify?: (plan: ReturnType<TalkingStickService["roomDownPlan"]>) => ReadonlyMap<string, StopFence> | void }): RoomDownProgress {
     if (!Number.isSafeInteger(input.timeout_ms) || input.timeout_ms < 0 || input.timeout_ms > 86_400_000) {
       throw new ProtocolError("invalid_input", "The shutdown timeout must be between zero and 24 hours.");
     }
@@ -5302,9 +5303,16 @@ export class TalkingStickService {
       const keeperAlias = this.requireRoomLifecycleOperator(room_id, agent_id, input.process_metadata);
       const now = this.now();
       const targets = this.roomDownTargets(room, agent_id, now);
-      input.verify?.(this.describeRoomDown(room, targets));
+      const fences = input.verify?.(this.describeRoomDown(room, targets));
       if (this.roomDown.phase(room_id)) return this.roomDown.progress(room_id)!;
-      const attempt = randomUUID();
+      if (input.fenced) {
+        for (const member of targets) {
+          if (!isValidStopFence(fences?.get(member.agent_id))) {
+            throw new ProtocolError("stale_down_attempt", "Room or workers changed. Preview again.");
+          }
+        }
+      }
+      const attempt = input.fenced ? `${PORTAL_SHUTDOWN_ATTEMPT_PREFIX}${randomUUID()}` : randomUUID();
       this.roomDown.start({ attempt_id: attempt, room_id, actor: agent_id,
         started_at: now.toISOString(), deadline_at: this.expiresAt(now, input.timeout_ms) });
       const latest = this.roomHandoffPointer(room_id);
@@ -5322,7 +5330,16 @@ export class TalkingStickService {
         const body = `Room shutdown requested. Finish or checkpoint in-flight work, then run tt park --in ${room_id} --attempt ${attempt} with --git-state clean, dirty, or unknown, and one --unpushed per ref (use --unpushed none if there are no refs). Add --status or --next-action if helpful. Release the stick when ready. Do not claim a new turn.`;
         const seq = this.roomLifecycleEvent(room, agent_id, "down_requested", now, member.agent_id, body, keeperAlias);
         const serverAddress = this.getNativeWakeEndpoint(room_id, member.agent_id, "server")?.address ?? null;
-        this.roomDown.addMember(attempt, member.agent_id, { seq, identity: { ...memberStopProof(member), display_name: member.display_name }, serverAddress });
+        const stopFence = input.fenced ? fences!.get(member.agent_id)! : undefined;
+        this.roomDown.addMember(attempt, member.agent_id, {
+          seq,
+          identity: {
+            ...memberStopProof(member),
+            display_name: member.display_name,
+            ...(stopFence ? { stop_fence: stopFence } : {})
+          },
+          serverAddress
+        });
         this.queueStandbyWake(room_id, member.agent_id);
         this.queueNativeWake(room_id, member.agent_id, "message", agent_id, seq);
       }
