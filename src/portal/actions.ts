@@ -40,7 +40,7 @@ import type { RoomKeeperMoveFence } from "../types.js";
 import { createSystemWakeTransport } from "../wake.js";
 import { openKeeperSession, planKeeperOpen } from "../keeper-open.js";
 import { renameKeeper, tellRenamedKeeper } from "../keeper-rename.js";
-import { listServerKeepers, restartServerKeeper, startServerKeeper, stopServerKeeper } from "../keeper-server.js";
+import { listServerKeepers, normalizeKeeperStartModel, restartServerKeeper, startServerKeeper, stopServerKeeper } from "../keeper-server.js";
 
 const actionInfo = {
   "blocker.answer": false,
@@ -142,7 +142,7 @@ type ActionInput =
   | { name: "keeper.message"; args: { alias: string; body: string; inbox?: string } }
   | { name: "keeper.assign"; args: { room_id: string; alias: string | null; if_unassigned?: true; inbox?: string; move_fence?: RoomKeeperMoveFence } }
   | { name: "keeper.open"; args: { alias: string; harness: string } }
-  | { name: "keeper.start"; args: { alias: string; harness: "claude" | "codex"; full: boolean } }
+  | { name: "keeper.start"; args: { alias: string; harness: "claude" | "codex"; full: boolean; model?: string } }
   | { name: "keeper.restart" | "keeper.stop"; args: { alias: string } }
   | { name: "keeper.remove"; args: { alias: string; inbox?: string } }
   | { name: "keeper.rename"; args: { alias: string; new_alias: string; inbox?: string } }
@@ -511,13 +511,22 @@ function parseRequest(name: ActionName, value: unknown): Request {
       break;
     }
     case "keeper.start": {
-      const args = object(root.args, ["alias", "harness", "full"]);
+      const args = object(root.args, ["alias", "harness", "full", "model"]);
       if (args.harness !== undefined && args.harness !== "claude" && args.harness !== "codex")
         throw new ProtocolError("invalid_input", "Choose claude or codex.");
       if (args.full !== undefined && typeof args.full !== "boolean") {
         throw new ProtocolError("invalid_input", "When present, full must be true or false.");
       }
-      input = { name, args: { alias: string(args, "alias", 80), harness: args.harness ?? "claude", full: args.full === true } };
+      const model = normalizeKeeperStartModel(args.model);
+      input = {
+        name,
+        args: {
+          alias: string(args, "alias", 80),
+          harness: args.harness ?? "claude",
+          full: args.full === true,
+          ...(model !== undefined ? { model } : {})
+        }
+      };
       break;
     }
     case "keeper.restart":
@@ -1117,11 +1126,18 @@ export class PortalActions {
         const registered = commands.listKeepers().find(keeper => keeper.alias === name);
         const started = startServerKeeper(this.dataDir, {
           alias: input.args.alias, actor: this.operator.agent_id, harness: input.args.harness, full: input.args.full,
+          ...(input.args.model !== undefined ? { model: input.args.model } : {}),
           registration: registered ? { reachable: registered.reachable } : null,
           roomCovers: folder => commands.peekRoomForPath({ context_path: folder }).room !== null,
           now: () => new Date(this.now()).toISOString()
         });
-        return { alias: started.keeper.alias, harness: started.keeper.harness, status: started.status, restricted: started.keeper.restricted };
+        return {
+          alias: started.keeper.alias,
+          harness: started.keeper.harness,
+          status: started.status,
+          restricted: started.keeper.restricted,
+          ...(started.keeper.model ? { model: started.keeper.model } : {})
+        };
       }
       case "keeper.restart":
       case "keeper.stop": {

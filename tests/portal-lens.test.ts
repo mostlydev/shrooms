@@ -1086,3 +1086,131 @@ test("lens renders the bottom theme switcher, carries the open room and draft, a
   const busy = await bootLens(null, "Wait for the current action to finish before switching themes.");
   expect(String(busy.ids["theme-bar"]!.textContent)).toContain("Wait for the current action");
 });
+
+test("lens New keeper uses shared portal.js model picker: custom model, advisory suggestions, frozen retry payload, stale button refusal, and no model on keeper.open", async () => {
+  const createNode = (tag: string) => {
+    const node: Record<string, unknown> = {
+      tag, children: [] as unknown[], className: "", attrs: {} as Record<string, string>,
+      hidden: false, disabled: false, title: "", type: "", value: "", checked: false, id: "", _text: "",
+      listeners: {} as Record<string, Array<(event?: unknown) => void>>
+    };
+    node.classList = { add() {}, remove() {}, toggle() {} };
+    node.setAttribute = (k: string, v: string) => { (node.attrs as Record<string, string>)[k] = v; };
+    node.getAttribute = (k: string) => (node.attrs as Record<string, string>)[k];
+    node.focus = () => {};
+    node.appendChild = (child: unknown) => { (node.children as unknown[]).push(child); return child; };
+    node.addEventListener = (t: string, fn: (event?: unknown) => void) => {
+      const map = node.listeners as Record<string, Array<(event?: unknown) => void>>;
+      (map[t] = map[t] || []).push(fn);
+    };
+    Object.defineProperty(node, "textContent", {
+      get() {
+        const ch = node.children as Array<{ textContent: string }>;
+        return ch.length ? ch.map(c => c.textContent).join("") : String(node._text);
+      },
+      set(v: string) { node._text = String(v); node.children = []; }
+    });
+    return node;
+  };
+  const walk = (n: Record<string, unknown>): Array<Record<string, unknown>> =>
+    [n, ...((n.children as Array<Record<string, unknown>>) || []).flatMap(walk)];
+  const ids: Record<string, Record<string, unknown>> = {
+    standing: createNode("p"), status: createNode("p"), step: createNode("button"),
+    stand: createNode("button"), page: createNode("main"), "theme-bar": createNode("footer")
+  };
+  const requests: Array<{ name: string; args: Record<string, unknown>; options?: Record<string, unknown> }> = [];
+  let reply: Record<string, unknown> = { ok: false, retry: true, request_id: "lens-retry-1" };
+  let onChange: (s: unknown) => void = () => {};
+  const state = {
+    rooms: new Map(), archived_rooms: [], keepers: new Map(), needs: [], starting_keepers: [],
+    keeper_menu: [
+      { action: "keeper.start", label: "Start", choices: [
+        { args: { harness: "claude" }, label: "Start", enabled: true, model_choices: [{ id: "claude-opus-4-6", label: "Opus 4.6" }] },
+        { args: { harness: "codex" }, label: "Start Codex", enabled: true, model_choices: [] }
+      ] },
+      { action: "keeper.open", label: "New keeper", choices: [{ args: { harness: "claude" }, label: "Claude", enabled: true }] }
+    ]
+  };
+  const context = vm.createContext({
+    document: {
+      activeElement: null,
+      getElementById: (id: string) => ids[id] ?? null,
+      createElement: createNode,
+      addEventListener: () => {}
+    },
+    window: { confirm: () => true, addEventListener: () => {}, location: { search: "", pathname: "/", hash: "" }, history: { replaceState: () => {} } },
+    navigator: {},
+    Date, Map, Set, Array, Object, JSON, Promise, String, Number, Boolean, URLSearchParams, setTimeout, clearTimeout
+  });
+  context.window.document = context.document;
+  context.window.navigator = context.navigator;
+  vm.runInContext(fs.readFileSync(path.resolve("themes/portal.js"), "utf8"), context);
+  const sharedPortal = context.RoomsPortal as Record<string, unknown>;
+  context.RoomsPortal = {
+    ...sharedPortal,
+    actions: () => [{ name: "keeper.start", confirm: false }, { name: "keeper.open", confirm: false }],
+    act: async (name: string, args: Record<string, unknown>, options?: Record<string, unknown>) => {
+      requests.push({ name, args, options });
+      return reply;
+    },
+    connect: (handlers: { onChange: (s: unknown) => void }) => {
+      onChange = handlers.onChange;
+      return { state, messages: () => [], keeperMessages: () => [], loadMessages: async () => [], loadKeeperMessages: async () => [], closeKeeperMessages: () => {}, stop: () => {} };
+    }
+  };
+  context.window.RoomsPortal = context.RoomsPortal;
+  vm.runInContext(fs.readFileSync(path.join(themeDir, "labels.js"), "utf8"), context);
+  vm.runInContext(fs.readFileSync(path.join(themeDir, "app.js"), "utf8"), context);
+  onChange(state);
+  const flush = async () => { for (let i = 0; i < 4; i++) await new Promise(r => setImmediate(r)); };
+  const byFocus = (id: string) => walk(ids.page!).find(n => (n.attrs as Record<string, string>)["data-focus-id"] === id) ?? null;
+
+  // Open "How things stand" and then New keeper in Lens.
+  for (const fn of (ids.stand!.listeners as Record<string, Array<() => void>>).click ?? []) fn();
+  await flush();
+  const toggle = byFocus("keeper-open|toggle")!;
+  for (const fn of (toggle.listeners as Record<string, Array<() => void>>).click ?? []) fn();
+  await flush();
+  const name = byFocus("keeper-open|name")!;
+  const modelInput = byFocus("keeper-open|model")!;
+  const modelSelect = byFocus("keeper-open|model-select")!;
+  expect(modelSelect).not.toBeNull();
+  expect((modelInput.attrs as Record<string, string>)["aria-label"]).toBe("Keeper model (optional)");
+  expect((modelSelect.attrs as Record<string, string>)["aria-label"]).toBe("Suggested model (advisory)");
+  name.value = "lens-k";
+  for (const fn of (name.listeners as Record<string, Array<() => void>>).input ?? []) fn();
+  modelInput.value = "claude-custom-1";
+  for (const fn of (modelInput.listeners as Record<string, Array<() => void>>).input ?? []) fn();
+
+  // Stale button rejected after redraw.
+  const staleBtn = byFocus("keeper-open|start")!;
+  onChange(state);
+  await flush();
+  for (const fn of (staleBtn.listeners as Record<string, Array<() => void>>).click ?? []) fn();
+  await flush();
+  expect(requests).toHaveLength(0);
+
+  // Live Start sends custom model and freezes retry intent across redraws.
+  const startBtn = byFocus("keeper-open|start")!;
+  for (const fn of (startBtn.listeners as Record<string, Array<() => void>>).click ?? []) fn();
+  await flush();
+  expect(requests[0]).toEqual({ name: "keeper.start", args: { alias: "lens-k", full: false, model: "claude-custom-1" }, options: undefined });
+  onChange(state);
+  await flush();
+  reply = { ok: true, result: { alias: "lens-k", harness: "claude", status: "started", restricted: true, model: "claude-custom-1" }, request_id: "lens-retry-1" };
+  const retryBtn = byFocus("keeper-open|start")!;
+  for (const fn of (retryBtn.listeners as Record<string, Array<() => void>>).click ?? []) fn();
+  await flush();
+  expect(requests[1]).toEqual({ name: "keeper.start", args: { alias: "lens-k", full: false, model: "claude-custom-1" }, options: { requestId: "lens-retry-1" } });
+
+  // Start over + desktop keeper.open never sends model.
+  const overBtn = byFocus("keeper-open|start-over")!;
+  for (const fn of (overBtn.listeners as Record<string, Array<() => void>>).click ?? []) fn();
+  await flush();
+  expect(byFocus("keeper-open|model")?.value).toBe("claude-custom-1");
+  reply = { ok: true, result: { alias: "lens-k", harness: "claude", app: "Claude", opened: false, line: "paste" } };
+  const desktopBtn = byFocus("keeper-open|app:claude")!;
+  for (const fn of (desktopBtn.listeners as Record<string, Array<() => void>>).click ?? []) fn();
+  await flush();
+  expect(requests[2]).toEqual({ name: "keeper.open", args: { alias: "lens-k", harness: "claude" }, options: undefined });
+});

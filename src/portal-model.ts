@@ -24,7 +24,8 @@ import { agentLabel, checkHeadlessAgentAvailability, matchingServiceSearchPath, 
 import { LAUNCH_AGENTS, type LaunchAgent } from "./workspace-launch.js";
 import { ageMs, durationLabel } from "./server/worker-attention.js";
 import { keeperOpenChoices } from "./keeper-open.js";
-import { listServerKeepers, type ServerKeeper } from "./keeper-server.js";
+import { listServerKeepers, normalizeKeeperStartModel, type ServerKeeper } from "./keeper-server.js";
+import { catalogLabel } from "./server/adapters/catalog.js";
 
 export const PORTAL_API = 1 as const;
 
@@ -709,6 +710,25 @@ function ownKeeperMenu(keeper: { alias: string; harness: string; reachable: bool
       : "Its session cannot be reached, so only its registration is removed."));
 }
 
+function advisoryStartModels(server: ServerSnapshot, harness: "claude" | "codex"): Array<{ id: string; label: string }> {
+  if (server.kind !== "ready") return [];
+  const seen = new Map<string, string>();
+  for (const worker of server.workers) {
+    if (worker.harness !== harness) continue;
+    const model = worker.model;
+    if (!model || model.catalog?.refresh_status !== "fresh") continue;
+    for (const choice of model.choices) {
+      let id: string | undefined;
+      try { id = normalizeKeeperStartModel(choice.id); } catch { continue; }
+      if (!id || seen.has(id)) continue;
+      seen.set(id, catalogLabel(choice.label, id));
+    }
+  }
+  return [...seen.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([id, label]) => ({ id, label }));
+}
+
 export function buildPortalSnapshot(service: TalkingStickService | null, server: ServerSnapshot, operatorId: string, now: Date,
   availability: InviteAvailability = new Map(), serverKeepers: readonly ServerKeeper[] = []) {
   const serverRun = new Map(serverKeepers.map(keeper => [keeper.alias, keeper]));
@@ -798,11 +818,13 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
       // Offered first: the server starts the session and it registers itself. The desktop apps stay as the other way.
       { action: "keeper.start" as const, label: "Start", choices: [{
         args: { harness: "claude" }, label: "Start", enabled: serverUp,
-        reason: serverUp ? null : "The rooms server is not running", effect: "Runs Claude Code on the rooms server and registers itself"
+        reason: serverUp ? null : "The rooms server is not running", effect: "Runs Claude Code on the rooms server and registers itself",
+        model_choices: advisoryStartModels(server, "claude")
       }, {
         args: { harness: "codex" }, label: "Start Codex", enabled: serverUp && process.platform === "darwin",
         reason: !serverUp ? "The rooms server is not running" : process.platform !== "darwin" ? "Requires macOS isolation" : null,
-        effect: "Private Codex profile with operator sign-in. Read-only, no terminal or remote control."
+        effect: "Private Codex profile with operator sign-in. Read-only, no terminal or remote control.",
+        model_choices: advisoryStartModels(server, "codex")
       }] },
       { action: "keeper.open" as const, label: "New keeper", choices: keeperOpenChoices() }
     ],

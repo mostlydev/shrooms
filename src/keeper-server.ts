@@ -9,6 +9,7 @@ import { ProtocolError } from "./errors.js";
 import { readKeeperRegistrations, registeredByProcess, type KeeperProcess, type KeeperRegistration } from "./keeper-link.js";
 import { keeperOpenAlias, keeperRemoteTitle, planKeeperOpen } from "./keeper-open.js";
 import { StartProtocolError, type Harness, type WorkerSpec } from "./server/adapter.js";
+import { catalogId } from "./server/adapters/catalog.js";
 import { preflightWorkerExecutable } from "./server/executable.js";
 import { prepareServerRoot, workerStateDirectory } from "./server/root.js";
 import { hasUnrestrictedPermissions, readServerSnapshot } from "./server/snapshot.js";
@@ -44,6 +45,29 @@ export interface ServerKeeper {
   remote_url: string | null;
   /** The name the harness's session list is known to still show for it, when that is not its current name. */
   remote_title: string | null;
+  /** Requested starting model, or active override, when explicitly set. */
+  model?: string;
+}
+
+/** Validates an optional model ID for starting a server-run keeper. Omission returns undefined. */
+export function normalizeKeeperStartModel(raw: unknown): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string") {
+    throw new ProtocolError("invalid_input", "When present, model must be a string.");
+  }
+  if (!catalogId(raw) || /\s/.test(raw) || raw.startsWith("-")) {
+    throw new ProtocolError(
+      "invalid_input",
+      "Model ID must be a single non-empty token without whitespace, control characters, or a leading '-'."
+    );
+  }
+  return raw;
+}
+
+export function effectiveSpecModel(
+  spec: Pick<WorkerSpec, "model" | "model_override" | "model_override_reset">
+): string | null {
+  return spec.model_override_reset ? null : (spec.model_override ?? spec.model ?? null);
 }
 
 interface KeeperRow {
@@ -67,13 +91,15 @@ function view(row: KeeperRow, registeredAs: string | null): ServerKeeper | null 
   const answered = row.desired === "running" && row.generation !== null && row.remote_generation === row.generation;
   const remote = !spec.keeper.remote_control ? "off"
     : !answered ? "pending" : row.remote_error ? "unavailable" : row.remote_url ? "on" : "pending";
+  const model = effectiveSpecModel(spec);
   return {
     alias, harness: spec.harness, worker_id: row.worker_id, desired: row.desired, registered: registeredAs !== null,
     hold_reason: row.hold_reason, state: row.state,
     restricted: !hasUnrestrictedPermissions(spec.permissions),
     remote, remote_url: remote === "on" ? row.remote_url : null,
     remote_title: spec.keeper.remote_control && row.remote_url && row.remote_title && row.remote_title !== keeperRemoteTitle(alias)
-      ? row.remote_title : null
+      ? row.remote_title : null,
+    ...(model ? { model } : {})
   };
 }
 
@@ -193,6 +219,8 @@ export interface StartServerKeeperInput {
   full?: boolean;
   /** False starts it without the harness's remote access. */
   remote?: boolean;
+  /** Optional starting model ID. Omission keeps the harness default (or preserves an existing keeper's setting). */
+  model?: string;
   /** The alias's registered inbox, if any: whether its session is alive. */
   registration: { reachable: boolean } | null;
   /** This machine's id in the rooms database; the system's own by default. */
@@ -220,6 +248,7 @@ function privateProfile<T>(operation: () => T): T {
 export function startServerKeeper(dataDir: string, input: StartServerKeeperInput): { status: "started" | "resumed" | "running" | "sign_in_needed"; keeper: ServerKeeper } {
   const env = input.env ?? process.env;
   const alias = keeperOpenAlias(input.alias);
+  const requestedModel = normalizeKeeperStartModel(input.model);
   if (input.harness === "codex") {
     if (!input.actor.startsWith("human:")) throw new ProtocolError("operator_only", "Only an operator can start a Codex keeper.");
     if (input.full || input.remote) throw new ProtocolError("invalid_input", "Codex keepers do not support full access or remote control.");
@@ -232,22 +261,31 @@ export function startServerKeeper(dataDir: string, input: StartServerKeeperInput
   const store = openStore(dataDir, env);
   try {
     // One write from the check to the change, so the server cannot retire the record in between.
-    return store.transaction(() => startInStore(store, dataDir, input, env, alias, at));
+    return store.transaction(() => startInStore(store, dataDir, input, env, alias, requestedModel, at));
   } finally {
     store.close();
   }
 }
 
 function startInStore(store: ServerStore, dataDir: string, input: StartServerKeeperInput, env: NodeJS.ProcessEnv,
-  alias: string, at: string): { status: "started" | "resumed" | "running" | "sign_in_needed"; keeper: ServerKeeper } {
+  alias: string, requestedModel: string | undefined, at: string): { status: "started" | "resumed" | "running" | "sign_in_needed"; keeper: ServerKeeper } {
   {
     const where = here(dataDir, input.hostId);
     const existing = current(store, where, alias);
     if (existing) {
       if (existing.harness !== (input.harness ?? "claude"))
         throw new ProtocolError("keeper_alias_in_use", "That name already belongs to another harness.");
+      const existingSpec = JSON.parse(store.worker(existing.worker_id)!.spec_json) as WorkerSpec;
+      const storedModel = effectiveSpecModel(existingSpec);
+      if (requestedModel !== undefined && requestedModel !== storedModel) {
+        throw new ProtocolError(
+          "invalid_input",
+          `Keeper ${alias} already uses ${storedModel ? `model ${storedModel}` : "the harness default model"}. ` +
+          `Omit the model option to reuse it, or choose another keeper name.`
+        );
+      }
       if (existing.harness === "codex" && (existing.hold_reason === "auth_required" || existing.hold_reason === "wrong_auth_mode")) {
-        const profile = (JSON.parse(store.worker(existing.worker_id)!.spec_json) as WorkerSpec).keeper?.profile_id;
+        const profile = existingSpec.keeper?.profile_id;
         if (!profile) throw new ProtocolError("invalid_input", "Missing private profile.");
         if (privateProfile(() => inspectKeeperProfile(workerStateDirectory(prepareServerRoot(dataDir, env)), profile)).signInNeeded)
           return { status: "sign_in_needed", keeper: existing };
@@ -285,6 +323,7 @@ function startInStore(store: ServerStore, dataDir: string, input: StartServerKee
       const cwd = privateProfile(() => createKeeperProfile(state, profile));
       store.addWorker({ worker_id: workerId, harness: "codex", cwd, env: [],
         permissions: { harness: "codex", sandbox: "read-only", approval: "on-request" },
+        ...(requestedModel ? { model: requestedModel } : {}),
         keeper: { alias, profile_id: profile, remote_control: false } }, input.actor, at);
       store.hold(workerId, "auth_required", at);
       return { status: "sign_in_needed", keeper: current(store, where, alias)! };
@@ -301,6 +340,7 @@ function startInStore(store: ServerStore, dataDir: string, input: StartServerKee
       worker_id: workerId, harness: "claude", cwd: fs.realpathSync(folder),
       permissions: { harness: "claude", mode: input.full ? "bypassPermissions" : "default" },
       env: env.PATH ? [{ name: "PATH", from: "literal", value: env.PATH }] : [],
+      ...(requestedModel ? { model: requestedModel } : {}),
       keeper: { alias, remote_control: input.remote !== false }
     };
     preflightWorkerExecutable(spec);

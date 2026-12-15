@@ -1443,8 +1443,20 @@
 
   var KEEPER_ALIAS = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 
+  function invalidKeeperModel(value) {
+    if (!value) return "";
+    if (typeof value !== "string" || value.length > 256 || value.trim() !== value || /\s/.test(value)
+        || value.charAt(0) === "-" || /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(value)) {
+      return "Model ID must be a single token without spaces or a leading '-'";
+    }
+    return "";
+  }
+
   function hasKeeperNameDraft(view) {
-    return !view.intent && typeof view.alias === "string" && view.alias.length > 0;
+    return !view.intent && (
+      (typeof view.alias === "string" && view.alias.length > 0)
+      || (typeof view.model === "string" && view.model.length > 0)
+    );
   }
 
   // Both themes start a keeper the same way: a name, then Start or an app,
@@ -1471,6 +1483,10 @@
       return { key: choice.args.harness, server: false, harness: choice.args.harness, choice: choice, catalogue: openOffered };
     }));
     var assign = root.RoomsPortal.actions().find(function (action) { return action.name === "keeper.assign"; });
+    var pickerEpoch = (view._renderEpoch = (view._renderEpoch || 0) + 1);
+    function isStaleControl(el) {
+      return view._renderEpoch !== pickerEpoch || Boolean(el && el.isConnected === false);
+    }
     var intent = view.intent || null;
     // A streamed keeper is the one just asked for only if it is a new
     // registration under that name from the app that was chosen.
@@ -1485,6 +1501,7 @@
       }
       view.intent = intent = null;
       view.alias = "";
+      view.model = "";
     }
     // The rooms are offered to the registration that was shown, not to a later holder of the name.
     if (view.registered) {
@@ -1505,6 +1522,63 @@
     name.setAttribute("spellcheck", "false");
     if (retainFocus) retainFocus(name, "name");
     picker.appendChild(name);
+    var modelInput = null;
+    var modelSelect = null;
+    if (startMenu && startMenu.choices.length > 0) {
+      var modelWrap = doc.createElement("div");
+      modelWrap.className = "keeper-open-model";
+      var advisoryOptions = [];
+      var seenAdvisory = new Set();
+      startMenu.choices.forEach(function (startChoice) {
+        var list = Array.isArray(startChoice.model_choices) ? startChoice.model_choices : [];
+        var prefix = startChoice.args && startChoice.args.harness === "codex" ? "Codex" : "Claude";
+        list.forEach(function (entry) {
+          if (!entry || typeof entry.id !== "string" || !entry.id || invalidKeeperModel(entry.id)) return;
+          var dedupKey = prefix + ":" + entry.id;
+          if (seenAdvisory.has(dedupKey)) return;
+          seenAdvisory.add(dedupKey);
+          advisoryOptions.push({
+            id: entry.id,
+            label: prefix + " · " + (typeof entry.label === "string" && entry.label ? entry.label : entry.id)
+          });
+        });
+      });
+      var displayedModel = intent ? (intent.model || "") : (view.model || "");
+      if (advisoryOptions.length > 0) {
+        modelSelect = doc.createElement("select");
+        modelSelect.className = "keeper-open-model-select";
+        modelSelect.setAttribute("aria-label", "Suggested model (advisory)");
+        modelSelect.title = "Advisory suggestions from fresh same-harness catalogs; leave default or type any model ID below.";
+        var defaultOpt = doc.createElement("option");
+        defaultOpt.value = "";
+        defaultOpt.textContent = "Harness default (advisory suggestions)";
+        modelSelect.appendChild(defaultOpt);
+        advisoryOptions.forEach(function (item) {
+          var opt = doc.createElement("option");
+          opt.value = item.id;
+          opt.textContent = item.label;
+          modelSelect.appendChild(opt);
+        });
+        modelSelect.value = advisoryOptions.some(function (item) { return item.id === displayedModel; }) ? displayedModel : "";
+        modelSelect.disabled = Boolean(view.pending || intent);
+        if (retainFocus) retainFocus(modelSelect, "model-select");
+        modelWrap.appendChild(modelSelect);
+      }
+      modelInput = doc.createElement("input");
+      modelInput.type = "text";
+      modelInput.className = "keeper-open-model-input";
+      modelInput.placeholder = "model ID (optional · harness default)";
+      modelInput.value = displayedModel;
+      modelInput.maxLength = 256;
+      modelInput.disabled = Boolean(view.pending || intent);
+      modelInput.setAttribute("aria-label", "Keeper model (optional)");
+      modelInput.setAttribute("autocomplete", "off");
+      modelInput.setAttribute("spellcheck", "false");
+      modelInput.title = "Optional starting model ID for server-started keepers. Leave blank for the harness default.";
+      if (retainFocus) retainFocus(modelInput, "model");
+      modelWrap.appendChild(modelInput);
+      picker.appendChild(modelWrap);
+    }
     var choices = doc.createElement("div");
     choices.className = "keeper-open-choices";
     var status = doc.createElement("p");
@@ -1513,6 +1587,8 @@
     var buttons = [];
     var startEntry = null;
     function alias() { return String(name.value || "").trim().toLowerCase(); }
+    function rawModel() { return modelInput ? String(modelInput.value || "") : String(view.model || ""); }
+    function selectedModel() { return rawModel(); }
     function problem() {
       var value = alias();
       if (!offered) return "Starting keepers is not available.";
@@ -1521,25 +1597,54 @@
       if (state.keepers.has(value)) return value + " is already registered";
       return "";
     }
+    function modelProblem() {
+      if (intent) return "";
+      return invalidKeeperModel(rawModel());
+    }
     // Typing never redraws the picker, so the field keeps its caret.
     function refresh() {
       var blocked = !alias() || Boolean(problem()) || Boolean(view.pending) || !offered;
+      var badModel = Boolean(modelProblem());
       buttons.forEach(function (entry) {
         var repeat = Boolean(intent && intent.retry && intent.way === entry.way.key);
-        entry.button.disabled = blocked || !entry.way.catalogue || Boolean(entry.way.catalogue.confirm) ||
-          entry.choice.enabled !== true || Boolean(intent && !repeat);
+        entry.button.disabled = blocked || (entry.way.server && badModel) || !entry.way.catalogue
+          || Boolean(entry.way.catalogue.confirm) || entry.choice.enabled !== true || Boolean(intent && !repeat);
       });
       if (full) full.disabled = Boolean(view.pending || intent);
-      status.textContent = problem() || view.note || "";
+      if (modelInput) modelInput.disabled = Boolean(view.pending || intent);
+      if (modelSelect) modelSelect.disabled = Boolean(view.pending || intent);
+      status.textContent = problem() || modelProblem() || view.note || "";
       status.hidden = !status.textContent;
     }
     name.addEventListener("input", function () {
-      if (view.intent) return;
+      if (isStaleControl(name) || view.intent) return;
       view.alias = name.value;
       view.note = "";
       refresh();
     });
+    if (modelInput) {
+      modelInput.addEventListener("input", function () {
+        if (isStaleControl(modelInput) || view.intent) return;
+        view.model = modelInput.value;
+        if (modelSelect) {
+          var opts = Array.isArray(modelSelect.children) ? modelSelect.children : Array.from(modelSelect.options || []);
+          modelSelect.value = opts.some(function (opt) { return opt && opt.value === modelInput.value; }) ? modelInput.value : "";
+        }
+        view.note = "";
+        refresh();
+      });
+    }
+    if (modelSelect) {
+      modelSelect.addEventListener("change", function () {
+        if (isStaleControl(modelSelect) || view.intent) return;
+        view.model = modelSelect.value;
+        if (modelInput) modelInput.value = modelSelect.value;
+        view.note = "";
+        refresh();
+      });
+    }
     name.addEventListener("keydown", function (event) {
+      if (isStaleControl(name)) return;
       if (!event || event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
       if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || event.repeat) return;
       if (!startEntry || startEntry.button.disabled) return;
@@ -1571,23 +1676,29 @@
       if (retainFocus) retainFocus(button, way.server ? (harness === "codex" ? "start-codex" : "start") : "app:" + harness);
       var triggerWay = async function () {
         var held = view.intent || null;
-        // A repeat sends the same name, way and request id, so the portal answers
+        // A repeat sends the same name, way, model and request id, so the portal answers
         // for the first request and does not start or open a second session.
-        if (button.disabled || view.pending || (held && !(held.retry && held.way === way.key))) return;
+        if (isStaleControl(button) || button.disabled || view.pending || (held && !(held.retry && held.way === way.key))) return;
+        if (way.server && !held && modelProblem()) return;
         var wanted = held ? held.alias : alias();
         var wantFull = harness === "claude" && (held ? Boolean(held.full) : Boolean(view.full));
+        var wantModel = way.server ? (held ? (held.model || null) : (selectedModel() || null)) : null;
         var options = held ? { requestId: held.id } : undefined;
         view.pending = true;
         view.registered = null;
         view.note = way.server ? "Starting " + wanted + " on the server…" : "Opening " + choice.label + "…";
         redraw();
         try {
+          var startArgs = harness === "codex"
+            ? { alias: wanted, harness: harness, full: false }
+            : { alias: wanted, full: wantFull };
+          if (wantModel) startArgs.model = wantModel;
           var answer = way.server
-            ? await root.RoomsPortal.act("keeper.start", harness === "codex" ? { alias: wanted, harness: harness, full: false } : { alias: wanted, full: wantFull }, options)
+            ? await root.RoomsPortal.act("keeper.start", startArgs, options)
             : await root.RoomsPortal.act("keeper.open", { alias: wanted, harness: harness }, options);
           if (answer.code === "theme_changed") return;
           if (answer.ok && answer.result) {
-            view.intent = { alias: answer.result.alias, harness: harness, way: way.key, full: wantFull, id: answer.request_id || null, retry: false,
+            view.intent = { alias: answer.result.alias, harness: harness, way: way.key, full: wantFull, model: wantModel, id: answer.request_id || null, retry: false,
               setup: answer.result.status === "sign_in_needed",
               line: way.server || answer.result.opened ? null : answer.result.line };
             view.note = way.server && answer.result.status === "sign_in_needed"
@@ -1597,7 +1708,7 @@
                 ? "Press Enter in the new " + answer.result.app + " session"
                 : "Paste this into a new session outside every room";
           } else if (answer.retry && answer.request_id) {
-            view.intent = { alias: wanted, harness: harness, way: way.key, full: wantFull, id: answer.request_id, retry: true, line: null };
+            view.intent = { alias: wanted, harness: harness, way: way.key, full: wantFull, model: wantModel, id: answer.request_id, retry: true, line: null };
             view.note = way.server ? "Outcome unknown · retry the same request or start over"
               : "Outcome unknown · check the app, then retry the same request or start over";
           } else {
@@ -1605,7 +1716,7 @@
             view.note = answer.message || "The keeper could not be started.";
           }
         } catch (error) {
-          view.intent = { alias: wanted, harness: harness, way: way.key, full: wantFull, id: null, retry: false, line: null };
+          view.intent = { alias: wanted, harness: harness, way: way.key, full: wantFull, model: wantModel, id: null, retry: false, line: null };
           view.note = way.server ? "Not confirmed · check the keepers below, then start over"
             : "Not confirmed · check whether a session opened, then start over";
         } finally {
@@ -1624,7 +1735,7 @@
         full = doc.createElement("input");
         full.type = "checkbox";
         full.checked = intent ? Boolean(intent.full) : Boolean(view.full);
-        full.addEventListener("change", function () { if (!view.intent) view.full = full.checked; });
+        full.addEventListener("change", function () { if (!isStaleControl(full) && !view.intent) view.full = full.checked; });
         if (retainFocus) retainFocus(full, "full");
         full.setAttribute("aria-label", "Full access");
         access.appendChild(full);
@@ -1674,9 +1785,10 @@
         : "Stop waiting for " + intent.alias + ". A session that already opened is not closed.";
       if (retainFocus) retainFocus(over, "start-over");
       over.addEventListener("click", function () {
-        if (view.pending || !view.intent) return;
+        if (isStaleControl(over) || view.pending || !view.intent) return;
         dismissRetry(view.intent.id);
         view.alias = view.intent.alias;
+        view.model = view.intent.model || "";
         view.intent = null;
         view.note = "";
         redraw();

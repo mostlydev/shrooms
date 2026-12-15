@@ -15,7 +15,8 @@ import { createChatIdentity } from "../src/identity.js";
 import { getCurrentProcessStartedAt } from "../src/process-utils.js";
 import type { WorkerSpec } from "../src/server/adapter.js";
 import { acquireOwnerLock } from "../src/server/daemon.js";
-import { prepareServerRoot } from "../src/server/root.js";
+import { inspectKeeperProfile } from "../src/server/adapters/codex-keeper-profile.js";
+import { prepareServerRoot, workerStateDirectory } from "../src/server/root.js";
 import { serverPaths, systemProcessLiveness } from "../src/server/run.js";
 import { ServerStore } from "../src/server/state.js";
 import { TalkingStickService } from "../src/service.js";
@@ -406,5 +407,73 @@ describe("rooms keeper start, stop and list", () => {
     await expect(run(["keeper", "stop", "lead", "--full"])).rejects.toThrow("keeper stop takes no --full");
     await expect(serverKeeper(f.runtime, parseCommand(["keeper", "start"]), "start", undefined, [], shell)).rejects.toThrow("tt keeper start");
     expect(f.store.workers()).toEqual([]);
+  });
+
+  test("validates starting model before writes, persists through Codex sign-in, preserves on omission, and refuses mismatches under lock", async () => {
+    const f = setup();
+    const keepersStateDir = path.join(f.root, "state", "server", "workers");
+    // Invalid model IDs are rejected BEFORE creating any worker or private profile!
+    for (const bad of ["", " ", "gpt 5", " gpt-5", "gpt-5\n", "-bad", "--dangerously-skip", "gpt\u202e5", "x".repeat(257)]) {
+      expect(() => f.start("bad-claude", { model: bad }), JSON.stringify(bad)).toThrow(/Model ID/);
+      if (process.platform === "darwin") {
+        expect(() => f.start("bad-codex", { harness: "codex", remote: false, model: bad }), JSON.stringify(bad)).toThrow(/Model ID/);
+      }
+    }
+    expect(f.store.workers()).toEqual([]);
+    expect(fs.existsSync(keepersStateDir)).toBe(false);
+
+    // Claude keeper persists spec.model, returns keeper.model, preserves on omission, and refuses mismatch without suggesting live switching.
+    const c1 = f.start("desk", { model: "claude-opus-4-6" });
+    expect(c1.status).toBe("started");
+    expect(c1.keeper.model).toBe("claude-opus-4-6");
+    expect(f.spec("desk").model).toBe("claude-opus-4-6");
+    expect(f.start("desk").keeper.model).toBe("claude-opus-4-6"); // omission preserves stored model
+    expect(f.start("desk", { model: "claude-opus-4-6" }).status).toBe("running"); // exact match allowed
+    f.store.hold("keeper-desk", "bootstrap_failed", "2026-12-15T10:01:00.000Z");
+    let mismatchMsg = "";
+    try {
+      f.start("desk", { model: "claude-sonnet-4-6" });
+    } catch (error) {
+      mismatchMsg = error instanceof Error ? error.message : String(error);
+    }
+    expect(mismatchMsg).toContain("already uses model claude-opus-4-6");
+    expect(mismatchMsg).not.toMatch(/switch|catalog|models/i);
+    expect(f.store.worker("keeper-desk")!.hold_reason).toBe("bootstrap_failed"); // refused BEFORE resume!
+    expect(f.start("desk").status).toBe("resumed");
+    expect(f.spec("desk").model).toBe("claude-opus-4-6");
+
+    // CLI --model works and refuses missing value.
+    await expect(serverKeeper(f.runtime, parseCommand(["keeper", "start", "cli-miss", "--model"]), "start", "cli-miss", [], shell))
+      .rejects.toThrow("--model needs a model ID");
+    const cliOut = await cli(f, () => serverKeeper(f.runtime, parseCommand(["keeper", "start", "cli-desk", "--model", "claude-sonnet-4-6", "--text"]), "start", "cli-desk", [], shell));
+    expect(cliOut).toContain("model claude-sonnet-4-6");
+    expect(f.spec("cli-desk").model).toBe("claude-sonnet-4-6");
+
+    // Codex keeper (macOS) persists spec.model through sign-in hold, preserves on omission, and refuses mismatch before sign-in/resume.
+    if (process.platform === "darwin") {
+      const k1 = f.start("priv", { harness: "codex", remote: false, model: "gpt-5.3-codex" });
+      expect(k1.status).toBe("sign_in_needed");
+      expect(k1.keeper.model).toBe("gpt-5.3-codex");
+      expect(f.spec("priv").model).toBe("gpt-5.3-codex");
+      // Mismatch while still awaiting sign-in is refused under lock!
+      expect(() => f.start("priv", { harness: "codex", remote: false, model: "gpt-other" }))
+        .toThrow(/already uses model gpt-5\.3-codex/);
+      // Omission during sign-in continuation preserves spec.model!
+      const k2 = f.start("priv", { harness: "codex", remote: false });
+      expect(k2.status).toBe("sign_in_needed");
+      expect(k2.keeper.model).toBe("gpt-5.3-codex");
+      expect(f.spec("priv").model).toBe("gpt-5.3-codex");
+      // After sign-in marker exists, omission resumes while preserving spec.model; mismatch refuses before resuming!
+      const profileId = f.spec("priv").keeper!.profile_id!;
+      const profileDir = inspectKeeperProfile(workerStateDirectory(prepareServerRoot(f.dataDir, f.env)), profileId).profile;
+      fs.writeFileSync(path.join(profileDir, "auth.json"), "{}", { mode: 0o600 });
+      expect(() => f.start("priv", { harness: "codex", remote: false, model: "gpt-other" }))
+        .toThrow(/already uses model gpt-5\.3-codex/);
+      expect(f.store.worker("keeper-priv")!.hold_reason).toBe("auth_required");
+      const k3 = f.start("priv", { harness: "codex", remote: false });
+      expect(k3.status).toBe("resumed");
+      expect(k3.keeper.model).toBe("gpt-5.3-codex");
+      expect(f.spec("priv").model).toBe("gpt-5.3-codex");
+    }
   });
 });

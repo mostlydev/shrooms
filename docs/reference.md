@@ -52,9 +52,9 @@ tt archive <room> [--confirm TOKEN]          # close the room and retain its his
 tt restore <room>                             # restore the exact archived room
 tt room list --archived                       # list archived rooms
 tt keeper open <alias> [--harness claude|codex] [--print] # operator shell: open a desktop session ready to register as that keeper
-tt keeper start <alias> --harness codex # macOS operator only, private read-only session
+tt keeper start <alias> --harness codex [--model <id>] # macOS operator only, private read-only session
 tt keeper sign-in <alias>              # operator terminal only, private Codex device login
-tt keeper start <alias> [--restricted|--full] [--no-remote] # operator shell: start a Claude keeper on the server; it registers itself
+tt keeper start <alias> [--model <id>] [--restricted|--full] [--no-remote] # operator shell: start a Claude keeper on the server; it registers itself
 tt keeper stop <alias> | restart <alias>                  # operator shell: stop a server-run keeper and remove its inbox, or restart it in the same session
 tt keeper set <alias> [--in ROOM] | show [--in ROOM] | clear [--in ROOM]
 tt keeper set <alias> --set SET | show --set SET | clear --set SET
@@ -616,6 +616,7 @@ whenever it handles a notice or a message.
   For one whose session is gone, reopen that session or run
   `tt keeper unregister <alias>` first. Starting a name the server already
   runs continues that keeper if it was held or paused.
+- **Starting model.** Pass `--model <id>` (or enter a model ID / pick an advisory suggestion in portal **New keeper**) to set the keeper's starting model (`spec.model`). Omitting `--model` keeps the harness default for a new keeper and preserves the stored setting when continuing or resuming an existing keeper (including across Codex sign-in). Passing a different `--model` for an existing keeper alias is refused. Model IDs must be a single non-empty token with no whitespace, control characters, or leading `-`. Portal suggestions are advisory only (from fresh same-harness catalogs) and are never sent to desktop `keeper.open`.
 - **Holds.** A keeper that cannot sign in or register is held like any worker
   and shows in `tt server status` as `keeper-<alias>`. Fix the cause, then run
   `tt keeper start <alias>` or `tt keeper restart <alias>`.

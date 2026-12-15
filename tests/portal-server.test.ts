@@ -1358,7 +1358,7 @@ test("keeper.start, keeper.restart and keeper.stop run a keeper on the rooms ser
   service.joinPath({ context_path: makeRoomDir("alpha"), agent_id: "claude:a" });
   const basic = resolveBuiltinThemeByName("basic");
   const portal = await startServer(dataDir, { theme: { ...basic, manifest: { ...basic.manifest, uses: {
-    data: [...basic.manifest.uses.data, "keepers"], actions: ["keeper.start", "keeper.restart", "keeper.stop", "keeper.remove"] } } } });
+    data: [...basic.manifest.uses.data, "keepers"], actions: ["keeper.open", "keeper.start", "keeper.restart", "keeper.stop", "keeper.remove"] } } } });
   let request = 0;
   const post = async (name: string, args: unknown, confirmed = false) => {
     const response = await rawRequest(portal.port, { method: "POST", path: `/api/v1/actions/${name}`,
@@ -1385,11 +1385,28 @@ test("keeper.start, keeper.restart and keeper.stop run a keeper on the rooms ser
   fs.writeFileSync(path.join(bin, "claude"), "#!/bin/sh\n", { mode: 0o755 });
   vi.stubEnv("PATH", [bin, "/usr/bin", "/bin"].join(path.delimiter));
 
-  for (const args of [{ alias: "a b" }, { alias: "lead", full: "yes" }, { alias: "lead", harness: "codex", full: true }, {}]) {
+  for (const args of [
+    { alias: "a b" }, { alias: "lead", full: "yes" }, { alias: "lead", harness: "codex", full: true }, {},
+    { alias: "lead", model: "" }, { alias: "lead", model: "gpt 5" }, { alias: "lead", model: "--bad" }, { alias: "lead", model: 123 }
+  ]) {
     expect(await post("keeper.start", args), JSON.stringify(args)).toMatchObject({ status: 400, body: { ok: false, code: "invalid_input" } });
   }
+  expect(store.workers()).toEqual([]);
+  // keeper.open never accepts a model argument.
+  expect(await post("keeper.open", { alias: "desktop-k", harness: "claude", model: "claude-opus-4-6" }))
+    .toMatchObject({ status: 400, body: { ok: false, code: "invalid_input" } });
+
   expect(await post("keeper.start", { alias: "Night-Keeper" })).toEqual({ status: 200, body: { ok: true, result: {
     alias: "night-keeper", harness: "claude", status: "started", restricted: true } } });
+  expect(await post("keeper.start", { alias: "Model-Keeper", model: "claude-opus-4-6" })).toEqual({ status: 200, body: { ok: true, result: {
+    alias: "model-keeper", harness: "claude", status: "started", restricted: true, model: "claude-opus-4-6" } } });
+  expect(JSON.parse(store.worker("keeper-model-keeper")!.spec_json).model).toBe("claude-opus-4-6");
+  // Mismatched model on existing keeper is refused; omission preserves it.
+  expect(await post("keeper.start", { alias: "model-keeper", model: "claude-sonnet-4-6" }))
+    .toMatchObject({ status: 400, body: { ok: false, code: "invalid_input" } });
+  expect(await post("keeper.start", { alias: "model-keeper" })).toEqual({ status: 200, body: { ok: true, result: {
+    alias: "model-keeper", harness: "claude", status: "running", restricted: true, model: "claude-opus-4-6" } } });
+  store.removeWorker("keeper-model-keeper");
   expect(JSON.parse(store.worker("keeper-night-keeper")!.spec_json)).toMatchObject({
     cwd: path.join(homeDir, ".local", "share", "rooms-keepers"), permissions: { harness: "claude", mode: "default" },
     keeper: { alias: "night-keeper", remote_control: true } });

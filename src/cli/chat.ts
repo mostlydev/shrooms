@@ -2920,11 +2920,21 @@ export async function runChatSession(
             return;
           }
           if (index !== -1) rest.splice(index, 2);
+          const modelIndex = rest.indexOf("--model");
+          let model: string | undefined;
+          if (modelIndex !== -1) {
+            if (verb !== "start" || modelIndex + 1 >= rest.length || rest.indexOf("--model", modelIndex + 1) !== -1) {
+              print("Usage: /keeper start <alias> [--harness claude|codex] [--model <id>] [--restricted|--full] [--no-remote] · /keeper stop <alias> · /keeper restart <alias>");
+              return;
+            }
+            model = rest[modelIndex + 1];
+            rest.splice(modelIndex, 2);
+          }
           const flags = rest.filter(word => word.startsWith("--"));
           const allowed = verb === "start" ? ["--restricted", "--full", "--no-remote"] : [];
           if (rest.length !== flags.length || flags.some(flag => !allowed.includes(flag)) ||
               (flags.includes("--restricted") && flags.includes("--full"))) {
-            print("Usage: /keeper start <alias> [--harness claude|codex] [--restricted|--full] [--no-remote] · /keeper stop <alias> · /keeper restart <alias>");
+            print("Usage: /keeper start <alias> [--harness claude|codex] [--model <id>] [--restricted|--full] [--no-remote] · /keeper stop <alias> · /keeper restart <alias>");
             return;
           }
           try {
@@ -2933,6 +2943,7 @@ export async function runChatSession(
               const registered = runtime.commands.listKeepers().find(keeper => keeper.alias === name);
               const result = startServerKeeper(resolveDataDir(), {
                 alias, actor: selfId, harness: harness === "codex" ? "codex" : "claude", full: flags.includes("--full"), remote: harness === "claude" && !flags.includes("--no-remote"),
+                ...(model !== undefined ? { model } : {}),
                 registration: registered ? { reachable: registered.reachable } : null,
                 roomCovers: folder => runtime.commands.peekRoomForPath({ context_path: folder }).room !== null
               });

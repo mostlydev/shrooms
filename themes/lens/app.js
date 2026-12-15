@@ -279,7 +279,9 @@
     if (keeperOpenShown) {
       const picker = portal.keeperOpenPicker(state, keeperOpenView, Array.from(state.rooms.values()), render, (node, key) => {
         node.setAttribute("data-focus-id", "keeper-open|" + key);
-        if (key !== "name") node.setAttribute("aria-label", node.textContent);
+        if (key !== "name" && key !== "model" && key !== "model-select" && key !== "full") {
+          node.setAttribute("aria-label", node.textContent);
+        }
       });
       picker.id = "lens-keeper-open";
       const cancel = text("button", "keeper-open-cancel", "Cancel");
