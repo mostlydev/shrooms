@@ -597,7 +597,8 @@ test.skipIf(process.platform !== "darwin")(
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tt-codex-c01-")));
     cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
     const stateDir = path.join(root, "state");
-    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(stateDir, 0o700);
     const profileId = "c".repeat(32);
     const pCwd = createKeeperProfile(stateDir, profileId);
     const dirs = inspectKeeperProfile(stateDir, profileId);
