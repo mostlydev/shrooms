@@ -1,3 +1,5 @@
+import { CodexKeeperSession } from "../src/server/adapters/codex-keeper-session.js";
+import { CodexKeeperTurn } from "../src/server/adapters/codex-keeper-turn.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -174,12 +176,18 @@ describe.skipIf(process.platform === "win32")("owned Codex app-server", () => {
     expect(fs.existsSync(f.home)).toBe(false);
     expect(fs.existsSync(path.join(f.spec.server_env!.TALKING_STICK_DATA_DIR, "server"))).toBe(false);
   });
-  test.each([false, true])("names a fresh thread once before the first turn (keeper=%s)", async keeper => {
+  test.each([undefined, "native-old"])("a keeper cannot use ordinary adapter settings, resume %s", async resume => {
     const f = fixture();
-    if (keeper) f.spec.keeper = { alias: "atlas", remote_control: false };
+    f.spec.keeper = { alias: "atlas", remote_control: false };
+    f.spec.resume_session_id = resume;
+    await expect(f.start()).rejects.toThrow(/private profile/);
+    expect(f.spawned).toHaveLength(0);
+  });
+  test("names a fresh member thread once before the first turn", async () => {
+    const f = fixture();
     const handle = await f.start();
     const names = () => f.messages().filter(m => m.method === "thread/name/set");
-    expect(names().map(m => m.params)).toEqual([{ threadId: "owned-thread", name: keeper ? "atlas" : "w1" }]);
+    expect(names().map(m => m.params)).toEqual([{ threadId: "owned-thread", name: "w1" }]);
     expect(f.messages().some(m => m.method === "turn/start")).toBe(false);
     for (const text of ["fast", "second"]) {
       expect(await handle.submit({ input_id: text, text, mode: "start_turn" })).toBe("accepted");
@@ -190,7 +198,6 @@ describe.skipIf(process.platform === "win32")("owned Codex app-server", () => {
     const f = fixture();
     f.spec.resume_session_id = "native-old";
     f.spec.env.push({ name: "FIXTURE_TITLE", from: "literal", value: title });
-    if (title === "atlas") f.spec.keeper = { alias: "atlas", remote_control: false };
     const handle = await f.start();
     expect(handle.sessionId()).toBe("native-old");
     expect(f.messages().some(m => ["thread/name/set", "thread/start", "turn/start"].includes(m.method))).toBe(false);
@@ -536,3 +543,35 @@ test("reports session_update for non-tool notifications, thread-scoped updates, 
   expect(JSON.stringify(activity)).not.toContain("unattributed-secret");
   expect(events.filter(event => event.type === "request_refused")).toHaveLength(3);
 });
+
+test.each(["thread/closed", "thread/status/changed", "error", "turn/completed"])(
+  "keeper aborts the pending answer on %s without ordinary catalog recovery", async method => {
+    const f = fixture();
+    const handle = await f.start();
+    const threadId = handle.sessionId()!;
+    // The ordinary fixture starts discovery asynchronously. Its rejected
+    // model/list still publishes a catalog before we switch to keeper mode.
+    await until(() => f.events.some(event => event.type === "model" && !!event.catalog));
+    expect(f.messages().some(message => message.method === "model/list")).toBe(true);
+    // Use the fixture RPC connection with an already submitted private turn.
+    const session = new CodexKeeperSession(f.spec, async () => { throw new Error("unexpected RPC"); });
+    const pending = new CodexKeeperTurn(threadId, "question");
+    pending.accept("active", () => true);
+    Object.assign(session, { pending });
+    const rpc = Object.assign(handle, { keeperSession: session }) as unknown as { receive(line: string): void };
+    const error = { message: "authentication required" };
+    const notify = (id: string) => rpc.receive(JSON.stringify({ method, params: {
+      threadId: id, status: { type: "notLoaded" }, error, turn: { id: "active", status: "failed", error }
+    } }));
+    notify("unrelated");
+    expect(await Promise.race([pending.result, Promise.resolve("open")])).toBe("open");
+    const before = f.messages().length;
+    notify(threadId);
+    expect(await Promise.race([pending.result, Promise.resolve("open")])).toBeNull();
+    await expect(handle.refreshModelCatalog!()).rejects.toThrow("model/list:unsent");
+    if (method === "error" || method === "turn/completed") {
+      expect(f.events).toContainEqual({ type: "state", state: "auth_required" });
+      expect(await handle.probe()).toBe("unknown");
+    }
+    expect(f.messages()).toHaveLength(before);
+  });

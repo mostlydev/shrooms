@@ -101,13 +101,26 @@ describe("starting a keeper on the server", () => {
     expect(() => f.start("lead", { registration: { reachable: true } })).toThrow("already registered and reachable");
     expect(() => f.start("lead", { registration: { reachable: false } })).toThrow("rooms keeper unregister lead");
     expect(() => f.start("no spaces")).toThrow();
-    expect(() => f.start("lead", { harness: "codex" })).toThrow("rooms keeper open lead --harness codex");
+    expect(() => f.start("lead", { harness: "codex", full: true })).toThrow("do not support full access");
     expect(f.start("claude-named", { harness: "claude" }).keeper.harness).toBe("claude");
     f.store.removeWorker("keeper-claude-named");
     expect(() => f.start("k".repeat(42))).toThrow("holds up to 41 characters");
     expect(() => f.start("lead", { roomCovers: () => true })).toThrow();
     expect(() => f.start("lead", { env: { ...f.env, PATH: path.join(f.root, "empty") } })).toThrow();
     expect(f.store.workers()).toEqual([]);
+  });
+
+  test.skipIf(process.platform !== "darwin")("starts a private Codex profile held until operator sign-in", () => {
+    const f = setup();
+    const start = () => f.start("lead", { harness: "codex" });
+    expect(start()).toMatchObject({ status: "sign_in_needed", keeper: { harness: "codex", hold_reason: "auth_required" } });
+    const spec = f.spec("lead");
+    expect(spec).toMatchObject({ keeper: { remote_control: false }, permissions: { sandbox: "read-only" }, env: [] });
+    expect(fs.readdirSync(spec.cwd)).toEqual([]);
+    expect(start().status).toBe("sign_in_needed");
+    expect(f.spec("lead")).toEqual(spec);
+    expect(() => f.start("lead")).toThrow("another harness");
+    expect(f.store.latestGeneration("keeper-lead")).toBeFalsy();
   });
 
   test("answers running for one it already runs, and continues a paused or held one in its session", () => {

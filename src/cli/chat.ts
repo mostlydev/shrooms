@@ -2913,11 +2913,18 @@ export async function runChatSession(
             ...serverRun.filter(keeper => !starting.includes(keeper)).map(keeper => `  ${sanitizeChatText(keeper.alias)} · ${sanitizeChatText(serverKeeperLine(keeper))}`),
             ...starting.map(keeper => `  ${sanitizeChatText(keeper.alias)} · not registered yet · ${sanitizeChatText(serverKeeperLine(keeper))}`)].join("\n"));
         } else if ((verb === "start" || verb === "stop" || verb === "restart") && alias) {
+          const index = rest.indexOf("--harness");
+          const harness = index === -1 ? "claude" : rest[index + 1];
+          if (index !== -1 && (verb !== "start" || (harness !== "codex" && harness !== "claude"))) {
+            print("Use /keeper start <alias> --harness claude or --harness codex (macOS only).");
+            return;
+          }
+          if (index !== -1) rest.splice(index, 2);
           const flags = rest.filter(word => word.startsWith("--"));
           const allowed = verb === "start" ? ["--restricted", "--full", "--no-remote"] : [];
           if (rest.length !== flags.length || flags.some(flag => !allowed.includes(flag)) ||
               (flags.includes("--restricted") && flags.includes("--full"))) {
-            print("Usage: /keeper start <alias> [--restricted|--full] [--no-remote] · /keeper stop <alias> · /keeper restart <alias>");
+            print("Usage: /keeper start <alias> [--harness claude|codex] [--restricted|--full] [--no-remote] · /keeper stop <alias> · /keeper restart <alias>");
             return;
           }
           try {
@@ -2925,10 +2932,11 @@ export async function runChatSession(
               const name = alias.trim().toLowerCase();
               const registered = runtime.commands.listKeepers().find(keeper => keeper.alias === name);
               const result = startServerKeeper(resolveDataDir(), {
-                alias, actor: selfId, full: flags.includes("--full"), remote: !flags.includes("--no-remote"),
+                alias, actor: selfId, harness: harness === "codex" ? "codex" : "claude", full: flags.includes("--full"), remote: harness === "claude" && !flags.includes("--no-remote"),
                 registration: registered ? { reachable: registered.reachable } : null,
                 roomCovers: folder => runtime.commands.peekRoomForPath({ context_path: folder }).room !== null
               });
+              if (result.status === "sign_in_needed") return print(sanitizeChatText(serverKeeperLine(result.keeper)));
               print([...serverKeeperStartLines(result.status, result.keeper).map(sanitizeChatText),
                 `Then /keeper set ${sanitizeChatText(result.keeper.alias)} gives it this room.`].join("\n"));
             } else if (verb === "stop") {
@@ -3096,7 +3104,7 @@ export async function runChatSession(
           refreshMembers();
           redraw();
         } else {
-          print("Usage: /keeper [list|inbox|set [alias]|clear|start <alias>|stop <alias>|restart <alias>|rename <alias> <new-alias>|place [<alias> [<x> <y>]]|message <alias> <text>|messages <alias>]");
+          print("Usage: /keeper [list|inbox|set [alias]|clear|start <alias> [--harness claude|codex]|stop <alias>|restart <alias>|rename <alias> <new-alias>|place [<alias> [<x> <y>]]|message <alias> <text>|messages <alias>]");
         }
         return;
       }

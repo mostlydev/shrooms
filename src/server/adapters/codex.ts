@@ -1,3 +1,5 @@
+import { confinedKeeperCommand } from "./codex-keeper-profile.js";
+import { CodexKeeperSession } from "./codex-keeper-session.js";
 import { createHash } from "node:crypto";
 import { capabilitiesFor, catalogId, catalogLabel } from "./catalog.js";
 import fs from "node:fs";
@@ -201,7 +203,17 @@ export class CodexAdapter implements HarnessAdapter {
   async start(spec: WorkerSpec, generation: number, onSpawn: (process: SpawnedProcess) => void,
     signal?: AbortSignal): Promise<WorkerHandle> {
     if (spec.harness !== "codex" || spec.permissions.harness !== "codex") throw new Error("Codex needs explicit Codex permissions.");
-    const env = workerEnvironment(spec);
+    const keeper = spec.keeper;
+    if (keeper && (!keeper.profile_id || !spec.state_dir || keeper.remote_control !== false ||
+        spec.permissions.sandbox !== "read-only" || spec.permissions.approval !== "on-request" ||
+        spec.env.length || this.options.command || this.options.argsPrefix || this.options.home ||
+        spec.server_env?.TT_SERVER_TOKEN || spec.server_env?.TT_SERVER_ENDPOINT)) {
+      throw new StartProtocolError("Codex keepers require a private profile and confined launcher.", {});
+    }
+    const launch = keeper ? confinedKeeperCommand(spec.state_dir!, keeper.profile_id!, resolveCodexExecutable(process.env)) : null;
+    if (launch && launch.cwd !== spec.cwd) throw new StartProtocolError("Codex keeper folder changed.", {});
+    if (launch?.signInNeeded) throw new AuthModeError("auth_required", "Sign in to the keeper's private Codex profile.");
+    const env: NodeJS.ProcessEnv = launch?.env ?? workerEnvironment(spec);
     if (signal?.aborted) throw new Error("Codex start aborted.");
     // The user's own CODEX_HOME, with their config and subscription login,
     // unless the spec names one; nothing is created or copied.
@@ -216,9 +228,9 @@ export class CodexAdapter implements HarnessAdapter {
     // that inherit its environment. Only the bound conversation is a member.
     const handle = new CodexHandle(spec, generation, this.options, evidence ? (session) => evidence.bindSession(session) : undefined);
     try {
-      const command = this.options.command ?? resolveCodexExecutable(env);
+      const command = launch?.command ?? this.options.command ?? resolveCodexExecutable(env);
       const child = await spawnManagedProcess({ command,
-        args: [...(this.options.argsPrefix ?? []), "app-server", "--listen", "stdio://"], cwd: spec.cwd, env, signal,
+        args: launch?.args ?? [...(this.options.argsPrefix ?? []), "app-server", "--listen", "stdio://"], cwd: spec.cwd, env, signal,
         onSpawn: (process) => {
           evidence?.record(process, null);
           onSpawn(process);
@@ -253,6 +265,8 @@ interface PendingApproval { id: string | number; method: string; choices: unknow
 class CodexHandle implements WorkerHandle {
   private child: ManagedProcess | null = null;
   private readonly rpc: Rpc;
+  private readonly keeperSession?: CodexKeeperSession;
+  readonly askKeeper?: WorkerHandle["askKeeper"];
   private thread: string | null = null;
   private turn: string | null = null;
   private inputStarting: string | null = null;
@@ -282,6 +296,11 @@ class CodexHandle implements WorkerHandle {
     private readonly bindSession?: (session: string) => void) {
     this.generation = generation;
     this.rpc = new Rpc((message) => this.notification(message));
+    if (spec.keeper) {
+      const session = this.keeperSession = new CodexKeeperSession(spec,
+        (method, params) => this.rpc.request(method, params, this.options.startTimeoutMs ?? 15_000));
+      this.askKeeper = question => session.ask(question);
+    }
   }
   get pid(): number { return this.child!.pid; }
   get processStartedAt(): string { return this.child!.processStartedAt; }
@@ -311,6 +330,12 @@ class CodexHandle implements WorkerHandle {
     await this.rpc.request("initialize", { clientInfo: { name: "talking_stick_server", version: "1" },
       capabilities: { experimentalApi: true } }, timeout);
     await this.rpc.send({ method: "initialized", params: {} });
+    if (this.keeperSession) {
+      this.thread = await this.keeperSession.open();
+      this.emit({ type: "session", session_id: this.thread });
+      this.initialized = true;
+      return;
+    }
     await this.openThread(this.spec.resume_session_id);
     // Initial workspace routing can finish before the thread is ready. Never
     // launch a parallel unbound list from that notification.
@@ -362,6 +387,7 @@ class CodexHandle implements WorkerHandle {
   }
 
   refreshModelCatalog(): Promise<WorkerModelCatalog> {
+    if (this.keeperSession) return Promise.reject(new CatalogFailure("model/list:unsent"));
     // Idle and explicit reloads can wait longer than startup and liveness probes.
     return this.loadCatalog(false, this.catalogRequestTimeoutMs);
   }
@@ -552,6 +578,7 @@ class CodexHandle implements WorkerHandle {
   }
 
   private observeActivity(method: string, params: Json): void {
+    if (this.keeperSession) return;
     if (!this.turn) return;
     // Untagged-turn notifications on this thread refresh activity metadata only
     // and never enter typed turn-log or tool-state tracking.
@@ -587,11 +614,25 @@ class CodexHandle implements WorkerHandle {
     this.turnModels.set(id, entry);
     if (this.turnModels.size > 64) this.turnModels.delete(this.turnModels.keys().next().value!);
   }
+  private requireAuthentication(): void {
+    this.keeperSession?.close();
+    this.authRequired = true;
+    this.emit({ type: "state", state: "auth_required" });
+  }
+
   private notification(message: Json): void {
     const method = message.method as string;
     const params = object(message.params);
     if (typeof message.id === "number" || typeof message.id === "string") {
       this.approval(message.id, method, params); return;
+    }
+    if (this.keeperSession) {
+      if (method === "account/updated" && this.initialized) {
+        this.keeperSession.close();
+        this.emit({ type: "protocol_error" });
+        return;
+      }
+      this.keeperSession.observe(method, params);
     }
     if (method === "account/updated") {
       this.accountEpoch++;
@@ -644,7 +685,7 @@ class CodexHandle implements WorkerHandle {
       if (!alreadyCompleted) {
         this.emit({ type: "turn_completed", native_turn_id: turn.id, outcome });
       }
-      if (authenticationError(turn.error)) { this.authRequired = true; this.emit({ type: "state", state: "auth_required" }); }
+      if (authenticationError(turn.error)) this.requireAuthentication();
     } else if (method === "thread/settings/updated") {
       const updatedModel = object(params.threadSettings).model;
       const effort = object(params.threadSettings).effort;
@@ -673,10 +714,11 @@ class CodexHandle implements WorkerHandle {
       this.pendingApprovals.delete(key);
       this.emit({ type: "approval_resolved", native_request_id: key });
     } else if (method === "thread/closed" || (method === "thread/status/changed" && object(params.status).type === "notLoaded")) {
+      this.keeperSession?.close();
       this.disconnected = true;
       this.emit({ type: "state", state: "disconnected" });
     } else if (method === "error") {
-      if (authenticationError(params.error)) { this.authRequired = true; this.emit({ type: "state", state: "auth_required" }); }
+      if (authenticationError(params.error)) this.requireAuthentication();
       else this.observeActivity(method, params);
     } else {
       this.observeActivity(method, params);
@@ -686,7 +728,7 @@ class CodexHandle implements WorkerHandle {
   private approval(id: string | number, method: string, params: Json): void {
     // A request too large to review whole is never put to a human.
     const detail = approvalDetail({ method, params });
-    if (params.threadId !== this.thread || detail === null ||
+    if (this.keeperSession || params.threadId !== this.thread || detail === null ||
         (method !== "item/commandExecution/requestApproval" && method !== "item/fileChange/requestApproval")) {
       // This request is refused immediately: no pending question remains.
       if (this.turn && params.threadId === this.thread && (params.turnId === undefined || params.turnId === this.turn)) {
@@ -711,7 +753,7 @@ class CodexHandle implements WorkerHandle {
   }
 
   async submit(input: { input_id: string; text: string; mode: InputMode }): Promise<InputOutcome> {
-    if (!this.thread || this.closed || this.disconnected || this.resumeFailed || this.reloading ||
+    if (this.keeperSession || !this.thread || this.closed || this.disconnected || this.resumeFailed || this.reloading ||
         (input.mode === "steer" && !this.turn) || (input.mode === "start_turn" && this.turn)) return "rejected";
     if (this.inputStarting) return "rejected";
     const target = this.turn;
@@ -749,7 +791,7 @@ class CodexHandle implements WorkerHandle {
       }
       return "accepted";
     } catch (error) {
-      if (error instanceof RpcError && error.auth) { this.authRequired = true; this.emit({ type: "state", state: "auth_required" }); }
+      if (error instanceof RpcError && error.auth) this.requireAuthentication();
       return error instanceof RpcError && error.unsent ? "rejected" : "uncertain";
     }
     finally { this.inputStarting = null; }
@@ -800,6 +842,7 @@ class CodexHandle implements WorkerHandle {
     if (this.resumeFailed) return "unknown";
     try {
       if (this.authRequired) {
+        if (this.keeperSession) return "unknown";
         if (await this.checkAuthentication() !== "ok") return "alive";
         this.discoverCatalog(true);
       }
@@ -817,6 +860,11 @@ class CodexHandle implements WorkerHandle {
     }
   }
   private reloadIdleThread(): Promise<boolean> {
+    if (this.keeperSession) {
+      this.keeperSession.close();
+      this.emit({ type: "resume_failed" });
+      return Promise.resolve(false);
+    }
     if (this.reloading) return this.reloading;
     if (this.resumeFailed || !this.thread) return Promise.resolve(false);
     this.disconnected = true;
@@ -845,11 +893,12 @@ class CodexHandle implements WorkerHandle {
   }
   exited(code: number | null, signal: string | null): void {
     if (this.closed) return;
+    this.keeperSession?.close();
     this.closed = true; this.rpc.close();
     this.pendingApprovals.clear();
     for (const callbacks of this.turnEnds.values()) for (const callback of callbacks) callback("unconfirmed");
     this.turnEnds.clear();
     this.emit({ type: "exited", code, signal });
   }
-  async stop(graceMs: number): Promise<void> { await this.child?.stop(graceMs); this.rpc.close(); }
+  async stop(graceMs: number): Promise<void> { this.keeperSession?.close(); await this.child?.stop(graceMs); this.rpc.close(); }
 }

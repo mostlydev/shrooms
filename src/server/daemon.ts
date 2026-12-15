@@ -1,3 +1,4 @@
+import { pumpCodexKeeper } from "./codex-keeper.js";
 import { capabilitiesFor } from "./adapters/catalog.js";
 import { turnDigest, verifyWorkerView } from "../worker-view.js";
 import fs from "node:fs";
@@ -96,6 +97,7 @@ export interface ServerOptions {
   priorSocketPaths?: string[];
   /** Explicit opt-in for the production daemon; one enrolment turn per native session. */
   bootstrap?: boolean;
+  ownsKeeperServer?: () => boolean;
   /** The server's tt data directory, given to every worker so its tt calls land in this room database. */
   dataDir?: string;
   /** The root for server-owned state; each worker's process evidence goes under it. */
@@ -199,6 +201,8 @@ export class Server {
   private readonly priorSocketPaths: string[];
   private readonly bootstrap: boolean;
   private readonly dataDir: string | null;
+  private readonly ownsKeeperServer: () => boolean;
+  private keeperPumps = new WeakSet<WorkerHandle>();
   private readonly stateDir: string | null;
   private readonly answerTimeoutMs: number;
   private readonly startRetryLimit: number;
@@ -296,6 +300,7 @@ export class Server {
     this.bridge = options.bridge ?? null;
     this.socketPath = options.socketPath ?? null;
     this.priorSocketPaths = [...new Set((options.priorSocketPaths ?? []).filter((sock) => Boolean(sock) && sock !== this.socketPath))];
+    this.ownsKeeperServer = options.ownsKeeperServer ?? (() => false);
     this.bootstrap = options.bootstrap ?? false;
     this.dataDir = options.dataDir ?? null;
     this.stateDir = options.stateDir ?? null;
@@ -1823,6 +1828,12 @@ export class Server {
       this.store.hold(worker.worker_id, "start_failed", this.at());
       return;
     }
+    if (spec.harness === "codex" && spec.keeper && (!this.bootstrap || !this.bridge?.codexKeeper ||
+        !this.ownsKeeperServer() || !spec.keeper.profile_id || spec.keeper.remote_control || worker.fresh_next ||
+        spec.resume_session_id !== undefined)) {
+      this.store.hold(worker.worker_id, "bootstrap_failed", this.at());
+      return;
+    }
     const pendingRetry = this.startRetries.get(worker.worker_id);
     // Claim and remove pending retry before launching so an in-flight start is never
     // treated as a sleeping backoff row by pause, folder_missing, or shutdown.
@@ -2160,6 +2171,24 @@ export class Server {
     const worker = this.store.worker(workerId);
     const keeper = worker ? this.keeperOf(workerId) : undefined;
     if (keeper) {
+      if (worker && (JSON.parse(worker.spec_json) as WorkerSpec).harness === "codex") {
+        if (!this.bootstrap || this.shuttingDown || this.keeperPumps.has(handle) || this.stopping.has(workerId) ||
+            this.probeUnknown.has(workerId) || worker.desired !== "running" || worker.hold_reason ||
+            this.reportedState.get(workerId) !== "idle") return;
+        const current = () => this.store.db.open && !this.shuttingDown && this.handles.get(workerId) === handle &&
+          !this.stopping.has(workerId) && !this.probeUnknown.has(workerId) && this.ownsKeeperServer();
+        if (!this.bridge?.codexKeeper || !keeper.profile_id || !current()) {
+          this.store.hold(workerId, "bootstrap_failed", this.at());
+          return;
+        }
+        this.keeperPumps.add(handle);
+        void pumpCodexKeeper({ workerId, handle, alias: keeper.alias, profile: keeper.profile_id, store: this.store,
+          bridge: this.bridge, now: () => this.at(), current }).catch(() => {
+          if (current() && this.store.worker(workerId)?.desired === "running")
+            this.store.hold(workerId, "bootstrap_failed", this.at());
+        }).finally(() => this.keeperPumps.delete(handle));
+        return;
+      }
       if (!this.bootstrap || !this.bridge?.keeperRegistered || !session || !worker || this.shuttingDown ||
           this.stopping.has(workerId) || this.probeUnknown.has(workerId) || worker.desired !== "running" ||
           worker.hold_reason || this.reportedState.get(workerId) !== "idle" ||

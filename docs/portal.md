@@ -170,6 +170,13 @@ on the rooms server, with nothing to type.
 5. The keeper is listed as **not registered yet**, then appears by itself, usually within a minute.
    Click a room under **Keep:** to give it that room.
 
+On macOS **Start Codex** instead creates a private server keeper. Complete
+`rooms keeper sign-in <name>` in an operator terminal, then run
+`rooms keeper start <name> --harness codex`. Use the keeper panel for
+questions and answers. This option has no full access or remote link.
+The server resumes its original thread without another approval.
+See [private Codex setup and limits](reference.md#private-server-run-codex-keeper-macos).
+
 Click a keeper's name to open it. Under the name is its harness and a dot for its state:
 grey when it is idle or reachable, blue and pulsing while it works, amber when it is held or unreachable,
 dotted while it starts. A ring around the dot means the rooms server runs the keeper, and a small lock

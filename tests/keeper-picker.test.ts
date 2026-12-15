@@ -21,6 +21,12 @@ const keepers = () => [
 ];
 
 describe("keeper picker", () => {
+  test("server Codex recovery never suggests a desktop registration", () => {
+    const hint = keeperListHint([keeper("atlas", { reachable: false, transport: "server_codex" })]);
+    expect(hint).toContain("rooms keeper restart atlas");
+    expect(hint).not.toContain("register");
+  });
+
   test("opens on the current keeper, wraps with the arrows and designates with Enter", () => {
     const picker = createKeeperPicker(keepers(), "gamma");
     expect(picker.selected).toBe(1);

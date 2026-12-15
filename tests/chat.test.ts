@@ -1538,21 +1538,21 @@ test("chat remains responsive while a slow recipient wakes and reports each reci
   }
 });
 
-describe("headless workers in chat", () => {
-  /** Private server and room state, so no other suite's workers appear. */
-  function serverFixture() {
-    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "tt-chat-sv-data-"));
-    const stateDir = fs.mkdtempSync(path.join(process.platform === "win32" ? os.tmpdir() : "/tmp", "tt-chat-sv-"));
-    vi.stubEnv("TALKING_STICK_DATA_DIR", dataDir);
-    vi.stubEnv("TT_SERVER_STATE_DIR", stateDir);
-    cleanups.push(() => {
-      vi.unstubAllEnvs();
-      fs.rmSync(dataDir, { recursive: true, force: true });
-      fs.rmSync(stateDir, { recursive: true, force: true });
-    });
-    return { dataDir, stateDir };
-  }
+/** Private server and room state, so no other suite's workers appear. */
+function serverFixture() {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "tt-chat-sv-data-"));
+  const stateDir = fs.mkdtempSync(path.join(process.platform === "win32" ? os.tmpdir() : "/tmp", "tt-chat-sv-"));
+  vi.stubEnv("TALKING_STICK_DATA_DIR", dataDir);
+  vi.stubEnv("TT_SERVER_STATE_DIR", stateDir);
+  cleanups.push(() => {
+    vi.unstubAllEnvs();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  });
+  return { dataDir, stateDir };
+}
 
+describe("headless workers in chat", () => {
   function startChat(service: TalkingStickService, root: string) {
     const input = new PassThrough();
     const output = new PassThrough();
@@ -4429,7 +4429,7 @@ describe("/keeper list and the /keeper set picker", () => {
 
   test("/keeper start, list and stop run a keeper on the server, and name the desktop route when it is down", async () => {
     const { root, service } = keeperRoom();
-    const dataDir = process.env.TALKING_STICK_DATA_DIR!;
+    const { dataDir } = serverFixture();
     const paths = serverPaths(prepareServerRoot(dataDir).dir);
     const bin = fs.mkdtempSync(path.join(os.tmpdir(), "tt-chat-keeper-bin-"));
     fs.writeFileSync(path.join(bin, "claude"), "#!/bin/sh\n", { mode: 0o755 });
@@ -4441,7 +4441,7 @@ describe("/keeper list and the /keeper set picker", () => {
       await until(() => state.out.includes("The rooms server is not running"));
       expect(state.out).toContain("rooms keeper open <name>");
       input.write("/keeper start lead --everything\r");
-      await until(() => state.out.includes("Usage: /keeper start <alias> [--restricted|--full] [--no-remote]"));
+      await until(() => state.out.includes("Usage: /keeper start <alias> [--harness claude|codex] [--restricted|--full] [--no-remote]"));
 
       new ServerStore(paths.database).close();
       fs.writeFileSync(paths.lock, JSON.stringify({ pid: process.pid, process_started_at: getCurrentProcessStartedAt() }));
@@ -4455,15 +4455,16 @@ describe("/keeper list and the /keeper set picker", () => {
       await until(() => state.out.includes("Keeper lead restarts in the same session"));
       input.write("/keeper stop lead\r");
       await until(() => state.out.includes("Keeper lead is stopping."));
+      input.write("/keeper start private --harness codex --full\r");
+      await until(() => state.out.includes("Codex keepers do not support full access"));
+      input.write("/keeper start private --harness codex\r");
+      await until(() => state.out.includes(process.platform === "darwin" ? "rooms keeper sign-in private" : "isolation requires macOS"));
       input.write("/keeper stop lead-other\r");
       await until(() => state.out.includes("The server runs no keeper named lead-other"));
     } finally {
       process.env.PATH = previousPath;
       input.write("/quit\r");
       await session;
-      const store = new ServerStore(paths.database);
-      try { store.removeWorker("keeper-lead"); } finally { store.close(); }
-      fs.rmSync(paths.lock, { force: true });
       fs.rmSync(bin, { recursive: true, force: true });
     }
   });
