@@ -1242,6 +1242,7 @@ function createLensModelHarness(initialState: {
     getActiveElement: () => activeElement,
     emitChange: () => emitChange(state),
     setActions: (next: Array<{ name: string; confirm: boolean }>) => { actions = next; emitChange(state); },
+    setActionsSilent: (next: Array<{ name: string; confirm: boolean }>) => { actions = next; },
     setAct: (fn: (name: string, args: Record<string, unknown>, options?: Record<string, unknown>) => Promise<unknown>) => { actImpl = fn; },
     setMemberLabel: (fn: (m: Record<string, unknown> | string) => string) => { labelImpl = fn; }
   };
@@ -2310,4 +2311,328 @@ test("lens rejects missing and crossed receipt IDs on apply, automatic follow-up
   expect(harness.clickFocus("model|check|member:r1:codex:1")).toBe(true);
   await harness.flush();
   expect(String(harness.ids.page!.textContent)).toContain("Applied");
+});
+
+test("lens mutation pins: render-epoch & disconnected detached controls, catalogDigest drift, per-member group digest drift, group blocked/commonChoices guards, and keeper inbox loss", async () => {
+  const m1 = makeWorkerModel({ worker_id: "w-1", fence: "111111111111111111111111" });
+  const m2 = makeWorkerModel({ worker_id: "w-2", fence: "222222222222222222222222" });
+  const keeperModel = makeWorkerModel({ worker_id: "w-k1", fence: "333333333333333333333333" });
+  const keeperRecord: Record<string, unknown> = {
+    alias: "desk",
+    harness: "claude",
+    inbox: "inbox-desk-1",
+    server: { worker_id: "w-k1", state: "idle" },
+    model: keeperModel
+  };
+
+  const harness = createLensModelHarness({
+    rooms: [{
+      id: "r1",
+      name: "alpha",
+      state: "open",
+      agents: [
+        { id: "codex:1", harness: "codex", state: "idle", worker_id: "w-1", model: m1 },
+        { id: "codex:2", harness: "codex", state: "idle", worker_id: "w-2", model: m2 }
+      ]
+    }],
+    keepers: [keeperRecord],
+    act: async (name, args) => {
+      if (name === "models.preview") {
+        const worker = (args.scope as { worker: string }).worker;
+        return { ok: true, result: { confirmation: "cccccccccccccccc", targets: [{ worker, reason: null, timing: "next_turn" }] } };
+      }
+      return { ok: true, result: { id: "cccccccccccccccc", results: [{ worker: (args.scope as { worker: string }).worker, status: "queued", error: null }] } };
+    }
+  });
+
+  (harness.ids.models!.listeners as { click: () => void }).click();
+
+  // L01 + L02: detached control from prior render epoch is rejected EVEN WHEN live worker/fence/digest are unchanged and isConnected !== false!
+  const staleRowSelect = harness.byFocus("model|select|member:r1:codex:1")!;
+  staleRowSelect.isConnected = true;
+  harness.emitChange(); // bumps modelRenderEpoch with identical live target state
+  await harness.flush();
+  staleRowSelect.value = "gpt-beta";
+  (staleRowSelect.listeners as { change: () => void }).change();
+  await harness.flush();
+  expect(harness.calls).toHaveLength(0);
+
+  // L01 (isConnected half): current-epoch control marked disconnected is rejected with zero previews.
+  const disconnectedSelect = harness.byFocus("model|select|member:r1:codex:1")!;
+  disconnectedSelect.isConnected = false;
+  disconnectedSelect.value = "gpt-beta";
+  (disconnectedSelect.listeners as { change: () => void }).change();
+  await harness.flush();
+  expect(harness.calls).toHaveLength(0);
+  disconnectedSelect.isConnected = true;
+
+  // L06: single-row catalogDigest drift ONLY (fence unchanged) rejects edit with zero previews.
+  const digestRowSelect = harness.byFocus("model|select|member:r1:codex:1")!;
+  m1.catalog.digest = "digest-changed-only";
+  digestRowSelect.value = "gpt-beta";
+  (digestRowSelect.listeners as { change: () => void }).change();
+  await harness.flush();
+  expect(harness.calls).toHaveLength(0);
+  expect(String(harness.ids.page!.textContent)).toContain("Displayed session changed");
+
+  // L03: keeper inbox cleared before change rejects edit with zero previews.
+  const keeperSelect = harness.byFocus("model|select|keeper:desk:inbox-desk-1")!;
+  keeperRecord.inbox = "";
+  keeperSelect.value = "gpt-beta";
+  (keeperSelect.listeners as { change: () => void }).change();
+  await harness.flush();
+  expect(harness.calls).toHaveLength(0);
+  expect(String(harness.ids.page!.textContent)).toContain("Displayed session changed");
+
+  // L08: per-member catalogDigest drift ONLY inside group (same group.rows.length and identical memberSignature) rejects group edit with zero previews!
+  const groupSelectForL08 = harness.byFocus("model|group|select|codex")!;
+  m2.catalog.digest = "digest-m2-changed-only";
+  groupSelectForL08.value = "gpt-beta";
+  (groupSelectForL08.listeners as { change: () => void }).change();
+  await harness.flush();
+  expect(harness.calls).toHaveLength(0);
+  expect(String(harness.ids.page!.textContent)).toContain("Displayed group sessions changed");
+
+  // L15: value not in group's commonChoices is rejected with zero previews and explicit message.
+  const groupSelectForL15 = harness.byFocus("model|group|select|codex")!;
+  groupSelectForL15.value = "gpt-not-in-common";
+  (groupSelectForL15.listeners as { change: () => void }).change();
+  await harness.flush();
+  expect(harness.calls).toHaveLength(0);
+  expect(String(harness.ids.page!.textContent)).toContain("Chosen model is not supported by all sessions in this group.");
+
+  // L16: group blocked reason (catalogue loses models.apply silently within the same render epoch) reports the exact blocked reason with zero previews.
+  const groupSelectForL16 = harness.byFocus("model|group|select|codex")!;
+  harness.setActionsSilent([
+    { name: "models.preview", confirm: false },
+    { name: "models.result", confirm: false }
+  ]);
+  groupSelectForL16.value = "gpt-beta";
+  (groupSelectForL16.listeners as { change: () => void }).change();
+  await harness.flush();
+  expect(harness.calls).toHaveLength(0);
+  expect(String(harness.ids.page!.textContent)).toContain("models.apply is not in this portal's action catalogue.");
+  expect(String(harness.ids.page!.textContent)).not.toContain("Chosen model is not supported");
+  const groupErrNode = harness.allNodes().find(n => n.className === "model-error");
+  expect(String(groupErrNode?.textContent)).toBe("models.apply is not in this portal's action catalogue.");
+
+  // Restore actions and verify L07 in-flight preview group membership drift (memberSignature during models.preview).
+  harness.setActions([
+    { name: "models.preview", confirm: false },
+    { name: "models.apply", confirm: false },
+    { name: "models.result", confirm: false }
+  ]);
+  const pendingPreviews: Array<(value: unknown) => void> = [];
+  harness.setAct(async (name) => {
+    if (name === "models.preview") {
+      return new Promise(resolve => { pendingPreviews.push(resolve); });
+    }
+    return { ok: true };
+  });
+  harness.selectValue("model|group|select|codex", "gpt-beta");
+  await harness.flush();
+  expect(pendingPreviews).toHaveLength(2);
+  const r1 = harness.state.rooms.get("r1") as { agents: Array<Record<string, unknown>> };
+  r1.agents.push({
+    id: "codex:3",
+    harness: "codex",
+    state: "idle",
+    worker_id: "w-3",
+    model: makeWorkerModel({ worker_id: "w-3", fence: "999999999999999999999999" })
+  });
+  // Resolve in-flight previews WITHOUT emitChange() first so previewModelRow's groupMemberSignature check catches the drift!
+  pendingPreviews[0]!({ ok: true, result: { confirmation: "1111111111111111", targets: [{ worker: "w-1", reason: null, timing: "next_turn" }] } });
+  pendingPreviews[1]!({ ok: true, result: { confirmation: "2222222222222222", targets: [{ worker: "w-2", reason: null, timing: "next_turn" }] } });
+  await harness.flush();
+  expect(harness.byFocus("model|apply|all")!.disabled).toBe(true);
+  expect(String(harness.ids.page!.textContent)).toContain("Harness group membership changed");
+});
+
+test("lens mutation pins: in-flight Check status replacement (L11), unknown result status (L12), multi-worker receipt row matching (L20), same-ID sequential applies (L09/L10), and in-flight apply replacement", async () => {
+  const m1 = makeWorkerModel({ worker_id: "w-1", fence: "111111111111111111111111" });
+  const confSame = "abababababababab";
+  let resultHandler: (args: Record<string, unknown>) => Promise<unknown> = async () => ({
+    ok: true,
+    result: { id: confSame, results: [{ worker: "w-1", status: "queued", error: null }] }
+  });
+  let applyHandler: (args: Record<string, unknown>) => Promise<unknown> = async () => ({
+    ok: true,
+    result: { id: confSame, results: [{ worker: "w-1", status: "queued", error: null }] }
+  });
+
+  const harness = createLensModelHarness({
+    rooms: [{
+      id: "r1",
+      name: "alpha",
+      state: "open",
+      agents: [{ id: "codex:1", harness: "codex", state: "idle", worker_id: "w-1", model: m1 }]
+    }],
+    act: async (name, args) => {
+      if (name === "models.preview") {
+        return { ok: true, result: { confirmation: confSame, targets: [{ worker: "w-1", reason: null, timing: "next_turn" }] } };
+      }
+      if (name === "models.apply") return applyHandler(args);
+      if (name === "models.result") return resultHandler(args);
+      return { ok: true };
+    }
+  });
+
+  (harness.ids.models!.listeners as { click: () => void }).click();
+
+  // L20 (apply): multi-worker results where another worker appears first must match ONLY row.worker === "w-1", not w-other!
+  harness.selectValue("model|select|member:r1:codex:1", "gpt-beta");
+  await harness.flush();
+  applyHandler = async () => ({
+    ok: true,
+    result: {
+      id: confSame,
+      results: [
+        { worker: "w-other", status: "applied", error: null },
+        { worker: "w-1", status: "failed", error: "Only w-1 failed" }
+      ]
+    }
+  });
+  expect(harness.clickFocus("model|apply|all")).toBe(true);
+  await harness.flush();
+  expect(String(harness.ids.page!.textContent)).toContain("Only w-1 failed");
+  expect(String(harness.ids.page!.textContent)).not.toContain("1 applied");
+  expect(harness.byFocus("model|select|member:r1:codex:1")!.value).toBe("gpt-beta");
+
+  // L20 (apply missing target): results containing only w-other must be treated as unconfirmed and keep staged edit!
+  applyHandler = async () => ({
+    ok: true,
+    result: { id: confSame, results: [{ worker: "w-other", status: "applied", error: null }] }
+  });
+  expect(harness.clickFocus("model|refresh-preview|all")).toBe(true);
+  await harness.flush();
+  expect(harness.clickFocus("model|apply|all")).toBe(true);
+  await harness.flush();
+  expect(String(harness.ids.page!.textContent)).toContain("Unconfirmed model apply receipt");
+  expect(harness.byFocus("model|select|member:r1:codex:1")!.value).toBe("gpt-beta");
+
+  // Apply cleanly as queued so we can pin L12, L20 (Check status), L09/L10 (same confirmation ID), and L11!
+  applyHandler = async () => ({
+    ok: true,
+    result: { id: confSame, results: [{ worker: "w-1", status: "queued", error: null }] }
+  });
+  resultHandler = async () => ({
+    ok: true,
+    result: { id: confSame, results: [{ worker: "w-1", status: "queued", error: null }] }
+  });
+  expect(harness.clickFocus("model|refresh-preview|all")).toBe(true);
+  await harness.flush();
+  expect(harness.clickFocus("model|apply|all")).toBe(true);
+  await harness.flush();
+  expect(String(harness.ids.page!.textContent)).toContain("Queued (next turn)");
+
+  // L12: manual Check status returning an unknown status preserves last proven "Queued (next turn)" and keeps Check status!
+  resultHandler = async () => ({
+    ok: true,
+    result: { id: confSame, results: [{ worker: "w-1", status: "bogus_status", error: null }] }
+  });
+  expect(harness.clickFocus("model|check|member:r1:codex:1")).toBe(true);
+  await harness.flush();
+  expect(String(harness.ids.page!.textContent)).toContain("Queued (next turn)");
+  expect(String(harness.ids.page!.textContent)).not.toContain("Failed");
+  expect(harness.byFocus("model|check|member:r1:codex:1")).not.toBeNull();
+
+  // L20 (manual Check status): multi-worker results with w-other="applied" first and w-1="queued" second keeps Queued (not Applied)!
+  resultHandler = async () => ({
+    ok: true,
+    result: {
+      id: confSame,
+      results: [
+        { worker: "w-other", status: "applied", error: null },
+        { worker: "w-1", status: "queued", error: null }
+      ]
+    }
+  });
+  expect(harness.clickFocus("model|check|member:r1:codex:1")).toBe(true);
+  await harness.flush();
+  expect(String(harness.ids.page!.textContent)).toContain("Queued (next turn)");
+  expect(String(harness.ids.page!.textContent)).not.toContain("Applied");
+
+  // L09 + L10: hold Check status on apply A, run apply B with the IDENTICAL confirmation ID confSame, then resolve A as superseded -> dropped!
+  let resolveCheckA: ((value: unknown) => void) | null = null;
+  resultHandler = async () => new Promise(resolve => { resolveCheckA = resolve; });
+  expect(harness.clickFocus("model|check|member:r1:codex:1")).toBe(true);
+  await harness.flush();
+  expect(resolveCheckA).not.toBeNull();
+
+  resultHandler = async () => ({
+    ok: true,
+    result: { id: confSame, results: [{ worker: "w-1", status: "queued", error: null }] }
+  });
+  harness.selectValue("model|effort|member:r1:codex:1", "high");
+  await harness.flush();
+  expect(harness.clickFocus("model|apply|all")).toBe(true);
+  await harness.flush();
+  expect(String(harness.ids.page!.textContent)).toContain("Queued (next turn)");
+
+  resolveCheckA!({
+    ok: true,
+    result: { id: confSame, results: [{ worker: "w-1", status: "superseded", error: null }] }
+  });
+  await harness.flush();
+  expect(String(harness.ids.page!.textContent)).toContain("Queued (next turn)");
+  expect(String(harness.ids.page!.textContent)).not.toContain("Superseded");
+
+  // L11: hold Check status on w-1, replace worker under codex:1 WITHOUT emitChange(), then resolve as applied -> outcome MUST be cleared!
+  let resolveCheckL11: ((value: unknown) => void) | null = null;
+  resultHandler = async () => new Promise(resolve => { resolveCheckL11 = resolve; });
+  expect(harness.clickFocus("model|check|member:r1:codex:1")).toBe(true);
+  await harness.flush();
+  expect(resolveCheckL11).not.toBeNull();
+
+  const r1 = harness.state.rooms.get("r1") as { agents: Array<Record<string, unknown>> };
+  r1.agents[0] = {
+    id: "codex:1",
+    harness: "codex",
+    state: "idle",
+    worker_id: "w-1-replaced-inflight",
+    model: makeWorkerModel({ worker_id: "w-1-replaced-inflight", fence: "777777777777777777777777" })
+  };
+  // Do NOT call emitChange() before resolving so checkModelResult's own sameWorkerIdentity(boundOutcome, curLive) guard runs!
+  harness.ids.status!.textContent = "";
+  resolveCheckL11!({
+    ok: true,
+    result: { id: confSame, results: [{ worker: "w-1", status: "applied", error: null }] }
+  });
+  await harness.flush();
+  expect(String(harness.ids.page!.textContent)).not.toContain("Applied");
+  expect(String(harness.ids.page!.textContent)).not.toContain("Queued (next turn)");
+  expect(String(harness.ids.status!.textContent)).not.toContain("Applied");
+  expect(harness.byFocus("model|check|member:r1:codex:1")).toBeNull();
+
+  // In-flight worker replacement during models.apply drops late apply result via stillOwned().
+  let resolveInFlightApply: ((value: unknown) => void) | null = null;
+  harness.setAct(async (name, args) => {
+    if (name === "models.preview") {
+      const worker = (args.scope as { worker: string }).worker;
+      return { ok: true, result: { confirmation: confSame, targets: [{ worker, reason: null, timing: "next_turn" }] } };
+    }
+    if (name === "models.apply") {
+      return new Promise(resolve => { resolveInFlightApply = resolve; });
+    }
+    return { ok: true };
+  });
+  harness.selectValue("model|select|member:r1:codex:1", "gpt-beta");
+  await harness.flush();
+  expect(harness.clickFocus("model|apply|all")).toBe(true);
+  await harness.flush();
+  expect(resolveInFlightApply).not.toBeNull();
+  r1.agents[0] = {
+    id: "codex:1",
+    harness: "codex",
+    state: "idle",
+    worker_id: "w-1-replaced-again",
+    model: makeWorkerModel({ worker_id: "w-1-replaced-again", fence: "888888888888888888888888" })
+  };
+  resolveInFlightApply!({
+    ok: true,
+    result: { id: confSame, results: [{ worker: "w-1-replaced-inflight", status: "applied", error: null }] }
+  });
+  await harness.flush();
+  expect(String(harness.ids.page!.textContent)).not.toContain("Applied");
+  expect(String(harness.ids.page!.textContent)).toContain("Worker or session was replaced");
 });
