@@ -1538,21 +1538,21 @@ test("chat remains responsive while a slow recipient wakes and reports each reci
   }
 });
 
-describe("headless workers in chat", () => {
-  /** Private server and room state, so no other suite's workers appear. */
-  function serverFixture() {
-    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "tt-chat-sv-data-"));
-    const stateDir = fs.mkdtempSync(path.join(process.platform === "win32" ? os.tmpdir() : "/tmp", "tt-chat-sv-"));
-    vi.stubEnv("TALKING_STICK_DATA_DIR", dataDir);
-    vi.stubEnv("TT_SERVER_STATE_DIR", stateDir);
-    cleanups.push(() => {
-      vi.unstubAllEnvs();
-      fs.rmSync(dataDir, { recursive: true, force: true });
-      fs.rmSync(stateDir, { recursive: true, force: true });
-    });
-    return { dataDir, stateDir };
-  }
+/** Private server and room state, so no other suite's workers appear. */
+function serverFixture() {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "tt-chat-sv-data-"));
+  const stateDir = fs.mkdtempSync(path.join(process.platform === "win32" ? os.tmpdir() : "/tmp", "tt-chat-sv-"));
+  vi.stubEnv("TALKING_STICK_DATA_DIR", dataDir);
+  vi.stubEnv("TT_SERVER_STATE_DIR", stateDir);
+  cleanups.push(() => {
+    vi.unstubAllEnvs();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  });
+  return { dataDir, stateDir };
+}
 
+describe("headless workers in chat", () => {
   function startChat(service: TalkingStickService, root: string) {
     const input = new PassThrough();
     const output = new PassThrough();
@@ -4429,7 +4429,7 @@ describe("/keeper list and the /keeper set picker", () => {
 
   test("/keeper start, list and stop run a keeper on the server, and name the desktop route when it is down", async () => {
     const { root, service } = keeperRoom();
-    const dataDir = process.env.TALKING_STICK_DATA_DIR!;
+    const { dataDir } = serverFixture();
     const paths = serverPaths(prepareServerRoot(dataDir).dir);
     const bin = fs.mkdtempSync(path.join(os.tmpdir(), "tt-chat-keeper-bin-"));
     fs.writeFileSync(path.join(bin, "claude"), "#!/bin/sh\n", { mode: 0o755 });
@@ -4465,9 +4465,6 @@ describe("/keeper list and the /keeper set picker", () => {
       process.env.PATH = previousPath;
       input.write("/quit\r");
       await session;
-      const store = new ServerStore(paths.database);
-      try { store.removeWorker("keeper-lead"); } finally { store.close(); }
-      fs.rmSync(paths.lock, { force: true });
       fs.rmSync(bin, { recursive: true, force: true });
     }
   });
