@@ -1,3 +1,6 @@
+import { FakeAdapter, FakeHandle } from "./fixtures/server-fake.js";
+import { createRoomBridge } from "../src/server/room-bridge.js";
+import type { KeeperQuestion } from "../src/server/adapters/codex-keeper-session.js";
 import fs from "node:fs";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -11,7 +14,7 @@ import { openDatabase, resolveDatabasePath } from "../src/db.js";
 import { MAX_MESSAGE_BODY_BYTES, MESSAGE_BODY_BYTE_WARNING } from "../src/message-limits.js";
 import { createPortalServer, type PortalServerHandle } from "../src/portal/server.js";
 import { PortalActions } from "../src/portal/actions.js";
-import { SERVER_CONTROL_CAPABILITIES, acquireOwnerLock } from "../src/server/daemon.js";
+import { Server, SERVER_CONTROL_CAPABILITIES, acquireOwnerLock } from "../src/server/daemon.js";
 import type { PortalStreamEnvelope } from "../src/portal/stream.js";
 import { discoverSwitchableBuiltinThemes, loadPortalTheme, readLastPortalTheme, resolveBuiltinThemeByName } from "../src/portal/theme.js";
 import { TalkingStickService } from "../src/service.js";
@@ -1267,6 +1270,79 @@ test("keeper.open checks the name like the command, opens nothing itself and ret
   }
 });
 
+test.skipIf(process.platform !== "darwin")("G26 scratch Codex keeper: portal start, chat, same-thread server restart, chat and stop", async () => {
+  const { dataDir } = makeFixture();
+  const service = new TalkingStickService({ dataDir });
+  const paths = serverPaths(prepareServerRoot(dataDir).dir);
+  const store = new ServerStore(paths.database);
+  cleanups.push(() => { service.close(); store.close(); });
+  fs.writeFileSync(paths.lock, JSON.stringify({ pid: process.pid, process_started_at: getCurrentProcessStartedAt() }));
+  const portal = await startServer(dataDir, { theme: resolveBuiltinThemeByName("orrery") });
+  const headers = { Host: portal.host, "X-Portal-Token": portal.token, "Content-Type": "application/json", Origin: portal.url };
+  let request = 0;
+  const post = async (action: string, args: object) => {
+    const response = await rawRequest(portal.port, { method: "POST", path: `/api/v1/actions/keeper.${action}`, headers,
+      body: JSON.stringify({ request_id: `scratch-${request++}`, args: { alias: "atlas", ...args }, confirmed: true }) });
+    const body = JSON.parse(response.body);
+    expect(body).toMatchObject({ ok: true });
+    return body.result;
+  };
+  const history = async () => JSON.parse((await rawRequest(portal.port, { headers, path: "/api/v1/keepers/atlas/messages" })).body);
+  expect(await post("start", { harness: "codex" })).toMatchObject({ status: "sign_in_needed" });
+  // A synthetic provider, no sign-in. A real disposable child gives the portal independent process evidence.
+  const adapter = new FakeAdapter("codex");
+  adapter.start = async (spec, generation, spawned) => {
+    const child = spawn("/bin/sleep", ["90"], { stdio: "ignore" });
+    const exited = once(child, "exit");
+    const stop = async () => { if (child.exitCode === null && !child.signalCode) child.kill(); await exited; };
+    cleanups.push(stop);
+    const pid = child.pid!;
+    const started = createSystemProcessInspector().inspect(pid)!.startTime!;
+    spawned({ pid, pgid: pid, processStartedAt: started });
+    const handle = new FakeHandle(spec, generation, pid);
+    Object.assign(handle, { processStartedAt: started });
+    handle.emit({ type: "session", session_id: spec.resume_session_id ?? "scratch-thread" });
+    adapter.handles.push(handle);
+    const end = handle.stop.bind(handle);
+    handle.stop = async () => { await stop(); await end(); };
+    return Object.assign(handle, { askKeeper: async (q: KeeperQuestion) =>
+      q.current() && q.bind("turn-" + q.requestId) ? "Reply " + q.text : null });
+  };
+  const make = () => new Server({ store, adapters: { codex: adapter }, bootstrap: true, dataDir,
+    ownsKeeperServer: () => true, bridge: createRoomBridge(service, { dataDir }), processLiveness: () => "gone" });
+  const worker = "keeper-atlas";
+  expect(store.releaseHold(worker, "auth_required", AT)).toBe(true);
+  let inbox = "";
+  for (const body of ["before", "after"]) {
+    const daemon = make();
+    daemon.reconcileStartup();
+    await daemon.tick();
+    await daemon.tick();
+    expect(store.worker(worker)?.hold_reason).toBeNull();
+    expect(adapter.last.spec.resume_session_id).toBe(inbox ? "scratch-thread" : undefined);
+    const current = service.readKeeperConversation("atlas", 10).inbox;
+    expect(current).toBeTruthy();
+    if (inbox) expect(current).toBe(inbox);
+    inbox = current!;
+    expect(await post("message", { body, inbox })).toMatchObject({ delivery_status: "queued" });
+    await daemon.tick();
+    await daemon.tick();
+    expect((await history()).messages.map((m: { body: string }) => m.body)).toEqual(body === "before"
+      ? ["before", "Reply before"] : ["before", "Reply before", "after", "Reply after"]);
+    expect(adapter.last.submitted).toEqual([]);
+    expect(adapter.last.answers).toEqual([]);
+    expect(adapter.last.remoteCalls).toEqual([]);
+    if (body === "after") {
+      await post("stop", {});
+      await daemon.tick();
+      await daemon.tick();
+      expect(service.listKeepers()).toEqual([]);
+    }
+    await daemon.shutdown();
+  }
+  expect(adapter.handles).toHaveLength(2);
+});
+
 test("keeper.start, keeper.restart and keeper.stop run a keeper on the rooms server and the snapshot shows it", async () => {
   const { service, dataDir, homeDir, makeRoomDir } = makeFixture();
   service.joinPath({ context_path: makeRoomDir("alpha"), agent_id: "claude:a" });
@@ -1288,7 +1364,7 @@ test("keeper.start, keeper.restart and keeper.stop run a keeper on the rooms ser
   expect(refused.body).toMatchObject({ ok: false, code: "server_not_running" });
   expect(refused.body.message).toContain("rooms keeper open <name>");
   expect((await snapshot()).keeper_menu[0]).toMatchObject({ action: "keeper.start",
-    choices: [{ enabled: false, reason: "The rooms server is not running" }] });
+    choices: ["claude", "codex"].map(harness => ({ args: { harness }, enabled: false, reason: "The rooms server is not running" })) });
 
   const paths = serverPaths(prepareServerRoot(dataDir).dir);
   const store = new ServerStore(paths.database);
@@ -1299,7 +1375,7 @@ test("keeper.start, keeper.restart and keeper.stop run a keeper on the rooms ser
   fs.writeFileSync(path.join(bin, "claude"), "#!/bin/sh\n", { mode: 0o755 });
   vi.stubEnv("PATH", [bin, "/usr/bin", "/bin"].join(path.delimiter));
 
-  for (const args of [{ alias: "a b" }, { alias: "lead", full: "yes" }, { alias: "lead", harness: "codex" }, {}]) {
+  for (const args of [{ alias: "a b" }, { alias: "lead", full: "yes" }, { alias: "lead", harness: "codex", full: true }, {}]) {
     expect(await post("keeper.start", args), JSON.stringify(args)).toMatchObject({ status: 400, body: { ok: false, code: "invalid_input" } });
   }
   expect(await post("keeper.start", { alias: "Night-Keeper" })).toEqual({ status: 200, body: { ok: true, result: {

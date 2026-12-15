@@ -1466,7 +1466,7 @@
     var offered = openOffered || startOffered;
     // Each way to start one: the server first, then the desktop apps.
     var ways = (startMenu ? startMenu.choices : []).map(function (choice) {
-      return { key: "server", server: true, harness: choice.args.harness, choice: choice, catalogue: startOffered };
+      return { key: choice.args.harness === "codex" ? "server-codex" : "server", server: true, harness: choice.args.harness, choice: choice, catalogue: startOffered };
     }).concat((menu ? menu.choices : []).map(function (choice) {
       return { key: choice.args.harness, server: false, harness: choice.args.harness, choice: choice, catalogue: openOffered };
     }));
@@ -1568,14 +1568,14 @@
       button.textContent = repeat ? "Retry " + choice.label : choice.reason && way.server ? choice.label + " · " + choice.reason : choice.label;
       if (choice.reason || choice.effect) button.title = choice.reason || choice.effect;
       if (choice.reason && !way.server) button.setAttribute("aria-label", choice.label + ", " + choice.reason);
-      if (retainFocus) retainFocus(button, way.server ? "start" : "app:" + harness);
+      if (retainFocus) retainFocus(button, way.server ? (harness === "codex" ? "start-codex" : "start") : "app:" + harness);
       var triggerWay = async function () {
         var held = view.intent || null;
         // A repeat sends the same name, way and request id, so the portal answers
         // for the first request and does not start or open a second session.
         if (button.disabled || view.pending || (held && !(held.retry && held.way === way.key))) return;
         var wanted = held ? held.alias : alias();
-        var wantFull = held ? Boolean(held.full) : Boolean(view.full);
+        var wantFull = harness === "claude" && (held ? Boolean(held.full) : Boolean(view.full));
         var options = held ? { requestId: held.id } : undefined;
         view.pending = true;
         view.registered = null;
@@ -1583,13 +1583,16 @@
         redraw();
         try {
           var answer = way.server
-            ? await root.RoomsPortal.act("keeper.start", { alias: wanted, full: wantFull }, options)
+            ? await root.RoomsPortal.act("keeper.start", harness === "codex" ? { alias: wanted, harness: harness, full: false } : { alias: wanted, full: wantFull }, options)
             : await root.RoomsPortal.act("keeper.open", { alias: wanted, harness: harness }, options);
           if (answer.code === "theme_changed") return;
           if (answer.ok && answer.result) {
             view.intent = { alias: answer.result.alias, harness: harness, way: way.key, full: wantFull, id: answer.request_id || null, retry: false,
+              setup: answer.result.status === "sign_in_needed",
               line: way.server || answer.result.opened ? null : answer.result.line };
-            view.note = way.server ? "Starting on the server · it registers by itself, usually within a minute"
+            view.note = way.server && answer.result.status === "sign_in_needed"
+              ? "Private Codex sign-in needed · run rooms keeper sign-in " + wanted + " in an operator terminal"
+              : way.server ? "Starting on the server · it registers by itself, usually within a minute"
               : answer.result.opened
                 ? "Press Enter in the new " + answer.result.app + " session"
                 : "Paste this into a new session outside every room";
@@ -1614,7 +1617,7 @@
       if (way.server && !startEntry) startEntry = { button: button, trigger: triggerWay };
       buttons.push({ button: button, choice: choice, way: way });
       choices.appendChild(button);
-      if (way.server) {
+      if (way.server && harness === "claude") {
         // Restricted unless ticked: the keeper runs rooms commands and reads files; anything else is declined.
         var access = doc.createElement("label");
         access.className = "keeper-open-access";
@@ -1659,13 +1662,14 @@
       waiting.className = "keeper-open-waiting";
       var label = doc.createElement("span");
       label.textContent = intent.retry ? intent.alias + " · not confirmed"
-        : intent.way === "server" ? intent.alias + " · starting on the server" : intent.alias + " · waiting to register";
+        : intent.setup ? intent.alias + " · private sign-in needed"
+        : intent.way === "server" || intent.way === "server-codex" ? intent.alias + " · starting on the server" : intent.alias + " · waiting to register";
       waiting.appendChild(label);
       var over = doc.createElement("button");
       over.type = "button";
       over.className = "pill-btn";
       over.textContent = "Start over";
-      over.title = intent.way === "server"
+      over.title = intent.way === "server" || intent.way === "server-codex"
         ? "Stop waiting for " + intent.alias + ". A keeper the server already started keeps running; stop it from the list below."
         : "Stop waiting for " + intent.alias + ". A session that already opened is not closed.";
       if (retainFocus) retainFocus(over, "start-over");
@@ -1829,6 +1833,8 @@
   function serverKeeperInfo(keeper) {
     var server = keeper && keeper.server;
     if (!server) return null;
+    if (keeper.harness === "codex" && (server.hold_reason === "auth_required" || server.hold_reason === "wrong_auth_mode"))
+      return { text: "Private Codex sign-in needed · rooms keeper sign-in " + keeper.alias, url: null };
     var state = server.state === "held" ? "held: " + (server.hold_reason || "unknown") : server.state;
     var remote = server.remote === "on" ? "Remote Control on" : server.remote === "off" ? "Remote Control off"
       : server.remote === "unavailable" ? "Remote Control unavailable" : "Remote Control pending";

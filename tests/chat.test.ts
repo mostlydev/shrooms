@@ -4441,7 +4441,7 @@ describe("/keeper list and the /keeper set picker", () => {
       await until(() => state.out.includes("The rooms server is not running"));
       expect(state.out).toContain("rooms keeper open <name>");
       input.write("/keeper start lead --everything\r");
-      await until(() => state.out.includes("Usage: /keeper start <alias> [--restricted|--full] [--no-remote]"));
+      await until(() => state.out.includes("Usage: /keeper start <alias> [--harness claude|codex] [--restricted|--full] [--no-remote]"));
 
       new ServerStore(paths.database).close();
       fs.writeFileSync(paths.lock, JSON.stringify({ pid: process.pid, process_started_at: getCurrentProcessStartedAt() }));
@@ -4455,6 +4455,10 @@ describe("/keeper list and the /keeper set picker", () => {
       await until(() => state.out.includes("Keeper lead restarts in the same session"));
       input.write("/keeper stop lead\r");
       await until(() => state.out.includes("Keeper lead is stopping."));
+      input.write("/keeper start private --harness codex --full\r");
+      await until(() => state.out.includes("Codex keepers do not support full access"));
+      input.write("/keeper start private --harness codex\r");
+      await until(() => state.out.includes(process.platform === "darwin" ? "rooms keeper sign-in private" : "isolation requires macOS"));
       input.write("/keeper stop lead-other\r");
       await until(() => state.out.includes("The server runs no keeper named lead-other"));
     } finally {

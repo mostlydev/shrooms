@@ -27,6 +27,12 @@ function keeps(keeper: KeeperListEntry): string {
 export function keeperListHint(keepers: readonly KeeperListEntry[]): string | null {
   const stale = keepers.filter((keeper) => !keeper.reachable);
   if (!stale.length) return null;
+  const server = stale.filter(k => k.transport === "server_codex");
+  if (server.length) {
+    const other = keeperListHint(stale.filter(k => k.transport !== "server_codex"));
+    return [...server.map(k => `Unreachable: ${k.alias}. Check rooms keeper list and resume with rooms keeper restart ${k.alias}.`),
+      ...(other ? [other] : [])].join(" ");
+  }
   const aliases = stale.map((keeper) => keeper.alias).join(", ");
   if (stale.some((keeper) => keeper.transport === "claude_inbox")) {
     return `Unreachable: ${aliases}. Resume a claude_inbox session and run rooms keeper register <alias> to reattach in place, or remove a stale inbox with rooms keeper unregister <alias> from the operator shell.`;
@@ -297,7 +303,9 @@ export function renderKeeperPicker(picker: KeeperPicker, height: number, width: 
       ...[
         `${sanitizeChatText(keeper.agent_id)} · ${keeper.transport} · ${lastAck(keeper, now)}`,
         keeps(keeper),
-        ...(!keeper.reachable && keeper.transport === "claude_inbox"
+        ...(!keeper.reachable && keeper.transport === "server_codex"
+          ? [`server: check rooms keeper list and resume with rooms keeper restart ${keeper.alias}`]
+          : !keeper.reachable && keeper.transport === "claude_inbox"
           ? [`reattach: resume session and run rooms keeper register ${keeper.alias}`]
           : [])
       ]

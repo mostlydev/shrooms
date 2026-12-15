@@ -2407,6 +2407,30 @@ const SERVER_KEEPER_MENU = [{ action: "keeper.start", label: "Start", choices: [
   { args: { harness: "claude" }, label: "Start", enabled: true, reason: null, effect: "Runs Claude Code on the rooms server and registers itself" }
 ] }, ...KEEPER_MENU];
 
+test("New keeper offers private Codex separately from desktop and keeps setup distinct from registration", async () => {
+  const snapshot = Object.assign(fixtureSnapshot(), { keeper_menu: [
+    { action: "keeper.start", choices: [
+      { args: { harness: "claude" }, label: "Start", enabled: true },
+      { args: { harness: "codex" }, label: "Start Codex", enabled: true }
+    ] }, ...KEEPER_MENU], starting_keepers: [] });
+  const requests: unknown[][] = [];
+  const view = await loadTheme({ snapshot,
+    actions: () => [{ name: "keeper.open", confirm: false }, { name: "keeper.start", confirm: false }],
+    act: (...args) => {
+      requests.push(args);
+      return { ok: true, result: { alias: "atlas", harness: "codex", status: "sign_in_needed", restricted: true } };
+    } });
+  await view.click(view.byKey("keeper-plus")!);
+  const name = view.byKey("keeper-open:name")!;
+  name.value = "atlas";
+  for (const fn of name.listeners.input ?? []) fn();
+  await view.click(view.byKey("keeper-open:start-codex")!);
+  expect(requests).toEqual([["keeper.start", { alias: "atlas", harness: "codex", full: false }, undefined]]);
+  const text = findAll(view.roots(), () => true).map(node => node._text).join("|");
+  expect(text).toContain("rooms keeper sign-in atlas");
+  expect(text).not.toContain("atlas · starting on the server");
+});
+
 test("Start runs a keeper on the server, lists it until it registers, and shows its Remote Control link and menu", async () => {
   const snapshot = Object.assign(fixtureSnapshot(), { keeper_menu: SERVER_KEEPER_MENU, starting_keepers: [] });
   const requests: unknown[][] = [];

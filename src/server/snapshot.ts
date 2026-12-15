@@ -156,7 +156,11 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?:
       : "";
     const holdDetails: { start_error?: string; start_remedy?: string } = {};
     const pinUnavailable = effectiveHold === "protocol_error" && exitRpc?.pin_unavailable === true && Boolean(spec.model);
-    if (executableEnv) {
+    if (spec.harness === "codex" && spec.keeper && (effectiveHold === "auth_required" || effectiveHold === "wrong_auth_mode")) {
+      holdDetails.start_remedy = `Run rooms keeper sign-in ${spec.keeper.alias} in an operator terminal.`;
+    } else if (spec.harness === "codex" && spec.keeper && effectiveHold === "resume_failed") {
+      holdDetails.start_remedy = "Restore the original private profile and thread before resuming this keeper.";
+    } else if (executableEnv) {
       holdDetails.start_error = `Cannot resolve the ${spec.harness} executable (${executableEnv}).`;
       holdDetails.start_remedy = pinnedPath
         ? `Run tt server stop ${row.worker_id}, then tt server remove ${row.worker_id}. Re-add it with --env ${executableEnv}=literal:/absolute/executable.`

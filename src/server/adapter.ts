@@ -135,10 +135,10 @@ export interface WorkerSpec {
   env: EnvReference[];
   /**
    * Marks a keeper the server runs: an outside session that joins no room and
-   * registers its own keeper inbox under this alias. It gets no server
-   * endpoint, so it is reached through its harness inbox like any keeper.
+   * gets no room endpoint. Claude registers its harness inbox. For Codex
+   * only the owning daemon can register and deliver to the private thread.
    */
-  keeper?: { alias: string; remote_control: boolean };
+  keeper?: { alias: string; remote_control: boolean; profile_id?: string };
   /**
    * Set by the server for one start and never stored: the server's
    * TALKING_STICK_DATA_DIR, and for workers that can take a prompt their
@@ -311,6 +311,8 @@ export interface WorkerHandle {
   sessionId(): string | null;
   /** Events in order. Adapters drain the child's output continuously. */
   onEvent(listener: (event: WorkerEvent) => void): void;
+  /** Private Codex keeper only. Ordinary prompts and steering are refused. */
+  askKeeper?(question: import("./adapters/codex-keeper-session.js").KeeperQuestion): Promise<string | null>;
   /** Writes one journalled input; a timeout after writing resolves uncertain. */
   submit(input: { input_id: string; text: string; mode: InputMode }): Promise<InputOutcome>;
   /** With a native turn id, interrupts only that turn: any other, or none, is not_busy. */
