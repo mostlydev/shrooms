@@ -83,7 +83,7 @@ Orrery is the active theme. Lens is shelved and no longer appears in the portal 
 The switcher is hidden while there is only one offered theme. If you previously selected
 Lens, the next launch defaults to Orrery. To open Lens explicitly, run `rooms portal --theme lens`.
 Orrery uses the dark **Regions** night-ink look only; the light colour scheme is removed.
-Custom portal themes must declare both the `traffic` and `world` data sections in their manifest, or `/api/v1/traffic` returns `403`.
+Custom portal themes that read `/api/v1/traffic` must declare `traffic`, `rooms`, `keepers` and `messages` in their manifest (otherwise `/api/v1/traffic` returns `403`); world geometry separately requires `world`, `rooms` and `keepers`.
 
 ![An open room in Orrery: members around the room, a line to the stick holder, a dashed plus for adding a member, and the side sheet with room needs, the latest messages and the composer](images/portal-orrery-room.png)
 

@@ -166,7 +166,7 @@ held:
 | `resume_failed` | The harness rejected resuming the recorded conversation (or a live reconnect failed). Starting fresh drops saved conversation context: use `tt server restart <worker> --fresh` when you want a new conversation. |
 | `bootstrap_failed` | Check `tt server approvals` and the worker’s permission settings. Once the worker can join, run `tt server restart <worker> --fresh`. To keep the saved conversation after an enrolment turn that was cut short, run `tt server resume <worker>`: the resumed session is prompted to join again. |
 | `folder_missing` | The worker's folder is gone; the record is kept. Restore the folder and the server starts it again, or stop and remove the worker. |
-| `model_pin_unavailable` | Shown as `held: configured model unavailable` in room notices and keeper digests. The worker is not removed automatically; inspect live choices with `tt server models <worker>` (or `/model`), switch or reset the pin from an operator shell, then run `tt server resume <worker>`. |
+| `protocol_error` (`held: configured model unavailable`) | Set for Grok/Antigravity ACP workers when `rpc.pin_unavailable` is true. Model switches are refused while held and the worker is never removed automatically: check `tt server status` for the configured model, restore its availability before running `tt server resume <worker>`, or if permanently unavailable leave the worker held (preserving its records) and start a separate worker. |
 
 ### Tool time and waiting input
 

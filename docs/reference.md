@@ -119,7 +119,8 @@ tt uninstall <harness...|agents|herdr> | --all | --shared [--print]
 tt update [--print] [--manager npm|pnpm|yarn|bun]
 tt server status | approvals [show <approval-id>] | logs [--lines N]
 tt server model <worker> [<model>|--default|--cancel] [--mode next-turn|restart|fresh] [--yes]
-tt server models [<worker> | --harness H] [--model ID] [--effort LEVEL] [--reset-model] [--reset-effort] [--except W1,W2] [--confirm ID | --result ID | --retry ID | --refresh-catalog]
+tt server models (<worker> | --harness H) [--model ID] [--effort LEVEL] [--reset-model] [--reset-effort] [--except W1,W2] [--confirm ID | --retry ID | --refresh-catalog]
+tt server models --result ID
 tt server gc --dry-run
 tt server add <worker> --harness claude|codex|grok|agy|opencode --cwd PATH [options]
 tt server pause|resume|stop|remove <worker>
@@ -1256,7 +1257,7 @@ it. Scrolling, selection, and copying stay with the terminal.
 | `/who actions [member-or-worker]` | Open the room's member and worker actions |
 | `/keeper [list\|set [alias]\|clear\|place [<alias> <x> <y>]\|inbox\|start <alias>\|stop <alias>\|restart <alias>\|rename <alias> <new-alias>]` | Show this room's keeper. `list` prints every registered inbox and marks the ones the server runs. `place` lists keeper map patches or moves `<alias>` to `<x> <y>` (refusing overlaps and stale maps). `inbox` explains keeper routing and acknowledgement. `start <alias> [--restricted\|--full] [--no-remote]` starts a Claude keeper on the server, `stop` ends it and removes its inbox, `restart` restarts it in the same session, and `rename` renames any keeper with its rooms and conversation carried over. `set <alias>` previews pending/in-flight deliveries and asks `y` to confirm (rejecting stale moves); `set` alone opens a picker that marks the current keeper and labels unreachable inboxes (`u` then `y` unregisters an unreachable inbox, Esc closes). `clear` previews and removes the designation |
 | `/invite [harness] [--model M] [--headless\|--pane] [--restricted]` | Add a harness to this room. With no harness, open the picker. Uses a pane in Herdr or tmux and starts headless elsewhere unless `--headless` or `--pane` is given |
-| `/model [<worker> \| --harness H] [options]` | Inspect live model/effort catalogs and pins, or preview and confirm model/effort changes across sessions with Tab completion (same options as `tt server models`, operator-only) |
+| `/model (<worker> \| --harness H) [options]`, `/model --result ID` | Inspect live model/effort catalogs and pins, or preview and confirm model/effort changes across sessions with Tab completion (same options as `tt server models`, operator-only) |
 | `/kick [--force] <agent> [reason]` | Remove one exact ID or unique prefix from the room. Live or unconfirmed processes require `--force`; consoles cannot be kicked. A kicked native session cannot rejoin this room. Use `/kick --stop <agent>` to preview and confirm a stop |
 | `/events` | Toggle turn and handoff events, hidden by default |
 | `/gc [apply\|vacuum]` | Preview profile cleanup, apply it, or apply it and compact the databases |
