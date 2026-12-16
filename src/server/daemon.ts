@@ -1705,7 +1705,11 @@ export class Server {
             this.catalogRetry.set(handle, nowMs + CATALOG_REFRESH_INTERVAL_MS + refreshSpread);
             void handle.refreshModelCatalog().then(() => {
               this.catalogFailureStreak.delete(handle);
-              this.catalogRetry.set(handle, this.now().getTime() + CATALOG_REFRESH_INTERVAL_MS + refreshSpread);
+              if (this.store.worker(worker.worker_id)?.model_catalog_json !== worker.model_catalog_json) {
+                this.catalogRetry.delete(handle);
+              } else {
+                this.catalogRetry.set(handle, this.now().getTime() + CATALOG_REFRESH_INTERVAL_MS + refreshSpread);
+              }
             }).catch(error => {
               if (error instanceof CatalogFailure && error.stage === "superseded") return;
               const stage = error instanceof CatalogFailure ? error.diagnostic : "internal";
@@ -2382,10 +2386,7 @@ export class Server {
         if (event.catalog) {
           if (!event.catalog.refresh_status || event.catalog.refresh_status === "fresh") {
             this.catalogFailureStreak.delete(handle);
-            this.catalogRetry.set(
-              handle,
-              this.now().getTime() + CATALOG_REFRESH_INTERVAL_MS + catalogJitterMs(workerId, CATALOG_REFRESH_JITTER_MS)
-            );
+            this.catalogRetry.delete(handle);
           }
           if (handle.catalogRevision) this.saveCatalog(workerId, handle, event.catalog);
           else this.store.updateWorkerModelCatalog(workerId, event.catalog);
