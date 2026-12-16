@@ -2941,6 +2941,10 @@
           if (typeof root.clearTimeout === "function") root.clearTimeout(st.previewTimer);
           st.previewTimer = null;
         }
+        if (st.previewAbort && typeof st.previewAbort.abort === "function") {
+          try { st.previewAbort.abort(); } catch (_ignored) {}
+          st.previewAbort = null;
+        }
         st.phase = null;
         st.pending = false;
         st.note = "";
@@ -8722,7 +8726,17 @@
     if (target.inbox) expected.keeper_inbox = target.inbox;
     var scopedEdit = Object.assign({}, edit, { expected: expected });
     var scope = { worker: target.workerId };
-    // Request-local timer handle: a stale completion can only clear its own timer, never a newer request's timer.
+    // Request-local timer & AbortController handles: a stale completion can only clean up its own request.
+    var createAbort = function () {
+      return typeof root.AbortController === "function" ? new root.AbortController() : null;
+    };
+    var safeAbort = function (ctrl) {
+      if (ctrl && typeof ctrl.abort === "function") {
+        try { ctrl.abort(); } catch (_ignored) {}
+      }
+    };
+    var myPreviewAbort = createAbort();
+    state.previewAbort = myPreviewAbort;
     var myPreviewTimer = null;
     var clearMyPreviewTimer = function () {
       if (myPreviewTimer !== null) {
@@ -8730,12 +8744,15 @@
         if (state.previewTimer === myPreviewTimer) state.previewTimer = null;
         myPreviewTimer = null;
       }
+      if (state.previewAbort === myPreviewAbort) state.previewAbort = null;
     };
     if (typeof root.setTimeout === "function") {
       myPreviewTimer = root.setTimeout(function () {
         var expiredTimer = myPreviewTimer;
         myPreviewTimer = null;
         if (state.previewTimer === expiredTimer) state.previewTimer = null;
+        if (state.previewAbort === myPreviewAbort) state.previewAbort = null;
+        safeAbort(myPreviewAbort);
         if (state.submitToken !== myToken || state.phase !== "previewing") return;
         state.submitToken = myToken + 1;
         state.phase = null;
@@ -8834,7 +8851,8 @@
       if (!skipRender) render();
     };
 
-    Promise.resolve(Portal.act("models.preview", { scope: scope, edit: scopedEdit })).then(function (prev) {
+    var previewActOpts = myPreviewAbort ? { signal: myPreviewAbort.signal, dismissOnAbort: true } : undefined;
+    Promise.resolve(Portal.act("models.preview", { scope: scope, edit: scopedEdit }, previewActOpts)).then(function (prev) {
       clearMyPreviewTimer();
       if (state.submitToken !== myToken) return;
       if (ui.roomId !== startRoomId || ui.keeperAlias !== startKeeperAlias) {
@@ -8869,31 +8887,33 @@
       var appliedSession = row && row.session ? str(row.session) : null;
       var applySettled = false;
       var myApplyTimer = null;
-      var myResultTimer = null;
+      var myApplyAbort = createAbort();
+      var activeLookupCleanups = [];
       var clearMyApplyTimer = function () {
         if (myApplyTimer !== null) {
           if (typeof root.clearTimeout === "function") root.clearTimeout(myApplyTimer);
           myApplyTimer = null;
         }
       };
-      var clearMyResultTimer = function () {
-        if (myResultTimer !== null) {
-          if (typeof root.clearTimeout === "function") root.clearTimeout(myResultTimer);
-          myResultTimer = null;
+      var cleanupAllInFlight = function () {
+        clearMyApplyTimer();
+        safeAbort(myApplyAbort);
+        var listCopy = activeLookupCleanups.slice();
+        activeLookupCleanups.length = 0;
+        for (var c = 0; c < listCopy.length; c++) {
+          try { listCopy[c](); } catch (_ignored) {}
         }
       };
       var settleAdmitted = function (receipt, skipRender) {
         if (applySettled) return;
         applySettled = true;
-        clearMyApplyTimer();
-        clearMyResultTimer();
+        cleanupAllInFlight();
         finalizeAdmitted(receipt, row, appliedConfirmation, appliedGeneration, appliedSession, skipRender);
       };
       var settleFailed = function (message, skipRender) {
         if (applySettled) return;
         applySettled = true;
-        clearMyApplyTimer();
-        clearMyResultTimer();
+        cleanupAllInFlight();
         state.pendingApply = null;
         state.unknownAdmission = null;
         state.phase = null;
@@ -8905,7 +8925,6 @@
       var enterUnknownAdmission = function (message) {
         if (applySettled) return;
         clearMyApplyTimer();
-        clearMyResultTimer();
         state.pendingApply = null;
         state.phase = "unknown";
         state.pending = false;
@@ -8941,18 +8960,40 @@
           settleFailed: settleFailed
         };
         render();
+        // Per-invocation timer & AbortController ownership: a late completion from lookup A can never clear lookup B's timer.
         var lookupDone = false;
-        clearMyResultTimer();
+        var myLookupTimer = null;
+        var myLookupAbort = createAbort();
+        var clearMyLookupTimer = function () {
+          if (myLookupTimer !== null) {
+            if (typeof root.clearTimeout === "function") root.clearTimeout(myLookupTimer);
+            myLookupTimer = null;
+          }
+        };
+        var cleanupThisLookup = function () {
+          lookupDone = true;
+          clearMyLookupTimer();
+          safeAbort(myLookupAbort);
+        };
+        activeLookupCleanups.push(cleanupThisLookup);
+        var removeCleanup = function () {
+          var idx = activeLookupCleanups.indexOf(cleanupThisLookup);
+          if (idx >= 0) activeLookupCleanups.splice(idx, 1);
+        };
         if (typeof root.setTimeout === "function") {
-          myResultTimer = root.setTimeout(function () {
-            myResultTimer = null;
+          myLookupTimer = root.setTimeout(function () {
+            myLookupTimer = null;
             if (lookupDone || applySettled) return;
             lookupDone = true;
+            removeCleanup();
+            safeAbort(myLookupAbort);
             enterUnknownAdmission("Status check timed out — check status before making another change.");
           }, MODEL_INLINE_RESULT_TIMEOUT_MS);
         }
-        Promise.resolve(Portal.act("models.result", { confirmation: appliedConfirmation })).then(function (reconciled) {
-          clearMyResultTimer();
+        var resultActOpts = myLookupAbort ? { signal: myLookupAbort.signal, dismissOnAbort: true } : undefined;
+        Promise.resolve(Portal.act("models.result", { confirmation: appliedConfirmation }, resultActOpts)).then(function (reconciled) {
+          clearMyLookupTimer();
+          removeCleanup();
           if (lookupDone || applySettled) return;
           lookupDone = true;
           var recReceipt = extractWorkerModelReceipt(reconciled, target.workerId);
@@ -8966,7 +9007,8 @@
           }
           enterUnknownAdmission("Submission status could not be confirmed — check status before making another change.");
         }, function () {
-          clearMyResultTimer();
+          clearMyLookupTimer();
+          removeCleanup();
           if (lookupDone || applySettled) return;
           lookupDone = true;
           enterUnknownAdmission("Connection lost while checking status — check status before making another change.");
@@ -8986,15 +9028,17 @@
           myApplyTimer = null;
           if (applyResponseHandled || applySettled) return;
           applyResponseHandled = true;
+          safeAbort(myApplyAbort);
           runBoundedResultLookup("Apply timed out — checking status…");
         }, MODEL_INLINE_APPLY_TIMEOUT_MS);
       }
 
+      var applyActOpts = myApplyAbort ? { signal: myApplyAbort.signal, dismissOnAbort: true } : undefined;
       return Promise.resolve(Portal.act("models.apply", {
         scope: scope,
         edit: scopedEdit,
         confirmation: appliedConfirmation
-      })).then(function (applied) {
+      }, applyActOpts)).then(function (applied) {
         clearMyApplyTimer();
         if (applyResponseHandled || applySettled) return;
         applyResponseHandled = true;

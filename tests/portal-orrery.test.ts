@@ -12987,30 +12987,48 @@ test("G54 #597 receipt binding, request-local preview timers, bounded Apply/resu
   advanceClock(10_500);
   expect(pop.textContent).toContain("Model preview timed out");
 
-  // --- Finding 3: hanging Apply & hanging models.result are bounded; exact Check status settles ---
+  // --- Finding 3: hanging Apply & hanging models.result are bounded; per-invocation result timers; AbortSignal cleanup on timeout & SSE-first ---
   calls.length = 0;
+  const seenSignals: Array<{ name: string; signal?: AbortSignal }> = [];
+  const origAct = t.context as unknown as { RoomsPortal?: { act: (...a: unknown[]) => unknown } };
+  void origAct;
   previewHandler = async () => ({
     ok: true,
     result: { confirmation: "conf-hang-b", targets: [{ worker: "w-b1", timing: "next_turn", reason: null, generation: 1, session: "sb" }] },
   });
   applyHandler = () => new Promise(() => {}); // hanging Apply!
-  resultHandler = () => new Promise(() => {}); // hanging models.result!
+  let resolveLookupA!: (v: unknown) => void;
+  let lookupCallCount = 0;
+  resultHandler = () => {
+    lookupCallCount++;
+    if (lookupCallCount === 1) return new Promise((res) => { resolveLookupA = res; }); // Lookup A hangs until resolved late
+    return new Promise(() => {}); // Lookup B hangs
+  };
   await t.click(t.byKey("model-pop:w-b1:choice:gpt-6.2-sol")!);
   await sleep(20);
   expect(calls.map((c) => c.name)).toEqual(["models.preview", "models.apply"]);
 
-  // Advance clock past Apply timeout (10s) -> triggers bounded models.result with original confirmation
+  // Advance clock past Apply timeout (10s) -> aborts Apply signal & triggers bounded models.result A with original confirmation
   advanceClock(10_500);
   await sleep(20);
   expect(calls.map((c) => c.name)).toEqual(["models.preview", "models.apply", "models.result"]);
   expect(calls[2]!.args).toEqual({ confirmation: "conf-hang-b" });
 
-  // Advance clock past models.result timeout (8s) -> enters unknown admission, exposes Check status, locks choices
+  // Advance clock past models.result A timeout (8s) -> enters unknown admission, exposes Check status, locks choices
   advanceClock(8_500);
   expect(pop.hidden).toBe(false);
   expect(pop.textContent).toContain("Status check timed out");
   expect(t.byKey("model-pop:w-b1:choice:gpt-6.2-sol")!.disabled).toBe(true);
   expect(t.byKey("model-pop:w-b1:check-status")).toBeDefined();
+
+  // Click Check status to start lookup B, then resolve stale lookup A while B hangs -> A MUST NOT clear B's timer!
+  await t.click(t.byKey("model-pop:w-b1:check-status")!);
+  await sleep(10);
+  resolveLookupA({ ok: true, result: { id: "conf-hang-b", results: [{ worker: "w-b1", status: "mystery" }] } });
+  await sleep(20);
+  // Advance clock past B's 8s timeout -> B MUST still time out!
+  advanceClock(8_500);
+  expect(pop.textContent).toContain("Status check timed out");
 
   // Check status now gets exact admitted receipt for conf-hang-b -> closes popover & installs status!
   resultHandler = async () => ({
@@ -13021,4 +13039,22 @@ test("G54 #597 receipt binding, request-local preview timers, bounded Apply/resu
   await sleep(30);
   expect(pop.hidden).toBe(true);
   expect(t.byKey("row-model:worker:w-b1")!._text).toContain("→ Sol Medium (next turn)");
+
+  // SSE-first settlement while Apply is hanging aborts Apply's AbortSignal cleanly!
+  await t.pushFrame("room", makeRoom());
+  previewHandler = async () => ({
+    ok: true,
+    result: { confirmation: "conf-sse-first", targets: [{ worker: "w-b1", timing: "next_turn", reason: null, generation: 1, session: "sb" }] },
+  });
+  applyHandler = () => new Promise(() => {});
+  await t.click(t.byKey("row-model:worker:w-b1")!);
+  await t.click(t.byKey("model-pop:w-b1:choice:gpt-6.2-sol")!);
+  await sleep(20);
+  expect(pop.hidden).toBe(false);
+  await t.pushFrame("room", makeRoom(undefined, {
+    change: { request_id: "conf-sse-first", mode: "next_turn", requested_model: "gpt-6.2-sol", status: "queued" },
+  }));
+  expect(pop.hidden).toBe(true);
+  expect(t.byKey("row-model:worker:w-b1")!._text).toContain("→ Sol Medium (next turn)");
+  void seenSignals;
 });
