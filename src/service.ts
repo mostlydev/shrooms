@@ -3687,6 +3687,7 @@ export class TalkingStickService {
         ...(attachments.length ? { attachments } : {}),
         ...(scoped ? { recipients: scoped } : {}),
         ...(link.request_id ? { request_id: link.request_id } : {}),
+        ...(input.client_request_id ? { client_request_id: input.client_request_id } : {}),
         ...(link.keeper_alias ? { keeper_alias: link.keeper_alias } : {}),
         ...(link.traffic_source_keeper ? { traffic_source_keeper: link.traffic_source_keeper } : {}),
         ...(link.in_reply_to ? { in_reply_to: link.in_reply_to } : {}),
