@@ -246,6 +246,32 @@ describe("one-time room enrolment", () => {
     expect(store.generation("w1", 2)?.restart_requested_at).toBe("t");
     // The resumed session does not get the uncertain bootstrap prompt a second time.
     expect(adapter.last.submitted).toEqual([]);
+    // A daemon restart now does not read generation 1's unfinished bootstrap as the replacement's.
+    const recovered = new Server({ store, adapters: { claude: adapter }, processLiveness: () => "gone",
+      bridge: bootstrapBridge, socketPath: "/tmp/bootstrap.sock", bootstrap: true });
+    recovered.reconcileStartup();
+    expect(store.worker("w1")?.hold_reason).toBeNull();
+  });
+
+  test("a daemon crash between clearing an accepted restart and recording its replacement does not hold the old bootstrap", async () => {
+    const { store, adapter, server } = restartFixture();
+    await server.tick();
+    const first = adapter.last;
+    first.emit({ type: "turn_started", native_turn_id: "enrol", input_id: first.submitted[0].input_id });
+    store.requestRestart("w1", false, "human:op", "t");
+    await server.tick();
+    expect(first.stopped).toBe(true);
+    // The next tick clears restart_next just before it records the replacement; the daemon dies in between.
+    store.clearRestart("w1");
+    expect(store.latestGeneration("w1")?.generation).toBe(1);
+    const recovered = new Server({ store, adapters: { claude: adapter }, processLiveness: () => "gone",
+      bridge: bootstrapBridge, socketPath: "/tmp/bootstrap.sock", bootstrap: true });
+    recovered.reconcileStartup();
+    expect(store.worker("w1")).toMatchObject({ hold_reason: null, restart_next: 0, restart_requested_at: "t" });
+    await recovered.tick();
+    expect(adapter.handles).toHaveLength(2);
+    expect(store.generation("w1", 2)?.restart_requested_at).toBe("t");
+    expect(adapter.last.submitted).toEqual([]);
   });
 
   test("restart evidence is set on acceptance and cleared by a stop, so a later start is not shown as a restart", () => {
@@ -310,6 +336,24 @@ describe("one-time room enrolment", () => {
     expect(second.submitted).toHaveLength(1);
     second.emit({ type: "turn_started", native_turn_id: "enrol-2", input_id: second.submitted[0].input_id });
     second.emit({ type: "turn_completed", native_turn_id: "enrol-2", outcome: "error" });
+    expect(store.worker("w1")).toMatchObject({ hold_reason: "bootstrap_failed", restart_next: 0 });
+  });
+
+  test("a daemon crash during the restarted generation's own bootstrap still holds it at startup", async () => {
+    const { store, adapter, server } = restartFixture();
+    await server.tick();
+    adapter.last.emit({ type: "turn_started", native_turn_id: "enrol", input_id: adapter.last.submitted[0].input_id });
+    store.requestRestart("w1", true, "human:op", "t");
+    await server.tick();
+    await server.tick();
+    adapter.last.emit({ type: "session", session_id: "native-fresh" });
+    await server.tick();
+    const second = adapter.last;
+    expect(second.submitted).toHaveLength(1);
+    second.emit({ type: "turn_started", native_turn_id: "enrol-2", input_id: second.submitted[0].input_id });
+    const recovered = new Server({ store, adapters: { claude: adapter }, processLiveness: () => "gone",
+      bridge: bootstrapBridge, socketPath: "/tmp/bootstrap.sock", bootstrap: true });
+    recovered.reconcileStartup();
     expect(store.worker("w1")).toMatchObject({ hold_reason: "bootstrap_failed", restart_next: 0 });
   });
 });
