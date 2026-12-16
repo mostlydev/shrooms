@@ -5691,37 +5691,18 @@ test("Orrery member inspect displays Thread vs Last turn models, switches Codex 
   expect(detailText).toContain("gpt-6-luna");
   expect(detailText).toContain("rerouted");
 
-  // Select gpt-6.2-sol and apply on next turn (no confirmation required).
-  const modelSelect = t.byKey("member-model:codex:5e6f7a8b:model")!;
-  modelSelect.value = "gpt-6.2-sol";
-  t.fire(modelSelect, "change", {});
-  await sleep(10);
-  await t.click(t.byKey("member-model:codex:5e6f7a8b:apply")!);
+  // Member Details shows compact read-only model status with zero duplicate <select> dropdowns.
+  expect(t.byKey("member-model:codex:5e6f7a8b:model")).toBeUndefined();
+  // Select gpt-6.2-sol via the single room control (Members row dropdown) on next turn (no confirmation required).
+  if (!t.byKey("row-model:worker:w-codex")) await t.click(t.byKey("tab-members")!);
+  await t.click(t.byKey("row-model:worker:w-codex")!);
+  await t.click(t.byKey("model-pop:w-codex:choice:gpt-6.2-sol")!);
   expect(t.calls.at(-1)).toEqual({
     name: "worker.set_model",
     args: { worker_id: "w-codex", model: "gpt-6.2-sol", mode: "next_turn", fence: "fence-codex-1", room_id: "room-a" },
     options: { confirmed: false }
   });
   await t.answer({ ok: true, result: { worker_id: "w-codex", mode: "next_turn" }, request_id: "m-1" });
-
-  // Selecting restart_fresh shows explicit warning and requires inline confirmation before acting.
-  const modeSelect = t.byKey("member-model:codex:5e6f7a8b:mode")!;
-  modeSelect.value = "restart_fresh";
-  t.fire(modeSelect, "change", {});
-  await sleep(10);
-  const warnings = findAll([codexMenu], hasClass("model-warning"));
-  expect(warnings).toHaveLength(1);
-  expect(warnings[0]!._text).toContain("brand-new conversation");
-  const countBefore = t.calls.length;
-  await t.click(t.byKey("member-model:codex:5e6f7a8b:apply")!);
-  expect(t.calls).toHaveLength(countBefore);
-  await t.click(t.byKey("member-model:codex:5e6f7a8b:confirm")!);
-  expect(t.calls.at(-1)).toEqual({
-    name: "worker.set_model",
-    args: { worker_id: "w-codex", model: "gpt-6.2-sol", mode: "restart_fresh", fence: "fence-codex-1", room_id: "room-a" },
-    options: { confirmed: true }
-  });
-  await t.answer({ ok: true, result: { worker_id: "w-codex", mode: "restart_fresh" }, request_id: "m-2" });
 
   // External session shows honest unsupported reason and zero model select dropdowns.
   const extMenu = await t.openMemberDetails("room-a", "claude:1a2b9f00");
@@ -5773,109 +5754,52 @@ test("Orrery pins worker fence, choice, mode, and default during model confirmat
   await t.click(t.byKey("room:room-a")!);
   const pinMenu = await t.openMemberDetails("room-a", "codex:5e6f7a8b");
 
-  // 1. Replace generation/fence while confirming restart_fresh -> invalidates confirmation with ZERO dispatch until reselected.
-  const modelSelect = t.byKey("member-model:codex:5e6f7a8b:model")!;
-  modelSelect.value = "gpt-6-luna";
-  t.fire(modelSelect, "change", {});
-  await sleep(10);
-  const modeSelect = t.byKey("member-model:codex:5e6f7a8b:mode")!;
-  modeSelect.value = "restart_fresh";
-  t.fire(modeSelect, "change", {});
-  await sleep(10);
-  await t.click(t.byKey("member-model:codex:5e6f7a8b:apply")!);
-  const staleConfirmBtn = t.byKey("member-model:codex:5e6f7a8b:confirm")!;
+  const restartModes = [
+    { mode: "next_turn", label: "Next turn", timing: "Applies on the next turn", continuity: "Keeps this session · no restart", enabled: false, reason: "restart required", requires_confirmation: false, warning: null },
+    { mode: "restart_same_session", label: "Restart (same session)", timing: "Graceful restart now", continuity: "Keeps this conversation", enabled: true, reason: null, requires_confirmation: true, warning: null }
+  ];
+  if (!t.byKey("row-model:worker:w-codex")) await t.click(t.byKey("tab-members")!);
+  await t.pushFrame("room", roomWithModel(makeModel({ modes: restartModes })));
+  await t.click(t.byKey("row-model:worker:w-codex")!);
+  await t.click(t.byKey("model-pop:w-codex:choice:gpt-6-luna")!);
+  const staleConfirmBtn = t.byKey("model-pop:w-codex:confirm")!;
   expect(staleConfirmBtn).toBeDefined();
   expect(t.calls).toHaveLength(0);
 
   // Live re-render delivers a new generation/fence under the same agent ID.
-  await t.pushFrame("room", roomWithModel(makeModel({ fence: "fence-gen-2" })));
-  expect(t.byKey("member-model:codex:5e6f7a8b:confirm")).toBeUndefined();
-  expect(t.byKey("member-model:codex:5e6f7a8b:apply")!.disabled).toBe(true);
-  expect(t.byKey("member-model:codex:5e6f7a8b:model")!.value).toBe("");
-  const errTexts = findAll([pinMenu], hasClass("model-error")).map(n => n._text).join(" ");
-  expect(errTexts).toContain("changed");
-  // Even clicking the previously captured stale confirm node must dispatch zero actions.
+  await t.pushFrame("room", roomWithModel(makeModel({ fence: "fence-gen-2", modes: restartModes })));
+  expect(t.byKey("model-pop:w-codex:confirm")).toBeUndefined();
   await t.click(staleConfirmBtn);
   expect(t.calls).toHaveLength(0);
 
-  // 2. Reselect on fence-gen-2, then remove the chosen model from choices while confirming -> invalidates instead of falling back to choices[0].
-  const sel2 = t.byKey("member-model:codex:5e6f7a8b:model")!;
-  sel2.value = "gpt-6-luna";
-  t.fire(sel2, "change", {});
-  await sleep(10);
-  const mod2 = t.byKey("member-model:codex:5e6f7a8b:mode")!;
-  mod2.value = "restart_same_session";
-  t.fire(mod2, "change", {});
-  await sleep(10);
-  await t.click(t.byKey("member-model:codex:5e6f7a8b:apply")!);
-  expect(t.byKey("member-model:codex:5e6f7a8b:confirm")).toBeDefined();
-
+  // 2. Reselect on fence-gen-2, then remove the chosen model from choices while confirming -> invalidates with ZERO dispatch.
+  await t.click(t.byKey("model-pop:w-codex:choice:gpt-6-luna")!);
+  expect(t.byKey("model-pop:w-codex:confirm")).toBeDefined();
   await t.pushFrame("room", roomWithModel(makeModel({
     fence: "fence-gen-2",
+    modes: restartModes,
     choices: [
       { id: "gpt-6.3-astra", label: "GPT-6.3-Astra", is_default: true },
       { id: "gpt-6.2-sol", label: "GPT-6.2-Sol" }
     ]
   })));
-  expect(t.byKey("member-model:codex:5e6f7a8b:confirm")).toBeUndefined();
-  expect(t.byKey("member-model:codex:5e6f7a8b:model")!.value).toBe("");
-  expect(t.byKey("member-model:codex:5e6f7a8b:apply")!.disabled).toBe(true);
+  expect(t.byKey("model-pop:w-codex:confirm")).toBeUndefined();
   expect(t.calls).toHaveLength(0);
 
-  // 3. Reselect Harness default, confirm, then change resolved default_model -> invalidates confirmation.
-  const sel3 = t.byKey("member-model:codex:5e6f7a8b:model")!;
-  sel3.value = "__shrooms_default__";
-  t.fire(sel3, "change", {});
-  await sleep(10);
-  await t.click(t.byKey("member-model:codex:5e6f7a8b:apply")!);
-  expect(t.byKey("member-model:codex:5e6f7a8b:confirm")).toBeDefined();
-
+  // 3. Reselect Default, confirm, then change resolved default_model -> invalidates confirmation.
+  await t.click(t.byKey("model-pop:w-codex:choice:__shrooms_default__")!);
+  expect(t.byKey("model-pop:w-codex:confirm")).toBeDefined();
   await t.pushFrame("room", roomWithModel(makeModel({
     fence: "fence-gen-2",
+    modes: restartModes,
     default_model: "gpt-6.2-sol"
   })));
-  expect(t.byKey("member-model:codex:5e6f7a8b:confirm")).toBeUndefined();
-  expect(t.byKey("member-model:codex:5e6f7a8b:apply")!.disabled).toBe(true);
+  expect(t.byKey("model-pop:w-codex:confirm")).toBeUndefined();
   expect(t.calls).toHaveLength(0);
 
-  // 3b. Reselect valid option and mode, confirm, then remove/disable the chosen mode -> invalidates without falling back to modes[0].
-  const sel3b = t.byKey("member-model:codex:5e6f7a8b:model")!;
-  sel3b.value = "gpt-6.2-sol";
-  t.fire(sel3b, "change", {});
-  await sleep(10);
-  const mod3b = t.byKey("member-model:codex:5e6f7a8b:mode")!;
-  mod3b.value = "restart_same_session";
-  t.fire(mod3b, "change", {});
-  await sleep(10);
-  await t.click(t.byKey("member-model:codex:5e6f7a8b:apply")!);
-  expect(t.byKey("member-model:codex:5e6f7a8b:confirm")).toBeDefined();
-
-  await t.pushFrame("room", roomWithModel(makeModel({
-    fence: "fence-gen-2",
-    modes: [
-      { mode: "next_turn", label: "Next turn", timing: "Applies on the next turn", continuity: "Keeps this session · no restart", enabled: true, reason: null, requires_confirmation: false, warning: null },
-      { mode: "restart_fresh", label: "New session", timing: "Restart into a new session now", continuity: "Starts a brand-new conversation", enabled: true, reason: null, requires_confirmation: true, warning: "Starts a brand-new conversation and clears prior session context." }
-    ]
-  })));
-  expect(t.byKey("member-model:codex:5e6f7a8b:confirm")).toBeUndefined();
-  expect(t.byKey("member-model:codex:5e6f7a8b:mode")!.value).toBe("");
-  expect(t.byKey("member-model:codex:5e6f7a8b:apply")!.disabled).toBe(true);
-  expect(t.calls).toHaveLength(0);
-
-  // Restore full modes before step 4.
-  await t.pushFrame("room", roomWithModel(makeModel({ fence: "fence-gen-2" })));
-
-  // 4. Reselect valid option and mode on current fence -> dispatches exact pinned fence-gen-2.
-  const sel4 = t.byKey("member-model:codex:5e6f7a8b:model")!;
-  sel4.value = "gpt-6.2-sol";
-  t.fire(sel4, "change", {});
-  await sleep(10);
-  const mod4 = t.byKey("member-model:codex:5e6f7a8b:mode")!;
-  mod4.value = "restart_same_session";
-  t.fire(mod4, "change", {});
-  await sleep(10);
-  await t.click(t.byKey("member-model:codex:5e6f7a8b:apply")!);
-  await t.click(t.byKey("member-model:codex:5e6f7a8b:confirm")!);
+  // 4. Reselect valid option on current fence -> dispatches exact pinned fence-gen-2.
+  await t.click(t.byKey("model-pop:w-codex:choice:gpt-6.2-sol")!);
+  await t.click(t.byKey("model-pop:w-codex:confirm")!);
   expect(t.calls).toHaveLength(1);
   expect(t.calls[0]).toEqual({
     name: "worker.set_model",
@@ -5927,61 +5851,29 @@ test("Orrery supports managed Claude workers and keepers, keeps exact [1m] speci
   await t.click(t.byKey("room:room-a")!);
   const claudeMenu = await t.openMemberDetails("room-a", "claude:1a2b9f00");
 
-  // With configured: null and thread: claude-opus-5-5, initial select chooses Harness default (never infers "opus").
-  const sel = t.byKey("member-model:claude:1a2b9f00:model")!;
-  expect(sel.value).toBe("__shrooms_default__");
-  const preview = findAll([claudeMenu], hasClass("model-preview"))[0]!;
-  expect(preview._text).toBe("Changes the thread now · same session · no restart");
+  // Details shows read-only status (no duplicate select); single Members row popover checks Default (never infers "opus").
+  expect(t.byKey("member-model:claude:1a2b9f00:model")).toBeUndefined();
+  if (!t.byKey("row-model:worker:w-claude")) await t.click(t.byKey("tab-members")!);
+  await t.click(t.byKey("row-model:worker:w-claude")!);
+  expect(t.byKey("model-pop:w-claude:choice:__shrooms_default__")!.attributes.get("aria-checked")).toBe("true");
+  expect(t.byKey("model-pop:w-claude:choice:opus")!.attributes.get("aria-checked")).toBe("false");
 
-  // Select "sonnet" + restart_same_session, enter confirm, then drift sonnet's resolved_model on re-render -> invalidates with ZERO dispatch!
-  sel.value = "sonnet";
-  t.fire(sel, "change", {});
-  await sleep(10);
-  const modeSel = t.byKey("member-model:claude:1a2b9f00:mode")!;
-  modeSel.value = "restart_same_session";
-  t.fire(modeSel, "change", {});
-  await sleep(10);
-  await t.click(t.byKey("member-model:claude:1a2b9f00:apply")!);
-  expect(t.byKey("member-model:claude:1a2b9f00:confirm")).toBeDefined();
-
-  await t.pushFrame("room", roomWithClaude(makeClaudeModel({
-    // Even if fence were unchanged, alias resolved_model drift alone must invalidate!
-    choices: [
-      { id: "opus", label: "Opus (claude-opus-5-5)", is_default: false, resolved_model: "claude-opus-5-5" },
-      { id: "claude-fable-5-2[1m]", label: "Fable (claude-fable-5-2)", is_default: false, resolved_model: "claude-fable-5-2" },
-      { id: "sonnet", label: "Sonnet (claude-sonnet-5-6)", is_default: false, resolved_model: "claude-sonnet-5-6" }
-    ]
-  })));
-  expect(t.byKey("member-model:claude:1a2b9f00:confirm")).toBeUndefined();
-  expect(t.byKey("member-model:claude:1a2b9f00:apply")!.disabled).toBe(true);
-  expect(t.calls).toHaveLength(0);
-
-  // Reselect exact [1m] specifier and dispatch cleanly ("Apply now" button + immediate submit note).
-  const sel2 = t.byKey("member-model:claude:1a2b9f00:model")!;
-  sel2.value = "claude-fable-5-2[1m]";
-  t.fire(sel2, "change", {});
-  await sleep(10);
-  const mode2 = t.byKey("member-model:claude:1a2b9f00:mode")!;
-  mode2.value = "next_turn";
-  t.fire(mode2, "change", {});
-  await sleep(10);
-  expect(t.byKey("member-model:claude:1a2b9f00:apply")!._text).toBe("Apply now");
-  await t.click(t.byKey("member-model:claude:1a2b9f00:apply")!);
+  // Dispatch exact [1m] specifier cleanly via single Members row popover.
+  await t.click(t.byKey("model-pop:w-claude:choice:claude-fable-5-2[1m]")!);
   expect(t.calls).toEqual([{
     name: "worker.set_model",
     args: { worker_id: "w-claude", model: "claude-fable-5-2[1m]", mode: "next_turn", fence: "fence-claude-1", room_id: "room-a" },
     options: { confirmed: false }
   }]);
   await t.answer({ ok: true, result: { worker_id: "w-claude", mode: "next_turn", applies_immediately: true }, request_id: "cl-ui-1" });
-  const noteText = findAll([claudeMenu], hasClass("model-note")).map(n => n._text).join(" ");
-  expect(noteText).toContain("Switching thread now");
 
-  // Pending banner for live Claude uses immediate wording rather than "(next turn)".
+  // Pending banner in read-only Details uses immediate wording rather than "(next turn)".
+  await t.openMemberDetails("room-a", "claude:1a2b9f00");
   await t.pushFrame("room", roomWithClaude(makeClaudeModel({
     change: { request_id: "q-now", revision: 1, mode: "next_turn", requested_model: "sonnet", target_model: "sonnet", previous_model: null, status: "queued", error: null }
   })));
   const statusText = findAll([claudeMenu], hasClass("model-status-text")).map(n => n._text).join(" ");
-  expect(statusText).toBe("Pending: sonnet (applying now)");
+  expect(statusText).toBe("Pending: Sonnet (claude-sonnet-5-5) (applying now)");
 
   // Alias-aware Revert: when a failed change has previous_model "sonnet" (resolved claude-sonnet-5-5)
   // and thread is already claude-sonnet-5-5 with configured "sonnet", Revert is hidden; when thread differs, Revert offers "Revert to sonnet".
@@ -6208,26 +6100,12 @@ test("Orrery respects explicit applies timing field, enforces per-choice applies
   await t.click(t.byKey("room:room-a")!);
   await t.openMemberDetails("room-a", "opencode:1a2b9f00");
 
-  // 1. Explicit applies="now" drives "Apply now" even with a non-"Now" label.
-  const modelSel = t.byKey("member-model:opencode:1a2b9f00:model")!;
-  modelSel.value = "anthropic/claude-haiku";
-  t.fire(modelSel, "change", {});
-  await sleep(10);
-  expect(t.byKey("member-model:opencode:1a2b9f00:apply")!._text).toBe("Apply now");
-
-  // 2. Selecting a restart-only choice (applies_live: false) disables next_turn and switches untouched mode to restart_same_session.
-  modelSel.value = "openai/gpt-6.3-astra";
-  t.fire(modelSel, "change", {});
-  await sleep(10);
-  const modeSel = t.byKey("member-model:opencode:1a2b9f00:mode")!;
-  const nextOpt = modeSel.children.find((o: any) => o.value === "next_turn")!;
-  expect(nextOpt.disabled).toBe(true);
-  expect(modeSel.value).toBe("restart_same_session");
-  expect(t.byKey("member-model:opencode:1a2b9f00:apply")!._text).toBe("Restart for model…");
-
-  // Open confirmation, then drift choice applies_live on re-render -> confirmation invalidates with zero dispatch.
-  await t.click(t.byKey("member-model:opencode:1a2b9f00:apply")!);
-  expect(t.byKey("member-model:opencode:1a2b9f00:confirm")!._text).toBe("Confirm restart");
+  // Single Members row control: selecting a restart-only choice (applies_live: false) opens restart confirmation and invalidates on applies_live drift.
+  expect(t.byKey("member-model:opencode:1a2b9f00:model")).toBeUndefined();
+  if (!t.byKey("row-model:worker:w-oc")) await t.click(t.byKey("tab-members")!);
+  await t.click(t.byKey("row-model:worker:w-oc")!);
+  await t.click(t.byKey("model-pop:w-oc:choice:openai/gpt-6.3-astra")!);
+  expect(t.byKey("model-pop:w-oc:confirm")!._text).toBe("Confirm restart");
   await t.pushFrame("room", roomWithOc(makeOcModel({
     choices: [
       { id: "anthropic/claude-sonnet", label: "anthropic/claude-sonnet", resolved_model: "anthropic/claude-sonnet", variant: "default", applies_live: true, is_default: true },
@@ -6235,7 +6113,7 @@ test("Orrery respects explicit applies timing field, enforces per-choice applies
       { id: "openai/gpt-6.3-astra", label: "openai/gpt-6.3-astra", resolved_model: "openai/gpt-6.3-astra", variant: "default", applies_live: true }
     ]
   })));
-  expect(t.byKey("member-model:opencode:1a2b9f00:confirm")).toBeUndefined();
+  expect(t.byKey("model-pop:w-oc:confirm")).toBeUndefined();
   expect(t.calls).toHaveLength(0);
 });
 
@@ -6319,36 +6197,13 @@ test("Orrery discloses pinned ACP defaults for Grok and Antigravity, renders com
   await t.click(t.byKey("room:room-a")!);
   t.type("Keep ACP draft");
 
-  // 1. Grok card: pinned default disclosed in both dropdown and applying banner, immediate "Apply now" timing, honest Last turn.
+  // 1. Grok card: pinned default disclosed in applying banner, honest Last turn, zero duplicate <select>.
   const grokMenu = await t.openMemberDetails("room-a", "grok:1111aaaa");
   const detailTextGrok = grokMenu.textContent;
   expect(detailTextGrok).toContain("Applying: default (grok-4.7 · pinned) (applying now)");
-  expect(detailTextGrok).toContain("Changes the thread now · same session · no restart");
   expect(detailTextGrok).toContain("none observed yet");
-  const grokSelect = t.byKey("member-model:grok:1111aaaa:model")!;
-  expect(grokSelect.children.map((o: any) => o._text)).toContain("Harness default (grok-4.7 · pinned)");
-  expect(t.byKey("member-model:grok:1111aaaa:apply")!._text).toBe("Apply now");
+  expect(t.byKey("member-model:grok:1111aaaa:model")).toBeUndefined();
   expect(t.body.value).toBe("Keep ACP draft");
-
-  // 1b. Switching timing to New session (restart_fresh) for Harness default drops "· pinned" and explains new-session default without pinning grok-4.7.
-  grokSelect.value = "__shrooms_default__";
-  t.fire(grokSelect, "change", {});
-  await sleep(10);
-  expect(grokMenu.textContent).toContain("Pins this session to grok-4.7");
-  const grokModeSel = t.byKey("member-model:grok:1111aaaa:mode")!;
-  grokModeSel.value = "restart_fresh";
-  t.fire(grokModeSel, "change", {});
-  await sleep(10);
-  const freshGrokSelect = t.byKey("member-model:grok:1111aaaa:model")!;
-  expect(freshGrokSelect.children.map((o: any) => o._text)).toContain("Harness default (new session default)");
-  expect(freshGrokSelect.children.map((o: any) => o._text)).not.toContain("Harness default (grok-4.7 · pinned)");
-  const freshText = grokMenu.textContent;
-  expect(freshText).toContain("Uses the new session's harness default without pinning grok-4.7");
-  // Open confirmation and verify fresh reset disclosure persists at confirm step without pinning X.
-  await t.click(t.byKey("member-model:grok:1111aaaa:apply")!);
-  expect(t.byKey("member-model:grok:1111aaaa:confirm")!._text).toBe("Confirm new session");
-  expect(grokMenu.textContent).toContain("Uses the new session's harness default without pinning grok-4.7");
-  await t.click(t.byKey("member-model:grok:1111aaaa:cancel-confirm")!);
 
   // 1c. When session/new omits currentModelId on fresh reset (applied_evidence: "config_cleared"), Orrery distinguishes "Configuration cleared; thread model unknown." from "Applied to thread".
   await t.pushFrame("room", {
@@ -6376,17 +6231,13 @@ test("Orrery discloses pinned ACP defaults for Grok and Antigravity, renders com
   expect(clearedText).toContain("Configuration cleared; thread model unknown.");
   expect(clearedText).not.toContain("Applied to thread:");
 
-  // 2. Resumed Antigravity card (default_model: null): hides default option, shows compound model+thinking label, dispatches exact id.
-  await t.openMemberDetails("room-a", "agy:2222bbbb");
-  const agySelect = t.byKey("member-model:agy:2222bbbb:model")!;
-  const agyLabels = agySelect.children.map((o: any) => o._text);
-  expect(agyLabels.some((l: string) => l.includes("Harness default"))).toBe(false);
-  expect(agyLabels).toContain("Gemini 4 Carbon (Medium)");
-  agySelect.value = "gemini-4-carbon-medium";
-  t.fire(agySelect, "change", {});
-  await sleep(10);
-  expect(t.byKey("member-model:agy:2222bbbb:apply")!._text).toBe("Apply now");
-  await t.click(t.byKey("member-model:agy:2222bbbb:apply")!);
+  // 2. Resumed Antigravity (default_model: null): hides default option in single Members row popover, shows compound model+thinking label, dispatches exact id.
+  if (!t.byKey("row-model:worker:w-agy")) await t.click(t.byKey("tab-members")!);
+  await t.click(t.byKey("row-model:worker:w-agy")!);
+  const agyPop = findAll(t.roots(), hasClass("model-popover"))[0]!;
+  expect(agyPop.textContent).not.toContain("Default (");
+  expect(agyPop.textContent).toContain("Gemini 4 Carbon (Medium)");
+  await t.click(t.byKey("model-pop:w-agy:choice:gemini-4-carbon-medium")!);
   expect(t.calls).toEqual([{
     name: "worker.set_model",
     args: {
@@ -9514,16 +9365,16 @@ test("G54.1 Focus seats replace outside activity captions with static glyphs + e
   expect(findAll([t.byKey("member:codex:3333cccc")!], hasClass("member-state-text"))[0]!._text).toBe("idle");
   expect(findAll([t.byKey("member:claude:6666ffff")!], hasClass("member-state-text"))[0]!._text).toBe("15m");
 
-  // Honest observed vs configured vs pending vs unknown labels (never leaks configured/default/requested_effort as observed!).
+  // Honest observed vs configured vs pending vs unknown labels (focus-model is read-only compact status with target & timing!).
+  expect(t.byKey("focus-model:worker:w-agy")!.tag).toBe("span");
   expect(t.byKey("focus-model:worker:w-agy")!._text).toBe("gemini-2.5-pro · high");
-  expect(t.byKey("focus-model:worker:w-claude")!._text).toBe("claude-opus-4-6 · unknown · pending");
+  expect(t.byKey("focus-model:worker:w-claude")!._text).toContain("claude-opus-4-6 · unknown · → ");
   expect(t.byKey("focus-model:worker:w-claude")!.className).toContain("is-pending");
-  expect(t.byKey("focus-model:worker:w-claude")!._text).not.toContain("max");
   expect(t.byKey("focus-model:worker:w-codex")!._text).toBe("gpt-5.4 · unknown");
   expect(t.byKey("focus-model:worker:w-codex")!._text).not.toContain("xhigh");
   expect(t.byKey("focus-model:worker:w-grok")!._text).toBe("Model unknown");
   expect(t.byKey("focus-model:worker:w-grok")!._text).not.toContain("grok-4-configured");
-  expect(t.byKey("focus-model:worker:w-open")!._text).toBe("Model pending");
+  expect(t.byKey("focus-model:worker:w-open")!._text).toContain("Model → ");
   expect(t.byKey("focus-model:worker:w-open")!.className).toContain("is-pending");
 
   // Tap/click on member orb highlights only WITHOUT opening detail, model popover, or mutating composer; explicit Details shows full info.
@@ -9627,9 +9478,11 @@ test("G54.1 inline worker-keyed model popover from Focus, Members, and keeper he
   const compose = t.dom.byId.get("compose-body")!;
   compose.value = "unsent message";
 
-  // 1. Clicking Focus model button opens inline popover WITHOUT selecting the member, changing aria-pressed, composer, or camera!
-  const focusModelBtn2 = t.byKey("focus-model:worker:w-codex-2")!;
-  await t.click(focusModelBtn2);
+  // 1. Focus model pill is read-only compact status (no duplicate selector!); Members row model button is the single room control.
+  expect(t.byKey("focus-model:worker:w-codex-2")!.tag).toBe("span");
+  await t.click(t.byKey("tab-members")!);
+  const rowModelBtn2 = t.byKey("row-model:worker:w-codex-2")!;
+  await t.click(rowModelBtn2);
   const pop = findAll(t.roots(), hasClass("model-popover"))[0]!;
   expect(pop.hidden).toBe(false);
   expect(t.byKey("member:codex:2222bbbb")!.attributes.get("aria-pressed")).toBe("false");
@@ -9671,14 +9524,13 @@ test("G54.1 inline worker-keyed model popover from Focus, Members, and keeper he
   });
   expect(calls[0]!.args).not.toHaveProperty("effort");
 
-  // Escape closes popover and restores focus to the exact Focus opener button!
+  // Escape closes popover and restores focus to the exact Members opener button!
   for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
   await sleep(10);
   expect(pop.hidden).toBe(true);
-  expect(t.dom.document.activeElement).toBe(t.byKey("focus-model:worker:w-codex-2"));
+  expect(t.dom.document.activeElement).toBe(t.byKey("row-model:worker:w-codex-2"));
 
   // 2. Members row model button: external member has NO button; managed worker opens same popover; outside pointerdown closes & restores focus!
-  await t.click(t.byKey("tab-members")!);
   expect(t.byKey("row-model:worker:w-codex-1")).toBeDefined();
   expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("member-row-model-btn"))).toHaveLength(2);
   expect(findAll([t.byKey("row:codex:1111aaaa")!], n => n.tag === "button" && n !== t.byKey("row:codex:1111aaaa"))).toHaveLength(0);
@@ -9726,7 +9578,7 @@ test("G54.1 inline worker-keyed model popover from Focus, Members, and keeper he
   };
   await t.pushFrame("keeper", updatedKeeper);
   expect(t.byKey("keeper-header-model:worker:w-keeper-1")).toBe(keeperModelBtn);
-  expect(keeperModelBtn._text).toBe("gpt-5.4 · high · pending");
+  expect(keeperModelBtn._text).toBe("gpt-5.4 · high · → Claude Opus 4.6 (next turn)");
   expect(keeperModelBtn.className).toContain("is-pending");
 
   // 4. Viewport clamping at 764x1110 and 390x844: popover stays within viewport bounds on all sides!
@@ -9744,9 +9596,10 @@ test("G54.1 inline worker-keyed model popover from Focus, Members, and keeper he
     });
     (narrow.context as Record<string, unknown>).innerHeight = vp.h;
     await narrow.click(narrow.byKey("room:room-m")!);
-    const btn = narrow.byKey("focus-model:worker:w-codex-1")! as unknown as { getBoundingClientRect?: () => Record<string, number> };
+    await narrow.click(narrow.byKey("tab-members")!);
+    const btn = narrow.byKey("row-model:worker:w-codex-1")! as unknown as { getBoundingClientRect?: () => Record<string, number> };
     btn.getBoundingClientRect = () => ({ left: vp.w - 20, right: vp.w - 4, top: vp.h - 30, bottom: vp.h - 10, width: 120, height: 20 });
-    await narrow.click(narrow.byKey("focus-model:worker:w-codex-1")!);
+    await narrow.click(narrow.byKey("row-model:worker:w-codex-1")!);
     const npop = findAll(narrow.roots(), hasClass("model-popover"))[0]!;
     expect(npop.hidden).toBe(false);
     const left = parseFloat(npop.styles.get("left") || "0");
@@ -9844,7 +9697,8 @@ test("G54.1 #570 popover preserves mounted options/scroll across frames, re-reso
   const checkedRows = () => findAll([pop], hasClass("model-pop-choice")).filter(c => c.attributes.get("aria-checked") === "true");
 
   // 1. Single checked radio row: unpinned observed default checks ONLY Default (not catalog GPT-5.4 too).
-  await t.click(t.byKey("focus-model:worker:w-default")!);
+  await t.click(t.byKey("tab-members")!);
+  await t.click(t.byKey("row-model:worker:w-default")!);
   expect(checkedRows()).toHaveLength(1);
   expect(checkedRows()[0]!.textContent).toContain("Default (gpt-5.4)");
 
@@ -9888,7 +9742,7 @@ test("G54.1 #570 popover preserves mounted options/scroll across frames, re-reso
   expect(calls[0]!.args.model).toBe("gpt-5.4");
 
   // 3. Single checked radio row for alias & zero checked rows for unknown.
-  await t.click(t.byKey("focus-model:worker:w-alias")!);
+  await t.click(t.byKey("row-model:worker:w-alias")!);
   expect(checkedRows()).toHaveLength(1);
   expect(checkedRows()[0]!.textContent).toContain("Opus");
 
@@ -9899,7 +9753,7 @@ test("G54.1 #570 popover preserves mounted options/scroll across frames, re-reso
   expect(staleAliasConfirm).toBeDefined();
   expect(calls).toHaveLength(1);
 
-  await t.click(t.byKey("focus-model:worker:w-unknown")!);
+  await t.click(t.byKey("row-model:worker:w-unknown")!);
   expect(checkedRows()).toHaveLength(0);
   // Invoking detached choice and detached confirm from w-alias sends ZERO POSTs!
   await t.click(staleAliasChoice);
@@ -9915,7 +9769,7 @@ test("G54.1 #570 popover preserves mounted options/scroll across frames, re-reso
   expect(calls).toHaveLength(1);
 
   // 4. Deferred paint (pre-paint fence drift & pre-paint keeper inbox replacement): clicking still-connected choice/confirm sends ZERO POSTs!
-  await t.click(t.byKey("focus-model:worker:w-alias")!);
+  await t.click(t.byKey("row-model:worker:w-alias")!);
   await t.click(t.byKey("model-pop:w-alias:choice:restart-only-model")!);
   const liveChoiceBeforePaint = t.byKey("model-pop:w-alias:choice:sonnet")!;
   const liveConfirmBeforePaint = t.byKey("model-pop:w-alias:confirm")!;
@@ -10111,18 +9965,19 @@ test("G54.1 discriminating click-time guards, bidirectional draft key, alias-onl
     await t.click(t.byKey("room-fly-hide")!);
 
     // 1. Detached choice after reopening the SAME worker with UNCHANGED fence & choice (isolates isMountedModelPopoverControl).
-    await t.click(t.byKey("focus-model:worker:w-a")!);
+    await t.click(t.byKey("tab-members")!);
+    await t.click(t.byKey("row-model:worker:w-a")!);
     const oldSameWorkerChoice = t.byKey("model-pop:w-a:choice:shared-slow")!;
     for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
     await sleep(10);
-    await t.click(t.byKey("focus-model:worker:w-a")!);
+    await t.click(t.byKey("row-model:worker:w-a")!);
     expect(oldSameWorkerChoice.isConnected).toBe(false);
     await t.click(oldSameWorkerChoice);
     expect(calls).toHaveLength(0);
 
     // 2. Detached choice after A -> B where B has the EXACT SAME direct choice ID "shared-slow" (isolates choice scope check).
     const oldChoiceA = t.byKey("model-pop:w-a:choice:shared-slow")!;
-    await t.click(t.byKey("focus-model:worker:w-b")!);
+    await t.click(t.byKey("row-model:worker:w-b")!);
     expect(t.byKey("model-pop:w-b:choice:shared-slow")).toBeDefined();
     expect(oldChoiceA.isConnected).toBe(false);
     await t.click(oldChoiceA);
@@ -10142,12 +9997,12 @@ test("G54.1 discriminating click-time guards, bidirectional draft key, alias-onl
     await sleep(10);
 
     // 4. Alias-only current row resolution (configured=null, observed concrete ID matched solely via resolved_model).
-    await t.click(t.byKey("focus-model:worker:w-alias-only")!);
+    await t.click(t.byKey("row-model:worker:w-alias-only")!);
     expect(checkedRows()).toHaveLength(1);
     expect(checkedRows()[0]!.textContent).toContain("Sonnet");
 
     // 5. next_turn with requires_confirmation: true opens confirmation (0 POSTs on choice click, 1 POST on Confirm).
-    await t.click(t.byKey("focus-model:worker:w-ntc")!);
+    await t.click(t.byKey("row-model:worker:w-ntc")!);
     await t.click(t.byKey("model-pop:w-ntc:choice:shared-slow")!);
     expect(calls).toHaveLength(0);
     const ntcConfirm = t.byKey("model-pop:w-ntc:confirm")!;
@@ -10157,7 +10012,7 @@ test("G54.1 discriminating click-time guards, bidirectional draft key, alias-onl
     expect(calls[0]!.args).toMatchObject({ worker_id: "w-ntc", model: "shared-slow", mode: "next_turn" });
 
     // 6. Room fence (ui.roomId !== pop.roomId): switching to room-disc-2 while room-disc-1 still exists closes popover & blocks stale click.
-    await t.click(t.byKey("focus-model:worker:w-a")!);
+    await t.click(t.byKey("row-model:worker:w-a")!);
     const roomFenceChoice = t.byKey("model-pop:w-a:choice:shared-slow")!;
     await t.click(t.byKey("room:room-disc-2")!);
     expect(pop.hidden).toBe(true);
@@ -10214,10 +10069,11 @@ test("G54.1 discriminating click-time guards, bidirectional draft key, alias-onl
     const pop = findAll(t.roots(), hasClass("model-popover"))[0]!;
 
     // 1. Detached confirm A -> B while B ALSO has a valid staged confirmation (isolates confirm mounted/scope checks!).
-    await t.click(t.byKey("focus-model:worker:w-ca")!);
+    await t.click(t.byKey("tab-members")!);
+    await t.click(t.byKey("row-model:worker:w-ca")!);
     await t.click(t.byKey("model-pop:w-ca:choice:shared-restart")!);
     const oldConfirmA = t.byKey("model-pop:w-ca:confirm")!;
-    await t.click(t.byKey("focus-model:worker:w-cb")!);
+    await t.click(t.byKey("row-model:worker:w-cb")!);
     await t.click(t.byKey("model-pop:w-cb:choice:shared-restart")!);
     expect(t.byKey("model-pop:w-cb:confirm")).toBeDefined();
     expect(oldConfirmA.isConnected).toBe(false);
@@ -10237,26 +10093,15 @@ test("G54.1 discriminating click-time guards, bidirectional draft key, alias-onl
     for (const fn of t.dom.documentListeners.pointerup ?? []) fn({ target: pop, pointerId: 203 });
     await sleep(10);
 
-    // 3. Bidirectional draft sharing under worker:ID (sheet -> popover AND popover -> sheet)!
+    // 3. Single room model control: member Details shows read-only status (no duplicate select) while row-model owns confirmation.
     for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
     await sleep(10);
-    // Cancel any leftover draft on w-ca first, then stage in popover -> verify Members detail block sees it (popover -> sheet).
-    await t.click(t.byKey("focus-model:worker:w-ca")!);
+    await t.click(t.byKey("row-model:worker:w-ca")!);
     if (t.byKey("model-pop:w-ca:cancel-confirm")) await t.click(t.byKey("model-pop:w-ca:cancel-confirm")!);
     await t.click(t.byKey("model-pop:w-ca:choice:shared-restart")!);
     expect(t.byKey("model-pop:w-ca:confirm")).toBeDefined();
     await t.openMemberDetails("room-disc-confirm", "codex:ca");
-    expect(t.byKey("member-model:codex:ca:confirm")).toBeDefined();
-    // Cancel in detail block -> verify popover cleared, then stage in detail block -> verify popover sees it (sheet -> popover).
-    await t.click(t.byKey("member-model:codex:ca:cancel-confirm")!);
-    const sheetSelect = t.byKey("member-model:codex:ca:model")!;
-    sheetSelect.value = "shared-restart";
-    for (const fn of sheetSelect.listeners.change ?? []) fn({});
-    await sleep(10);
-    await t.click(t.byKey("member-model:codex:ca:apply")!);
-    expect(t.byKey("member-model:codex:ca:confirm")).toBeDefined();
-    await t.click(t.byKey("row-model:worker:w-ca")!);
-    expect(t.byKey("model-pop:w-ca:confirm")).toBeDefined();
+    expect(t.byKey("member-model:codex:ca:model")).toBeUndefined();
     expect(calls).toHaveLength(0);
   }
 });
@@ -10627,7 +10472,8 @@ test("G54.3 catalog-driven inline popover: release-to-commit effort slider, read
   });
 
   await t.click(t.byKey("room:room-dyn")!);
-  await t.click(t.byKey("focus-model:worker:w-dyn-1")!);
+  await t.click(t.byKey("tab-members")!);
+  await t.click(t.byKey("row-model:worker:w-dyn-1")!);
   const pop = findAll(t.roots(), hasClass("model-popover"))[0]!;
 
   // 1. Missing current pin shown honestly without silently replacing it; unknown setting strictly read-only!
@@ -10659,8 +10505,9 @@ test("G54.3 catalog-driven inline popover: release-to-commit effort slider, read
   // Untouched model axis is NOT sent!
   expect((calls[0]!.args.edit as Record<string, unknown>).model).toBeUndefined();
 
-  // 3. Live refresh button calls models.refresh
+  // 3. Reopen popover (closed on durable admission to free UI) and verify live refresh button calls models.refresh
   calls.length = 0;
+  await t.click(t.byKey("row-model:worker:w-dyn-1")!);
   await t.click(t.byKey("model-pop:w-dyn-1:refresh")!);
   await sleep(10);
   expect(calls).toEqual([{ name: "models.refresh", args: { worker_id: "w-dyn-1", fence: "aaaa1111bbbb2222cccc3333" } }]);
@@ -10952,7 +10799,8 @@ test("G54.3 honest catalog failure (zero choices) and pending refresh state in i
   });
 
   await t.click(t.byKey("room:room-failed-cat")!);
-  await t.click(t.byKey("focus-model:worker:w-f1")!);
+  await t.click(t.byKey("tab-members")!);
+  await t.click(t.byKey("row-model:worker:w-f1")!);
   const pop = findAll(t.roots(), hasClass("model-popover"))[0]!;
   expect(pop.hidden).toBe(false);
   expect(pop.textContent).toContain("Model discovery failed.");
@@ -11293,7 +11141,8 @@ test("G54.3 + G55 adversarial guards: Settings picker target loss/pre-paint drif
   expect(calls).toEqual([]);
 
   // Finding #2b: Inline model apply -> SSE shows a different request_id ("other-req") -> Model Undo MUST refuse with ZERO preview/apply!
-  await t.click(t.byKey("focus-model:worker:w-s1")!);
+  await t.click(t.byKey("tab-members")!);
+  await t.click(t.byKey("row-model:worker:w-s1")!);
   calls.length = 0;
   await t.click(t.byKey("model-pop:w-s1:choice:m-one")!);
   await sleep(25);
@@ -12742,4 +12591,229 @@ test("G59 PR-C adversarial guards: sole-goal SSE add/replace keeps G1 draft, res
     expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
     expect(t.body.value).toBe("Keep during expand");
   }
+});
+
+test("G54 single room model control per session, outside-click/Escape menu dismissal keeping room & draft, and resilient inline admission (duplicate clicks, slow preview, lost response, route switch, reopen)", async () => {
+  const base = fixtureSnapshot();
+  const nowIso = new Date().toISOString();
+  const makeCatalogModel = (workerId: string, timing: "next_turn" | "when_idle", thread: string, extra: Record<string, unknown> = {}) => ({
+    worker_id: workerId,
+    configured: extra.configured ?? null,
+    thread,
+    thread_source: "observed",
+    thread_effort: timing === "next_turn" ? "medium" : null,
+    last_turn: thread,
+    last_turn_source: "observed",
+    default_model: thread,
+    catalog: {
+      version: 1,
+      digest: `dig-${workerId}`,
+      fetched_at: nowIso,
+      refresh_status: "fresh",
+      refresh_error: null,
+      refresh_mode: timing === "next_turn" ? "live" : "restart_same_session",
+      timing,
+      reset_model: true,
+      reset_effort: timing === "next_turn",
+      settings: []
+    },
+    choices: timing === "next_turn"
+      ? [
+          { id: "gpt-5.4", label: "GPT-5.4", is_default: true, efforts: ["low", "medium", "high"], default_effort: "medium" },
+          { id: "gpt-6.2-sol", label: "Sol Medium", efforts: ["low", "medium", "high"], default_effort: "medium" }
+        ]
+      : [
+          { id: "sonnet", label: "Sonnet", resolved_model: "claude-sonnet-4-6" },
+          { id: "opus", label: "Opus", resolved_model: "claude-opus-4-6" }
+        ],
+    catalog_fetched_at: nowIso,
+    supported: true,
+    unsupported_reason: null,
+    modes: [
+      { mode: "next_turn", applies: timing === "when_idle" ? "now" : "next_turn", label: timing === "when_idle" ? "Now" : "Next turn", timing: timing === "when_idle" ? "Changes now" : "Applies next turn", continuity: "same session", enabled: true, reason: null, requires_confirmation: false, warning: null }
+    ],
+    change: extra.change ?? null,
+    fence: extra.fence ?? `fence-${workerId}-1`,
+    revision: extra.revision ?? 1
+  });
+
+  const room1 = {
+    ...base.rooms[0]!,
+    id: "room-g54-main",
+    name: "medical-apps",
+    agents: [
+      {
+        id: "codex:1111aaaa", harness: "codex", display_name: "codex-main",
+        state: "idle", hold: null, worker_id: "w-codex-1", doing: null, since: null,
+        model: makeCatalogModel("w-codex-1", "next_turn", "gpt-5.4")
+      },
+      {
+        id: "claude:2222bbbb", harness: "claude", display_name: "claude-main",
+        state: "idle", hold: null, worker_id: "w-claude-1", doing: null, since: null,
+        model: makeCatalogModel("w-claude-1", "when_idle", "claude-sonnet-4-6")
+      }
+    ],
+    counts: { agents: 2, working: 0, held: 0, stale: 0, folder_missing: 0, lost: 0, open_goals: 0, open_blockers: 0 }
+  };
+  const room2 = {
+    ...base.rooms[0]!,
+    id: "room-g54-other",
+    name: "other-room",
+    agents: [],
+    counts: { agents: 0, working: 0, held: 0, stale: 0, folder_missing: 0, lost: 0, open_goals: 0, open_blockers: 0 }
+  };
+
+  let previewResolver: ((val: unknown) => void) | null = null;
+  let applyMode: "ok" | "lost_reconcile" = "ok";
+  const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+
+  const t = await loadTheme({
+    width: 1440,
+    snapshot: { ...base, needs: [], rooms: [room1, room2], keepers: [] } as unknown as ReturnType<typeof fixtureSnapshot>,
+    actions: () => [
+      { name: "models.preview", confirm: false },
+      { name: "models.apply", confirm: false },
+      { name: "models.result", confirm: false },
+      { name: "worker.set_model", confirm: false }
+    ],
+    act: (name, args) => {
+      const a = args as Record<string, unknown>;
+      calls.push({ name: String(name), args: a });
+      if (name === "models.preview") {
+        const wid = (a.scope as { worker: string }).worker;
+        const timing = wid.includes("claude") ? "when_idle" : "next_turn";
+        if (previewResolver) {
+          return new Promise((res) => {
+            const prev = previewResolver!;
+            previewResolver = (val: unknown) => { res(val); prev(val); };
+          });
+        }
+        return {
+          ok: true,
+          result: {
+            confirmation: `conf-${wid}`,
+            targets: [{ worker: wid, timing, reason: null, generation: 1, session: `s-${wid}` }]
+          }
+        };
+      }
+      if (name === "models.apply") {
+        const wid = (a.scope as { worker: string }).worker;
+        if (applyMode === "lost_reconcile") {
+          return { ok: false, code: "unreachable", message: "socket closed", retry: true };
+        }
+        return { ok: true, result: { id: a.confirmation, results: [{ worker: wid, status: "queued", error: null }] } };
+      }
+      if (name === "models.result") {
+        const conf = String(a.confirmation || "");
+        const wid = conf.replace(/^conf-/, "");
+        return { ok: true, result: { id: conf, results: [{ worker: wid, status: "queued", error: null }] } };
+      }
+      return { ok: true, result: {} };
+    }
+  });
+
+  await t.click(t.byKey("room:room-g54-main")!);
+  const compose = t.dom.byId.get("compose-body")!;
+  compose.value = "keep my g54 draft";
+  await t.click(t.byKey("tab-members")!);
+
+  // 1. Single obvious model/effort control per session: focus-model is read-only span, Details has zero <select>, only row-model opens popover.
+  expect(t.byKey("focus-model:worker:w-codex-1")!.tag).toBe("span");
+  expect(t.byKey("row-model:worker:w-codex-1")!.tag).toBe("button");
+  const detailsMenu = await t.openMemberDetails("room-g54-main", "codex:1111aaaa");
+  expect(findAll([detailsMenu], hasClass("model-select"))).toHaveLength(0);
+
+  // 2. Outside-click on context menu (.focus-backdrop) dismisses ONLY the menu, suppresses leaked click, keeps room & draft, restores focus!
+  const backdrop = findAll([t.dom.byId.get("focus-layer")!], hasClass("focus-backdrop"))[0]!;
+  let clickStopped = false;
+  for (const fn of t.dom.documentListeners.pointerdown ?? []) fn({ target: backdrop, pointerId: 11 });
+  for (const fn of t.dom.documentListeners.pointerup ?? []) fn({ target: backdrop, pointerId: 11 });
+  for (const fn of t.dom.documentListeners.click ?? []) {
+    fn({
+      target: backdrop,
+      preventDefault() {},
+      stopImmediatePropagation() { clickStopped = true; },
+      stopPropagation() { clickStopped = true; }
+    });
+  }
+  expect(clickStopped).toBe(true);
+  expect(detailsMenu.hidden).toBe(true);
+  expect(t.dom.document.body.classList.contains("is-focused")).toBe(true);
+  expect(compose.value).toBe("keep my g54 draft");
+
+  // 3. Prompt durable queue admission + duplicate-click guard + frees interface + compact status shows target & timing on both row and orb.
+  const pop = findAll(t.roots(), hasClass("model-popover"))[0]!;
+  await t.click(t.byKey("row-model:worker:w-codex-1")!);
+  expect(pop.hidden).toBe(false);
+  // Hold preview open to test duplicate click suppression.
+  let releasePreview!: (v: unknown) => void;
+  previewResolver = (v: unknown) => { void v; };
+  const holdPromise = new Promise((r) => { releasePreview = r; });
+  previewResolver = () => { void holdPromise; };
+  const solBtn = t.byKey("model-pop:w-codex-1:choice:gpt-6.2-sol")!;
+  // First click starts preview, second duplicate click is ignored while pending.
+  for (const fn of solBtn.listeners.click ?? []) fn({ stopPropagation() {} });
+  for (const fn of solBtn.listeners.click ?? []) fn({ stopPropagation() {} });
+  expect(calls.filter((c) => c.name === "models.preview")).toHaveLength(1);
+  // Release slow preview -> completes apply -> frees UI (closes popover) + updates row & orb compact status!
+  previewResolver!({
+    ok: true,
+    result: { confirmation: "conf-w-codex-1", targets: [{ worker: "w-codex-1", timing: "next_turn", reason: null, generation: 1, session: "s-w-codex-1" }] }
+  });
+  previewResolver = null;
+  releasePreview(null);
+  await sleep(30);
+  expect(calls.filter((c) => c.name === "models.apply")).toHaveLength(1);
+  expect(pop.hidden).toBe(true);
+  expect(t.dom.document.activeElement).toBe(t.byKey("row-model:worker:w-codex-1"));
+  expect(t.byKey("row-model:worker:w-codex-1")!._text).toContain("→ Sol Medium (next turn)");
+  expect(t.byKey("focus-model:worker:w-codex-1")!._text).toContain("→ Sol Medium (next turn)");
+
+  // 4. Lost response on models.apply reconciles via models.result and frees UI cleanly!
+  calls.length = 0;
+  applyMode = "lost_reconcile";
+  await t.click(t.byKey("row-model:worker:w-claude-1")!);
+  await t.click(t.byKey("model-pop:w-claude-1:choice:opus")!);
+  await sleep(30);
+  expect(calls.map((c) => c.name)).toEqual(["models.preview", "models.apply", "models.result"]);
+  expect(pop.hidden).toBe(true);
+  expect(t.byKey("row-model:worker:w-claude-1")!._text).toContain("→ Opus (when idle)");
+  expect(t.byKey("focus-model:worker:w-claude-1")!._text).toContain("→ Opus (when idle)");
+  applyMode = "ok";
+
+  // 5. Route switch during slow preview cancels before models.apply!
+  calls.length = 0;
+  await t.click(t.byKey("row-model:worker:w-codex-1")!);
+  let resolveSlow!: (v: unknown) => void;
+  previewResolver = (v: unknown) => { resolveSlow = () => { void v; }; };
+  const slowBtn = t.byKey("model-pop:w-codex-1:choice:gpt-6.2-sol")!;
+  for (const fn of slowBtn.listeners.click ?? []) fn({ stopPropagation() {} });
+  expect(calls.map((c) => c.name)).toEqual(["models.preview"]);
+  // Switch room before preview resolves.
+  await t.click(t.byKey("back")!);
+  previewResolver!({
+    ok: true,
+    result: { confirmation: "conf-w-codex-1", targets: [{ worker: "w-codex-1", timing: "next_turn", reason: null, generation: 1, session: "s-w-codex-1" }] }
+  });
+  previewResolver = null;
+  await sleep(30);
+  expect(calls.filter((c) => c.name === "models.apply")).toHaveLength(0);
+
+  // 6. Reopen room & failed/applied durable status across SSE/reopen.
+  await t.click(t.byKey("room:room-g54-main")!);
+  await t.click(t.byKey("tab-members")!);
+  await t.pushFrame("room", {
+    ...room1,
+    agents: room1.agents.map((a) => a.worker_id !== "w-codex-1" ? a : {
+      ...a,
+      model: makeCatalogModel("w-codex-1", "next_turn", "gpt-5.4", {
+        revision: 2,
+        change: { request_id: "conf-w-codex-1", revision: 2, mode: "next_turn", requested_model: "gpt-6.2-sol", target_model: "gpt-6.2-sol", previous_model: null, status: "failed", error: "provider rejected" }
+      })
+    })
+  });
+  expect(t.byKey("row-model:worker:w-codex-1")!._text).toContain("switch failed");
+  expect(t.byKey("row-model:worker:w-codex-1")!.className).toContain("is-failed");
+  expect(t.byKey("focus-model:worker:w-codex-1")!._text).toContain("switch failed");
+  void resolveSlow;
 });
