@@ -943,6 +943,7 @@ describe("tt turn commands", () => {
   test("one long-running wait process stays open and exits on an OOB message", async () => {
     const { project } = setupIsolatedCli(tempDirs);
     let guardianPid: number | undefined;
+    let listener: SpawnedCliProcess | undefined;
     try {
       const first = JSON.parse(await captureStdout([
         "wait", "--claim", project, "--timeout", "0ms", "--agent", "human:a", "--json"
@@ -952,11 +953,11 @@ describe("tt turn commands", () => {
       await captureStdout(["join", project, "--agent", "human:b", "--json"]);
       await captureStdout(["try", project, "--agent", "human:a", "--json"]);
 
-      const listener = spawnCliProcess([
+      listener = spawnCliProcess([
         "wait", "--claim", project, "--timeout", WAKE_LISTENER_TIMEOUT, "--agent", "human:a", "--json"
       ]);
-      await new Promise((resolve) => setTimeout(resolve, 150));
-      expect(listener.child.exitCode).toBeNull();
+      // The message goes to a registered, live waiter, however slow the host is to start it.
+      expect((await waitForActiveListener(project, "human:a", listener, CLI_PROCESS_TIMEOUT_MS)).listener.active).toBe(true);
 
       await captureStdout([
         "msg", "send", "human:a", "hello", "--path", project,
@@ -975,6 +976,7 @@ describe("tt turn commands", () => {
         })
       );
     } finally {
+      await stopCliProcess(listener);
       await releaseIfHeld(project, "human:a");
       killPidIfAlive(guardianPid);
       try {
@@ -1024,8 +1026,8 @@ describe("tt turn commands", () => {
         "human:observer",
         "--json"
       ]);
-      await new Promise((resolve) => setTimeout(resolve, 150));
-      expect(listener.child.exitCode).toBeNull();
+      // The join goes to a registered, live waiter, however slow the host is to start it.
+      expect((await waitForActiveListener(project, "human:observer", listener, CLI_PROCESS_TIMEOUT_MS)).listener.active).toBe(true);
 
       await captureStdout(["join", project, "--agent", "human:new-peer", "--json"]);
 
@@ -1043,7 +1045,7 @@ describe("tt turn commands", () => {
         })
       );
     } finally {
-      if (listener?.child.exitCode === null) listener.child.kill("SIGTERM");
+      await stopCliProcess(listener);
       await releaseIfHeld(project, "human:owner");
       killPidIfAlive(ownerGuardianPid);
       for (const agent of ["human:new-peer", "human:observer"]) {
@@ -1060,6 +1062,7 @@ describe("tt turn commands", () => {
     const { project } = setupIsolatedCli(tempDirs);
     let guardianPid: number | undefined;
     let listener: SpawnedCliProcess | undefined;
+    let duplicate: SpawnedCliProcess | undefined;
     try {
       const first = JSON.parse(await captureStdout([
         "wait", "--claim", project, "--timeout", "0ms", "--agent", "human:receiver", "--json"
@@ -1072,7 +1075,8 @@ describe("tt turn commands", () => {
       const health = await waitForActiveListener(
         project,
         "human:receiver",
-        listener
+        listener,
+        CLI_PROCESS_TIMEOUT_MS
       );
       expect(health.listener).toEqual({
         status: "registered",
@@ -1080,7 +1084,7 @@ describe("tt turn commands", () => {
         duplicates: 0
       });
 
-      const duplicate = spawnCliProcess([
+      duplicate = spawnCliProcess([
         "wait", "--claim", project, "--timeout", "5s", "--agent", "human:receiver", "--json"
       ]);
       const duplicateClose = await waitForProcessClose(duplicate.child);
@@ -1101,7 +1105,8 @@ describe("tt turn commands", () => {
       expect(woken.wake_reason).toBe("event");
       expect(woken.events).toContainEqual(expect.objectContaining({ from_agent_id: "human:sender" }));
     } finally {
-      listener?.child.kill("SIGKILL");
+      await stopCliProcess(duplicate);
+      await stopCliProcess(listener);
       await releaseIfHeld(project, "human:receiver");
       killPidIfAlive(guardianPid);
     }
@@ -5274,6 +5279,16 @@ async function waitForProcessClose(
 
     child.once("close", onClose);
   });
+}
+
+/**
+ * Ends a test's CLI child if it is still running, and waits for it to close before the
+ * fixture is deleted. Runs on the failure path too, so a long-running wait never outlives its test.
+ */
+async function stopCliProcess(spawned: SpawnedCliProcess | undefined): Promise<void> {
+  if (!spawned) return;
+  if (!closedChildren.has(spawned.child)) spawned.child.kill("SIGKILL");
+  await waitForProcessClose(spawned.child);
 }
 
 async function releaseIfHeld(project: string, agentId: string): Promise<void> {
