@@ -8646,10 +8646,51 @@
   }
 
   var MODEL_INLINE_PREVIEW_TIMEOUT_MS = 10000;
+  var MODEL_INLINE_APPLY_TIMEOUT_MS = 10000;
+  var MODEL_INLINE_RESULT_TIMEOUT_MS = 8000;
+
+  function isKnownAdmittedStatus(status) {
+    return status === "queued" || status === "applying" || status === "applied";
+  }
+
+  function isExactAdmittedReceipt(receipt, expectedConfirmation, expectedWorkerId) {
+    if (!receipt || !expectedConfirmation) return false;
+    var recId = str(receipt.id || receipt.request_id);
+    if (!recId || recId !== expectedConfirmation) return false;
+    if (expectedWorkerId && str(receipt.worker) && str(receipt.worker) !== expectedWorkerId) return false;
+    return isKnownAdmittedStatus(receipt.status);
+  }
+
+  function isExactTerminalFailureReceipt(receipt, expectedConfirmation, expectedWorkerId) {
+    if (!receipt || !expectedConfirmation) return false;
+    var recId = str(receipt.id || receipt.request_id);
+    if (!recId || recId !== expectedConfirmation) return false;
+    if (expectedWorkerId && str(receipt.worker) && str(receipt.worker) !== expectedWorkerId) return false;
+    return receipt.status === "failed" || receipt.status === "superseded";
+  }
+
+  function reconcileModelStateWithSnapshot(state, model, skipRender) {
+    if (!state || !model) return;
+    var active = state.pendingApply || state.unknownAdmission;
+    if (!active || !active.confirmation) return;
+    var ch = model.change || null;
+    if (!ch || str(ch.request_id) !== active.confirmation) return;
+    if (isKnownAdmittedStatus(ch.status)) {
+      if (typeof active.settleAdmitted === "function") {
+        active.settleAdmitted({ id: str(ch.request_id), worker: active.workerId, status: str(ch.status), error: "" }, skipRender);
+      }
+      return;
+    }
+    if (ch.status === "failed" || ch.status === "superseded") {
+      if (typeof active.settleFailed === "function") {
+        active.settleFailed(str(ch.error) || (ch.status === "superseded" ? "Model change was superseded." : "Could not apply model change."), skipRender);
+      }
+    }
+  }
 
   function submitModelPlanInline(state, target, edit, undoEdit) {
     if (!target || !target.workerId || !target.model || !target.model.fence) return;
-    if (state.pending) return;
+    if (state.pending || state.unknownAdmission) return;
     var blocked = catalogWriteBlockedReason(target.model);
     if (blocked) {
       state.error = blocked;
@@ -8681,33 +8722,41 @@
     if (target.inbox) expected.keeper_inbox = target.inbox;
     var scopedEdit = Object.assign({}, edit, { expected: expected });
     var scope = { worker: target.workerId };
-    var clearPreviewTimer = function () {
-      if (state.previewTimer !== null && state.previewTimer !== undefined) {
-        if (typeof root.clearTimeout === "function") root.clearTimeout(state.previewTimer);
-        state.previewTimer = null;
+    // Request-local timer handle: a stale completion can only clear its own timer, never a newer request's timer.
+    var myPreviewTimer = null;
+    var clearMyPreviewTimer = function () {
+      if (myPreviewTimer !== null) {
+        if (typeof root.clearTimeout === "function") root.clearTimeout(myPreviewTimer);
+        if (state.previewTimer === myPreviewTimer) state.previewTimer = null;
+        myPreviewTimer = null;
       }
     };
     if (typeof root.setTimeout === "function") {
-      state.previewTimer = root.setTimeout(function () {
+      myPreviewTimer = root.setTimeout(function () {
+        var expiredTimer = myPreviewTimer;
+        myPreviewTimer = null;
+        if (state.previewTimer === expiredTimer) state.previewTimer = null;
         if (state.submitToken !== myToken || state.phase !== "previewing") return;
         state.submitToken = myToken + 1;
-        state.previewTimer = null;
         state.phase = null;
         state.pending = false;
         state.note = "";
         state.error = "Model preview timed out — try again.";
         render();
       }, MODEL_INLINE_PREVIEW_TIMEOUT_MS);
+      state.previewTimer = myPreviewTimer;
     }
 
-    var finalizeAdmitted = function (receipt, row, appliedConfirmation, appliedGeneration, appliedSession) {
+    var finalizeAdmitted = function (receipt, row, appliedConfirmation, appliedGeneration, appliedSession, skipRender) {
+      state.pendingApply = null;
+      state.unknownAdmission = null;
       state.phase = null;
       state.pending = false;
       state.error = "";
       var timingLabel = row && row.timing === "when_idle" ? "when idle" : "next turn";
       var isApplied = receipt.status === "applied";
       state.note = "";
-      var appliedId = receipt.id || appliedConfirmation;
+      var appliedId = str(receipt.id || appliedConfirmation);
       state.admittedReceipt = {
         id: appliedId,
         targetLabel: chosenTargetLabel,
@@ -8782,11 +8831,11 @@
         closeModelPopover(true);
       }
       ui.lastFocusSig = "";
-      render();
+      if (!skipRender) render();
     };
 
     Promise.resolve(Portal.act("models.preview", { scope: scope, edit: scopedEdit })).then(function (prev) {
-      clearPreviewTimer();
+      clearMyPreviewTimer();
       if (state.submitToken !== myToken) return;
       if (ui.roomId !== startRoomId || ui.keeperAlias !== startKeeperAlias) {
         state.phase = null;
@@ -8818,62 +8867,166 @@
       var appliedConfirmation = str(plan.confirmation);
       var appliedGeneration = row && typeof row.generation === "number" ? row.generation : null;
       var appliedSession = row && row.session ? str(row.session) : null;
-      var handleLostApply = function () {
-        if (appliedConfirmation && actionAvailable("models.result")) {
-          return Promise.resolve(Portal.act("models.result", { confirmation: appliedConfirmation })).then(function (reconciled) {
-            var recReceipt = extractWorkerModelReceipt(reconciled, target.workerId);
-            if (recReceipt && (recReceipt.status === "queued" || recReceipt.status === "applying" || recReceipt.status === "applied")) {
-              finalizeAdmitted(recReceipt, row, appliedConfirmation, appliedGeneration, appliedSession);
-              return;
-            }
-            state.phase = null;
-            state.pending = false;
-            state.note = "";
-            state.error = "Connection lost after submitting — check model status before retrying.";
-            render();
-          }, function () {
-            state.phase = null;
-            state.pending = false;
-            state.note = "";
-            state.error = "Connection lost after submitting — check model status before retrying.";
-            render();
-          });
+      var applySettled = false;
+      var myApplyTimer = null;
+      var myResultTimer = null;
+      var clearMyApplyTimer = function () {
+        if (myApplyTimer !== null) {
+          if (typeof root.clearTimeout === "function") root.clearTimeout(myApplyTimer);
+          myApplyTimer = null;
         }
+      };
+      var clearMyResultTimer = function () {
+        if (myResultTimer !== null) {
+          if (typeof root.clearTimeout === "function") root.clearTimeout(myResultTimer);
+          myResultTimer = null;
+        }
+      };
+      var settleAdmitted = function (receipt, skipRender) {
+        if (applySettled) return;
+        applySettled = true;
+        clearMyApplyTimer();
+        clearMyResultTimer();
+        finalizeAdmitted(receipt, row, appliedConfirmation, appliedGeneration, appliedSession, skipRender);
+      };
+      var settleFailed = function (message, skipRender) {
+        if (applySettled) return;
+        applySettled = true;
+        clearMyApplyTimer();
+        clearMyResultTimer();
+        state.pendingApply = null;
+        state.unknownAdmission = null;
         state.phase = null;
         state.pending = false;
         state.note = "";
-        state.error = "Connection lost after submitting — check model status before retrying.";
+        state.error = message || "Could not apply model change.";
+        if (!skipRender) render();
+      };
+      var enterUnknownAdmission = function (message) {
+        if (applySettled) return;
+        clearMyApplyTimer();
+        clearMyResultTimer();
+        state.pendingApply = null;
+        state.phase = "unknown";
+        state.pending = false;
+        state.note = "";
+        state.error = message || "Submission status unknown — check status before making another change.";
+        state.unknownAdmission = {
+          confirmation: appliedConfirmation,
+          workerId: target.workerId,
+          settleAdmitted: settleAdmitted,
+          settleFailed: settleFailed,
+          checkStatus: function () {
+            if (applySettled || state.pending) return;
+            runBoundedResultLookup("Checking model status…");
+          }
+        };
         render();
       };
+      var runBoundedResultLookup = function (noteText) {
+        if (applySettled) return;
+        if (!appliedConfirmation || !actionAvailable("models.result")) {
+          enterUnknownAdmission("Submission status unknown — refresh or reopen to check status.");
+          return;
+        }
+        state.phase = "reconciling";
+        state.pending = true;
+        state.error = "";
+        state.note = noteText || "Checking submission status…";
+        state.pendingApply = {
+          token: myToken,
+          confirmation: appliedConfirmation,
+          workerId: target.workerId,
+          settleAdmitted: settleAdmitted,
+          settleFailed: settleFailed
+        };
+        render();
+        var lookupDone = false;
+        clearMyResultTimer();
+        if (typeof root.setTimeout === "function") {
+          myResultTimer = root.setTimeout(function () {
+            myResultTimer = null;
+            if (lookupDone || applySettled) return;
+            lookupDone = true;
+            enterUnknownAdmission("Status check timed out — check status before making another change.");
+          }, MODEL_INLINE_RESULT_TIMEOUT_MS);
+        }
+        Promise.resolve(Portal.act("models.result", { confirmation: appliedConfirmation })).then(function (reconciled) {
+          clearMyResultTimer();
+          if (lookupDone || applySettled) return;
+          lookupDone = true;
+          var recReceipt = extractWorkerModelReceipt(reconciled, target.workerId);
+          if (isExactAdmittedReceipt(recReceipt, appliedConfirmation, target.workerId)) {
+            settleAdmitted(recReceipt);
+            return;
+          }
+          if (isExactTerminalFailureReceipt(recReceipt, appliedConfirmation, target.workerId)) {
+            settleFailed(recReceipt.error || (recReceipt.status === "superseded" ? "Model change was superseded." : "Could not apply model change."));
+            return;
+          }
+          enterUnknownAdmission("Submission status could not be confirmed — check status before making another change.");
+        }, function () {
+          clearMyResultTimer();
+          if (lookupDone || applySettled) return;
+          lookupDone = true;
+          enterUnknownAdmission("Connection lost while checking status — check status before making another change.");
+        });
+      };
+
+      state.pendingApply = {
+        token: myToken,
+        confirmation: appliedConfirmation,
+        workerId: target.workerId,
+        settleAdmitted: settleAdmitted,
+        settleFailed: settleFailed
+      };
+      var applyResponseHandled = false;
+      if (typeof root.setTimeout === "function") {
+        myApplyTimer = root.setTimeout(function () {
+          myApplyTimer = null;
+          if (applyResponseHandled || applySettled) return;
+          applyResponseHandled = true;
+          runBoundedResultLookup("Apply timed out — checking status…");
+        }, MODEL_INLINE_APPLY_TIMEOUT_MS);
+      }
+
       return Promise.resolve(Portal.act("models.apply", {
         scope: scope,
         edit: scopedEdit,
         confirmation: appliedConfirmation
       })).then(function (applied) {
+        clearMyApplyTimer();
+        if (applyResponseHandled || applySettled) return;
+        applyResponseHandled = true;
         var isUncertain = Boolean(applied && !applied.ok && (applied.code === "unreachable" || applied.code === "uncertain"));
         if (!applied || isUncertain) {
-          return handleLostApply();
+          runBoundedResultLookup("Connection lost — checking status…");
+          return;
         }
         var receipt = extractWorkerModelReceipt(applied, target.workerId);
-        var receiptFailed = !applied.ok || !receipt ||
-          receipt.status === "failed" || receipt.status === "superseded";
-        if (!receiptFailed) {
-          finalizeAdmitted(receipt, row, appliedConfirmation, appliedGeneration, appliedSession);
-        } else {
-          state.phase = null;
-          state.pending = false;
-          state.note = "";
-          state.error = (receipt && receipt.error) ||
+        if (isExactAdmittedReceipt(receipt, appliedConfirmation, target.workerId)) {
+          settleAdmitted(receipt);
+          return;
+        }
+        if (!applied.ok || isExactTerminalFailureReceipt(receipt, appliedConfirmation, target.workerId)) {
+          settleFailed(
+            (receipt && receipt.error) ||
             (receipt && receipt.status === "superseded" ? "Model change was superseded." : "") ||
             str(applied && applied.message) ||
-            "Could not apply model change.";
-          render();
+            "Could not apply model change."
+          );
+          return;
         }
+        // Applied returned ok:true but with missing/mismatched receipt ID or unknown status -> do NOT assume admitted.
+        runBoundedResultLookup("Receipt unconfirmed — checking status…");
       }, function () {
-        return handleLostApply();
+        clearMyApplyTimer();
+        if (applyResponseHandled || applySettled) return;
+        applyResponseHandled = true;
+        runBoundedResultLookup("Connection lost — checking status…");
       });
     }, function (error) {
-      clearPreviewTimer();
+      clearMyPreviewTimer();
       if (state.submitToken !== myToken) return;
       state.phase = null;
       state.pending = false;
@@ -8965,6 +9118,7 @@
     modelPopoverState.emptyEl = null;
     modelPopoverState.noteEl = null;
     modelPopoverState.errorEl = null;
+    modelPopoverState.checkStatusBtn = null;
     if (modelPopoverEl) modelPopoverEl.textContent = "";
   }
 
@@ -9185,6 +9339,7 @@
     var summary = compactModelSummary(model, target.label, workerId);
     var stateKey = "worker:" + workerId;
     var state = modelViewState(stateKey, model, workerId);
+    if (!ui.modelPopover) return;
     setNodeAttrIfChanged(modelPopoverEl, "aria-label", "Model choices for " + target.label);
     modelPopoverEl.hidden = false;
 
@@ -9285,7 +9440,7 @@
               return;
             }
             var liveState = modelViewState("worker:" + live.workerId, liveModel, live.workerId);
-            if (liveState.pending) return;
+            if (liveState.pending || liveState.unknownAdmission) return;
             submitModelChange(liveState, "model-pop:" + live.workerId, live.workerId, live.roomId, str(liveModel.fence), null, "cancel_queued", false);
           });
           modelPopoverState.cancelQueuedEntry = cancelEntry;
@@ -9506,7 +9661,7 @@
             renderModelPopover();
             return;
           }
-          if (liveState.pending) return;
+          if (liveState.pending || liveState.unknownAdmission) return;
           var liveFence = str(liveModel.fence);
           var liveDigest = catalogDigestOf(liveModel);
           var liveDefault = liveModel.default_model ? str(liveModel.default_model) : null;
@@ -9582,7 +9737,7 @@
       entry.ctx.renderedDefault = currentDefault;
       var cls = "model-pop-choice" + (opt.isCurrent ? " is-current" : "");
       if (entry.node.className !== cls) entry.node.className = cls;
-      entry.node.disabled = state.pending || Boolean(writeBlockedReason);
+      entry.node.disabled = state.pending || Boolean(state.unknownAdmission) || Boolean(writeBlockedReason);
       setNodeAttrIfChanged(entry.node, "aria-checked", opt.isCurrent ? "true" : "false");
       setNodeTextIfChanged(entry.labelEl, opt.label);
       reconcileChildren(entry.node, opt.isCurrent ? [entry.labelEl, entry.tagEl] : [entry.labelEl]);
@@ -9627,7 +9782,7 @@
           range.max = String(Math.max(0, values.length - 1));
           range.step = "1";
           range.value = String(safeIdx);
-          range.disabled = state.pending || !writableEffort;
+          range.disabled = state.pending || Boolean(state.unknownAdmission) || !writableEffort;
           range.setAttribute("aria-label", str(setting.label || setting.id));
           range.setAttribute("aria-valuetext", currentIdx >= 0 ? str(values[currentIdx].label || values[currentIdx].id) : "unknown");
           var pct = values.length > 1 ? Math.round((safeIdx / (values.length - 1)) * 100) : 0;
@@ -9649,7 +9804,7 @@
               return;
             }
             var liveState = modelViewState("worker:" + live.workerId, liveModel, live.workerId);
-            if (liveState.pending) return;
+            if (liveState.pending || liveState.unknownAdmission) return;
             var prevEff = liveModel.configured_effort !== undefined ? liveModel.configured_effort : (observedEffortOf(liveModel) || null);
             submitModelPlanInline(liveState, live, { effort: str(valObj.id) }, prevEff ? { effort: str(prevEff) } : null);
           };
@@ -9677,7 +9832,7 @@
           values.forEach(function (valObj, vIdx) {
             var lvlBtn = el("button", "model-pop-level-btn" + (vIdx === currentIdx ? " is-chosen" : ""), str(valObj.label || valObj.id));
             lvlBtn.type = "button";
-            lvlBtn.disabled = state.pending || !writableEffort;
+            lvlBtn.disabled = state.pending || Boolean(state.unknownAdmission) || !writableEffort;
             if (valObj.description) lvlBtn.title = str(valObj.description);
             keep(lvlBtn, "model-pop:" + workerId + ":setting:" + setting.id + ":" + str(valObj.id));
             lvlBtn.addEventListener("pointerdown", function (event) {
@@ -9709,7 +9864,7 @@
             cBtn.type = "button";
             cBtn.setAttribute("role", "menuitemradio");
             cBtn.setAttribute("aria-checked", isCur ? "true" : "false");
-            cBtn.disabled = state.pending || !writableEffort;
+            cBtn.disabled = state.pending || Boolean(state.unknownAdmission) || !writableEffort;
             if (valObj.description) cBtn.title = str(valObj.description);
             cBtn.appendChild(el("span", "model-pop-choice-label", str(valObj.label || valObj.id)));
             if (isCur) cBtn.appendChild(el("span", "model-pop-choice-tag", "✓"));
@@ -9729,7 +9884,7 @@
                 return;
               }
               var liveState = modelViewState("worker:" + live.workerId, liveModel, live.workerId);
-              if (liveState.pending) return;
+              if (liveState.pending || liveState.unknownAdmission) return;
               var prevEff = liveModel.configured_effort !== undefined ? liveModel.configured_effort : (observedEffortOf(liveModel) || null);
               submitModelPlanInline(liveState, live, { effort: str(valObj.id) }, prevEff ? { effort: str(prevEff) } : null);
             });
@@ -9838,7 +9993,7 @@
       confirmEntry.ctx.renderedFence = currentFence;
       setNodeTextIfChanged(confirmEntry.warnEl, warnText);
       setNodeTextIfChanged(confirmEntry.confirmBtn, confirmLabel);
-      confirmEntry.confirmBtn.disabled = state.pending;
+      confirmEntry.confirmBtn.disabled = state.pending || Boolean(state.unknownAdmission);
       keep(confirmEntry.confirmBtn, "model-pop:" + workerId + ":confirm");
       keep(confirmEntry.cancelBtn, "model-pop:" + workerId + ":cancel-confirm");
       desiredChildren.push(confirmEntry.node);
@@ -9856,6 +10011,25 @@
       if (!modelPopoverState.errorEl) modelPopoverState.errorEl = el("p", "reason", state.error);
       else setNodeTextIfChanged(modelPopoverState.errorEl, state.error);
       desiredChildren.push(modelPopoverState.errorEl);
+    }
+    if (state.unknownAdmission && actionAvailable("models.result")) {
+      if (!modelPopoverState.checkStatusBtn) {
+        var csBtn = el("button", "pill-btn model-inline-btn", "Check status");
+        csBtn.type = "button";
+        csBtn.addEventListener("click", function (ev) {
+          if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+          var live = resolveModelPopoverTarget();
+          if (!live) return;
+          var liveState = modelViewState("worker:" + live.workerId, live.model, live.workerId);
+          if (liveState.unknownAdmission && typeof liveState.unknownAdmission.checkStatus === "function") {
+            liveState.unknownAdmission.checkStatus();
+          }
+        });
+        modelPopoverState.checkStatusBtn = csBtn;
+      }
+      modelPopoverState.checkStatusBtn.disabled = Boolean(state.pending);
+      keep(modelPopoverState.checkStatusBtn, "model-pop:" + workerId + ":check-status");
+      desiredChildren.push(modelPopoverState.checkStatusBtn);
     }
 
     reconcileChildren(modelPopoverEl, desiredChildren);
@@ -12326,6 +12500,7 @@
       };
       ui.modelViews.set(key, current);
     }
+    reconcileModelStateWithSnapshot(current, model, true);
     return current;
   }
 

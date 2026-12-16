@@ -12817,3 +12817,208 @@ test("G54 single room model control per session, outside-click/Escape menu dismi
   expect(t.byKey("focus-model:worker:w-codex-1")!._text).toContain("switch failed");
   void resolveSlow;
 });
+
+test("G54 #597 receipt binding, request-local preview timers, bounded Apply/result waits, and exact snapshot settlement", async () => {
+  let nowMs = 1000;
+  let timerSeq = 0;
+  const timerQueue = new Map<number, { fn: () => void; at: number }>();
+  const advanceClock = (deltaMs: number) => {
+    nowMs += deltaMs;
+    for (const [id, entry] of [...timerQueue.entries()]) {
+      if (entry.at <= nowMs) {
+        timerQueue.delete(id);
+        entry.fn();
+      }
+    }
+  };
+
+  const makeModel = (wid: string, extra?: Record<string, unknown>) => ({
+    supported: true,
+    fence: "fence-" + wid,
+    revision: 1,
+    default_model: "gpt-5.4",
+    configured: null,
+    configured_effort: null,
+    thread: "gpt-5.4",
+    thread_source: "observed",
+    thread_effort: "medium",
+    thread_effort_source: "observed",
+    choices: [
+      { id: "gpt-5.4", label: "GPT-5.4", is_default: true, efforts: ["medium", "high"], default_effort: "medium" },
+      { id: "gpt-6.2-sol", label: "Sol Medium", efforts: ["medium", "high"], default_effort: "medium" },
+    ],
+    modes: [{ mode: "next_turn", enabled: true }],
+    change: null,
+    catalog: {
+      version: 1,
+      digest: "dig-" + wid,
+      fetched_at: "2026-06-01T12:00:00.000Z",
+      refresh_status: "fresh",
+      refresh_error: null,
+      refresh_mode: "live",
+      timing: "next_turn",
+      reset_model: true,
+      reset_effort: true,
+      settings: [],
+    },
+    ...(extra ?? {}),
+  });
+
+  const makeRoom = (w1Extra?: Record<string, unknown>, w2Extra?: Record<string, unknown>) => ({
+    id: "room-597",
+    name: "room-597",
+    path: "/w/room-597",
+    agents: [
+      { id: "codex:a1", name: "Codex A", harness: "codex", state: "working", worker_id: "w-a1", model: makeModel("w-a1", w1Extra), menu: [] },
+      { id: "codex:b1", name: "Codex B", harness: "codex", state: "working", worker_id: "w-b1", model: makeModel("w-b1", w2Extra), menu: [] },
+    ],
+    goals: [],
+    blockers: [],
+    needs: [],
+    management_menu: [],
+    management_workers: [],
+  });
+
+  const snap = {
+    ...fixtureSnapshot(),
+    rooms: [makeRoom()],
+    keepers: [],
+    workers: [],
+    needs: [],
+    shared_goals: [],
+  };
+
+  const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  let previewHandler: (args: Record<string, unknown>) => Promise<unknown> = async () => ({
+    ok: true,
+    result: { confirmation: "conf-1", targets: [{ worker: "w-a1", timing: "next_turn", reason: null, generation: 1, session: "s1" }] },
+  });
+  let applyHandler: (args: Record<string, unknown>) => Promise<unknown> = async () => ({ ok: false, code: "unreachable" });
+  let resultHandler: (args: Record<string, unknown>) => Promise<unknown> = async () => ({ ok: true, result: { id: "other-id", results: [{ worker: "w-a1", status: "queued" }] } });
+
+  const t = await themeWithActions({
+    snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>,
+    width: 1200,
+    actions: () => [
+      { name: "models.preview", confirm: false },
+      { name: "models.apply", confirm: false },
+      { name: "models.result", confirm: false },
+    ],
+    act: async (name, args) => {
+      calls.push({ name: String(name), args: (args ?? {}) as Record<string, unknown> });
+      if (name === "models.preview") return (await previewHandler((args ?? {}) as Record<string, unknown>)) as { ok: true; result: unknown };
+      if (name === "models.apply") return (await applyHandler((args ?? {}) as Record<string, unknown>)) as { ok: true; result: unknown };
+      if (name === "models.result") return (await resultHandler((args ?? {}) as Record<string, unknown>)) as { ok: true; result: unknown };
+      return { ok: true, result: {} };
+    },
+  });
+  const ctxTimers = t.context as unknown as {
+    setTimeout: (fn: () => void, ms: number) => number;
+    clearTimeout: (id: number) => void;
+  };
+  ctxTimers.setTimeout = (fn: () => void, ms: number) => {
+    const id = ++timerSeq;
+    timerQueue.set(id, { fn, at: nowMs + ms });
+    return id;
+  };
+  ctxTimers.clearTimeout = (id: number) => {
+    timerQueue.delete(id);
+  };
+
+  await t.click(t.byKey("room:room-597")!);
+  await t.click(t.byKey("tab-members")!);
+  const pop = findAll([t.dom.document.body], (n) => n.id === "model-popover")[0]!;
+
+  // --- Finding 1: mismatched receipt ID & unknown status MUST NOT close popover or install optimistic status ---
+  await t.click(t.byKey("row-model:worker:w-a1")!);
+  await t.click(t.byKey("model-pop:w-a1:choice:gpt-6.2-sol")!);
+  await sleep(30);
+  // models.result returned id: "other-id" != "conf-1" -> popover stays OPEN, no optimistic status, unknown admission blocks new choice!
+  expect(pop.hidden).toBe(false);
+  expect(t.byKey("row-model:worker:w-a1")!._text).not.toContain("→ Sol Medium");
+  expect(t.byKey("model-pop:w-a1:choice:gpt-6.2-sol")!.disabled).toBe(true);
+  expect(t.byKey("model-pop:w-a1:check-status")).toBeDefined();
+
+  // Duplicate mutation attempt while unknown is ignored (no new preview/apply)
+  const callsBeforeDup = calls.length;
+  await t.click(t.byKey("model-pop:w-a1:choice:gpt-6.2-sol")!);
+  expect(calls.length).toBe(callsBeforeDup);
+
+  // Mismatched snapshot request_id does NOT settle unknown admission
+  await t.pushFrame("room", makeRoom({
+    change: { request_id: "other-id", mode: "next_turn", requested_model: "gpt-6.2-sol", status: "queued" },
+  }));
+  expect(pop.hidden).toBe(false);
+  expect(t.byKey("model-pop:w-a1:check-status")).toBeDefined();
+
+  // Check status reuses exact original confirmation "conf-1"; unknown status ("mystery") still does NOT settle!
+  resultHandler = async () => ({ ok: true, result: { id: "conf-1", results: [{ worker: "w-a1", status: "mystery" }] } });
+  await t.click(t.byKey("model-pop:w-a1:check-status")!);
+  await sleep(30);
+  expect(calls.at(-1)).toEqual({ name: "models.result", args: { confirmation: "conf-1" } });
+  expect(pop.hidden).toBe(false);
+
+  // Exact matching snapshot request_id === "conf-1" with status "queued" settles immediately and closes popover!
+  await t.pushFrame("room", makeRoom({
+    change: { request_id: "conf-1", mode: "next_turn", requested_model: "gpt-6.2-sol", status: "queued" },
+  }));
+  expect(pop.hidden).toBe(true);
+  expect(t.byKey("row-model:worker:w-a1")!._text).toContain("→ Sol Medium (next turn)");
+
+  // --- Finding 2: stale preview A completion MUST NOT clear newer preview B's timer ---
+  await t.pushFrame("room", makeRoom()); // reset clean state
+  let resolvePreviewA!: (v: unknown) => void;
+  previewHandler = () => new Promise((res) => { resolvePreviewA = res; });
+  await t.click(t.byKey("row-model:worker:w-b1")!);
+  const bBtn1 = t.byKey("model-pop:w-b1:choice:gpt-6.2-sol")!;
+  for (const fn of bBtn1.listeners.click ?? []) fn({ stopPropagation() {} });
+  // Route round-trip out and back to start preview B while preview A is still pending
+  await t.click(t.byKey("back")!);
+  await t.click(t.byKey("room:room-597")!);
+  await t.click(t.byKey("tab-members")!);
+  await t.click(t.byKey("row-model:worker:w-b1")!);
+  previewHandler = () => new Promise(() => {}); // preview B hangs
+  const bBtn2 = t.byKey("model-pop:w-b1:choice:gpt-6.2-sol")!;
+  for (const fn of bBtn2.listeners.click ?? []) fn({ stopPropagation() {} });
+  // Late completion of preview A arrives while B is pending!
+  resolvePreviewA({ ok: true, result: { confirmation: "conf-stale-A", targets: [{ worker: "w-b1", timing: "next_turn", reason: null }] } });
+  await sleep(20);
+  // Advance clock past B's 10s preview timeout -> B MUST still time out!
+  advanceClock(10_500);
+  expect(pop.textContent).toContain("Model preview timed out");
+
+  // --- Finding 3: hanging Apply & hanging models.result are bounded; exact Check status settles ---
+  calls.length = 0;
+  previewHandler = async () => ({
+    ok: true,
+    result: { confirmation: "conf-hang-b", targets: [{ worker: "w-b1", timing: "next_turn", reason: null, generation: 1, session: "sb" }] },
+  });
+  applyHandler = () => new Promise(() => {}); // hanging Apply!
+  resultHandler = () => new Promise(() => {}); // hanging models.result!
+  await t.click(t.byKey("model-pop:w-b1:choice:gpt-6.2-sol")!);
+  await sleep(20);
+  expect(calls.map((c) => c.name)).toEqual(["models.preview", "models.apply"]);
+
+  // Advance clock past Apply timeout (10s) -> triggers bounded models.result with original confirmation
+  advanceClock(10_500);
+  await sleep(20);
+  expect(calls.map((c) => c.name)).toEqual(["models.preview", "models.apply", "models.result"]);
+  expect(calls[2]!.args).toEqual({ confirmation: "conf-hang-b" });
+
+  // Advance clock past models.result timeout (8s) -> enters unknown admission, exposes Check status, locks choices
+  advanceClock(8_500);
+  expect(pop.hidden).toBe(false);
+  expect(pop.textContent).toContain("Status check timed out");
+  expect(t.byKey("model-pop:w-b1:choice:gpt-6.2-sol")!.disabled).toBe(true);
+  expect(t.byKey("model-pop:w-b1:check-status")).toBeDefined();
+
+  // Check status now gets exact admitted receipt for conf-hang-b -> closes popover & installs status!
+  resultHandler = async () => ({
+    ok: true,
+    result: { id: "conf-hang-b", results: [{ worker: "w-b1", status: "queued" }] },
+  });
+  await t.click(t.byKey("model-pop:w-b1:check-status")!);
+  await sleep(30);
+  expect(pop.hidden).toBe(true);
+  expect(t.byKey("row-model:worker:w-b1")!._text).toContain("→ Sol Medium (next turn)");
+});
