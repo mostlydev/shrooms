@@ -56,6 +56,14 @@ import {
   writeCliSessions
 } from "../src/index.js";
 
+/**
+ * A long-running wait outlives the shared close bound, so it can only exit within that bound
+ * because of the event under test, never because its own timeout expired.
+ */
+const WAKE_LISTENER_TIMEOUT = "60s";
+/** Several CLI spawns plus the shared close bound, under host load. */
+const WAKE_TEST_TIMEOUT_MS = 60_000;
+
 const ENV_KEYS = [
   "TT_HARNESS_EXPORT",
   "TT_HARNESS_AGENT_ID",
@@ -945,7 +953,7 @@ describe("tt turn commands", () => {
       await captureStdout(["try", project, "--agent", "human:a", "--json"]);
 
       const listener = spawnCliProcess([
-        "wait", "--claim", project, "--timeout", "5s", "--agent", "human:a", "--json"
+        "wait", "--claim", project, "--timeout", WAKE_LISTENER_TIMEOUT, "--agent", "human:a", "--json"
       ]);
       await new Promise((resolve) => setTimeout(resolve, 150));
       expect(listener.child.exitCode).toBeNull();
@@ -955,7 +963,7 @@ describe("tt turn commands", () => {
         "--agent", "human:b", "--json"
       ]);
 
-      const close = await waitForProcessClose(listener.child, 5_000);
+      const close = await waitForProcessClose(listener.child);
       expect(close.code).toBe(0);
       const result = JSON.parse(listener.stdout()) as {
         events: Array<{ event_type: string; payload?: { body?: string } }>;
@@ -975,7 +983,7 @@ describe("tt turn commands", () => {
         // best-effort fixture cleanup
       }
     }
-  });
+  }, WAKE_TEST_TIMEOUT_MS);
 
   test("one long-running wait process exits when another member joins", async () => {
     const { project } = setupIsolatedCli(tempDirs);
@@ -1011,7 +1019,7 @@ describe("tt turn commands", () => {
         "wait", "--claim",
         project,
         "--timeout",
-        "5s",
+        WAKE_LISTENER_TIMEOUT,
         "--agent",
         "human:observer",
         "--json"
@@ -1021,7 +1029,7 @@ describe("tt turn commands", () => {
 
       await captureStdout(["join", project, "--agent", "human:new-peer", "--json"]);
 
-      const close = await waitForProcessClose(listener.child, 5_000);
+      const close = await waitForProcessClose(listener.child);
       expect(close.code).toBe(0);
       const result = JSON.parse(listener.stdout()) as {
         wake_reason: string;
@@ -1046,7 +1054,7 @@ describe("tt turn commands", () => {
         }
       }
     }
-  });
+  }, WAKE_TEST_TIMEOUT_MS);
 
   test("health reports the registered wait and a duplicate wait is rejected", async () => {
     const { project } = setupIsolatedCli(tempDirs);
@@ -1059,7 +1067,7 @@ describe("tt turn commands", () => {
       guardianPid = first.guardian_pid;
 
       listener = spawnCliProcess([
-        "wait", "--claim", project, "--timeout", "5s", "--agent", "human:receiver", "--json"
+        "wait", "--claim", project, "--timeout", WAKE_LISTENER_TIMEOUT, "--agent", "human:receiver", "--json"
       ]);
       const health = await waitForActiveListener(
         project,
@@ -1084,13 +1092,20 @@ describe("tt turn commands", () => {
         "msg", "send", "human:receiver", "wake", "--path", project,
         "--agent", "human:sender", "--json"
       ]);
-      expect((await waitForProcessClose(listener.child, 5_000)).code).toBe(0);
+      expect((await waitForProcessClose(listener.child)).code).toBe(0);
+      // Woken by the sender's own events (its join comes first), never by the wait expiring.
+      const woken = JSON.parse(listener.stdout()) as {
+        wake_reason: string;
+        events: Array<{ event_type: string; from_agent_id?: string }>;
+      };
+      expect(woken.wake_reason).toBe("event");
+      expect(woken.events).toContainEqual(expect.objectContaining({ from_agent_id: "human:sender" }));
     } finally {
       listener?.child.kill("SIGKILL");
       await releaseIfHeld(project, "human:receiver");
       killPidIfAlive(guardianPid);
     }
-  });
+  }, WAKE_TEST_TIMEOUT_MS);
 
   test("tt wait repairs a missing guardian for an existing owner", async () => {
     const { project } = setupIsolatedCli(tempDirs);
