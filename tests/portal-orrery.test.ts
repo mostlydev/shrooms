@@ -10712,6 +10712,141 @@ test("G54.3 catalog-driven inline popover: release-to-commit effort slider, read
   expect((calls[0]!.args.edit as Record<string, unknown>).effort).toBeUndefined();
 });
 
+test("G54 Members model popover: busy workers queue through plans, compound and default choices, feedback above the fold, pending marks, and stale-note clearing", async () => {
+  const base = fixtureSnapshot();
+  const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  let previewRow: Record<string, unknown> = { worker: "w-busy", timing: "next_turn", reason: null };
+  const BUSY = "Worker is busy. Wait until it is idle before switching models.";
+  const catalog = (timing: string) => ({
+    version: 1, digest: "digest-busy", fetched_at: "2026-12-14T22:00:00.000Z", refresh_status: "fresh",
+    refresh_error: null, refresh_mode: "live", timing, reset_model: true, reset_effort: true, settings: []
+  });
+  const disabled = (mode: string, extra: Record<string, unknown> = {}) => ({
+    mode, applies: "next_turn", label: mode, timing: mode, continuity: "same session",
+    enabled: false, reason: BUSY, requires_confirmation: mode !== "next_turn", warning: null, ...extra
+  });
+  const busyModel = (overrides: Record<string, unknown> = {}) => ({
+    worker_id: "w-busy", configured: null, configured_effort: null,
+    thread: "model-x", thread_source: "observed", thread_effort: "medium",
+    last_turn: null, last_turn_source: null, default_model: "model-x",
+    catalog: catalog("next_turn"),
+    choices: [
+      { id: "model-x", label: "Model X", resolved_model: "model-x", settings: [] },
+      { id: "model-y", label: "Model Y", resolved_model: "model-y", settings: [] },
+      { id: "model-y-high", label: "Model Y High", resolved_model: "model-y", base_model: "model-y", effort: "high", settings: [] }
+    ],
+    catalog_fetched_at: "2026-12-14T22:00:00.000Z", supported: true, unsupported_reason: null,
+    modes: [disabled("next_turn"), disabled("restart_same_session"), disabled("restart_fresh")],
+    change: null, fence: "fence-busy-1", revision: 1, ...overrides
+  });
+  const room = (model: Record<string, unknown>) => ({
+    ...base.rooms[0]!, id: "room-busy", name: "room-busy", state: "open",
+    agents: [{ id: "codex:busy1", harness: "codex", display_name: "codex-busy", state: "working", hold: null,
+      worker_id: "w-busy", doing: null, since: null, model }],
+    counts: { agents: 1, working: 1, held: 0, stale: 0, folder_missing: 0, lost: 0, open_goals: 0, open_blockers: 0 }
+  });
+  let planActions = true;
+  const t = await loadTheme({
+    width: 1360,
+    snapshot: { ...base, needs: [], rooms: [room(busyModel())], keepers: [] } as unknown as ReturnType<typeof fixtureSnapshot>,
+    actions: () => [
+      ...(planActions ? [{ name: "models.preview", confirm: false }, { name: "models.apply", confirm: false }] : []),
+      { name: "worker.set_model", confirm: false }
+    ],
+    act: (name, args) => {
+      calls.push({ name: String(name), args: args as Record<string, unknown> });
+      if (name === "models.preview") {
+        return { ok: true, result: { confirmation: previewRow.reason ? null : "c".repeat(64), targets: [previewRow] } };
+      }
+      return { ok: true, result: { id: "c".repeat(64), results: [{ worker: "w-busy", status: "queued" }] } };
+    }
+  });
+  await t.click(t.byKey("room:room-busy")!);
+  await t.click(t.byKey("focus-model:worker:w-busy")!);
+  const pop = () => findAll(t.roots(), hasClass("model-popover"))[0]!;
+  const childIndex = (cls: string) => pop().children.findIndex((c: { className?: string }) => String(c.className ?? "").split(" ").includes(cls));
+  const choice = (value: string) => t.byKey("model-pop:w-busy:choice:" + value)!;
+
+  // 1. Busy worker: the legacy next_turn mode is disabled, yet a plain choice queues through the plan.
+  pop().scrollTop = 120;
+  await t.click(choice("model-y"));
+  await sleep(20);
+  expect(calls.map(c => c.name)).toEqual(["models.preview", "models.apply"]);
+  expect(calls[0]!.args.edit).toEqual({ model: "model-y", expected: { worker_id: "w-busy", fence: "fence-busy-1", room_id: "room-busy" } });
+  // The receipt sits above the choice list and the popover scrolls back to show it.
+  const note = findAll([pop()], hasClass("model-pop-feedback"))[0]!;
+  expect(note.textContent).toBe("Queued (next turn).");
+  expect(childIndex("model-pop-feedback")).toBeGreaterThan(-1);
+  expect(childIndex("model-pop-feedback")).toBeLessThan(childIndex("model-pop-list"));
+  expect(pop().scrollTop).toBe(0);
+
+  // 2. The queued change marks its target, keeps the checkmark on the current choice, and names it by label.
+  await t.pushFrame("room", room(busyModel({ fence: "fence-busy-2", change: {
+    request_id: "c".repeat(64), revision: 2, mode: "next_turn", requested_model: "model-y", target_model: "model-y",
+    previous_model: null, status: "queued", error: null, plan: { generation: 1, model_omitted: false }
+  } })));
+  expect(choice("model-y").textContent).toContain("Queued");
+  expect(choice("model-y").attributes.get("aria-checked")).toBe("false");
+  // With no saved pin, the current choice is the default (model-x).
+  expect(choice("__shrooms_default__").attributes.get("aria-checked")).toBe("true");
+  expect(choice("__shrooms_default__").textContent).toContain("✓");
+  expect(choice("__shrooms_default__").textContent).not.toContain("Queued");
+  expect(findAll([pop()], hasClass("model-status-text"))[0]!.textContent).toBe("Pending: Model Y (next turn)");
+  // A when-idle catalog says so instead of "applying now".
+  await t.pushFrame("room", room(busyModel({ fence: "fence-busy-2", catalog: catalog("when_idle"),
+    modes: [disabled("next_turn", { applies: "now", label: "Now" })], change: {
+      request_id: "c".repeat(64), revision: 2, mode: "next_turn", requested_model: "model-y", target_model: "model-y",
+      previous_model: null, status: "queued", error: null, plan: { generation: 1, model_omitted: false }
+    } })));
+  expect(findAll([pop()], hasClass("model-status-text"))[0]!.textContent).toBe("Pending: Model Y (when idle)");
+
+  // 3. Once the change settles, the stale "Queued" note goes away.
+  await t.pushFrame("room", room(busyModel({ fence: "fence-busy-3", thread: "model-y", change: {
+    request_id: "c".repeat(64), revision: 3, mode: "next_turn", requested_model: "model-y", target_model: "model-y",
+    previous_model: null, status: "applied", error: null
+  } })));
+  expect(findAll([pop()], hasClass("model-pop-feedback"))).toHaveLength(0);
+  expect(choice("model-y").textContent).not.toContain("Queued");
+
+  // 4. A compound choice sends both axes; the default choice resets the model.
+  calls.length = 0;
+  await t.pushFrame("room", room(busyModel({ fence: "fence-busy-4" })));
+  await t.click(choice("model-y-high"));
+  await sleep(20);
+  expect(calls[0]!.args.edit).toMatchObject({ model: "model-y-high", effort: "high" });
+  calls.length = 0;
+  await t.pushFrame("room", room(busyModel({ fence: "fence-busy-5", configured: "model-y", thread: "model-y" })));
+  await t.click(choice("__shrooms_default__"));
+  await sleep(20);
+  expect(calls[0]!.args.edit).toMatchObject({ model: null });
+  expect((calls[0]!.args.edit as Record<string, unknown>).effort).toBeUndefined();
+
+  // 5. A refusal reads as a next step and shows above the choices.
+  calls.length = 0;
+  previewRow = { worker: "w-busy", timing: null, reason: "Pending model change" };
+  await t.pushFrame("room", room(busyModel({ fence: "fence-busy-6" })));
+  await t.click(choice("model-y"));
+  await sleep(20);
+  expect(calls.map(c => c.name)).toEqual(["models.preview"]);
+  const refusal = findAll([pop()], hasClass("model-pop-feedback"))[0]!;
+  expect(refusal.textContent).toBe("A model change is already pending. Cancel it above before choosing another.");
+  expect(childIndex("model-pop-feedback")).toBeLessThan(childIndex("model-pop-list"));
+
+  // 6. Reopening drops the stale refusal.
+  await t.click(t.byKey("focus-model:worker:w-busy")!);
+  await t.click(t.byKey("focus-model:worker:w-busy")!);
+  expect(findAll([pop()], hasClass("model-pop-feedback"))).toHaveLength(0);
+
+  // 7. Without plan actions, a busy worker gets the server's reason instead of a generic dead end.
+  calls.length = 0;
+  planActions = false;
+  await t.pushFrame("room", room(busyModel({ fence: "fence-busy-7" })));
+  await t.click(choice("model-y"));
+  await sleep(10);
+  expect(calls).toHaveLength(0);
+  expect(findAll([pop()], hasClass("model-pop-feedback"))[0]!.textContent).toBe(BUSY);
+});
+
 test("G54.3 + G55 top-gear Settings grid: grouped by harness, mixed selections, Edit room default, live preview/impact, staged catalog drift rejection, explicit restart confirmation, partial failure retry, and zero room/draft/camera disruption", async () => {
   const base = fixtureSnapshot();
   const calls: Array<{ name: string; args: Record<string, unknown>; opts?: unknown }> = [];

@@ -467,7 +467,10 @@ export function requestWorkerModelChange(
       if (!existingChange || existingChange.status !== "queued" || existingChange.mode !== "next_turn") {
         throw new ProtocolError("target_active", "There is no queued next-turn model change to cancel.");
       }
-      if (liveGen) {
+      // A queued plan has written nothing to the worker yet, so a busy turn cannot be holding it.
+      // Legacy requests already rewrote the pin and still wait for an idle worker.
+      const queuedPlanWhileBusy = Boolean(existingChange.plan) && liveGen?.state === "busy";
+      if (liveGen && !queuedPlanWhileBusy) {
         const busy = generationBusyReason(liveGen.state);
         if (busy) throw new ProtocolError("worker_busy", busy);
       }

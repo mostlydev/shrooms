@@ -2860,6 +2860,32 @@ test("cancelling a queued plan preserves a newer saved pin", () => {
   expect(store.worker("idle")).toMatchObject({ spec_json: before, model_change_json: null });
 });
 
+test("a queued plan can be cancelled while its worker is busy; legacy and applying changes still wait", () => {
+  const { store, scope, at, fence } = queuedPlan();
+  const generation = store.latestGeneration(scope.worker)!.generation;
+  store.updateGeneration(scope.worker, generation, { state: "busy" });
+  const before = store.worker(scope.worker)!.spec_json;
+  const cancelled = requestWorkerModelChange(store, { worker_id: scope.worker, mode: "cancel_queued",
+    model: null, actor: OPERATOR, at, request_id: "cancel-busy", fence: fence() });
+  expect(cancelled).toMatchObject({ mode: "cancel_queued", change: null });
+  // Nothing was written to the worker: the saved spec is untouched.
+  expect(store.worker(scope.worker)).toMatchObject({ spec_json: before, model_change_json: null });
+
+  // A plan already on the wire stays uncancellable.
+  const applying = queuedPlan();
+  applying.store.db.exec("UPDATE workers SET model_change_json=json_set(model_change_json,'$.status','applying') WHERE worker_id='idle'");
+  applying.store.updateGeneration("idle", applying.store.latestGeneration("idle")!.generation, { state: "busy" });
+  expect(() => requestWorkerModelChange(applying.store, { worker_id: "idle", mode: "cancel_queued",
+    model: null, actor: OPERATOR, at, request_id: "cancel-applying", fence: applying.fence() })).toThrow(/already being applied/);
+
+  // A legacy queued request (no plan) still waits for an idle worker.
+  const legacy = queuedPlan();
+  legacy.store.db.exec("UPDATE workers SET model_change_json=json_remove(model_change_json,'$.plan') WHERE worker_id='idle'");
+  legacy.store.updateGeneration("idle", legacy.store.latestGeneration("idle")!.generation, { state: "busy" });
+  expect(() => requestWorkerModelChange(legacy.store, { worker_id: "idle", mode: "cancel_queued",
+    model: null, actor: OPERATOR, at, request_id: "cancel-legacy", fence: legacy.fence() })).toThrow(/Worker is busy/);
+});
+
 test("model plan retry excludes otherwise eligible workers outside the failed set", () => {
   const { store, env, at } = planFleet();
   const scope = { harness: "codex" } as const;
