@@ -119,6 +119,8 @@ export interface WorkerRow {
   fresh_next: number;
   /** Set by an operator's restart: the running generation is stopped and started again. */
   restart_next: number;
+  /** When the pending restart was accepted. Moved to the replacement generation when it is recorded. */
+  restart_requested_at?: string | null;
   /** Server startups this worker has stayed held across; 0 whenever it is not held. */
   hold_boot_count: number;
   /** Monotonic revision incremented on each model change intent or settlement. */
@@ -174,6 +176,8 @@ export interface GenerationRow {
   tool_notice_ms: number | null;
   queue_notice_ms: number | null;
   delivery_token_hash: string | null;
+  /** The accepted restart this generation replaced, if it was started for one. */
+  restart_requested_at?: string | null;
   /** Harness-reported model on the thread/session (never inferred as executed turn telemetry). */
   thread_effort?: string | null;
   thread_model: string | null;
@@ -468,6 +472,11 @@ const MIGRATIONS: Array<{ id: number; up: string }> = [{
 }, {
   id: 17,
   up: `ALTER TABLE generations ADD COLUMN thread_effort TEXT;`
+}, {
+  // When an operator's restart was accepted, and the generation that replaced it, so a restart is shown only on evidence.
+  id: 18,
+  up: `ALTER TABLE workers ADD COLUMN restart_requested_at TEXT;
+  ALTER TABLE generations ADD COLUMN restart_requested_at TEXT;`
 }];
 
 export function serverDatabasePath(dataDir: string): string {
@@ -695,7 +704,8 @@ export class ServerStore {
       const live = cancelled && this.latestGeneration(workerId)?.ended_at === null;
       const changed = this.db.prepare(`UPDATE workers SET desired = ?, desired_version = desired_version + 1
         ${clearHold ? ", hold_reason = NULL, next_start_at = NULL" : ""}
-        ${cancelled ? ", restart_next = 0" : ""}${live ? ", fresh_next = 0" : ""} WHERE worker_id = ?`).run(desired, workerId);
+        ${cancelled ? ", restart_next = 0" : ""}${live ? ", fresh_next = 0" : ""}
+        ${desired !== "running" ? ", restart_requested_at = NULL" : ""} WHERE worker_id = ?`).run(desired, workerId);
       if (changed.changes !== 1) throw new Error(`No worker named ${workerId}.`);
       this.audit(at, actor, desired === "running" ? "resume" : desired === "paused" ? "pause" : "stop", workerId,
         cancelled ? { cancelled_restart: true } : undefined);
@@ -738,7 +748,7 @@ export class ServerStore {
       if (!current || current.desired_version !== worker.desired_version || current.desired !== "running") return true;
       if (current.fresh_next || !this.membershipStopReason(worker.worker_id)) return false;
       this.db.prepare(`UPDATE workers SET desired = 'stopped', desired_version = desired_version + 1,
-        restart_next = 0, next_start_at = NULL WHERE worker_id = ?`).run(worker.worker_id);
+        restart_next = 0, restart_requested_at = NULL, next_start_at = NULL WHERE worker_id = ?`).run(worker.worker_id);
       this.audit(at, "server", "membership_resume_refused", worker.worker_id);
       return true;
     });
@@ -805,7 +815,9 @@ export class ServerStore {
   }
 
   hold(workerId: string, reason: HoldReason, at: string): void {
-    this.db.prepare("UPDATE workers SET hold_reason = ?, next_start_at = NULL WHERE worker_id = ?").run(reason, workerId);
+    // A held start is no longer the restart's replacement; a resume starts without restart evidence.
+    this.db.prepare(`UPDATE workers SET hold_reason = ?, next_start_at = NULL,
+      restart_requested_at = CASE WHEN restart_next = 1 THEN restart_requested_at END WHERE worker_id = ?`).run(reason, workerId);
     this.audit(at, "server", "hold", workerId, { reason });
   }
 
@@ -857,11 +869,16 @@ export class ServerStore {
     return (this.latestGeneration(workerId)?.generation ?? 0) + 1;
   }
 
-  recordGeneration(row: Omit<GenerationRow, "ended_at" | "exit_json" | "last_model_activity_at" | "last_progress_at" | "turn_started_at" | "turn_phase" | "tool_started_at" | "tool_notice_ms" | "queue_notice_ms" | "delivery_token_hash" | "thread_effort" | "thread_model" | "thread_model_source" | "last_turn_model" | "last_turn_model_source">
+  recordGeneration(row: Omit<GenerationRow, "restart_requested_at" | "ended_at" | "exit_json" | "last_model_activity_at" | "last_progress_at" | "turn_started_at" | "turn_phase" | "tool_started_at" | "tool_notice_ms" | "queue_notice_ms" | "delivery_token_hash" | "thread_effort" | "thread_model" | "thread_model_source" | "last_turn_model" | "last_turn_model_source">
     & { delivery_token_hash?: string | null }): void {
-    this.db.prepare(`INSERT INTO generations (worker_id, generation, pid, process_started_at, pgid, session_id, state, started_at,
-      delivery_token_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(row.worker_id, row.generation, row.pid, row.process_started_at,
-        row.pgid, row.session_id, row.state, row.started_at, row.delivery_token_hash ?? null);
+    // A restart's acceptance moves to the generation that replaces it, so only that generation shows as restarting.
+    this.transaction(() => {
+      this.db.prepare(`INSERT INTO generations (worker_id, generation, pid, process_started_at, pgid, session_id, state, started_at,
+        delivery_token_hash, restart_requested_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?,
+        (SELECT restart_requested_at FROM workers WHERE worker_id = ? AND restart_next = 0))`).run(row.worker_id, row.generation,
+          row.pid, row.process_started_at, row.pgid, row.session_id, row.state, row.started_at, row.delivery_token_hash ?? null, row.worker_id);
+      this.db.prepare("UPDATE workers SET restart_requested_at = NULL WHERE worker_id = ? AND restart_next = 0").run(row.worker_id);
+    });
   }
 
   updateGeneration(workerId: string, generation: number, fields: Partial<Pick<GenerationRow,
@@ -1068,7 +1085,8 @@ export class ServerStore {
     return this.transaction(() => {
       if (!fresh) this.requireFreshAfterDeparture(workerId);
       const changed = this.db.prepare(`UPDATE workers SET desired = 'running', desired_version = desired_version + 1,
-        hold_reason = NULL, next_start_at = NULL, restart_next = 1, fresh_next = ? WHERE worker_id = ?`).run(fresh ? 1 : 0, workerId);
+        hold_reason = NULL, next_start_at = NULL, restart_next = 1, fresh_next = ?, restart_requested_at = ?
+        WHERE worker_id = ?`).run(fresh ? 1 : 0, at, workerId);
       if (changed.changes !== 1) throw new Error(`No worker named ${workerId}.`);
       this.audit(at, actor, fresh ? "restart_fresh" : "restart", workerId);
       return this.worker(workerId)!;
@@ -1098,9 +1116,9 @@ export class ServerStore {
       }
       if (!fresh) this.requireFreshAfterDeparture(workerId);
       const changed = this.db.prepare(`UPDATE workers SET desired = 'running', desired_version = desired_version + 1,
-        hold_reason = NULL, next_start_at = NULL, restart_next = 1, fresh_next = ?
+        hold_reason = NULL, next_start_at = NULL, restart_next = 1, fresh_next = ?, restart_requested_at = ?
         WHERE worker_id = ? AND desired = 'running' AND desired_version = ? AND hold_reason IS NULL AND restart_next = 0`)
-        .run(fresh ? 1 : 0, workerId, expectedDesiredVersion);
+        .run(fresh ? 1 : 0, at, workerId, expectedDesiredVersion);
       if (changed.changes !== 1) return false;
       this.audit(at, actor, fresh ? "restart_fresh" : "restart", workerId);
       return true;

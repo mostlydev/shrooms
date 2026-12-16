@@ -12756,9 +12756,11 @@ test("a restarting member shows one Restarting status in its row and orb; a stal
         restart: { phase: "starting", since, overdue: false } }),
       agent("stalled1", { state: "lost", doing: "Restart stalled while rejoining the room", since,
         restart: { phase: "rejoining", since, overdue: true } }),
-      agent("lost1", { state: "lost", since })
+      agent("lost1", { state: "lost", since }),
+      agent("stopstall1", { state: "idle", doing: "Restart stalled while stopping the old session",
+        restart: { phase: "stopping", since, overdue: true } })
     ],
-    counts: { agents: 3, working: 0, held: 0, stale: 0, folder_missing: 0, lost: 2, open_goals: 0, open_blockers: 0 }
+    counts: { agents: 4, working: 0, held: 0, stale: 0, folder_missing: 0, lost: 2, open_goals: 0, open_blockers: 0 }
   };
   const t = await loadTheme({ width: 1360,
     snapshot: { ...base, needs: [], rooms: [room], keepers: [] } as unknown as ReturnType<typeof fixtureSnapshot> });
@@ -12772,4 +12774,6 @@ test("a restarting member shows one Restarting status in its row and orb; a stal
   expect(findAll([t.byKey("row:restarting1")!], hasClass("dot-restarting"))).toHaveLength(1);
   expect(rowState("stalled1")).toBe("Restart stalled while rejoining the room");
   expect(rowState("lost1")).toBe("Disconnected");
+  // An old session that will not stop is still running, but the row names the stalled restart, not a plain Idle.
+  expect(rowState("stopstall1")).toBe("Restart stalled while stopping the old session");
 });

@@ -226,25 +226,32 @@ const RESTART_PHASE_LABELS: Record<PortalRestart["phase"], string> = {
 };
 
 /**
- * A restart in progress for this member's worker. A hold is a definitive failure and is shown
- * as held, never hidden behind a restart. Past RESTART_RECOVERY_MS it is marked overdue.
+ * A restart in progress for this member's worker, shown only on the server's evidence that it
+ * accepted one: a pending restart's request time, or the request time its replacement generation
+ * carries. A hold is a definitive failure and is shown as held, never hidden behind a restart.
+ * Rejoining ends when the member is seen with the replacement's own process, so a later
+ * disconnect reads as lost. Each phase is marked overdue past RESTART_RECOVERY_MS.
  */
-function restartView(memberLive: boolean, worker: RoutedWorker | undefined, now: Date): PortalRestart | null {
+function restartView(member: RoomMember | null, worker: RoutedWorker | undefined, now: Date): PortalRestart | null {
   if (!worker || worker.held || worker.desired !== "running") return null;
-  const elapsed = (iso: string | null | undefined) => iso ? now.getTime() - Date.parse(iso) : 0;
+  const past = (iso: string | null) => Boolean(iso) && now.getTime() - Date.parse(iso!) > RESTART_RECOVERY_MS;
   const generationLive = Boolean(worker.generation_started_at) && worker.generation_ended_at === null;
   if (worker.restart_pending) {
-    if (generationLive) return { phase: "stopping", since: null, overdue: false };
-    const since = worker.generation_ended_at ?? null;
+    const requested = worker.restart_requested_at ?? null;
+    if (!requested) return null;
+    if (generationLive) return { phase: "stopping", since: requested, overdue: past(requested) };
+    const since = worker.generation_ended_at ?? requested;
     // A start the stagger or backoff has scheduled is still on time.
     const scheduled = Boolean(worker.next_start_at && Date.parse(worker.next_start_at) > now.getTime());
-    return { phase: "starting", since, overdue: !scheduled && elapsed(since) > RESTART_RECOVERY_MS };
+    return { phase: "starting", since, overdue: !scheduled && past(since) };
   }
-  if (!memberLive && generationLive) {
-    const since = worker.generation_started_at ?? null;
-    return { phase: "rejoining", since, overdue: elapsed(since) > RESTART_RECOVERY_MS };
-  }
-  return null;
+  if (!member || live(member) || !generationLive || !worker.generation_restart_requested_at) return null;
+  const startedAt = worker.generation_process_started_at?.trim();
+  const rejoined = worker.generation_pid != null && member.harness_pid === worker.generation_pid &&
+    Boolean(startedAt) && member.harness_process_started_at?.trim() === startedAt;
+  if (rejoined) return null;
+  const since = worker.generation_started_at ?? null;
+  return { phase: "rejoining", since, overdue: past(since) };
 }
 
 function restartDoing(restart: PortalRestart): string {
@@ -256,7 +263,7 @@ function agentView(member: RoomMember, owner: string | null, worker: RoutedWorke
   const activity = phase === "tool" ? "Using a tool" : phase === "model" ? "Generating" :
     phase === "permission" ? "Checking permission" : null;
   const work = worker?.state === "working" || worker?.state === "denying a prompt";
-  const restart = restartView(live(member), worker, now);
+  const restart = restartView(member, worker, now);
   const state: PortalAgentState = restart && !restart.overdue ? "restarting" :
     !live(member) ? "lost" : cannotRun(worker) ? "held" :
     owner === member.agent_id ? "stick" : work ? "working" : "idle";
@@ -267,7 +274,8 @@ function agentView(member: RoomMember, owner: string | null, worker: RoutedWorke
     state,
     hold: holdView(worker),
     worker_id: worker?.worker_id ?? null,
-    doing: restart && (state === "restarting" || state === "lost") ? restartDoing(restart) :
+    // A stalled restart names its stalled phase, whatever state the member is back to showing.
+    doing: restart && (state === "restarting" || state === "lost" || restart.overdue) ? restartDoing(restart) :
       state === "held" ? worker?.state ?? null :
       state === "working" || state === "stick" ? activity ?? (work ? worker?.state ?? null : null) : null,
     since: state === "working" ? worker?.busy_since ?? null : state === "restarting" ? restart?.since ?? null : null,
@@ -304,7 +312,8 @@ function roomAgents(read: GetRoomStateResult, workerByAgent: ReadonlyMap<string,
   for (const member of read.lost_members ?? []) {
     if (member.agent_id.startsWith("human:") || agents.has(member.agent_id)) continue;
     const worker = workerByAgent.get(member.agent_id) ?? undefined;
-    const restart = restartView(false, worker, now);
+    // A lost member's record keeps no process, so only a pending restart can be shown for it.
+    const restart = restartView(null, worker, now);
     const restarting = Boolean(restart && !restart.overdue);
     agents.set(member.agent_id, {
       id: member.agent_id, harness: member.harness_name, state: restarting ? "restarting" : "lost", hold: holdView(worker),
@@ -422,7 +431,7 @@ function pairRoomWorkersBidirectionally(
 
 /**
  * A member whose worker is restarting has no live process to pair by pid: the old one is gone
- * and the new one has not joined. It is linked by its harness session instead, which a same-session
+ * and the new one has not joined. Only a worker with the server's restart evidence is linked. It is linked by its harness session instead, which a same-session
  * restart keeps. Only one worker and one member may match, so a link is never guessed.
  */
 function linkRestartingWorkers(records: readonly ServerWorkerStatus[], members: readonly RoomMember[],
@@ -437,7 +446,8 @@ function linkRestartingWorkers(records: readonly ServerWorkerStatus[], members: 
     const candidates = records.filter(worker => !worker.keeper && !paired.has(worker.worker_id) && worker.desired === "running" &&
       worker.generation?.session_id && normalizeHarness(worker.harness) === harness &&
       `harness:${worker.generation.session_id}` === member.harness_session_id &&
-      (worker.restart_pending || worker.generation.ended_at === null));
+      (worker.restart_pending ? Boolean(worker.restart_requested_at)
+        : worker.generation.ended_at === null && Boolean(worker.generation.restart_requested_at)));
     if (candidates.length !== 1) continue;
     const agents = links.get(candidates[0]!.worker_id) ?? [];
     agents.push(member.agent_id);

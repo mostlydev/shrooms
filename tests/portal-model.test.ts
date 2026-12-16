@@ -1697,7 +1697,10 @@ test("a worker restart shows one Restarting status by phase, then the member's o
   // 1. Restart accepted, old generation still stopping.
   store.requestRestart("w1", false, OPERATOR, AT);
   expect(view().agent).toMatchObject({ state: "restarting", doing: "Restarting · stopping the old session",
-    restart: { phase: "stopping", overdue: false } });
+    since: AT, restart: { phase: "stopping", since: AT, overdue: false } });
+  // An old generation that outlasts the recovery window is a stalled stop, not a normal restart.
+  expect(view(AT_MS + 181_000)).toEqual({ agent: expect.objectContaining({ state: "idle",
+    doing: "Restart stalled while stopping the old session", restart: { phase: "stopping", since: AT, overdue: true } }), needs: [] });
   // 2. Old generation gone, start waiting in the stagger: still one Restarting status, no lost alert.
   gone.add(501);
   const endedAt = new Date(AT_MS + 1_000).toISOString();
@@ -1715,15 +1718,56 @@ test("a worker restart shows one Restarting status by phase, then the member's o
   // 4. Past the recovery window it is no longer hidden: the member is lost, with the stalled phase as its reason.
   expect(view(AT_MS + 27_000 + 181_000)).toEqual({ agent: expect.objectContaining({ state: "lost",
     doing: "Restart stalled while rejoining the room", restart: expect.objectContaining({ overdue: true }) }), needs: ["lost_agent"] });
-  // 5. A definitive hold on the new generation shows as held, never as Restarting.
+  // 5. A definitive bootstrap failure on the new generation before it rejoins carries its real hold and remedy.
   store.hold("w1", "bootstrap_failed", AT);
-  expect(view(AT_MS + 30_000).agent.state).not.toBe("restarting");
-  expect(view(AT_MS + 30_000).agent.restart).toBeUndefined();
+  const failed = buildPortalSnapshot(service, { kind: "ready", daemon: "running", workers: readServerWorkers(store.db) }, OPERATOR, new Date(AT_MS + 30_000));
+  const failedAgent = failed.rooms.find(entry => entry.id === room)!.agents.find(entry => entry.id === "claude:w1")!;
+  expect(failedAgent.state).not.toBe("restarting");
+  expect(failedAgent.restart).toBeUndefined();
+  expect(failedAgent.hold).toMatchObject({ reason: "bootstrap_failed" });
+  expect(failed.needs.find(need => need.kind === "held_worker" && need.subject_id === "w1")).toMatchObject({
+    summary: "w1 is held: bootstrap_failed", actions: ["worker.restart"], informational: false,
+    hold: { reason: "bootstrap_failed" } });
   store.releaseHold("w1", "bootstrap_failed", AT);
-  // 6. Verified rejoin clears it.
+  // 6. Verified rejoin with the new generation's own process ends the restart.
   service.joinPath({ context_path: cwd, agent_id: "claude:w1", process_metadata: { ...member("w1", 502), harness_process_started_at: startedAt } });
   expect(view(AT_MS + 40_000).agent).toMatchObject({ state: "idle" });
   expect(view(AT_MS + 40_000).agent.restart).toBeUndefined();
+  // 7. A transient disconnect after that rejoin is a real loss, not a restart, even with the generation still live.
+  gone.add(502);
+  expect(view(AT_MS + 50_000)).toEqual({ agent: expect.objectContaining({ state: "lost", doing: null }), needs: ["lost_agent"] });
+  expect(view(AT_MS + 50_000).agent.restart).toBeUndefined();
+  // 8. A later generation the server started on its own (a crash restart) carries no restart evidence.
+  store.endGeneration("w1", 2, new Date(AT_MS + 60_000).toISOString(), { reason: "crashed" });
+  store.recordGeneration({ worker_id: "w1", generation: 3, pid: 503, process_started_at: startedAt, pgid: 503, session_id: "w1", state: "idle", started_at: startedAt });
+  expect(view(AT_MS + 70_000).agent).toMatchObject({ state: "lost" });
+  expect(view(AT_MS + 70_000).agent.restart).toBeUndefined();
+});
+
+test("a lost member beside a live generation with no accepted restart shows as lost, never Restarting", () => {
+  const { dataDir, makeRoomFolder } = fixture();
+  const gone = new Set<number>([701]);
+  const service = new TalkingStickService({ dataDir, hostId: HOST, now: () => new Date(AT),
+    processLivenessChecker: metadata => gone.has(Number(metadata.harness_pid)) ? "gone" : "alive" });
+  cleanup.push(() => service.close());
+  const cwd = makeRoomFolder("no-restart-room");
+  const room = service.joinPath({ context_path: cwd, agent_id: "claude:w3", process_metadata: member("w3", 701) }).room_id;
+  const store = new ServerStore(serverPaths(prepareServerRoot(dataDir).dir).database);
+  cleanup.push(() => store.close());
+  store.addWorker({ worker_id: "w3", harness: "claude", cwd, permissions: { harness: "claude", mode: "default" }, env: [] }, OPERATOR, AT);
+  // The old member is gone and a live generation runs the same session, but nobody asked for a restart.
+  store.recordGeneration({ worker_id: "w3", generation: 1, pid: 702, process_started_at: AT, pgid: 702, session_id: "w3", state: "idle", started_at: AT });
+  // A stop and resume clears any restart evidence too.
+  store.requestRestart("w3", false, OPERATOR, AT);
+  store.setDesired("w3", "stopped", OPERATOR, AT);
+  store.setDesired("w3", "running", OPERATOR, AT);
+  store.endGeneration("w3", 1, AT, { reason: "stopped" });
+  store.recordGeneration({ worker_id: "w3", generation: 2, pid: 703, process_started_at: AT, pgid: 703, session_id: "w3", state: "idle", started_at: AT });
+  const snapshot = buildPortalSnapshot(service, { kind: "ready", daemon: "running", workers: readServerWorkers(store.db) }, OPERATOR, new Date(AT_MS + 5_000));
+  const agent = snapshot.rooms.find(entry => entry.id === room)!.agents.find(entry => entry.id === "claude:w3")!;
+  expect(agent).toMatchObject({ state: "lost", doing: null });
+  expect(agent.restart).toBeUndefined();
+  expect(snapshot.needs.map(need => need.kind)).toContain("lost_agent");
 });
 
 test("a stalled start past the recovery window is flagged, while a scheduled stagger start is not", () => {
@@ -1747,4 +1791,8 @@ test("a stalled start past the recovery window is flagged, while a scheduled sta
   store.setNextStart("w2", null);
   expect(agent(AT_MS + 300_000)).toMatchObject({ state: "lost", doing: "Restart stalled while starting",
     restart: { phase: "starting", overdue: true } });
+  // A pending restart without the server's acceptance time (an older server's record) is not shown as a restart.
+  store.db.prepare("UPDATE workers SET restart_requested_at = NULL WHERE worker_id = 'w2'").run();
+  expect(agent(AT_MS + 5_000)).toMatchObject({ state: "lost", doing: null });
+  expect(agent(AT_MS + 5_000).restart).toBeUndefined();
 });

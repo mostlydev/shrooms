@@ -26,6 +26,8 @@ interface WorkerStatusRow {
   desired: DesiredState;
   desired_version: number;
   hold_reason: HoldReason | null;
+  restart_requested_at: string | null;
+  generation_restart_requested_at: string | null;
   next_start_at: string | null;
   restart_next: number;
   hold_boot_count: number;
@@ -117,6 +119,8 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?:
            ${bootCount} AS hold_boot_count, ${workerModelColumns},
            g.generation, g.state AS generation_state, g.pid, g.process_started_at, g.session_id,
            g.started_at, g.ended_at, g.last_model_activity_at, ${turnColumns}, ${attentionColumns}, ${genModelColumns}, ${columns.has("thread_effort") ? "g.thread_effort" : "NULL AS thread_effort"},
+           ${workerColumns.has("restart_requested_at") ? "w.restart_requested_at" : "NULL AS restart_requested_at"},
+           ${columns.has("restart_requested_at") ? "g.restart_requested_at" : "NULL"} AS generation_restart_requested_at,
            g.exit_json, q.waiting, ${columns.has("delivery_token_hash") ? "g.delivery_token_hash" : "NULL"} AS delivery_token_hash,
            CASE WHEN w.desired != 'running' THEN ${MEMBERSHIP_STOP_REASON_SQL} END AS stop_reason,
            CASE WHEN w.desired != 'running' THEN ${LATEST_PANE_HANDOFF_SQL} END AS pane_handoff_json,
@@ -217,7 +221,8 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?:
       next_start_at: row.hold_reason ? null : row.next_start_at,
       // An operator's restart the server has not finished: the old generation is
       // stopping or gone, and the next one has not started.
-      ...(row.desired === "running" && row.restart_next ? { restart_pending: true as const } : {}),
+      ...(row.desired === "running" && row.restart_next ? { restart_pending: true as const,
+        ...(row.restart_requested_at ? { restart_requested_at: row.restart_requested_at } : {}) } : {}),
       generation: row.generation === null ? null : {
         generation: row.generation,
         state: row.generation_state!,
@@ -226,6 +231,7 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?:
         started_at: row.started_at!,
         ended_at: row.ended_at,
         last_model_activity_at: row.last_model_activity_at,
+        ...(row.generation_restart_requested_at ? { restart_requested_at: row.generation_restart_requested_at } : {}),
         ...(turn ? { turn } : {})
       },
       ...(effectiveHold && exitRpc ? { start_rpc: exitRpc } : {}),
