@@ -1,4 +1,5 @@
 import { execFileSync, spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -54,6 +55,14 @@ import {
   upsertCliSession,
   writeCliSessions
 } from "../src/index.js";
+
+/**
+ * A long-running wait outlives the shared close bound, so it can only exit within that bound
+ * because of the event under test, never because its own timeout expired.
+ */
+const WAKE_LISTENER_TIMEOUT = "60s";
+/** Several CLI spawns plus the shared close bound, under host load. */
+const WAKE_TEST_TIMEOUT_MS = 60_000;
 
 const ENV_KEYS = [
   "TT_HARNESS_EXPORT",
@@ -269,6 +278,14 @@ describe("JSON error output", () => {
       error: "cli_error",
       message: "Unknown command: unknown. Run tt --help for the commands."
     });
+  });
+
+  test("waiting on a CLI child that already closed returns its exit at once", async () => {
+    const processState = spawnCliProcess(["unknown", "--json"]);
+    await once(processState.child, "close");
+    // A missed "close" would otherwise hang until the timeout.
+    expect(await waitForProcessClose(processState.child, 50)).toEqual({ code: 1, signal: null });
+    await expect(waitForFirstStdoutLine(processState, 50)).rejects.toThrow(/closed before stdout line/);
   });
 });
 
@@ -926,6 +943,7 @@ describe("tt turn commands", () => {
   test("one long-running wait process stays open and exits on an OOB message", async () => {
     const { project } = setupIsolatedCli(tempDirs);
     let guardianPid: number | undefined;
+    let listener: SpawnedCliProcess | undefined;
     try {
       const first = JSON.parse(await captureStdout([
         "wait", "--claim", project, "--timeout", "0ms", "--agent", "human:a", "--json"
@@ -935,18 +953,18 @@ describe("tt turn commands", () => {
       await captureStdout(["join", project, "--agent", "human:b", "--json"]);
       await captureStdout(["try", project, "--agent", "human:a", "--json"]);
 
-      const listener = spawnCliProcess([
-        "wait", "--claim", project, "--timeout", "5s", "--agent", "human:a", "--json"
+      listener = spawnCliProcess([
+        "wait", "--claim", project, "--timeout", WAKE_LISTENER_TIMEOUT, "--agent", "human:a", "--json"
       ]);
-      await new Promise((resolve) => setTimeout(resolve, 150));
-      expect(listener.child.exitCode).toBeNull();
+      // The message goes to a registered, live waiter, however slow the host is to start it.
+      expect((await waitForActiveListener(project, "human:a", listener, CLI_PROCESS_TIMEOUT_MS)).listener.active).toBe(true);
 
       await captureStdout([
         "msg", "send", "human:a", "hello", "--path", project,
         "--agent", "human:b", "--json"
       ]);
 
-      const close = await waitForProcessClose(listener.child, 5_000);
+      const close = await waitForProcessClose(listener.child);
       expect(close.code).toBe(0);
       const result = JSON.parse(listener.stdout()) as {
         events: Array<{ event_type: string; payload?: { body?: string } }>;
@@ -958,6 +976,7 @@ describe("tt turn commands", () => {
         })
       );
     } finally {
+      await stopCliProcess(listener);
       await releaseIfHeld(project, "human:a");
       killPidIfAlive(guardianPid);
       try {
@@ -966,7 +985,7 @@ describe("tt turn commands", () => {
         // best-effort fixture cleanup
       }
     }
-  });
+  }, WAKE_TEST_TIMEOUT_MS);
 
   test("one long-running wait process exits when another member joins", async () => {
     const { project } = setupIsolatedCli(tempDirs);
@@ -1002,17 +1021,17 @@ describe("tt turn commands", () => {
         "wait", "--claim",
         project,
         "--timeout",
-        "5s",
+        WAKE_LISTENER_TIMEOUT,
         "--agent",
         "human:observer",
         "--json"
       ]);
-      await new Promise((resolve) => setTimeout(resolve, 150));
-      expect(listener.child.exitCode).toBeNull();
+      // The join goes to a registered, live waiter, however slow the host is to start it.
+      expect((await waitForActiveListener(project, "human:observer", listener, CLI_PROCESS_TIMEOUT_MS)).listener.active).toBe(true);
 
       await captureStdout(["join", project, "--agent", "human:new-peer", "--json"]);
 
-      const close = await waitForProcessClose(listener.child, 5_000);
+      const close = await waitForProcessClose(listener.child);
       expect(close.code).toBe(0);
       const result = JSON.parse(listener.stdout()) as {
         wake_reason: string;
@@ -1026,7 +1045,7 @@ describe("tt turn commands", () => {
         })
       );
     } finally {
-      if (listener?.child.exitCode === null) listener.child.kill("SIGTERM");
+      await stopCliProcess(listener);
       await releaseIfHeld(project, "human:owner");
       killPidIfAlive(ownerGuardianPid);
       for (const agent of ["human:new-peer", "human:observer"]) {
@@ -1037,12 +1056,13 @@ describe("tt turn commands", () => {
         }
       }
     }
-  });
+  }, WAKE_TEST_TIMEOUT_MS);
 
   test("health reports the registered wait and a duplicate wait is rejected", async () => {
     const { project } = setupIsolatedCli(tempDirs);
     let guardianPid: number | undefined;
     let listener: SpawnedCliProcess | undefined;
+    let duplicate: SpawnedCliProcess | undefined;
     try {
       const first = JSON.parse(await captureStdout([
         "wait", "--claim", project, "--timeout", "0ms", "--agent", "human:receiver", "--json"
@@ -1050,12 +1070,13 @@ describe("tt turn commands", () => {
       guardianPid = first.guardian_pid;
 
       listener = spawnCliProcess([
-        "wait", "--claim", project, "--timeout", "5s", "--agent", "human:receiver", "--json"
+        "wait", "--claim", project, "--timeout", WAKE_LISTENER_TIMEOUT, "--agent", "human:receiver", "--json"
       ]);
       const health = await waitForActiveListener(
         project,
         "human:receiver",
-        listener
+        listener,
+        CLI_PROCESS_TIMEOUT_MS
       );
       expect(health.listener).toEqual({
         status: "registered",
@@ -1063,10 +1084,10 @@ describe("tt turn commands", () => {
         duplicates: 0
       });
 
-      const duplicate = spawnCliProcess([
+      duplicate = spawnCliProcess([
         "wait", "--claim", project, "--timeout", "5s", "--agent", "human:receiver", "--json"
       ]);
-      const duplicateClose = await waitForProcessClose(duplicate.child, 3_000);
+      const duplicateClose = await waitForProcessClose(duplicate.child);
       expect(duplicateClose.code).toBe(1);
       expect(duplicate.stderr()).toContain("duplicate_listener");
 
@@ -1075,13 +1096,21 @@ describe("tt turn commands", () => {
         "msg", "send", "human:receiver", "wake", "--path", project,
         "--agent", "human:sender", "--json"
       ]);
-      expect((await waitForProcessClose(listener.child, 5_000)).code).toBe(0);
+      expect((await waitForProcessClose(listener.child)).code).toBe(0);
+      // Woken by the sender's own events (its join comes first), never by the wait expiring.
+      const woken = JSON.parse(listener.stdout()) as {
+        wake_reason: string;
+        events: Array<{ event_type: string; from_agent_id?: string }>;
+      };
+      expect(woken.wake_reason).toBe("event");
+      expect(woken.events).toContainEqual(expect.objectContaining({ from_agent_id: "human:sender" }));
     } finally {
-      listener?.child.kill("SIGKILL");
+      await stopCliProcess(duplicate);
+      await stopCliProcess(listener);
       await releaseIfHeld(project, "human:receiver");
       killPidIfAlive(guardianPid);
     }
-  });
+  }, WAKE_TEST_TIMEOUT_MS);
 
   test("tt wait repairs a missing guardian for an existing owner", async () => {
     const { project } = setupIsolatedCli(tempDirs);
@@ -4714,7 +4743,7 @@ console.log("Queued message " + ids[idx] + " for thread ${threadId}.");
         }
         await delay(20);
       }
-      // Start the bounded close wait only after the handler is installed so slow startup never trips its 3s timer.
+      // Start the bounded close wait only after the handler is installed so slow startup never trips its timer.
       const started = Date.now();
       closed = waitForProcessClose(waiter.child);
       waiter.child.kill("SIGINT");
@@ -4993,6 +5022,14 @@ function parseJsonLines(output: string): any[] {
     .map((line) => JSON.parse(line));
 }
 
+// tsx startup under parallel macOS CI load can take several seconds per child.
+const CLI_PROCESS_TIMEOUT_MS = 15_000;
+
+// A child's "close" fires once; remember it so a later wait never misses it.
+const closedChildren = new WeakMap<ChildProcessWithoutNullStreams, { code: number | null; signal: NodeJS.Signals | null }>();
+// Full output of each spawned child, for timeout errors.
+const childOutput = new WeakMap<ChildProcessWithoutNullStreams, { stdout: () => string; stderr: () => string }>();
+
 interface SpawnedCliProcess {
   child: ChildProcessWithoutNullStreams;
   stdout: () => string;
@@ -5051,7 +5088,11 @@ function spawnCliProcess(
   child.stderr.on("data", (chunk: string) => {
     stderr += chunk;
   });
+  child.once("close", (code: number | null, signal: NodeJS.Signals | null) => {
+    closedChildren.set(child, { code, signal });
+  });
   child.stdin.end(stdin);
+  childOutput.set(child, { stdout: () => stdout, stderr: () => stderr });
   return {
     child,
     stdout: () => stdout,
@@ -5114,11 +5155,14 @@ async function runCliProcess(
 
 async function waitForFirstStdoutLine(
   processState: SpawnedCliProcess,
-  timeoutMs = 3000
+  timeoutMs = CLI_PROCESS_TIMEOUT_MS
 ): Promise<string> {
   const existing = firstLine(processState.stdout());
   if (existing) {
     return existing;
+  }
+  if (closedChildren.has(processState.child)) {
+    throw new Error(`CLI process closed before stdout line. stderr=${processState.stderr()}`);
   }
 
   return new Promise((resolve, reject) => {
@@ -5160,11 +5204,14 @@ async function waitForFirstStdoutLine(
 async function waitForStdoutLines(
   processState: SpawnedCliProcess,
   count: number,
-  timeoutMs = 3000
+  timeoutMs = CLI_PROCESS_TIMEOUT_MS
 ): Promise<string[]> {
   const existing = stdoutLines(processState.stdout());
   if (existing.length >= count) {
     return existing.slice(0, count);
+  }
+  if (closedChildren.has(processState.child)) {
+    throw new Error(`CLI process closed before ${count} stdout lines. stderr=${processState.stderr()}`);
   }
 
   return new Promise((resolve, reject) => {
@@ -5205,13 +5252,21 @@ async function waitForStdoutLines(
 
 async function waitForProcessClose(
   child: ChildProcessWithoutNullStreams,
-  timeoutMs = 3000
+  timeoutMs = CLI_PROCESS_TIMEOUT_MS
 ): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
+  const alreadyClosed = closedChildren.get(child);
+  if (alreadyClosed) return alreadyClosed;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
+      // Read before the SIGKILL so the error shows what the child was doing.
+      const exit = `exitCode=${child.exitCode} signalCode=${child.signalCode}`;
+      const output = childOutput.get(child);
       cleanup();
       child.kill("SIGKILL");
-      reject(new Error("Timed out waiting for CLI process to exit."));
+      reject(new Error(
+        `Timed out after ${timeoutMs}ms waiting for CLI process to exit (${exit}). ` +
+        `stdout=${output?.stdout().slice(-2000) ?? ""} stderr=${output?.stderr().slice(-2000) ?? ""}`
+      ));
     }, timeoutMs);
     const onClose = (code: number | null, signal: NodeJS.Signals | null) => {
       cleanup();
@@ -5224,6 +5279,16 @@ async function waitForProcessClose(
 
     child.once("close", onClose);
   });
+}
+
+/**
+ * Ends a test's CLI child if it is still running, and waits for it to close before the
+ * fixture is deleted. Runs on the failure path too, so a long-running wait never outlives its test.
+ */
+async function stopCliProcess(spawned: SpawnedCliProcess | undefined): Promise<void> {
+  if (!spawned) return;
+  if (!closedChildren.has(spawned.child)) spawned.child.kill("SIGKILL");
+  await waitForProcessClose(spawned.child);
 }
 
 async function releaseIfHeld(project: string, agentId: string): Promise<void> {
