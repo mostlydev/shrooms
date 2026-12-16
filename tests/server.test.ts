@@ -240,9 +240,27 @@ describe("one-time room enrolment", () => {
     expect(skipped()).toEqual([{ reason: "restart_pending" }]);
     await server.tick();
     expect(adapter.handles).toHaveLength(2);
-    expect(store.worker("w1")).toMatchObject({ hold_reason: null, restart_next: 0 });
+    expect(store.worker("w1")).toMatchObject({ hold_reason: null, restart_next: 0, restart_requested_at: null });
+    // The accepted restart moves to its replacement generation, the portal's only evidence of a restart.
+    expect(store.generation("w1", 1)?.restart_requested_at).toBeNull();
+    expect(store.generation("w1", 2)?.restart_requested_at).toBe("t");
     // The resumed session does not get the uncertain bootstrap prompt a second time.
     expect(adapter.last.submitted).toEqual([]);
+  });
+
+  test("restart evidence is set on acceptance and cleared by a stop, so a later start is not shown as a restart", () => {
+    const { store, spec } = setup();
+    store.addWorker(spec, "human:op", "t0");
+    store.recordGeneration({ worker_id: "w1", generation: 1, pid: 1, process_started_at: "t0", pgid: 1, session_id: "s", state: "idle", started_at: "t0" });
+    store.requestRestart("w1", false, "human:op", "t1");
+    expect(store.worker("w1")).toMatchObject({ restart_next: 1, restart_requested_at: "t1" });
+    // A generation recorded while the restart is still pending is not its replacement.
+    store.endGeneration("w1", 1, "t2", { reason: "stopped" });
+    store.setDesired("w1", "stopped", "human:op", "t3");
+    expect(store.worker("w1")).toMatchObject({ restart_next: 0, restart_requested_at: null });
+    store.setDesired("w1", "running", "human:op", "t4");
+    store.recordGeneration({ worker_id: "w1", generation: 2, pid: 2, process_started_at: "t4", pgid: 2, session_id: "s", state: "idle", started_at: "t4" });
+    expect(store.generation("w1", 2)?.restart_requested_at).toBeNull();
   });
 
   test("a daemon restart keeps a pending operator restart over an unfinished bootstrap", async () => {
