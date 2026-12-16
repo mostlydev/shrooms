@@ -265,6 +265,7 @@ export class Server {
   private readonly catalogLoading = new Set<WorkerHandle>();
   private readonly catalogRetry = new WeakMap<WorkerHandle, number>();
   private readonly catalogFailureStreak = new WeakMap<WorkerHandle, number>();
+  private readonly catalogEpoch = new WeakMap<WorkerHandle, number>();
   private scheduledCatalogLoading = 0;
   /** Workers whose last probe could not be read get no input until it reads alive. */
   private readonly probeUnknown = new Set<string>();
@@ -1702,16 +1703,20 @@ export class Server {
           if (current && canStartRefresh) {
             this.catalogLoading.add(handle);
             if (!explicitRefresh) this.scheduledCatalogLoading++;
+            const attemptEpoch = (this.catalogEpoch.get(handle) ?? 0) + 1;
+            this.catalogEpoch.set(handle, attemptEpoch);
+            const ownsAttempt = () =>
+              this.handles.get(worker.worker_id) === handle &&
+              this.catalogEpoch.get(handle) === attemptEpoch &&
+              this.store.worker(worker.worker_id)?.model_catalog_json === worker.model_catalog_json;
             this.catalogRetry.set(handle, nowMs + CATALOG_REFRESH_INTERVAL_MS + refreshSpread);
             void handle.refreshModelCatalog().then(() => {
+              if (!ownsAttempt()) return;
               this.catalogFailureStreak.delete(handle);
-              if (this.store.worker(worker.worker_id)?.model_catalog_json !== worker.model_catalog_json) {
-                this.catalogRetry.delete(handle);
-              } else {
-                this.catalogRetry.set(handle, this.now().getTime() + CATALOG_REFRESH_INTERVAL_MS + refreshSpread);
-              }
+              this.catalogRetry.set(handle, this.now().getTime() + CATALOG_REFRESH_INTERVAL_MS + refreshSpread);
             }).catch(error => {
               if (error instanceof CatalogFailure && error.stage === "superseded") return;
+              if (!ownsAttempt()) return;
               const stage = error instanceof CatalogFailure ? error.diagnostic : "internal";
               if (stage === "account/read:auth") {
                 this.catalogRetry.set(handle, this.now().getTime() + CATALOG_REFRESH_INTERVAL_MS + refreshSpread);
@@ -1722,12 +1727,9 @@ export class Server {
                 const retrySpread = catalogJitterMs(worker.worker_id, CATALOG_RETRY_JITTER_MS);
                 this.catalogRetry.set(handle, this.now().getTime() + backoff + retrySpread);
               }
-              if (this.handles.get(worker.worker_id) === handle &&
-                  this.store.worker(worker.worker_id)?.model_catalog_json === worker.model_catalog_json) {
-                this.saveCatalog(worker.worker_id, handle, { ...current, refresh_status: "failed",
-                  refresh_error: "Reload failed [" + stage + "]. " +
-                    (current.models.length ? "Showing last known catalog." : "No cached catalog available.") });
-              }
+              this.saveCatalog(worker.worker_id, handle, { ...current, refresh_status: "failed",
+                refresh_error: "Reload failed [" + stage + "]. " +
+                  (current.models.length ? "Showing last known catalog." : "No cached catalog available.") });
             }).finally(() => {
               this.catalogLoading.delete(handle);
               if (!explicitRefresh) this.scheduledCatalogLoading = Math.max(0, this.scheduledCatalogLoading - 1);
@@ -2385,6 +2387,7 @@ export class Server {
         if (Object.keys(fields).length) this.store.updateGeneration(workerId, generation, fields);
         if (event.catalog) {
           if (!event.catalog.refresh_status || event.catalog.refresh_status === "fresh") {
+            this.catalogEpoch.set(handle, (this.catalogEpoch.get(handle) ?? 0) + 1);
             this.catalogFailureStreak.delete(handle);
             this.catalogRetry.delete(handle);
           }

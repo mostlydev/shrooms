@@ -285,4 +285,108 @@ describe("daemon catalog refresh isolation and coalesced idle recovery", () => {
     await daemon.shutdown();
     store.close();
   });
+
+  it("ignores a stale timeout rejection after a newer fresh catalog publishes on the same handle", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shrooms-cat-stale-timeout-"));
+    tempDirs.push(dir);
+    const store = new ServerStore(path.join(dir, "server.sqlite"));
+    let clockMs = Date.parse("2026-06-01T12:00:00.000Z");
+    let attempts = 0;
+    let emitFn: (e: WorkerEvent) => void = () => {};
+    let pub = 1;
+    let rejectFirst!: (err: Error) => void;
+
+    const adapter: HarnessAdapter = {
+      harness: "codex",
+      capabilities: () => ({ resume: true, prompt: true, steer: true, interrupt: true, approvals: true }),
+      async start(spec, generation, onSpawn) {
+        const startedAt = "2026-06-01T11:00:00.000Z";
+        onSpawn({ pid: 41001, processStartedAt: startedAt, pgid: 41001 });
+        return {
+          generation,
+          pid: 41001,
+          processStartedAt: startedAt,
+          pgid: 41001,
+          sessionId: () => `sess-${spec.worker_id}`,
+          onEvent(listener) {
+            emitFn = listener;
+            return () => {};
+          },
+          async probe() { return "alive"; },
+          async submit() { return { outcome: "delivered" } as never; },
+          async interrupt() { return { outcome: "idle" } as never; },
+          async answerApproval() {},
+          async stop() {},
+          catalogRevision() { return pub; },
+          async refreshModelCatalog() {
+            attempts++;
+            if (attempts === 1) {
+              return await new Promise<WorkerModelCatalog>((_resolve, reject) => {
+                rejectFirst = reject;
+              });
+            }
+            const fresh = makeCatalog(new Date(clockMs).toISOString());
+            pub++;
+            emitFn({ type: "model", catalog: fresh });
+            return fresh;
+          },
+        };
+      },
+    };
+
+    const daemon = new Server({
+      store,
+      adapters: { codex: adapter },
+      processLiveness: () => "alive",
+      now: () => new Date(clockMs),
+    });
+
+    daemon.reconcileStartup();
+    store.addWorker(
+      { worker_id: "w-race", harness: "codex", cwd: dir, env: [], permissions: { harness: "codex", sandbox: "workspace-write", approval: "never" } },
+      "operator",
+      new Date(clockMs).toISOString(),
+    );
+    await daemon.tick();
+    expect(readServerWorkers(store.db)[0]!.generation).not.toBeNull();
+
+    const staleTime = new Date(clockMs - CATALOG_REFRESH_INTERVAL_MS - CATALOG_REFRESH_JITTER_MS - 5_000).toISOString();
+    store.updateGeneration("w-race", 1, { session_id: "sess-w-race", state: "idle" });
+    store.updateWorkerModelCatalog("w-race", makeCatalog(staleTime));
+
+    // Start scheduled refresh #1 (stays in flight).
+    await daemon.tick();
+    expect(attempts).toBe(1);
+
+    // Before #1 settles, a newer fresh catalog publishes on the same handle.
+    const freshTime = new Date(clockMs).toISOString();
+    pub++;
+    emitFn({ type: "model", catalog: makeCatalog(freshTime) });
+    expect(readServerWorkers(store.db)[0]!.model.catalog?.refresh_status).toBe("fresh");
+
+    // Now the stale #1 request rejects with a real timeout (not CatalogFailure("superseded")).
+    rejectFirst(new CatalogFailure("account/read:timeout"));
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Saved catalog stays fresh, and scheduling state is NOT overwritten with short failure backoff.
+    const afterReject = readServerWorkers(store.db)[0]!.model.catalog;
+    expect(afterReject?.refresh_status).toBe("fresh");
+    expect(afterReject?.refresh_error).toBeNull();
+
+    // At +60s (past transient backoff), no second RPC fires; normal 15m cadence is preserved.
+    clockMs += 60_000;
+    await daemon.tick();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(attempts).toBe(1);
+
+    // Once the full 15m + jitter interval elapses from freshTime, the next scheduled refresh runs.
+    clockMs += CATALOG_REFRESH_INTERVAL_MS + CATALOG_REFRESH_JITTER_MS;
+    await daemon.tick();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(attempts).toBe(2);
+    expect(readServerWorkers(store.db)[0]!.model.catalog?.refresh_status).toBe("fresh");
+
+    await daemon.shutdown();
+    store.close();
+  });
 });
