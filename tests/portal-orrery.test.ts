@@ -10814,6 +10814,22 @@ test("G54 Members model popover: busy workers queue through plans, compound and 
   await t.click(choice("model-y-high"));
   await sleep(20);
   expect(calls[0]!.args.edit).toMatchObject({ model: "model-y-high", effort: "high" });
+  // Its Undo restores both prior axes (observed effort "medium"), so the server accepts it.
+  calls.length = 0;
+  await t.pushFrame("room", room(busyModel({ fence: "fence-busy-4", configured: "model-y-high", thread: "model-y", thread_effort: "high", change: {
+    request_id: "c".repeat(64), revision: 2, mode: "next_turn", requested_model: "model-y-high", target_model: "model-y-high",
+    previous_model: null, status: "applied", error: null, plan: { generation: 1, model_omitted: false }
+  } })));
+  await t.click(t.byKey("portal-toast:undo")!);
+  await sleep(20);
+  expect(calls[0]!.args.edit).toMatchObject({ model: null, effort: "medium" });
+  // With no known prior effort, a compound choice offers no Undo at all.
+  calls.length = 0;
+  await t.pushFrame("room", room(busyModel({ fence: "fence-busy-4b", thread_effort: null })));
+  await t.click(choice("model-y-high"));
+  await sleep(20);
+  expect(calls.map(c => c.name)).toEqual(["models.preview", "models.apply"]);
+  expect(t.byKey("portal-toast:undo")).toBeUndefined();
   calls.length = 0;
   await t.pushFrame("room", room(busyModel({ fence: "fence-busy-5", configured: "model-y", thread: "model-y" })));
   await t.click(choice("__shrooms_default__"));

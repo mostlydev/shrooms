@@ -9430,8 +9430,11 @@
               : list(liveModel.choices).find(function (c) { return str(c.id) === val; }) || null;
             if (picked && picked.base_model && picked.effort) {
               planEdit.effort = str(picked.effort);
-              var prevEffortVal = liveModel.configured_effort !== undefined ? liveModel.configured_effort : (observedEffortOf(liveModel) || null);
+              // Undo must restore both axes too, or the server refuses it. Without a known prior
+              // effort (saved pin or observed session effort), offer no Undo.
+              var prevEffortVal = liveModel.configured_effort || observedEffortOf(liveModel) || null;
               if (undoEdit && prevEffortVal) undoEdit.effort = str(prevEffortVal);
+              else undoEdit = null;
             }
             submitModelPlanInline(liveState, live, planEdit, undoEdit);
             return;
