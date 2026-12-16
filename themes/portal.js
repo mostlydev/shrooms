@@ -748,6 +748,9 @@
     } else {
       session.issued.set(requestId, { fingerprint: fingerprint, first: now });
     }
+    if (options && typeof options.onRequestId === "function") {
+      try { options.onRequestId(requestId); } catch (_ignored) {}
+    }
 
     var body = { request_id: requestId, args: args || {} };
     if (confirmed) body.confirmed = true;

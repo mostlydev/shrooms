@@ -13460,7 +13460,127 @@
     return el("div", "msg" + (extra ? " " + extra : "") + (mine ? " is-human" : "") + (tone ? " tone-" + tone : ""));
   }
 
+  function isInlineRoomComposeSend(entry) {
+    return Boolean(entry && entry.name === "room.message" && entry.roomId);
+  }
+
+  function reconcileRoomComposeSends(roomId, extraMessages) {
+    if (!roomId || !ui.composeSends.length) return;
+    var msgs = list(data.messages.get(roomId));
+    var serverSeqs = new Set();
+    var serverReqIds = new Set();
+    var scan = function (arr) {
+      for (var i = 0; i < arr.length; i++) {
+        var m = arr[i];
+        if (!m) continue;
+        if (typeof m.seq === "number") serverSeqs.add(m.seq);
+        var cid = str(m.client_request_id);
+        if (cid) serverReqIds.add(cid);
+      }
+    };
+    scan(msgs);
+    if (Array.isArray(extraMessages) && extraMessages.length) scan(extraMessages);
+    if (!serverSeqs.size && !serverReqIds.size) return;
+    ui.composeSends = ui.composeSends.filter(function (entry) {
+      if (!isInlineRoomComposeSend(entry) || entry.roomId !== roomId) return true;
+      if (typeof entry.confirmedSeq === "number" && serverSeqs.has(entry.confirmedSeq)) return false;
+      if (entry.requestId && serverReqIds.has(entry.requestId)) return false;
+      return true;
+    });
+  }
+
+  function buildComposeDeliveryActions(entry, view) {
+    var actions = el("div", "compose-delivery-actions");
+    var capturedStatus = entry.status;
+    var capturedReqId = entry.requestId;
+    if (capturedStatus === "unconfirmed" && capturedReqId) {
+      var retryBtn = el("button", "pill-btn is-primary", "Try again");
+      retryBtn.type = "button";
+      keep(retryBtn, "compose-retry:" + entry.sendId);
+      retryBtn.addEventListener("click", function () {
+        if (!canActivateComposeDeliveryButton(retryBtn, entry, view, capturedStatus, capturedReqId)) return;
+        runComposeSend(entry, capturedReqId);
+      });
+      actions.appendChild(retryBtn);
+    } else if (capturedStatus === "failed") {
+      var resendBtn = el("button", "pill-btn is-primary", "Retry");
+      resendBtn.type = "button";
+      keep(resendBtn, "compose-retry:" + entry.sendId);
+      resendBtn.addEventListener("click", function () {
+        if (!canActivateComposeDeliveryButton(resendBtn, entry, view, capturedStatus, null)) return;
+        runComposeSend(entry, null);
+      });
+      actions.appendChild(resendBtn);
+    }
+    var restoreBtn = el("button", "pill-btn", "Restore");
+    restoreBtn.type = "button";
+    var draftOccupied = currentDraftTextForKey(entry.draftKey).length > 0;
+    restoreBtn.disabled = draftOccupied;
+    if (draftOccupied) {
+      restoreBtn.title = "Clear current draft before restoring";
+      restoreBtn.setAttribute("aria-label", "Restore disabled while composer has text");
+    }
+    keep(restoreBtn, "compose-restore:" + entry.sendId);
+    restoreBtn.addEventListener("click", function () {
+      if (!canActivateComposeDeliveryButton(restoreBtn, entry, view, capturedStatus, capturedReqId)) return;
+      if (!restoreComposeSendDraft(entry)) return;
+      removeComposeSend(entry.sendId);
+      render();
+      if (composeBody && typeof composeBody.focus === "function") composeBody.focus();
+    });
+    actions.appendChild(restoreBtn);
+    var dismissBtn = el("button", "pill-btn", "Dismiss");
+    dismissBtn.type = "button";
+    keep(dismissBtn, "compose-dismiss:" + entry.sendId);
+    dismissBtn.addEventListener("click", function () {
+      if (!canActivateComposeDeliveryButton(dismissBtn, entry, view, capturedStatus, capturedReqId)) return;
+      removeComposeSend(entry.sendId);
+      render();
+    });
+    actions.appendChild(dismissBtn);
+    return actions;
+  }
+
+  function inlinePendingRoomMessageRow(room, entry) {
+    var from = str(data.operator || "human:operator");
+    var bubble = messageRow(from);
+    bubble.classList.add("is-compose-pending", "is-" + entry.status);
+    keep(bubble, "compose-delivery:" + entry.sendId);
+    var meta = el("div", "msg-meta");
+    var who = el("span", "msg-from");
+    var to = str(entry.args && entry.args.to_agent_id);
+    var toList = Array.isArray(entry.args && entry.args.to_agent_ids) ? entry.args.to_agent_ids : [];
+    var toLabel = to
+      ? Portal.memberLabel(to, room)
+      : toList.length
+        ? toList.map(function (id) { return Portal.memberLabel(id, room); }).join(", ")
+        : "";
+    labelled(who, Portal.memberLabel(from, room) + (toLabel ? " → " + toLabel : ""),
+      [from, toLabel].filter(Boolean).join(" → "));
+    meta.appendChild(who);
+    if (entry.status !== "sent") {
+      var badgeText = entry.status === "sending" ? "Sending…"
+        : entry.status === "unconfirmed" ? "Delivery unconfirmed"
+        : entry.status === "expired" ? "Check conversation"
+        : "Not sent";
+      meta.appendChild(el("span", "compose-delivery-badge is-" + entry.status, badgeText));
+    }
+    bubble.appendChild(meta);
+    bubble.appendChild(messageBody(str((entry.args && entry.args.body) || entry.rawText), room, ""));
+    if (entry.reason && entry.status !== "sent") {
+      bubble.appendChild(el("div", "compose-delivery-reason", entry.reason));
+    }
+    if (entry.status !== "sending" && entry.status !== "sent") {
+      bubble.appendChild(buildComposeDeliveryActions(entry, entry.view));
+    }
+    return bubble;
+  }
+
   function messagesBlock(room, recent) {
+    reconcileRoomComposeSends(room.id, recent);
+    var pendingForRoom = ui.composeSends.filter(function (entry) {
+      return isInlineRoomComposeSend(entry) && entry.roomId === room.id;
+    });
     var section = el("div", "room-messages");
     section.setAttribute("role", "region");
     section.setAttribute("aria-label", "Conversation");
@@ -13468,7 +13588,7 @@
     keep(section, "room-messages");
     var error = ui.messageErrors.get(room.id);
     if (error) section.appendChild(el("p", "reason", "Could not load messages: " + error));
-    if (!recent.length) {
+    if (!recent.length && !pendingForRoom.length) {
       section.appendChild(emptyNote(ui.messagesLoaded.has(room.id) || error ? "No messages yet." : "Loading messages…"));
       return section;
     }
@@ -13488,6 +13608,9 @@
       bubble.appendChild(messageBody(str(message.body), room,
         typeof message.seq === "number" ? "msg-link:room:" + room.id + ":" + message.seq : ""));
       section.appendChild(bubble);
+    });
+    pendingForRoom.forEach(function (entry) {
+      section.appendChild(inlinePendingRoomMessageRow(room, entry));
     });
     return section;
   }
@@ -14605,17 +14728,27 @@
     entry.inFlight = true;
     entry.status = "sending";
     entry.reason = "";
+    var isRoomSend = isInlineRoomComposeSend(entry);
     if (retryRequestId) entry.requestId = retryRequestId;
     var existingNote = ui.viewNotes.get(entry.view);
     if (existingNote && existingNote.passing) ui.viewNotes.delete(entry.view);
+    if (isRoomSend && ui.roomId === entry.roomId && ui.roomThread?.roomId === entry.roomId) {
+      ui.roomThread.jump = true;
+    }
     render();
     var options = { confirmed: false };
     if (retryRequestId) options.requestId = retryRequestId;
+    if (isRoomSend) {
+      options.onRequestId = function (issuedId) {
+        if (issuedId) entry.requestId = str(issuedId);
+      };
+    }
     Promise.resolve()
       .then(function () { return Portal.act(entry.name, entry.args, options); })
       .then(function (answer) {
         entry.inFlight = false;
         answer = answer || {};
+        if (isRoomSend) reconcileRoomComposeSends(entry.roomId);
         if (!findComposeSend(entry.sendId)) return;
         var why = str(answer.message) || str(answer.code) || "no answer";
         if (answer.code === "theme_changed") {
@@ -14625,11 +14758,19 @@
         if (answer.ok === true) {
           var outcome = acceptedOutcome(entry.name, entry.args, answer.result);
           if (outcome.sent) {
-            removeComposeSend(entry.sendId);
             ui.viewNotes.set(entry.view, { text: outcome.note, passing: outcome.passing });
-            if (entry.roomId && ui.roomId === entry.roomId && ui.roomThread?.roomId === entry.roomId) {
-              ui.roomThread.jump = true;
+            if (isRoomSend) {
+              var seq = answer.result && typeof answer.result.event_seq === "number" ? answer.result.event_seq : null;
+              entry.confirmedSeq = seq;
+              entry.status = "sent";
+              entry.reason = "";
+              reconcileRoomComposeSends(entry.roomId);
+              if (ui.roomId === entry.roomId && ui.roomThread?.roomId === entry.roomId) {
+                ui.roomThread.jump = true;
+              }
+              return;
             }
+            removeComposeSend(entry.sendId);
             return;
           }
           if (outcome.uncertain) {
@@ -14681,6 +14822,7 @@
       })
       .catch(function (error) {
         entry.inFlight = false;
+        if (isRoomSend) reconcileRoomComposeSends(entry.roomId);
         if (!findComposeSend(entry.sendId)) return;
         var why = str(error && error.message) || "unknown error";
         if (entry.requestId) {
@@ -14699,9 +14841,27 @@
   }
 
   function renderComposeDeliveries(view) {
+    if (view) {
+      ui.composeSends.forEach(function (entry) {
+        if (entry.view !== view || !isInlineRoomComposeSend(entry)) return;
+        var btn = keyed.get("compose-restore:" + entry.sendId);
+        if (!btn) return;
+        var draftOccupied = currentDraftTextForKey(entry.draftKey).length > 0;
+        btn.disabled = draftOccupied;
+        if (draftOccupied) {
+          btn.title = "Clear current draft before restoring";
+          btn.setAttribute("aria-label", "Restore disabled while composer has text");
+        } else {
+          btn.title = "";
+          if (typeof btn.removeAttribute === "function") btn.removeAttribute("aria-label");
+        }
+      });
+    }
     if (!composeDeliveries) return;
     composeDeliveries.textContent = "";
-    var items = view ? ui.composeSends.filter(function (entry) { return entry.view === view; }) : [];
+    var items = view ? ui.composeSends.filter(function (entry) {
+      return entry.view === view && !isInlineRoomComposeSend(entry);
+    }) : [];
     composeDeliveries.hidden = items.length === 0;
     if (!items.length) return;
     items.forEach(function (entry) {
@@ -14717,55 +14877,7 @@
       if (entry.reason) info.appendChild(el("span", "compose-delivery-reason", entry.reason));
       row.appendChild(info);
       if (entry.status !== "sending") {
-        var actions = el("div", "compose-delivery-actions");
-        var capturedStatus = entry.status;
-        var capturedReqId = entry.requestId;
-        if (capturedStatus === "unconfirmed" && capturedReqId) {
-          var retryBtn = el("button", "pill-btn is-primary", "Try again");
-          retryBtn.type = "button";
-          keep(retryBtn, "compose-retry:" + entry.sendId);
-          retryBtn.addEventListener("click", function () {
-            if (!canActivateComposeDeliveryButton(retryBtn, entry, view, capturedStatus, capturedReqId)) return;
-            runComposeSend(entry, capturedReqId);
-          });
-          actions.appendChild(retryBtn);
-        } else if (capturedStatus === "failed") {
-          var resendBtn = el("button", "pill-btn is-primary", "Retry");
-          resendBtn.type = "button";
-          keep(resendBtn, "compose-retry:" + entry.sendId);
-          resendBtn.addEventListener("click", function () {
-            if (!canActivateComposeDeliveryButton(resendBtn, entry, view, capturedStatus, null)) return;
-            runComposeSend(entry, null);
-          });
-          actions.appendChild(resendBtn);
-        }
-        var restoreBtn = el("button", "pill-btn", "Restore");
-        restoreBtn.type = "button";
-        var draftOccupied = currentDraftTextForKey(entry.draftKey).length > 0;
-        restoreBtn.disabled = draftOccupied;
-        if (draftOccupied) {
-          restoreBtn.title = "Clear current draft before restoring";
-          restoreBtn.setAttribute("aria-label", "Restore disabled while composer has text");
-        }
-        keep(restoreBtn, "compose-restore:" + entry.sendId);
-        restoreBtn.addEventListener("click", function () {
-          if (!canActivateComposeDeliveryButton(restoreBtn, entry, view, capturedStatus, capturedReqId)) return;
-          if (!restoreComposeSendDraft(entry)) return;
-          removeComposeSend(entry.sendId);
-          render();
-          if (composeBody && typeof composeBody.focus === "function") composeBody.focus();
-        });
-        actions.appendChild(restoreBtn);
-        var dismissBtn = el("button", "pill-btn", "Dismiss");
-        dismissBtn.type = "button";
-        keep(dismissBtn, "compose-dismiss:" + entry.sendId);
-        dismissBtn.addEventListener("click", function () {
-          if (!canActivateComposeDeliveryButton(dismissBtn, entry, view, capturedStatus, capturedReqId)) return;
-          removeComposeSend(entry.sendId);
-          render();
-        });
-        actions.appendChild(dismissBtn);
-        row.appendChild(actions);
+        row.appendChild(buildComposeDeliveryActions(entry, view));
       }
       composeDeliveries.appendChild(row);
     });

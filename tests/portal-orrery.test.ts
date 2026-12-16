@@ -1086,13 +1086,13 @@ test("orrery sends each action with the pinned arguments, only when the catalogu
   };
   const messagesBefore = findAll([dom.byId.get("sheet-body")!], hasClass("msg")).length;
   await send("Hello room");
-  expect(calls.at(-1)).toEqual(["room.message", { room_id: "room-a", body: "Hello room" }, { confirmed: false }]);
+  expect(calls.at(-1)).toEqual(["room.message", { room_id: "room-a", body: "Hello room" }, { confirmed: false, onRequestId: expect.any(Function) }]);
   expect(body.value).toBe("");
   await send("@claude:1a2b9f00 Hello you", { metaKey: true });
-  expect(calls.at(-1)).toEqual(["room.message", { room_id: "room-a", body: "Hello you", to_agent_id: "claude:1a2b9f00" }, { confirmed: false }]);
+  expect(calls.at(-1)).toEqual(["room.message", { room_id: "room-a", body: "Hello you", to_agent_id: "claude:1a2b9f00" }, { confirmed: false, onRequestId: expect.any(Function) }]);
   await send("@keeper-one Hello keeper", { ctrlKey: true });
   expect(calls.at(-1)).toEqual(["keeper.message", { alias: "keeper-one", body: "Hello keeper", inbox: "inbox-one" }, { confirmed: false }]);
-  expect(findAll([dom.byId.get("sheet-body")!], hasClass("msg"))).toHaveLength(messagesBefore);
+  expect(findAll([dom.byId.get("sheet-body")!], hasClass("msg"))).toHaveLength(messagesBefore + 2);
 
   // Dragging is offered only now.
   expect(byKey("room:room-a")!.className).toContain("is-draggable");
@@ -1243,7 +1243,7 @@ test("room chat opens at the latest, preserves reading position, and jumps on se
   for (const fn of view.dom.byId.get("compose")!.listeners.submit ?? []) fn({ preventDefault() {} });
   await sleep(25);
   expect(thread().scrollTop).toBe(thread().scrollHeight);
-  expect(thread().textContent).not.toContain("A new outgoing message");
+  expect(thread().textContent).toContain("A new outgoing message");
   await arrival(5);
   expect(thread().scrollTop).toBe(thread().scrollHeight);
 
@@ -1386,7 +1386,8 @@ test("an action in flight stays disabled across re-renders and is sent once", as
   await t.submit();
   expect(t.calls).toHaveLength(2);
   expect(t.body.value).toBe("");
-  expect(t.dom.byId.get("compose-deliveries")!.textContent).toContain("Sending");
+  expect(t.dom.byId.get("compose-deliveries")!.hidden).toBe(true);
+  expect(t.byKey("room-messages")!.textContent).toContain("Sending");
   await t.pushFrame("room", t.roomFrame());
   await t.resize();
   await t.submit();
@@ -1394,6 +1395,7 @@ test("an action in flight stays disabled across re-renders and is sent once", as
   await t.answer({ ok: true, result: { event_seq: 7, delivery_status: "delivered" }, request_id: "r-2" });
   expect(t.dom.byId.get("compose-send")!.disabled).toBe(false);
   expect(t.dom.byId.get("compose-deliveries")!.hidden).toBe(true);
+  expect(t.byKey("room-messages")!.textContent).not.toContain("Sending");
   expect(t.body.value).toBe("");
 });
 
@@ -1425,16 +1427,16 @@ test("Try again reuses the same request id until the portal says the retry expir
   expect(t.body.value).toBe("");
   expect(t.dom.byId.get("compose-reason")!._text).toContain("Delivery unconfirmed");
   expect(t.dom.byId.get("compose-reason")!._text).not.toContain("did not go through");
-  const retryChipBtn = findAll([t.dom.byId.get("compose-deliveries")!], n => n.tag === "button" && n._text === "Try again")[0]!;
+  const retryChipBtn = findAll([t.byKey("room-messages")!], n => n.tag === "button" && n._text === "Try again")[0]!;
   expect(retryChipBtn).toBeDefined();
   await t.click(retryChipBtn);
-  expect(t.calls.at(-1)).toEqual({ name: "room.message", args: { room_id: "room-a", body: "First words" }, options: { confirmed: false, requestId: "req-2" } });
+  expect(t.calls.at(-1)).toEqual({ name: "room.message", args: { room_id: "room-a", body: "First words" }, options: { confirmed: false, requestId: "req-2", onRequestId: expect.any(Function) } });
   await t.answer({ ok: false, code: "uncertain", message: "Unknown.", request_id: "req-2", retry: true });
 
   // New words typed in composer are a fresh request without the old id.
   t.type("Other words");
   await t.submit();
-  expect(t.calls.at(-1)).toEqual({ name: "room.message", args: { room_id: "room-a", body: "Other words" }, options: { confirmed: false } });
+  expect(t.calls.at(-1)).toEqual({ name: "room.message", args: { room_id: "room-a", body: "Other words" }, options: { confirmed: false, onRequestId: expect.any(Function) } });
   await t.answer({ ok: true, result: { event_seq: 7, delivery_status: "queued" }, request_id: "req-3" });
   expect(t.body.value).toBe("");
   expect(send._text).toBe("Send");
@@ -1709,7 +1711,7 @@ test("a room message is posted for every delivery status: its draft is cleared a
     t.type(`${item.prefix}Please look`);
     await t.submit();
     const first = t.calls.at(-1)!;
-    expect(first.options).toEqual({ confirmed: false });
+    expect(first.options).toEqual({ confirmed: false, onRequestId: expect.any(Function) });
     const result = item.status === undefined ? { event_seq: 10 + index } : { event_seq: 10 + index, delivery_status: item.status };
     await t.answer({ ok: true, result, request_id: `m-${index}` });
     // Posted: the unchanged draft is gone, the line says what happened, and Send is plain Send.
@@ -1725,7 +1727,7 @@ test("a room message is posted for every delivery status: its draft is cleared a
     expect(reason._text).toBe("");
     expect(send._text).toBe("Send");
     await t.submit();
-    expect(t.calls.at(-1)).toEqual({ name: "room.message", args: first.args, options: { confirmed: false } });
+    expect(t.calls.at(-1)).toEqual({ name: "room.message", args: first.args, options: { confirmed: false, onRequestId: expect.any(Function) } });
     await t.answer({ ok: true, result: { event_seq: 50 + index, delivery_status: "delivered" }, request_id: `n-${index}` });
     expect(t.dom.byId.get("needs-reason")!._text).toBe("");
   }
@@ -3474,7 +3476,7 @@ test("Orrery composer mirrors tt chat: @mention completion, multi-mentions, slas
   expect(t.calls.at(-1)).toEqual({
     name: "room.message",
     args: { room_id: "room-a", body: "check both", to_agent_ids: ["codex:5e6f7a8b", "agy:1111aaaa"], delivery_hint: "interrupt" },
-    options: { confirmed: false }
+    options: { confirmed: false, onRequestId: expect.any(Function) }
   });
   await t.answer({ ok: true, result: { event_seq: 90, delivery_status: "delivered" }, request_id: "multi-1" });
   expect(t.body.value).toBe("");
@@ -11803,13 +11805,15 @@ test("G59 PR-B: dock chevron header, overdue blocker dedup without secondary Sho
   await t.submit();
   expect(t.calls).toHaveLength(1);
   expect(t.body.value).toBe("");
-  expect(t.dom.byId.get("compose-deliveries")!.hidden).toBe(false);
+  expect(t.dom.byId.get("compose-deliveries")!.hidden).toBe(true);
+  expect(t.byKey("room-messages")!.textContent).toContain("Sending");
   // Stream echo arrives BEFORE HTTP ack, and user retypes the exact same text.
   await t.pushFrame("message", { room_id: "room-a", message: { ...fixtureMessages()[0]!, seq: 500, body: "Exact same text" } });
   t.type("Exact same text");
   await t.answer({ ok: true, result: { event_seq: 500, delivery_status: "delivered" }, request_id: "same-1" });
   expect(t.body.value).toBe("Exact same text");
   expect(t.dom.byId.get("compose-deliveries")!.hidden).toBe(true);
+  expect(findAll([t.byKey("room-messages")!], hasClass("is-compose-pending"))).toHaveLength(0);
 
   // 5. Two in-flight sends completing in REVERSED order resolve strictly by exact request, never clobbering each other or new typing.
   t.type("First in flight");
@@ -11822,24 +11826,25 @@ test("G59 PR-B: dock chevron header, overdue blocker dedup without secondary Sho
   const secondResolve = t.pending.pop()!;
   const firstResolve = t.pending.shift()!;
   secondResolve({ ok: true, result: { event_seq: 502, delivery_status: "delivered" }, request_id: "rev-2" });
+  await t.pushFrame("message", { room_id: "room-a", message: { ...fixtureMessages()[0]!, seq: 502, body: "Second in flight" } });
   await sleep(20);
   expect(t.body.value).toBe("Third still typing");
-  expect(t.dom.byId.get("compose-deliveries")!.textContent).toContain("First in flight");
-  expect(t.dom.byId.get("compose-deliveries")!.textContent).not.toContain("Second in flight");
-  // Fail FIRST definitively while user is STILL typing "Third still typing" -> MUST NOT overwrite "Third still typing", keeps Not sent chip!
+  expect(findAll([t.byKey("room-messages")!], hasClass("is-compose-pending")).map(n => n.textContent).join(" ")).toContain("First in flight");
+  expect(findAll([t.byKey("room-messages")!], hasClass("is-compose-pending")).map(n => n.textContent).join(" ")).not.toContain("Second in flight");
+  // Fail FIRST definitively while user is STILL typing "Third still typing" -> MUST NOT overwrite "Third still typing", keeps Not sent inline row!
   firstResolve({ ok: false, code: "room_down", message: "Room closed", request_id: "rev-1" });
   await sleep(20);
   expect(t.body.value).toBe("Third still typing");
-  expect(t.dom.byId.get("compose-deliveries")!.textContent).toContain("Not sent");
-  expect(t.dom.byId.get("compose-deliveries")!.textContent).toContain("First in flight");
-  // Switch to room-b -> room-a's failed chip MUST NOT bleed into room-b!
+  expect(t.byKey("room-messages")!.textContent).toContain("Not sent");
+  expect(t.byKey("room-messages")!.textContent).toContain("First in flight");
+  // Switch to room-b -> room-a's failed row MUST NOT bleed into room-b!
   await t.click(t.byKey("room:room-b")!);
-  expect(t.dom.byId.get("compose-deliveries")!.hidden).toBe(true);
-  // Back to room-a -> dismiss chip, clear composer, then test auto-restore into original destination when switched away!
+  expect(findAll([t.byKey("room-messages")!], hasClass("is-compose-pending"))).toHaveLength(0);
+  // Back to room-a -> dismiss inline row, clear composer, then test auto-restore into original destination when switched away!
   await t.click(t.byKey("room:room-a")!);
-  const dismissBtn = findAll([t.dom.byId.get("compose-deliveries")!], n => n.tag === "button" && n._text === "Dismiss")[0]!;
+  const dismissBtn = findAll([t.byKey("room-messages")!], n => n.tag === "button" && n._text === "Dismiss")[0]!;
   await t.click(dismissBtn);
-  expect(t.dom.byId.get("compose-deliveries")!.hidden).toBe(true);
+  expect(findAll([t.byKey("room-messages")!], hasClass("is-compose-pending"))).toHaveLength(0);
 
   // 6. Definitive failure restores into original room-a draft even while user is viewing room-b (never touching room-b!).
   t.type("Restore to alpha");
@@ -11856,13 +11861,13 @@ test("G59 PR-B: dock chevron header, overdue blocker dedup without secondary Sho
   await t.submit();
   await t.answer({ ok: false, code: "unreachable", message: "Network dropped", request_id: "unc-77", retry: true });
   expect(t.body.value).toBe("");
-  const tryAgainBtn = findAll([t.dom.byId.get("compose-deliveries")!], n => n.tag === "button" && n._text === "Try again")[0]!;
+  const tryAgainBtn = findAll([t.byKey("room-messages")!], n => n.tag === "button" && n._text === "Try again")[0]!;
   await t.click(tryAgainBtn);
-  expect(t.calls.at(-1)!.options).toEqual({ confirmed: false, requestId: "unc-77" });
+  expect(t.calls.at(-1)!.options).toEqual({ confirmed: false, requestId: "unc-77", onRequestId: expect.any(Function) });
   await t.answer({ ok: false, code: "retry_expired", message: "Expired", request_id: "unc-77" });
-  expect(t.dom.byId.get("compose-deliveries")!.textContent).toContain("Check conversation");
-  expect(findAll([t.dom.byId.get("compose-deliveries")!], n => n.tag === "button" && n._text === "Try again")).toHaveLength(0);
-  const restoreBtn = findAll([t.dom.byId.get("compose-deliveries")!], n => n.tag === "button" && n._text === "Restore")[0]!;
+  expect(t.byKey("room-messages")!.textContent).toContain("Check conversation");
+  expect(findAll([t.byKey("room-messages")!], n => n.tag === "button" && n._text === "Try again")).toHaveLength(0);
+  const restoreBtn = findAll([t.byKey("room-messages")!], n => n.tag === "button" && n._text === "Restore")[0]!;
   await t.click(restoreBtn);
   expect(t.body.value).toBe("Restore to alpha");
 });
@@ -11885,13 +11890,14 @@ test("G59 PR-B adversarial guards: unconfirmed/held/throw never fresh-retry, sta
     expect(findAll([kBar], n => n.tag === "button" && (n._text === "Retry" || n._text === "Try again"))).toHaveLength(0);
     expect(t.body.value).toBe("Newer keeper typing");
 
-    // 1b. Room ok:true without event_seq while typing newer text.
+    // 1b. Room ok:true without event_seq while typing newer text -> inline row in transcript, never fresh Retry.
     await t.click(t.byKey("room:room-a")!);
     t.type("Maybe posted");
     await t.submit();
     t.type("Follow-up text");
     await t.answer({ ok: true, result: { delivery_status: "delivered" }, request_id: "r-noseq-1" });
-    const rBar = t.dom.byId.get("compose-deliveries")!;
+    const rBar = t.byKey("room-messages")!;
+    expect(t.dom.byId.get("compose-deliveries")!.hidden).toBe(true);
     expect(rBar.textContent).toContain("Check conversation");
     expect(rBar.textContent).not.toContain("Not sent");
     expect(findAll([rBar], n => n.tag === "button" && (n._text === "Retry" || n._text === "Try again"))).toHaveLength(0);
@@ -11899,7 +11905,7 @@ test("G59 PR-B adversarial guards: unconfirmed/held/throw never fresh-retry, sta
     // Dismiss to keep room-a clean for throw test.
     await t.click(findAll([rBar], n => n.tag === "button" && n._text === "Dismiss")[0]!);
 
-    // 1c. Unexpected Portal.act rejection (no proof of non-delivery) -> Check conversation, no fresh Retry.
+    // 1c. Unexpected Portal.act rejection (ambiguous lost response with stable requestId) -> Delivery unconfirmed + idempotent Try again, NEVER fresh Retry.
     let rejectNext = (_err: Error) => {};
     const throwCalls: unknown[] = [];
     const tThrow = await loadTheme({
@@ -11919,10 +11925,10 @@ test("G59 PR-B adversarial guards: unconfirmed/held/throw never fresh-retry, sta
     for (const fn of bodyEl.listeners.input ?? []) fn({});
     rejectNext(new Error("socket reset"));
     await sleep(20);
-    const throwBar = tThrow.dom.byId.get("compose-deliveries")!;
-    expect(throwBar.textContent).toContain("Check conversation");
-    expect(throwBar.textContent).not.toContain("Not sent");
-    expect(findAll([throwBar], n => n.tag === "button" && (n._text === "Retry" || n._text === "Try again"))).toHaveLength(0);
+    const throwThread = tThrow.byKey("room-messages")!;
+    expect(throwThread.textContent).toContain("Check conversation");
+    expect(throwThread.textContent).not.toContain("Not sent");
+    expect(findAll([throwThread], n => n.tag === "button" && (n._text === "Retry" || n._text === "Try again"))).toHaveLength(0);
   }
 
   // 2. Stale captured Try again / Restore / Dismiss handlers + double activation across expiry and room switch.
@@ -11933,7 +11939,7 @@ test("G59 PR-B adversarial guards: unconfirmed/held/throw never fresh-retry, sta
     await t.submit();
     expect(t.calls).toHaveLength(1);
     await t.answer({ ok: false, code: "unreachable", message: "Lost link", request_id: "q1", retry: true });
-    const bar = t.dom.byId.get("compose-deliveries")!;
+    const bar = t.byKey("room-messages")!;
     const capturedTryAgain = findAll([bar], n => n.tag === "button" && n._text === "Try again")[0]!;
     const capturedRestore = findAll([bar], n => n.tag === "button" && n._text === "Restore")[0]!;
     const capturedDismiss = findAll([bar], n => n.tag === "button" && n._text === "Dismiss")[0]!;
@@ -11941,7 +11947,7 @@ test("G59 PR-B adversarial guards: unconfirmed/held/throw never fresh-retry, sta
     await t.click(capturedTryAgain);
     await t.click(capturedTryAgain);
     expect(t.calls).toHaveLength(2);
-    expect(t.calls[1]!.options).toEqual({ confirmed: false, requestId: "q1" });
+    expect(t.calls[1]!.options).toEqual({ confirmed: false, requestId: "q1", onRequestId: expect.any(Function) });
     // Respond retry_expired -> firing original capturedTryAgain MUST NOT send a third Portal.act without q1!
     await t.answer({ ok: false, code: "retry_expired", message: "Expired", request_id: "q1" });
     await t.click(capturedTryAgain);
@@ -11952,7 +11958,7 @@ test("G59 PR-B adversarial guards: unconfirmed/held/throw never fresh-retry, sta
     await t.click(capturedDismiss);
     expect(t.body.value).toBe("");
     await t.click(t.byKey("room:room-a")!);
-    expect(t.dom.byId.get("compose-deliveries")!.hidden).toBe(false);
+    expect(findAll([t.byKey("room-messages")!], hasClass("is-compose-pending"))).toHaveLength(1);
   }
 
   // 3. Definitive failure while occupied (including whitespace/indentation) disables Restore and NEVER overwrites newer text.
@@ -11963,7 +11969,7 @@ test("G59 PR-B adversarial guards: unconfirmed/held/throw never fresh-retry, sta
     await t.submit();
     t.type("newer");
     await t.answer({ ok: false, code: "room_down", message: "Room is down", request_id: "d1" });
-    const bar = () => t.dom.byId.get("compose-deliveries")!;
+    const bar = () => t.byKey("room-messages")!;
     expect(bar().textContent).toContain("Not sent");
     expect(findAll([bar()], n => n.tag === "button" && n._text === "Retry")).toHaveLength(1);
     const restoreWhileTyped = findAll([bar()], n => n.tag === "button" && n._text === "Restore")[0]!;
@@ -11972,7 +11978,7 @@ test("G59 PR-B adversarial guards: unconfirmed/held/throw never fresh-retry, sta
     for (const fn of restoreWhileTyped.listeners.click ?? []) fn({});
     await sleep(10);
     expect(t.body.value).toBe("newer");
-    expect(bar().hidden).toBe(false);
+    expect(findAll([bar()], hasClass("is-compose-pending"))).toHaveLength(1);
     // Whitespace / indentation counts as typing too: Restore stays disabled!
     t.type("   ");
     const restoreWhileSpaces = findAll([bar()], n => n.tag === "button" && n._text === "Restore")[0]!;
@@ -11987,7 +11993,7 @@ test("G59 PR-B adversarial guards: unconfirmed/held/throw never fresh-retry, sta
     expect(restoreWhenEmpty.disabled).toBe(false);
     await t.click(restoreWhenEmpty);
     expect(t.body.value).toBe("Original text");
-    expect(bar().hidden).toBe(true);
+    expect(findAll([bar()], hasClass("is-compose-pending"))).toHaveLength(0);
   }
 
   // 4. Blocker answer unreachable retry:true -> preserves recoverable reply + real same-ID Try again -> retry_expired
@@ -12288,12 +12294,12 @@ test("G59 PR-B adversarial guards: unconfirmed/held/throw never fresh-retry, sta
     expect(t.byKey("blocker-delivery:blocker:room-a:b-1")).toBeUndefined();
     await t.click(t.byKey("field-cancel:blocker:room-a:b-1")!);
 
-    // 8c. P14b: composer retry:true with NO request_id -> Check conversation, no Retry.
+    // 8c. P14b: room compose retry:true with NO request_id -> Check conversation, no Retry.
     await t.click(t.byKey("room:room-a")!);
     t.type("No reqId compose");
     await t.submit();
     await t.answer({ ok: false, code: "unreachable", message: "Lost link", retry: true });
-    const cBar = () => t.dom.byId.get("compose-deliveries")!;
+    const cBar = () => t.byKey("room-messages")!;
     expect(cBar().textContent).toContain("Check conversation");
     expect(cBar().textContent).not.toContain("Not sent");
     expect(findAll([cBar()], n => n.tag === "button" && (n._text === "Retry" || n._text === "Try again"))).toHaveLength(0);
@@ -12305,7 +12311,7 @@ test("G59 PR-B adversarial guards: unconfirmed/held/throw never fresh-retry, sta
     t.type("  ");
     await t.answer({ ok: false, code: "room_down", message: "Room is down", request_id: "p09-1" });
     expect(t.body.value).toBe("  ");
-    expect(cBar().hidden).toBe(false);
+    expect(findAll([cBar()], hasClass("is-compose-pending"))).toHaveLength(1);
     expect(cBar().textContent).toContain("Not sent");
   }
 });
@@ -12742,4 +12748,124 @@ test("G59 PR-C adversarial guards: sole-goal SSE add/replace keeps G1 draft, res
     expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
     expect(t.body.value).toBe("Keep during expand");
   }
+});
+
+test("single room transcript row per send: event-before-response, response-before-event, delayed response, identical bodies, retry/lost response, and preserving newer drafts", async () => {
+  const issuedByCall: string[] = [];
+  let reqSeq = 0;
+  const held = heldAct();
+  const t = await themeWithActions({
+    act: (name, args, options) => {
+      const opts = options as { requestId?: string; onRequestId?: (id: string) => void } | undefined;
+      const rid = opts?.requestId || `portal-req-${++reqSeq}`;
+      issuedByCall.push(rid);
+      opts?.onRequestId?.(rid);
+      return held.act(name, args, options);
+    },
+  });
+  const answer = held.answer;
+  await t.click(t.byKey("room:room-a")!);
+  const thread = () => t.byKey("room-messages")!;
+  const msgRows = () => findAll([thread()], hasClass("msg"));
+  const pendingRows = () => findAll([thread()], hasClass("is-compose-pending"));
+  const reqIdOfCall = (idx: number) => issuedByCall[idx]!;
+
+  // 1. Event-before-response: SSE message with matching client_request_id reconciles in the SAME render!
+  const baseCount = msgRows().length;
+  t.type("Event before HTTP response");
+  await t.submit();
+  const req1 = reqIdOfCall(0);
+  expect(req1).toBeTruthy();
+  expect(t.dom.byId.get("compose-deliveries")!.hidden).toBe(true);
+  expect(pendingRows()).toHaveLength(1);
+  expect(msgRows()).toHaveLength(baseCount + 1);
+  expect(pendingRows()[0]!.textContent).toContain("Sending…");
+  // Unrelated message from another agent arrives while pending -> NEVER suppressed!
+  await t.pushFrame("message", {
+    room_id: "room-a",
+    message: { ...fixtureMessages()[0]!, seq: 700, from: "claude:1a2b9f00", body: "Other agent message" },
+  });
+  expect(thread().textContent).toContain("Other agent message");
+  expect(pendingRows()).toHaveLength(1);
+  // Persisted SSE event arrives BEFORE HTTP response with exact client_request_id -> reconciles to ONE row immediately!
+  await t.pushFrame("message", {
+    room_id: "room-a",
+    message: { ...fixtureMessages()[0]!, seq: 701, from: "human:wojtek", body: "Event before HTTP response", client_request_id: req1 },
+  });
+  expect(pendingRows()).toHaveLength(0);
+  expect(msgRows().filter((m) => m.textContent.includes("Event before HTTP response"))).toHaveLength(1);
+  expect(thread().textContent).not.toContain("Sending…");
+  // Delayed HTTP response later finishes -> cleanly no-ops, no duplicate row!
+  await answer({ ok: true, result: { event_seq: 701, delivery_status: "queued" }, request_id: req1 });
+  expect(pendingRows()).toHaveLength(0);
+  expect(msgRows().filter((m) => m.textContent.includes("Event before HTTP response"))).toHaveLength(1);
+
+  // 2. Response-before-event: HTTP ack returns event_seq before SSE arrives -> drops "Sending…" immediately (no waiting for ack), stays ONE row until SSE replaces it!
+  t.type("Response before SSE");
+  await t.submit();
+  const req2 = reqIdOfCall(1);
+  expect(pendingRows()).toHaveLength(1);
+  await answer({ ok: true, result: { event_seq: 702, delivery_status: "queued" }, request_id: req2 });
+  expect(msgRows().filter((m) => m.textContent.includes("Response before SSE"))).toHaveLength(1);
+  expect(thread().textContent).not.toContain("Sending…");
+  // SSE event arrives -> reconciles by seq 702 to ONE confirmed server row!
+  await t.pushFrame("message", {
+    room_id: "room-a",
+    message: { ...fixtureMessages()[0]!, seq: 702, from: "human:wojtek", body: "Response before SSE", client_request_id: req2 },
+  });
+  expect(pendingRows()).toHaveLength(0);
+  expect(msgRows().filter((m) => m.textContent.includes("Response before SSE"))).toHaveLength(1);
+
+  // 3. Identical bodies: two sends of "ping" NEVER match by text or conflate!
+  t.type("ping");
+  await t.submit();
+  const reqPing1 = reqIdOfCall(2);
+  t.type("ping");
+  await t.submit();
+  const reqPing2 = reqIdOfCall(3);
+  expect(reqPing1).not.toBe(reqPing2);
+  expect(pendingRows()).toHaveLength(2);
+  // SSE arrives ONLY for reqPing1 (even with identical body "ping") -> reconciles ONLY reqPing1!
+  await t.pushFrame("message", {
+    room_id: "room-a",
+    message: { ...fixtureMessages()[0]!, seq: 703, from: "human:wojtek", body: "ping", client_request_id: reqPing1 },
+  });
+  expect(pendingRows()).toHaveLength(1);
+  expect(msgRows().filter((m) => m.textContent.includes("ping"))).toHaveLength(2);
+  // SSE arrives for reqPing2 -> both reconciled, two distinct server rows!
+  await t.pushFrame("message", {
+    room_id: "room-a",
+    message: { ...fixtureMessages()[0]!, seq: 704, from: "human:wojtek", body: "ping", client_request_id: reqPing2 },
+  });
+  expect(pendingRows()).toHaveLength(0);
+  expect(msgRows().filter((m) => m.textContent.includes("ping"))).toHaveLength(2);
+  // Drain the two pending HTTP promises cleanly.
+  await answer({ ok: true, result: { event_seq: 703, delivery_status: "delivered" }, request_id: reqPing1 });
+  await answer({ ok: true, result: { event_seq: 704, delivery_status: "delivered" }, request_id: reqPing2 });
+
+  // 4. Retry / lost response + preserving newer drafts: lost response shows inline Delivery unconfirmed + idempotent Try again;
+  //    if SSE proves persistence by client_request_id while unconfirmed, it reconciles immediately and clears Try again!
+  t.type("Ambiguous send");
+  await t.submit();
+  const reqAmb = reqIdOfCall(4);
+  t.type("Newer draft must survive");
+  await answer({ ok: false, code: "unreachable", message: "Timeout", request_id: reqAmb, retry: true });
+  expect(t.body.value).toBe("Newer draft must survive");
+  expect(pendingRows()).toHaveLength(1);
+  expect(pendingRows()[0]!.textContent).toContain("Delivery unconfirmed");
+  const restoreBtn = findAll([pendingRows()[0]!], (n) => n.tag === "button" && n._text === "Restore")[0]!;
+  expect(restoreBtn.disabled).toBe(true);
+  // Try again reuses exact reqAmb (never duplicates!)
+  const tryAgainBtn = findAll([pendingRows()[0]!], (n) => n.tag === "button" && n._text === "Try again")[0]!;
+  await t.click(tryAgainBtn);
+  expect(reqIdOfCall(5)).toBe(reqAmb);
+  // Persisted SSE event arrives for reqAmb -> immediately reconciles and removes pending row while preserving newer draft!
+  await t.pushFrame("message", {
+    room_id: "room-a",
+    message: { ...fixtureMessages()[0]!, seq: 705, from: "human:wojtek", body: "Ambiguous send", client_request_id: reqAmb },
+  });
+  expect(pendingRows()).toHaveLength(0);
+  expect(t.body.value).toBe("Newer draft must survive");
+  expect(msgRows().filter((m) => m.textContent.includes("Ambiguous send"))).toHaveLength(1);
+  await answer({ ok: true, result: { event_seq: 705, delivery_status: "delivered" }, request_id: reqAmb });
 });

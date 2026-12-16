@@ -169,6 +169,7 @@ export interface SendMessageCommandInput {
   delivery_hint?: "normal" | "interrupt";
   attachments?: MessageAttachment[];
   resolves?: string;
+  client_request_id?: string;
 }
 
 export interface WaitForEventsCommandInput extends WaitForEventsInput {}
