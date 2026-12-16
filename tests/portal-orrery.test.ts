@@ -10808,32 +10808,23 @@ test("G54 Members model popover: busy workers queue through plans, compound and 
   expect(findAll([pop()], hasClass("model-pop-feedback"))).toHaveLength(0);
   expect(choice("model-y").textContent).not.toContain("Queued");
 
-  // 4. A compound choice sends both axes; the default choice resets the model.
-  calls.length = 0;
-  await t.pushFrame("room", room(busyModel({ fence: "fence-busy-4" })));
-  await t.click(choice("model-y-high"));
-  await sleep(20);
-  expect(calls[0]!.args.edit).toMatchObject({ model: "model-y-high", effort: "high" });
-  // Its Undo restores both prior axes exactly: no saved model or effort pin, so both reset.
-  calls.length = 0;
-  await t.pushFrame("room", room(busyModel({ fence: "fence-busy-4", configured: "model-y-high", thread: "model-y", thread_effort: "high", change: {
-    request_id: "c".repeat(64), revision: 2, mode: "next_turn", requested_model: "model-y-high", target_model: "model-y-high",
-    previous_model: null, status: "applied", error: null, plan: { generation: 1, model_omitted: false }
-  } })));
-  await t.click(t.byKey("portal-toast:undo")!);
-  await sleep(20);
-  expect(calls[0]!.args.edit).toMatchObject({ model: null, effort: null });
-  // A saved effort pin is restored as that pin.
+  // 4. A compound choice sends both axes. Real compound catalogs list one choice per base model and
+  // effort, each naming its base, effort and sibling efforts.
+  const compound = (base: string, effort: string) => ({ id: base + "-" + effort, label: base + " " + effort,
+    resolved_model: base, base_model: base, effort, efforts: ["medium", "high"], settings: [] });
+  const compoundCatalog = { default_model: "model-x-medium", thread: "model-x", thread_effort: "medium",
+    choices: [compound("model-x", "medium"), compound("model-x", "high"), compound("model-y", "medium"), compound("model-y", "high")] };
   const undoAfter = async (fence: string, overrides: Record<string, unknown>) => {
     calls.length = 0;
-    await t.pushFrame("room", room(busyModel({ fence, ...overrides })));
+    await t.pushFrame("room", room(busyModel({ fence, ...compoundCatalog, ...overrides })));
     await t.click(choice("model-y-high"));
     await sleep(20);
     expect(calls.map(c => c.name)).toEqual(["models.preview", "models.apply"]);
+    expect(calls[0]!.args.edit).toMatchObject({ model: "model-y-high", effort: "high" });
     const undo = t.byKey("portal-toast:undo");
     if (!undo) return undefined;
     calls.length = 0;
-    await t.pushFrame("room", room(busyModel({ fence: fence + "-done", ...overrides, change: {
+    await t.pushFrame("room", room(busyModel({ fence: fence + "-done", ...compoundCatalog, ...overrides, change: {
       request_id: "c".repeat(64), revision: 2, mode: "next_turn", requested_model: "model-y-high", target_model: "model-y-high",
       previous_model: null, status: "applied", error: null, plan: { generation: 1, model_omitted: false }
     } })));
@@ -10841,13 +10832,14 @@ test("G54 Members model popover: busy workers queue through plans, compound and 
     await sleep(20);
     return calls[0]!.args.edit;
   };
-  expect(await undoAfter("fence-pin", { configured: "model-x", configured_effort: "low" }))
-    .toMatchObject({ model: "model-x", effort: "low" });
-  // Unknown saved effort falls back to the observed session effort, like the model axis.
-  expect(await undoAfter("fence-observed", { configured_effort: undefined })).toMatchObject({ model: null, effort: "medium" });
-  // No round trip, no Undo: unknown prior effort, or a default effort the catalog cannot reset to.
-  expect(await undoAfter("fence-unknown", { configured_effort: undefined, thread_effort: null })).toBeUndefined();
-  expect(await undoAfter("fence-noreset", { catalog: { ...catalog("next_turn"), reset_effort: false } })).toBeUndefined();
+  // Undo restores a saved model and effort pin exactly; the planner accepts that pair.
+  expect(await undoAfter("fence-pin", { configured: "model-x-medium", configured_effort: "medium" }))
+    .toMatchObject({ model: "model-x-medium", effort: "medium" });
+  // Anything short of two saved pins has no lossless request, so no Undo: the planner refuses a compound
+  // effort reset, and pinning the observed effort would not restore an unpinned default.
+  expect(await undoAfter("fence-null-effort", { configured: "model-x-medium", configured_effort: null })).toBeUndefined();
+  expect(await undoAfter("fence-unknown-effort", { configured: "model-x-medium", configured_effort: undefined })).toBeUndefined();
+  expect(await undoAfter("fence-no-model-pin", { configured: null, configured_effort: "medium" })).toBeUndefined();
   calls.length = 0;
   await t.pushFrame("room", room(busyModel({ fence: "fence-busy-5", configured: "model-y", thread: "model-y" })));
   await t.click(choice("__shrooms_default__"));

@@ -9432,17 +9432,16 @@
               : list(liveModel.choices).find(function (c) { return str(c.id) === val; }) || null;
             if (picked && picked.base_model && picked.effort) {
               planEdit.effort = str(picked.effort);
-              // Undo must restore both prior axes exactly, or the server refuses it. The effort axis
-              // mirrors the model axis: the saved pin when known (null restores the default, which the
-              // catalog must allow), else the observed session effort. Without that, offer no Undo.
-              var prevEffortVal = liveModel.configured_effort !== undefined
-                ? liveModel.configured_effort
-                : (observedEffortOf(liveModel) || undefined);
-              var undoMeta = catalogMetaOf(liveModel);
-              var effortRoundTrip = prevEffortVal !== undefined &&
-                (prevEffortVal !== null || Boolean(undoMeta && undoMeta.reset_effort));
-              if (undoEdit && effortRoundTrip) undoEdit.effort = prevEffortVal === null ? null : str(prevEffortVal);
-              else undoEdit = null;
+              // Undo must restore both prior axes exactly, or it is not an undo. Only a saved model pin
+              // plus a saved effort pin round-trips: the planner refuses a compound effort reset, and
+              // pinning the observed effort would not restore an unpinned default. Otherwise no Undo.
+              var prevModelPin = liveModel.configured;
+              var prevEffortPin = liveModel.configured_effort;
+              if (typeof prevModelPin === "string" && prevModelPin && typeof prevEffortPin === "string" && prevEffortPin) {
+                undoEdit = { model: prevModelPin, effort: prevEffortPin };
+              } else {
+                undoEdit = null;
+              }
             }
             submitModelPlanInline(liveState, live, planEdit, undoEdit);
             return;
