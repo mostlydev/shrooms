@@ -213,6 +213,87 @@ describe("one-time room enrolment", () => {
     restored.reconcileStartup();
     expect(store.worker("w1")?.hold_reason).toBe("bootstrap_failed");
   });
+
+  // #55580: an operator restart of a generation whose bootstrap never finished must not be
+  // stranded by that old generation's bootstrap hold.
+  function restartFixture() {
+    const { store, adapter, spec } = setup();
+    store.addWorker({ ...spec, resume_session_id: "native-first" }, "human:op", "t");
+    const server = new Server({ store, adapters: { claude: adapter }, processLiveness: () => "gone",
+      bridge: bootstrapBridge, socketPath: "/tmp/bootstrap.sock", bootstrap: true });
+    server.reconcileStartup();
+    const skipped = () => store.db.prepare("SELECT json_extract(detail, '$.reason') AS reason FROM audit WHERE action = 'bootstrap_hold_skipped'")
+      .all() as Array<{ reason: string }>;
+    return { store, adapter, server, skipped };
+  }
+
+  test("an operator restart over an unfinished bootstrap starts the next generation instead of holding", async () => {
+    const { store, adapter, server, skipped } = restartFixture();
+    await server.tick();
+    const first = adapter.last;
+    first.emit({ type: "turn_started", native_turn_id: "enrol", input_id: first.submitted[0].input_id });
+    store.requestRestart("w1", false, "human:op", "t");
+    await server.tick();
+    expect(first.stopped).toBe(true);
+    expect(store.latestGeneration("w1")?.ended_at).toBeTruthy();
+    expect(store.worker("w1")).toMatchObject({ hold_reason: null, restart_next: 1 });
+    expect(skipped()).toEqual([{ reason: "restart_pending" }]);
+    await server.tick();
+    expect(adapter.handles).toHaveLength(2);
+    expect(store.worker("w1")).toMatchObject({ hold_reason: null, restart_next: 0 });
+    // The resumed session does not get the uncertain bootstrap prompt a second time.
+    expect(adapter.last.submitted).toEqual([]);
+  });
+
+  test("a daemon restart keeps a pending operator restart over an unfinished bootstrap", async () => {
+    const { store, adapter, server } = restartFixture();
+    await server.tick();
+    adapter.last.emit({ type: "turn_started", native_turn_id: "enrol", input_id: adapter.last.submitted[0].input_id });
+    adapter.last.emit({ type: "exited", code: 1, signal: null });
+    store.releaseHold("w1", "bootstrap_failed", "t");
+    store.requestRestart("w1", false, "human:op", "t");
+    const recovered = new Server({ store, adapters: { claude: adapter }, processLiveness: () => "gone",
+      bridge: bootstrapBridge, socketPath: "/tmp/bootstrap.sock", bootstrap: true });
+    recovered.reconcileStartup();
+    expect(store.worker("w1")).toMatchObject({ hold_reason: null, restart_next: 1 });
+  });
+
+  test("a late bootstrap failure from a restarted generation does not hold its replacement", async () => {
+    const { store, adapter, server, skipped } = restartFixture();
+    let settle: (outcome: "uncertain") => void = () => {};
+    adapter.prepare = handle => {
+      if (adapter.handles.length === 0) handle.submitOutcome = () => new Promise(resolve => { settle = resolve; });
+    };
+    await server.tick();
+    expect(adapter.last.submitted).toHaveLength(1);
+    store.requestRestart("w1", false, "human:op", "t");
+    await server.tick();
+    settle("uncertain");
+    await new Promise(resolve => setImmediate(resolve));
+    expect(store.worker("w1")?.hold_reason).toBeNull();
+    expect(skipped().length).toBeGreaterThan(0);
+    await server.tick();
+    expect(adapter.handles).toHaveLength(2);
+    expect(store.worker("w1")?.hold_reason).toBeNull();
+  });
+
+  test("a definitive bootstrap failure on the restarted generation still holds", async () => {
+    const { store, adapter, server } = restartFixture();
+    await server.tick();
+    adapter.last.emit({ type: "turn_started", native_turn_id: "enrol", input_id: adapter.last.submitted[0].input_id });
+    // A fresh restart starts a new session, so the new generation gets its own bootstrap.
+    store.requestRestart("w1", true, "human:op", "t");
+    await server.tick();
+    await server.tick();
+    expect(adapter.handles).toHaveLength(2);
+    adapter.last.emit({ type: "session", session_id: "native-fresh" });
+    await server.tick();
+    const second = adapter.last;
+    expect(second.submitted).toHaveLength(1);
+    second.emit({ type: "turn_started", native_turn_id: "enrol-2", input_id: second.submitted[0].input_id });
+    second.emit({ type: "turn_completed", native_turn_id: "enrol-2", outcome: "error" });
+    expect(store.worker("w1")).toMatchObject({ hold_reason: "bootstrap_failed", restart_next: 0 });
+  });
 });
 
 describe("starting and restarting workers", () => {

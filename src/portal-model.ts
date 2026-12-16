@@ -28,7 +28,22 @@ import { listServerKeepers, type ServerKeeper } from "./keeper-server.js";
 
 export const PORTAL_API = 1 as const;
 
-export type PortalAgentState = "working" | "idle" | "stick" | "held" | "lost";
+export type PortalAgentState = "working" | "idle" | "stick" | "held" | "lost" | "restarting";
+
+/**
+ * How long a restart may take, from the old generation's exit to the new one starting, or from
+ * that start to its member rejoining, before it stops reading as a normal transition.
+ */
+export const RESTART_RECOVERY_MS = 180_000;
+
+/** A worker restart in progress, shown once in place of the old generation's lost or held alerts. */
+export interface PortalRestart {
+  /** stopping: the old generation is exiting. starting: waiting for its next start. rejoining: started, not yet back in the room. */
+  phase: "stopping" | "starting" | "rejoining";
+  since: string | null;
+  /** Past RESTART_RECOVERY_MS: no longer a normal transition, so the member's own state shows again. */
+  overdue: boolean;
+}
 
 /** Why a worker cannot run, and whether its usual remedy may no longer be enough. */
 export interface PortalHold {
@@ -109,6 +124,7 @@ interface PortalAgent {
   doing: string | null;
   since: string | null;
   queued?: { unknown?: boolean; idle_only?: boolean; count: number; oldest_at: string | null };
+  restart?: PortalRestart;
 }
 
 interface PortalNeed {
@@ -203,12 +219,46 @@ function cannotRun(worker: RoutedWorker | undefined): boolean {
   return Boolean(worker && (worker.held || (worker.folder_missing && (worker.desired ?? "running") === "running")));
 }
 
-function agentView(member: RoomMember, owner: string | null, worker: RoutedWorker | undefined): PortalAgent {
+const RESTART_PHASE_LABELS: Record<PortalRestart["phase"], string> = {
+  stopping: "stopping the old session",
+  starting: "starting",
+  rejoining: "rejoining the room"
+};
+
+/**
+ * A restart in progress for this member's worker. A hold is a definitive failure and is shown
+ * as held, never hidden behind a restart. Past RESTART_RECOVERY_MS it is marked overdue.
+ */
+function restartView(memberLive: boolean, worker: RoutedWorker | undefined, now: Date): PortalRestart | null {
+  if (!worker || worker.held || worker.desired !== "running") return null;
+  const elapsed = (iso: string | null | undefined) => iso ? now.getTime() - Date.parse(iso) : 0;
+  const generationLive = Boolean(worker.generation_started_at) && worker.generation_ended_at === null;
+  if (worker.restart_pending) {
+    if (generationLive) return { phase: "stopping", since: null, overdue: false };
+    const since = worker.generation_ended_at ?? null;
+    // A start the stagger or backoff has scheduled is still on time.
+    const scheduled = Boolean(worker.next_start_at && Date.parse(worker.next_start_at) > now.getTime());
+    return { phase: "starting", since, overdue: !scheduled && elapsed(since) > RESTART_RECOVERY_MS };
+  }
+  if (!memberLive && generationLive) {
+    const since = worker.generation_started_at ?? null;
+    return { phase: "rejoining", since, overdue: elapsed(since) > RESTART_RECOVERY_MS };
+  }
+  return null;
+}
+
+function restartDoing(restart: PortalRestart): string {
+  return (restart.overdue ? "Restart stalled while " : "Restarting · ") + RESTART_PHASE_LABELS[restart.phase];
+}
+
+function agentView(member: RoomMember, owner: string | null, worker: RoutedWorker | undefined, now: Date): PortalAgent {
   const phase = worker?.turn?.phase;
   const activity = phase === "tool" ? "Using a tool" : phase === "model" ? "Generating" :
     phase === "permission" ? "Checking permission" : null;
   const work = worker?.state === "working" || worker?.state === "denying a prompt";
-  const state: PortalAgentState = !live(member) ? "lost" : cannotRun(worker) ? "held" :
+  const restart = restartView(live(member), worker, now);
+  const state: PortalAgentState = restart && !restart.overdue ? "restarting" :
+    !live(member) ? "lost" : cannotRun(worker) ? "held" :
     owner === member.agent_id ? "stick" : work ? "working" : "idle";
   return {
     id: member.agent_id,
@@ -217,9 +267,11 @@ function agentView(member: RoomMember, owner: string | null, worker: RoutedWorke
     state,
     hold: holdView(worker),
     worker_id: worker?.worker_id ?? null,
-    doing: state === "held" ? worker?.state ?? null :
+    doing: restart && (state === "restarting" || state === "lost") ? restartDoing(restart) :
+      state === "held" ? worker?.state ?? null :
       state === "working" || state === "stick" ? activity ?? (work ? worker?.state ?? null : null) : null,
-    since: state === "working" ? worker?.busy_since ?? null : null,
+    since: state === "working" ? worker?.busy_since ?? null : state === "restarting" ? restart?.since ?? null : null,
+    ...(restart ? { restart } : {}),
     ...(worker ? { queued: { ...(worker.queue_unknown ? { unknown: true } : {}),
       ...(["antigravity", "grok"].includes(worker.harness) ? { idle_only: true } : {}), count: worker.queued_inputs, oldest_at: worker.oldest_queued_at ?? null } } : {})
   };
@@ -244,17 +296,21 @@ function unlinkedWorkerStatus(worker: ServerWorkerStatus, daemonRunning: boolean
   return { actual_state, running, hold_reason, status_label };
 }
 
-function roomAgents(read: GetRoomStateResult, workerByAgent: ReadonlyMap<string, RoutedWorker | null>): PortalAgent[] {
+function roomAgents(read: GetRoomStateResult, workerByAgent: ReadonlyMap<string, RoutedWorker | null>, now: Date): PortalAgent[] {
   const agents = new Map<string, PortalAgent>();
   for (const member of read.members) {
-    if (!human(member)) agents.set(member.agent_id, agentView(member, read.room.owner, workerByAgent.get(member.agent_id) ?? undefined));
+    if (!human(member)) agents.set(member.agent_id, agentView(member, read.room.owner, workerByAgent.get(member.agent_id) ?? undefined, now));
   }
   for (const member of read.lost_members ?? []) {
     if (member.agent_id.startsWith("human:") || agents.has(member.agent_id)) continue;
     const worker = workerByAgent.get(member.agent_id) ?? undefined;
+    const restart = restartView(false, worker, now);
+    const restarting = Boolean(restart && !restart.overdue);
     agents.set(member.agent_id, {
-      id: member.agent_id, harness: member.harness_name, state: "lost", hold: holdView(worker),
-      worker_id: worker?.worker_id ?? null, doing: null, since: member.lost_at
+      id: member.agent_id, harness: member.harness_name, state: restarting ? "restarting" : "lost", hold: holdView(worker),
+      worker_id: worker?.worker_id ?? null, doing: restart ? restartDoing(restart) : null,
+      since: restarting ? restart!.since : member.lost_at,
+      ...(restart ? { restart } : {})
     });
   }
   return [...agents.values()].sort((left, right) => left.id.localeCompare(right.id));
@@ -364,6 +420,35 @@ function pairRoomWorkersBidirectionally(
   return { workerByAgent, ambiguousAgents };
 }
 
+/**
+ * A member whose worker is restarting has no live process to pair by pid: the old one is gone
+ * and the new one has not joined. It is linked by its harness session instead, which a same-session
+ * restart keeps. Only one worker and one member may match, so a link is never guessed.
+ */
+function linkRestartingWorkers(records: readonly ServerWorkerStatus[], members: readonly RoomMember[],
+  workerByAgent: Map<string, RoutedWorker>, ambiguousAgents: ReadonlySet<string>,
+  routedByWorkerId: ReadonlyMap<string, RoutedWorker>, localHost: string): void {
+  const paired = new Set([...workerByAgent.values()].map(worker => worker.worker_id));
+  const links = new Map<string, string[]>();
+  for (const member of members) {
+    if (human(member) || workerByAgent.has(member.agent_id) || ambiguousAgents.has(member.agent_id) ||
+        member.process_liveness === "alive" || member.harness_host_id !== localHost || !member.harness_session_id) continue;
+    const harness = normalizeHarness(member.harness_name);
+    const candidates = records.filter(worker => !worker.keeper && !paired.has(worker.worker_id) && worker.desired === "running" &&
+      worker.generation?.session_id && normalizeHarness(worker.harness) === harness &&
+      `harness:${worker.generation.session_id}` === member.harness_session_id &&
+      (worker.restart_pending || worker.generation.ended_at === null));
+    if (candidates.length !== 1) continue;
+    const agents = links.get(candidates[0]!.worker_id) ?? [];
+    agents.push(member.agent_id);
+    links.set(candidates[0]!.worker_id, agents);
+  }
+  for (const [workerId, agents] of links) {
+    const routed = routedByWorkerId.get(workerId);
+    if (routed && agents.length === 1) workerByAgent.set(agents[0]!, routed);
+  }
+}
+
 function buildRoomData(service: TalkingStickService, server: ServerSnapshot, availability: InviteAvailability, now: Date) {
   const roster = service.listRooms({ read_only: true }).rooms.map(room => ({
     ...service.getRoomState({ room_id: room.room_id, read_only: true }),
@@ -406,7 +491,8 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
       }
     }
     const { workerByAgent: roomWorkerMap, ambiguousAgents } = pairRoomWorkersBidirectionally(candidateWorkers, read.members, routedByWorkerId, localHost);
-    const agents = roomAgents(read, roomWorkerMap);
+    linkRestartingWorkers(candidateWorkers, read.members, roomWorkerMap, ambiguousAgents, routedByWorkerId, localHost);
+    const agents = roomAgents(read, roomWorkerMap, now);
     const roomWorkers = routed.filter(worker => worker.room_id === room.room_id);
     const foreignHosted = foreignWorkerRecords !== null
       ? resolveForeignHostedMembers(service.inspectForeignHostedCandidates(room.room_id), foreignWorkerRecords, room.canonical_path, resolve)

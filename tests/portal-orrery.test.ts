@@ -12743,3 +12743,33 @@ test("G59 PR-C adversarial guards: sole-goal SSE add/replace keeps G1 draft, res
     expect(t.body.value).toBe("Keep during expand");
   }
 });
+
+test("a restarting member shows one Restarting status in its row and orb; a stalled restart says so instead of Disconnected", async () => {
+  const base = fixtureSnapshot();
+  const since = new Date(Date.now() - 12_000).toISOString();
+  const agent = (id: string, extra: Record<string, unknown>) => ({ id, harness: "codex", display_name: id, hold: null,
+    worker_id: "w-" + id, doing: null, since: null, ...extra });
+  const room = {
+    ...base.rooms[0]!, id: "room-restart", name: "room-restart", state: "open",
+    agents: [
+      agent("restarting1", { state: "restarting", doing: "Restarting · starting", since,
+        restart: { phase: "starting", since, overdue: false } }),
+      agent("stalled1", { state: "lost", doing: "Restart stalled while rejoining the room", since,
+        restart: { phase: "rejoining", since, overdue: true } }),
+      agent("lost1", { state: "lost", since })
+    ],
+    counts: { agents: 3, working: 0, held: 0, stale: 0, folder_missing: 0, lost: 2, open_goals: 0, open_blockers: 0 }
+  };
+  const t = await loadTheme({ width: 1360,
+    snapshot: { ...base, needs: [], rooms: [room], keepers: [] } as unknown as ReturnType<typeof fixtureSnapshot> });
+  await t.click(t.byKey("room:room-restart")!);
+  const orb = t.byKey("member:restarting1")!;
+  expect(findAll([orb], hasClass("ring-restarting"))).toHaveLength(1);
+  expect(orb.attributes.get("aria-label")).toMatch(/restarting \d+s/);
+  await t.click(t.byKey("tab-members")!);
+  const rowState = (id: string) => findAll([t.byKey("row:" + id)!], hasClass("row-state")).map(n => n.textContent).join(" ");
+  expect(rowState("restarting1")).toContain("Restarting · starting");
+  expect(findAll([t.byKey("row:restarting1")!], hasClass("dot-restarting"))).toHaveLength(1);
+  expect(rowState("stalled1")).toBe("Restart stalled while rejoining the room");
+  expect(rowState("lost1")).toBe("Disconnected");
+});
