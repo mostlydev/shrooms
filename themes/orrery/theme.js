@@ -12,7 +12,7 @@
   "use strict";
 
   // ── Constants ─────────────────────────────────────────────────────────
-  var KNOWN_AGENT_STATES = { working: true, idle: true, stick: true, held: true, lost: true };
+  var KNOWN_AGENT_STATES = { working: true, idle: true, stick: true, held: true, lost: true, restarting: true };
   var KNOWN_ROOM_STATES = { open: true, down: true, moving: true };
   // A distinct silhouette for each kind. Color is secondary to shape.
   var NEED_KINDS = {
@@ -8237,7 +8237,7 @@
   }
 
   function memberOrbStateText(agent, state) {
-    if ((state === "working" || state === "lost" || (state === "stick" && str(agent && agent.doing))) && agent.since) {
+    if ((state === "working" || state === "lost" || state === "restarting" || (state === "stick" && str(agent && agent.doing))) && agent.since) {
       var age = ago(agent.since);
       if (age) return state + " " + age;
     }
@@ -8247,6 +8247,7 @@
   function memberActivityKind(agent, state) {
     if (state === "held") return "held";
     if (state === "lost") return "lost";
+    if (state === "restarting") return "restarting";
     if (state === "unknown") return "unknown";
     var doing = str(agent && agent.doing);
     if (state === "working" || (state === "stick" && doing)) {
@@ -8278,6 +8279,9 @@
     } else if (kind === "lost") {
       svg.appendChild(svgEl("circle", { cx: 8, cy: 8, r: 4.8 }));
       svg.appendChild(svgEl("path", { d: "M4.6 11.4l6.8-6.8" }));
+    } else if (kind === "restarting") {
+      svg.appendChild(svgEl("path", { d: "M12.6 8a4.6 4.6 0 1 1-1.4-3.3" }));
+      svg.appendChild(svgEl("path", { d: "M11.6 2.4v2.6H9" }));
     } else if (kind === "unknown") {
       svg.appendChild(svgEl("path", { d: "M6.1 6.1a2 2 0 1 1 3.1 1.7c-.8.5-1.2 1-1.2 1.9" }));
       svg.appendChild(svgEl("circle", { cx: 8, cy: 12.2, r: 0.7 }));
@@ -8288,7 +8292,7 @@
   }
 
   function memberOrbCompactStateText(agent, state) {
-    if ((state === "working" || state === "lost" || (state === "stick" && str(agent && agent.doing))) && agent.since) {
+    if ((state === "working" || state === "lost" || state === "restarting" || (state === "stick" && str(agent && agent.doing))) && agent.since) {
       var age = ago(agent.since);
       if (age) return age;
     }
@@ -11583,6 +11587,11 @@
     return doing;
   }
 
+  // A restart that ran past its recovery window: the member's own state shows, with this as the reason.
+  function stalledRestartLine(agent) {
+    return agent && agent.restart && agent.restart.overdue ? str(agent.doing) : "";
+  }
+
   function focusSignature(area, room, keeper, add) {
     return JSON.stringify([
       area.x, area.y, area.w, area.h,
@@ -12834,6 +12843,7 @@
     }
     if (agent.pairing === "unlinked") return "Unlinked";
     if (agentState(agent) === "lost") return "Disconnected";
+    if (agentState(agent) === "restarting") return "Restarting";
     return "Model unavailable";
   }
 
@@ -12861,7 +12871,7 @@
       var activity = !hold && memberLine(agent);
       var queued = queuedOf(agent);
       var statusSub = state === "lost"
-        ? "Disconnected"
+        ? (stalledRestartLine(agent) || "Disconnected")
         : hold
           ? (memberLine(agent) || memberOrbStateText(agent, state))
           : (activity || memberOrbStateText(agent, state));

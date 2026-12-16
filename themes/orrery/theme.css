@@ -1032,6 +1032,8 @@ button.core-keeper.is-clickable .orbit-mark::after { width: 4px; height: 4px; }
 .ring-folder-missing { stroke: var(--blocker); stroke-width: 3.2; stroke-dasharray: 9 5; }
 .ring-stale { stroke: var(--held); stroke-width: 1.2; stroke-dasharray: 2 3; }
 .ring-lost { stroke: var(--lost); stroke-width: 2; stroke-dasharray: 4 5; stroke-linecap: round; }
+/* A restart in progress: one calm, moving ring instead of the old generation's lost or held alarm. */
+.ring-restarting { stroke: var(--accent); stroke-width: 2; stroke-dasharray: 10 6; stroke-linecap: round; }
 .ring-unknown { stroke: var(--lost); stroke-width: 2; stroke-dasharray: 1.5 4.5; stroke-linecap: round; }
 
 .member-label {
@@ -1759,6 +1761,7 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
 .dot-held { background: var(--held); }
 .dot-held.is-folder-missing { background: var(--blocker); }
 .dot-lost { background: transparent; border: 1.5px dashed var(--lost); }
+.dot-restarting { background: transparent; border: 1.5px dashed var(--accent); }
 .dot-unknown { background: transparent; border: 1.5px dotted var(--lost); }
 
 .row-name { font-size: 13.5px; font-weight: 500; flex-shrink: 0; }
