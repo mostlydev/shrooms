@@ -8572,6 +8572,14 @@
     }) || null;
   }
 
+  // Server preview reasons the popover can act on get a next step instead of the bare label.
+  function actionableModelPlanReason(reason) {
+    var text = str(reason);
+    if (text === "Pending model change") return "A model change is already pending. Cancel it above before choosing another.";
+    if (text === "Already applied") return "Already applied. That choice is the current model.";
+    return text;
+  }
+
   function submitModelPlanInline(state, target, edit, undoEdit) {
     if (!target || !target.workerId || !target.model || !target.model.fence) return;
     if (state.pending) return;
@@ -8606,7 +8614,7 @@
       if (!plan.confirmation) {
         state.pending = false;
         state.note = "";
-        state.error = (row && row.reason) ? str(row.reason) : "No eligible change to apply.";
+        state.error = (row && row.reason) ? actionableModelPlanReason(row.reason) : "No eligible change to apply.";
         render();
         return;
       }
@@ -8629,6 +8637,8 @@
           var timingLabel = row && row.timing === "when_idle" ? "when idle" : "next turn";
           var isApplied = receipt.status === "applied";
           state.note = isApplied ? "Applied." : ("Queued (" + timingLabel + ").");
+          // A queued note stays until this request shows up and then settles (see renderModelPopover).
+          state.noteChangeStatus = isApplied ? null : { requestId: receipt.id || appliedConfirmation, seen: false };
           var desc = edit.effort !== undefined
             ? target.label + " · effort " + (edit.effort === null ? "default" : str(edit.effort)) + (isApplied ? " (applied)" : " (queued · " + timingLabel + ")")
             : target.label + " · " + (edit.model === null ? "default" : choiceDisplayLabel(target.model, str(edit.model))) + (isApplied ? " (applied)" : " (queued · " + timingLabel + ")");
@@ -8754,7 +8764,8 @@
     emptyEl: null,
     confirmEntry: null,
     noteEl: null,
-    errorEl: null
+    errorEl: null,
+    feedbackSig: ""
   };
 
   function clearModelPopoverState() {
@@ -8790,6 +8801,7 @@
     modelPopoverState.emptyEl = null;
     modelPopoverState.noteEl = null;
     modelPopoverState.errorEl = null;
+    modelPopoverState.feedbackSig = "";
     if (modelPopoverEl) modelPopoverEl.textContent = "";
   }
 
@@ -8915,6 +8927,13 @@
     if (!opts.roomId && opts.alias) {
       var initKeeper = data.keepers.get(opts.alias) || null;
       initialInbox = initKeeper ? str(initKeeper.inbox) : "";
+    }
+    // A note or error from an earlier visit is stale; an in-flight request keeps its own.
+    var openState = ui.modelViews.get("worker:" + opts.workerId);
+    if (openState && !openState.pending) {
+      openState.note = "";
+      openState.error = "";
+      openState.noteChangeStatus = null;
     }
     ui.modelPopover = {
       workerId: opts.workerId,
@@ -9073,10 +9092,32 @@
     var change = model.change || null;
     var nextTurnTimingKind = modelTimingKindOf(model);
 
+    // A queued note from this popover stays until its change settles, then the status row takes over.
+    // Its own request reaching a terminal status settles it, even if no queued frame was ever seen.
+    // A snapshot that has not caught up yet (no change, or another request) keeps the note, unless
+    // this request was already seen pending and has since been cleared or replaced.
+    var noteWatch = state.noteChangeStatus;
+    if (noteWatch && !state.pending) {
+      var watchedChange = change && str(change.request_id) === noteWatch.requestId ? change : null;
+      var watchedPending = Boolean(watchedChange && (watchedChange.status === "queued" || watchedChange.status === "applying"));
+      if (watchedPending) noteWatch.seen = true;
+      else if (watchedChange || noteWatch.seen) {
+        state.note = "";
+        state.noteChangeStatus = null;
+      }
+    }
+
     if (change) {
-      var targetLabel = change.requested_model ? str(change.requested_model) : "default";
+      var statusMeta = catalogMetaOf(model);
+      // With a live catalog, name the choice by its label and the catalog's own timing; a busy
+      // when-idle harness queues rather than "applying now".
+      var targetLabel = change.requested_model
+        ? (statusMeta ? choiceDisplayLabel(model, str(change.requested_model)) : str(change.requested_model))
+        : "default";
+      var pendingTiming = statusMeta && statusMeta.timing === "when_idle" ? "when idle"
+        : nextTurnTimingKind === "now" ? "applying now" : nextTurnTimingKind === "next_start" ? "next start" : "next turn";
       var statusText = change.status === "queued"
-        ? "Pending: " + targetLabel + " (" + (nextTurnTimingKind === "now" ? "applying now" : nextTurnTimingKind === "next_start" ? "next start" : "next turn") + ")"
+        ? "Pending: " + targetLabel + " (" + pendingTiming + ")"
         : change.status === "applying" ? "Applying: " + targetLabel
         : change.status === "applied" ? "Applied: " + targetLabel
         : "Failed: " + (str(change.error) || "could not switch to " + targetLabel);
@@ -9248,6 +9289,14 @@
     }
 
     var currentChoiceValue = selectSingleCurrentChoiceValue(model);
+    // The choice a queued or applying change targets; an effort-only plan targets no new choice.
+    var pendingChoiceValue = null;
+    var pendingChoiceTag = "";
+    if (change && (change.status === "queued" || change.status === "applying") &&
+        !(change.plan && change.plan.model_omitted)) {
+      pendingChoiceValue = change.requested_model ? str(change.requested_model) : MODEL_DEFAULT_VALUE;
+      pendingChoiceTag = change.status === "applying" ? "Applying" : "Queued";
+    }
     var options = [];
     if (currentDefault) {
       options.push({
@@ -9292,11 +9341,13 @@
         btn.setAttribute("role", "menuitemradio");
         var labelSpan = el("span", "model-pop-choice-label", opt.label);
         var tagSpan = el("span", "model-pop-choice-tag", "✓");
+        var pendingSpan = el("span", "model-pop-choice-pending", "");
         btn.appendChild(labelSpan);
         entry = {
           node: btn,
           labelEl: labelSpan,
           tagEl: tagSpan,
+          pendingEl: pendingSpan,
           key: key,
           active: true,
           ctx: {
@@ -9355,6 +9406,11 @@
           var liveTiming = modelTimingKindOf(liveModel);
           var directMode = liveModes.find(function (m) { return m.mode === "next_turn" && m.enabled && !m.requires_confirmation; }) || null;
           var fallbackMode = liveModes.find(function (m) { return m.enabled; }) || null;
+          var nextTurnMode = liveModes.find(function (m) { return m.mode === "next_turn"; }) || null;
+          // A confirmed plan queues for the next turn even while the worker is busy, where the
+          // legacy next_turn mode is disabled. Restart and confirmation paths stay on the legacy flow.
+          var planEligible = canUseModelPlanActions(liveModel) && liveAppliesLive && liveTiming !== "next_start" &&
+            !(nextTurnMode && nextTurnMode.requires_confirmation);
           liveState.selectedModel = val;
           liveState.userTouchedModel = true;
           liveState.selectedWorkerId = live.workerId;
@@ -9363,15 +9419,36 @@
           liveState.selectedResolvedModel = liveResolved;
           liveState.error = "";
           liveState.note = "";
+          liveState.noteChangeStatus = null;
+          var modelArg = val === MODEL_DEFAULT_VALUE ? null : val;
+          if (planEligible && (directMode || !fallbackMode)) {
+            liveState.mode = "next_turn";
+            liveState.confirmation = null;
+            var prevModelVal = liveModel.configured !== undefined ? liveModel.configured : (liveModel.thread_source === "observed" ? liveModel.thread : null);
+            var planEdit = { model: modelArg };
+            var undoEdit = prevModelVal !== undefined ? { model: prevModelVal } : null;
+            // A compound choice (base model + effort) must name both axes.
+            var picked = val === MODEL_DEFAULT_VALUE ? null
+              : list(liveModel.choices).find(function (c) { return str(c.id) === val; }) || null;
+            if (picked && picked.base_model && picked.effort) {
+              planEdit.effort = str(picked.effort);
+              // Undo must restore both prior axes exactly, or it is not an undo. Only a saved model pin
+              // plus a saved effort pin round-trips: the planner refuses a compound effort reset, and
+              // pinning the observed effort would not restore an unpinned default. Otherwise no Undo.
+              var prevModelPin = liveModel.configured;
+              var prevEffortPin = liveModel.configured_effort;
+              if (typeof prevModelPin === "string" && prevModelPin && typeof prevEffortPin === "string" && prevEffortPin) {
+                undoEdit = { model: prevModelPin, effort: prevEffortPin };
+              } else {
+                undoEdit = null;
+              }
+            }
+            submitModelPlanInline(liveState, live, planEdit, undoEdit);
+            return;
+          }
           if (directMode) {
             liveState.mode = directMode.mode;
             liveState.confirmation = null;
-            var modelArg = val === MODEL_DEFAULT_VALUE ? null : val;
-            if (canUseModelPlanActions(liveModel)) {
-              var prevModelVal = liveModel.configured !== undefined ? liveModel.configured : (liveModel.thread_source === "observed" ? liveModel.thread : null);
-              submitModelPlanInline(liveState, live, { model: modelArg }, prevModelVal !== undefined ? { model: prevModelVal } : null);
-              return;
-            }
             submitModelChange(liveState, "model-pop:" + live.workerId, live.workerId, live.roomId, liveFence, modelArg, directMode.mode, false, liveTiming);
             return;
           }
@@ -9391,7 +9468,9 @@
             renderModelPopover();
             focusKey("model-pop:" + live.workerId + ":confirm");
           } else {
-            liveState.error = "No switch mode is currently available for that model.";
+            var firstModeReason = (liveModes.find(function (m) { return m && m.reason; }) || {}).reason;
+            liveState.error = str((nextTurnMode && nextTurnMode.reason) || firstModeReason) ||
+              "No switch mode is currently available for that model.";
             renderModelPopover();
           }
         });
@@ -9405,12 +9484,17 @@
       entry.ctx.renderedAppliesLive = modelChoiceAppliesLive(model, opt.value);
       entry.ctx.renderedVariant = modelChoiceVariant(model, opt.value);
       entry.ctx.renderedDefault = currentDefault;
-      var cls = "model-pop-choice" + (opt.isCurrent ? " is-current" : "");
+      var isPendingChoice = pendingChoiceValue !== null && opt.value === pendingChoiceValue;
+      var cls = "model-pop-choice" + (opt.isCurrent ? " is-current" : "") + (isPendingChoice ? " is-pending" : "");
       if (entry.node.className !== cls) entry.node.className = cls;
       entry.node.disabled = state.pending || Boolean(writeBlockedReason);
       setNodeAttrIfChanged(entry.node, "aria-checked", opt.isCurrent ? "true" : "false");
       setNodeTextIfChanged(entry.labelEl, opt.label);
-      reconcileChildren(entry.node, opt.isCurrent ? [entry.labelEl, entry.tagEl] : [entry.labelEl]);
+      setNodeTextIfChanged(entry.pendingEl, isPendingChoice ? pendingChoiceTag : "");
+      var choiceChildren = [entry.labelEl];
+      if (isPendingChoice) choiceChildren.push(entry.pendingEl);
+      if (opt.isCurrent) choiceChildren.push(entry.tagEl);
+      reconcileChildren(entry.node, choiceChildren);
       keep(entry.node, key);
       desiredChoiceNodes.push(entry.node);
     });
@@ -9422,6 +9506,9 @@
       }
     });
     reconcileChildren(modelPopoverState.listEl, desiredChoiceNodes);
+    // Feedback (error, note, confirmation) is inserted here, above the choices and settings, so it
+    // stays inside the popover's scroll window.
+    var feedbackAt = desiredChildren.length;
     desiredChildren.push(modelPopoverState.listEl);
 
     // Dynamic catalog setting descriptors: ordered -> release-to-commit slider, choice -> menu, unknown/non-writable -> read-only.
@@ -9582,6 +9669,7 @@
       desiredChildren.push(modelPopoverState.timingCapEl);
     }
 
+    var confirmNode = null;
     if (state.confirmation && state.confirmation.workerId === workerId) {
       var confirmModes = modelEffectiveModes(model, state.confirmation.selectedModel);
       var confirmModeObj = confirmModes.find(function (m) { return m.mode === state.confirmation.mode; }) || null;
@@ -9666,25 +9754,34 @@
       confirmEntry.confirmBtn.disabled = state.pending;
       keep(confirmEntry.confirmBtn, "model-pop:" + workerId + ":confirm");
       keep(confirmEntry.cancelBtn, "model-pop:" + workerId + ":cancel-confirm");
-      desiredChildren.push(confirmEntry.node);
+      var confirmNode = confirmEntry.node;
     } else if (modelPopoverState.confirmEntry) {
       modelPopoverState.confirmEntry.active = false;
       modelPopoverState.confirmEntry = null;
     }
 
-    if (state.note) {
-      if (!modelPopoverState.noteEl) modelPopoverState.noteEl = el("p", "detail-line model-muted", state.note);
-      else setNodeTextIfChanged(modelPopoverState.noteEl, state.note);
-      desiredChildren.push(modelPopoverState.noteEl);
-    }
+    var feedbackNodes = [];
     if (state.error) {
-      if (!modelPopoverState.errorEl) modelPopoverState.errorEl = el("p", "reason", state.error);
+      if (!modelPopoverState.errorEl) modelPopoverState.errorEl = el("p", "reason model-pop-feedback", state.error);
       else setNodeTextIfChanged(modelPopoverState.errorEl, state.error);
-      desiredChildren.push(modelPopoverState.errorEl);
+      modelPopoverState.errorEl.setAttribute("role", "alert");
+      feedbackNodes.push(modelPopoverState.errorEl);
     }
+    if (state.note) {
+      if (!modelPopoverState.noteEl) modelPopoverState.noteEl = el("p", "detail-line model-muted model-pop-feedback", state.note);
+      else setNodeTextIfChanged(modelPopoverState.noteEl, state.note);
+      modelPopoverState.noteEl.setAttribute("role", "status");
+      feedbackNodes.push(modelPopoverState.noteEl);
+    }
+    if (confirmNode) feedbackNodes.push(confirmNode);
+    desiredChildren.splice.apply(desiredChildren, [feedbackAt, 0].concat(feedbackNodes));
 
     reconcileChildren(modelPopoverEl, desiredChildren);
-    modelPopoverEl.scrollTop = savedScroll;
+    // New feedback scrolls the popover back to the top so it is seen; otherwise keep the user's place.
+    var feedbackSig = [state.error, state.note, confirmNode ? "confirm" : ""].join("\u0000");
+    var freshFeedback = feedbackNodes.length > 0 && feedbackSig !== modelPopoverState.feedbackSig;
+    modelPopoverState.feedbackSig = feedbackSig;
+    modelPopoverEl.scrollTop = freshFeedback ? 0 : savedScroll;
     positionModelPopover();
   }
 
@@ -12161,6 +12258,7 @@
         confirmation: null,
         pending: false,
         note: "",
+        noteChangeStatus: null,
         error: ""
       };
       ui.modelViews.set(key, current);
