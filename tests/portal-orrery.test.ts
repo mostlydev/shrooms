@@ -1748,9 +1748,14 @@ test("a room message answer without an event sequence is not taken as posted", a
   t.type("Is this in the room?");
   await t.submit();
   await t.answer({ ok: true, result: { delivery_status: "delivered" }, request_id: "u-1" });
-  expect(t.body.value).toBe("Is this in the room?");
+  expect(t.body.value).toBe("");
   expect(t.dom.byId.get("compose-reason")!._text).toBe("Not confirmed: check the room before sending again");
   expect(t.dom.byId.get("compose-send")!._text).toBe("Send");
+  const pending = findAll([t.byKey("room-messages")!], hasClass("is-compose-pending"));
+  expect(pending).toHaveLength(1);
+  expect(pending[0]!.textContent).toContain("Check conversation");
+  await t.click(findAll([pending[0]!], (n) => n.tag === "button" && n._text === "Restore")[0]!);
+  expect(t.body.value).toBe("Is this in the room?");
   // What happened to a message is said by the compose box, not by the needs dock.
   expect(t.dom.byId.get("needs-reason")!._text).toBe("");
 });
@@ -12909,4 +12914,27 @@ test("single room transcript row per send: event-before-response, response-befor
   expect(pendingRows()).toHaveLength(0);
   expect(t.body.value).toBe("Draft after missing seq");
   expect(msgRows().filter((m) => m.textContent.includes("Missing seq then persisted"))).toHaveLength(1);
+
+  // 7. Missing event_seq with an EMPTY composer MUST NOT auto-restore or drop correlationId;
+  //    keeps inline Check conversation / Restore / Dismiss with empty composer until matching SSE arrives!
+  t.type("");
+  t.type("Empty composer missing seq");
+  await t.submit();
+  const reqEmptyNoSeq = reqIdOfCall(9);
+  expect(t.body.value).toBe("");
+  await answer({ ok: true, result: { delivery_status: "delivered" }, request_id: reqEmptyNoSeq });
+  expect(t.body.value).toBe("");
+  expect(pendingRows()).toHaveLength(1);
+  expect(pendingRows()[0]!.textContent).toContain("Check conversation");
+  expect(findAll([pendingRows()[0]!], (n) => n.tag === "button" && n._text === "Restore")).toHaveLength(1);
+  expect(findAll([pendingRows()[0]!], (n) => n.tag === "button" && n._text === "Dismiss")).toHaveLength(1);
+  expect(findAll([pendingRows()[0]!], (n) => n.tag === "button" && (n._text === "Retry" || n._text === "Try again"))).toHaveLength(0);
+  // Matching SSE event removes the inline Check conversation row and leaves the empty composer untouched!
+  await t.pushFrame("message", {
+    room_id: "room-a",
+    message: { ...fixtureMessages()[0]!, seq: 708, from: "human:wojtek", body: "Empty composer missing seq", client_request_id: reqEmptyNoSeq },
+  });
+  expect(pendingRows()).toHaveLength(0);
+  expect(t.body.value).toBe("");
+  expect(msgRows().filter((m) => m.textContent.includes("Empty composer missing seq"))).toHaveLength(1);
 });

@@ -14786,13 +14786,15 @@
           }
           if (outcome.uncertain) {
             // Unconfirmed outcome (held keeper delivery or missing room event_seq): never claim "Not sent" or offer fresh-ID Retry.
+            // For room sends, keep the inline Check conversation row and immutable correlationId so a late matching SSE event reconciles it
+            // without auto-restoring the text into an empty composer (which could invite a duplicate fresh-ID send).
             entry.status = "expired";
             entry.requestId = null;
             entry.reason = outcome.note;
-            if (restoreComposeSendDraft(entry)) {
+            if (!isRoomSend && restoreComposeSendDraft(entry)) {
               removeComposeSend(entry.sendId);
-              ui.viewNotes.set(entry.view, { text: outcome.note, passing: false });
             }
+            ui.viewNotes.set(entry.view, { text: outcome.note, passing: false });
             return;
           }
           // Definitive refusal inside accepted response (e.g. keeper delivery_status === "refused").
