@@ -13484,7 +13484,8 @@
     ui.composeSends = ui.composeSends.filter(function (entry) {
       if (!isInlineRoomComposeSend(entry) || entry.roomId !== roomId) return true;
       if (typeof entry.confirmedSeq === "number" && serverSeqs.has(entry.confirmedSeq)) return false;
-      if (entry.requestId && serverReqIds.has(entry.requestId)) return false;
+      var corrId = entry.correlationId || entry.requestId;
+      if (corrId && serverReqIds.has(corrId)) return false;
       return true;
     });
   }
@@ -14729,7 +14730,10 @@
     entry.status = "sending";
     entry.reason = "";
     var isRoomSend = isInlineRoomComposeSend(entry);
-    if (retryRequestId) entry.requestId = retryRequestId;
+    if (retryRequestId) {
+      entry.requestId = retryRequestId;
+      if (!entry.correlationId) entry.correlationId = retryRequestId;
+    }
     var existingNote = ui.viewNotes.get(entry.view);
     if (existingNote && existingNote.passing) ui.viewNotes.delete(entry.view);
     if (isRoomSend && ui.roomId === entry.roomId && ui.roomThread?.roomId === entry.roomId) {
@@ -14740,7 +14744,11 @@
     if (retryRequestId) options.requestId = retryRequestId;
     if (isRoomSend) {
       options.onRequestId = function (issuedId) {
-        if (issuedId) entry.requestId = str(issuedId);
+        if (issuedId) {
+          var idStr = str(issuedId);
+          entry.requestId = idStr;
+          entry.correlationId = idStr;
+        }
       };
     }
     Promise.resolve()
@@ -14748,6 +14756,9 @@
       .then(function (answer) {
         entry.inFlight = false;
         answer = answer || {};
+        if (isRoomSend && answer.request_id && !entry.correlationId) {
+          entry.correlationId = str(answer.request_id);
+        }
         if (isRoomSend) reconcileRoomComposeSends(entry.roomId);
         if (!findComposeSend(entry.sendId)) return;
         var why = str(answer.message) || str(answer.code) || "no answer";

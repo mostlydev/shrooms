@@ -12868,4 +12868,45 @@ test("single room transcript row per send: event-before-response, response-befor
   expect(t.body.value).toBe("Newer draft must survive");
   expect(msgRows().filter((m) => m.textContent.includes("Ambiguous send"))).toHaveLength(1);
   await answer({ ok: true, result: { event_seq: 705, delivery_status: "delivered" }, request_id: reqAmb });
+
+  // 5. Delayed persistence after retry_expired keeps immutable correlationId (never loses exact match key) while disallowing retry!
+  t.type("");
+  t.type("Expired then persisted");
+  await t.submit();
+  const reqExp = reqIdOfCall(6);
+  t.type("Draft after expiry");
+  await answer({ ok: false, code: "unreachable", message: "Lost link", request_id: reqExp, retry: true });
+  const tryExpBtn = findAll([pendingRows()[0]!], (n) => n.tag === "button" && n._text === "Try again")[0]!;
+  await t.click(tryExpBtn);
+  expect(reqIdOfCall(7)).toBe(reqExp);
+  await answer({ ok: false, code: "retry_expired", message: "Expired", request_id: reqExp });
+  expect(pendingRows()).toHaveLength(1);
+  expect(pendingRows()[0]!.textContent).toContain("Check conversation");
+  expect(findAll([pendingRows()[0]!], (n) => n.tag === "button" && (n._text === "Retry" || n._text === "Try again"))).toHaveLength(0);
+  // Original persisted SSE event finally arrives -> reconciles by immutable correlationId, removes Check conversation row, preserves newer draft!
+  await t.pushFrame("message", {
+    room_id: "room-a",
+    message: { ...fixtureMessages()[0]!, seq: 706, from: "human:wojtek", body: "Expired then persisted", client_request_id: reqExp },
+  });
+  expect(pendingRows()).toHaveLength(0);
+  expect(t.body.value).toBe("Draft after expiry");
+  expect(msgRows().filter((m) => m.textContent.includes("Expired then persisted"))).toHaveLength(1);
+
+  // 6. Delayed persistence after unconfirmable ok:true response (missing event_seq) reconciles by immutable correlationId!
+  t.type("");
+  t.type("Missing seq then persisted");
+  await t.submit();
+  const reqNoSeq = reqIdOfCall(8);
+  t.type("Draft after missing seq");
+  await answer({ ok: true, result: { delivery_status: "delivered" }, request_id: reqNoSeq });
+  expect(pendingRows()).toHaveLength(1);
+  expect(pendingRows()[0]!.textContent).toContain("Check conversation");
+  expect(findAll([pendingRows()[0]!], (n) => n.tag === "button" && (n._text === "Retry" || n._text === "Try again"))).toHaveLength(0);
+  await t.pushFrame("message", {
+    room_id: "room-a",
+    message: { ...fixtureMessages()[0]!, seq: 707, from: "human:wojtek", body: "Missing seq then persisted", client_request_id: reqNoSeq },
+  });
+  expect(pendingRows()).toHaveLength(0);
+  expect(t.body.value).toBe("Draft after missing seq");
+  expect(msgRows().filter((m) => m.textContent.includes("Missing seq then persisted"))).toHaveLength(1);
 });
