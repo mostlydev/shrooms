@@ -351,11 +351,15 @@ export class Server {
     }
     // A daemon crash must not silently lose enrolment between reserving it
     // and writing it, or replay a possibly accepted bootstrap prompt.
+    // Only the latest generation's own bootstrap counts: an accepted restart's
+    // replacement, recorded or not yet (restart_requested_at still on the worker),
+    // never inherits the old generation's unfinished one.
     for (const row of this.store.db.prepare<[], { worker_id: string }>(`SELECT DISTINCT b.worker_id
       FROM bootstrap_sessions b JOIN inputs i ON i.input_id = b.input_id
-      JOIN generations g ON g.worker_id = b.worker_id AND g.session_id = b.session_id
+      JOIN generations g ON g.worker_id = b.worker_id AND g.session_id = b.session_id AND g.generation = i.generation
       JOIN workers w ON w.worker_id = b.worker_id
       WHERE (i.state != 'completed' OR i.turn_outcome != 'success') AND w.fresh_next = 0 AND w.restart_next = 0
+        AND w.restart_requested_at IS NULL
         AND g.generation = (SELECT MAX(generation) FROM generations WHERE worker_id = b.worker_id)`).all()) {
       // A keeper's registration line is safe to send twice, so its next start sends it again.
       if (this.keeperSpec(row.worker_id)) continue;
