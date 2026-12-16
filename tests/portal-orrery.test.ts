@@ -12743,3 +12743,219 @@ test("G59 PR-C adversarial guards: sole-goal SSE add/replace keeps G1 draft, res
     expect(t.body.value).toBe("Keep during expand");
   }
 });
+
+test("G54 Settings per-target catalog recovery: preserves user draft across failure/refresh, avoids red Next turn collision, and explains Pending model change", async () => {
+  const choices = [
+    { id: "gpt-5.4", label: "GPT-5.4", is_default: true, efforts: ["medium", "high"], default_effort: "medium" },
+    { id: "sol-medium", label: "Sol Medium", efforts: ["medium", "high"], default_effort: "medium" },
+  ];
+  const makeModel = (opts: {
+    fence: string;
+    digest: string;
+    refresh_status: "fresh" | "pending" | "failed";
+    refresh_error?: string | null;
+    change?: Record<string, unknown> | null;
+  }) => ({
+    supported: true,
+    fence: opts.fence,
+    default_model: "gpt-5.4",
+    configured: null,
+    configured_effort: null,
+    thread: "gpt-5.4",
+    thread_source: "observed",
+    thread_effort: "medium",
+    thread_effort_source: "observed",
+    choices,
+    modes: [{ mode: "next_turn", enabled: true }],
+    change: opts.change ?? null,
+    catalog: {
+      version: 1,
+      digest: opts.digest,
+      fetched_at: "2026-06-01T12:00:00.000Z",
+      refresh_status: opts.refresh_status,
+      refresh_error: opts.refresh_error ?? null,
+      refresh_mode: "live",
+      timing: "next_turn",
+      reset_model: true,
+      reset_effort: true,
+      settings: [],
+    },
+  });
+
+  const makeSnap = (fluxOpsStatus: "fresh" | "pending" | "failed") => ({
+    ...fixtureSnapshot(),
+    rooms: [
+      {
+        id: "r-ops",
+        name: "flux-ops",
+        path: "/w/flux-ops",
+        agents: [
+          {
+            id: "codex:ops1",
+            name: "ops",
+            harness: "codex",
+            state: "idle",
+            worker_id: "w-ops",
+            model: makeModel({
+              fence: "f-ops-1",
+              digest: "d-ops-1",
+              refresh_status: fluxOpsStatus,
+              refresh_error: fluxOpsStatus === "failed" ? "Reload failed [account/read:timeout]. Showing last known catalog." : null,
+            }),
+            menu: [],
+          },
+        ],
+        goals: [],
+        blockers: [],
+        needs: [],
+        management_menu: [],
+        management_workers: [],
+      },
+      {
+        id: "r-cap",
+        name: "dicom-capacitor",
+        path: "/w/dicom-capacitor",
+        agents: [
+          {
+            id: "codex:cap1",
+            name: "cap",
+            harness: "codex",
+            state: "working",
+            worker_id: "w-cap",
+            model: makeModel({
+              fence: "f-cap-1",
+              digest: "d-cap-1",
+              refresh_status: "fresh",
+              change: {
+                request_id: "req-cap-1",
+                mode: "next_turn",
+                requested_model: "sol-medium",
+                status: "queued",
+              },
+            }),
+            menu: [],
+          },
+        ],
+        goals: [],
+        blockers: [],
+        needs: [],
+        management_menu: [],
+        management_workers: [],
+      },
+      {
+        id: "r-flux",
+        name: "flux",
+        path: "/w/flux",
+        agents: [
+          {
+            id: "codex:flux1",
+            name: "flux",
+            harness: "codex",
+            state: "idle",
+            worker_id: "w-flux",
+            model: makeModel({
+              fence: "f-flux-1",
+              digest: "d-flux-1",
+              refresh_status: "failed",
+              refresh_error: "Reload failed [account/read:timeout]. Showing last known catalog.",
+            }),
+            menu: [],
+          },
+        ],
+        goals: [],
+        blockers: [],
+        needs: [],
+        management_menu: [],
+        management_workers: [],
+      },
+    ],
+    keepers: [],
+    workers: [],
+    needs: [],
+    shared_goals: [],
+  });
+
+  const refreshCalls: string[] = [];
+  const t = await themeWithActions({
+    snapshot: makeSnap("fresh") as unknown as ReturnType<typeof fixtureSnapshot>,
+    width: 1400,
+    actions: () => [
+      { name: "models.preview", confirm: false },
+      { name: "models.apply", confirm: false },
+      { name: "models.refresh", confirm: false },
+      { name: "models.result", confirm: false },
+    ],
+    act: async (name, args) => {
+      if (name === "models.preview") {
+        const a = args as { scope?: { worker?: string } };
+        if (a.scope?.worker === "w-cap") {
+          return {
+            ok: true,
+            result: {
+              confirmation: null,
+              targets: [{ worker_id: "w-cap", blocked: true, reason: "Pending model change" }],
+            },
+          };
+        }
+        return {
+          ok: true,
+          result: {
+            confirmation: "conf-ops-1",
+            targets: [{ worker_id: "w-ops", blocked: false, timing: "next_turn", requires_restart: false }],
+          },
+        };
+      }
+      if (name === "models.refresh") {
+        refreshCalls.push(String((args as { worker_id?: string }).worker_id));
+        return { ok: true, result: { queued: true } };
+      }
+      return { ok: true, result: {} };
+    },
+  });
+
+  // Open Settings grid
+  await t.click(t.byKey("settings-gear")!);
+  const grid = () => findAll(t.roots(), hasClass("settings-grid"))[0]!;
+  const statusForRoom = (roomName: string) => {
+    const rows = findAll([grid()], (n) => n.tag === "tr");
+    const row = rows.find((tr) => {
+      const cells = findAll([tr], (n) => n.tag === "td");
+      return cells[0]?.textContent.trim() === roomName;
+    });
+    if (!row) return null;
+    return findAll([row], hasClass("settings-status"))[0] ?? null;
+  };
+
+  // 1. dicom-capacitor shows clear pending target & timing (not bare idle)
+  expect(statusForRoom("dicom-capacitor")?.textContent).toContain("Pending: Sol Medium (next turn)");
+
+  // 2. flux shows isolated Reload failed [account/read:timeout] + Refresh button
+  expect(statusForRoom("flux")?.textContent).toContain("Catalog failed: Reload failed [account/read:timeout]");
+  expect(t.byKey("settings:refresh:w-flux")).toBeDefined();
+
+  // 3. Stage a draft on flux-ops (Next turn), then simulate its catalog failing mid-session
+  await t.click(t.byKey("settings:cell:room:r-ops:agent:codex:ops1:model")!);
+  await t.click(t.byKey("settings-pop:model:sol-medium")!);
+  expect(statusForRoom("flux-ops")?.textContent).toBe("Next turn");
+
+  // Catalog fails on flux-ops -> must NOT render bare red "Next turn"; must explain failure and keep draft!
+  await t.pushFrame("room", makeSnap("failed").rooms[0]);
+  const failedOpsStatus = statusForRoom("flux-ops")!;
+  expect(failedOpsStatus.classList.contains("is-error")).toBe(true);
+  expect(failedOpsStatus.textContent).toContain("Catalog failed: Reload failed [account/read:timeout]");
+  expect(failedOpsStatus.textContent).toContain("Draft kept (refresh to apply)");
+  expect(failedOpsStatus.textContent).not.toBe("Next turn");
+
+  // Clicking Refresh on flux-ops dispatches models.refresh for w-ops only
+  await t.click(t.byKey("settings:refresh:w-ops")!);
+  expect(refreshCalls).toEqual(["w-ops"]);
+
+  // While pending, shows Refreshing catalog… · Draft kept
+  await t.pushFrame("room", makeSnap("pending").rooms[0]);
+  expect(statusForRoom("flux-ops")?.textContent).toContain("Refreshing catalog… · Draft kept");
+
+  // Once recovered to fresh, the preserved draft is still intact!
+  await t.pushFrame("room", makeSnap("fresh").rooms[0]);
+  expect(statusForRoom("flux-ops")?.textContent).toBe("Next turn");
+  expect(statusForRoom("flux-ops")?.classList.contains("is-error")).toBe(false);
+});

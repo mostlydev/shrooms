@@ -70,6 +70,30 @@ export const HISTORY_PRUNE_BATCHES = 10;
  * announced one by one.
  */
 export const BOOT_DIGEST_MAX_WAIT_MS = 5 * 60_000;
+/** Base cadence for periodic live model catalog refreshes on idle workers. */
+export const CATALOG_REFRESH_INTERVAL_MS = 15 * 60_000;
+/** Deterministic per-worker spread added to periodic catalog refreshes to prevent thundering herds. */
+export const CATALOG_REFRESH_JITTER_MS = 120_000;
+/** Initial retry backoff after a transient catalog refresh failure (e.g. account/read:timeout). */
+export const CATALOG_RETRY_BASE_MS = 30_000;
+/** Maximum retry backoff for transient catalog refresh failures while idle. */
+export const CATALOG_RETRY_MAX_MS = 5 * 60_000;
+/** Small deterministic spread on transient failure retries so failed workers do not retry in lockstep. */
+export const CATALOG_RETRY_JITTER_MS = 15_000;
+/** Maximum simultaneous scheduled background catalog refreshes across the daemon. */
+export const MAX_CONCURRENT_SCHEDULED_CATALOG_REFRESHES = 1;
+/** Maximum total simultaneous catalog refreshes (allowing an explicit operator refresh alongside one scheduled refresh). */
+export const MAX_CONCURRENT_CATALOG_REFRESHES = 2;
+
+function catalogJitterMs(workerId: string, maxMs: number): number {
+  if (maxMs <= 0) return 0;
+  let hash = 2166136261;
+  for (let i = 0; i < workerId.length; i++) {
+    hash ^= workerId.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0) % maxMs;
+}
 
 type PriorGenerationHold = "prior_generation_alive" | "prior_generation_unknown";
 
@@ -238,8 +262,10 @@ export class Server {
   private readonly roomIdleGraceMs: number;
   private readonly queueEpisodes = new Map<string, { generation: number; key: string }>();
   private readonly activeTurn = new Map<string, string>();
-  private readonly catalogLoading = new WeakSet<WorkerHandle>();
+  private readonly catalogLoading = new Set<WorkerHandle>();
   private readonly catalogRetry = new WeakMap<WorkerHandle, number>();
+  private readonly catalogFailureStreak = new WeakMap<WorkerHandle, number>();
+  private scheduledCatalogLoading = 0;
   /** Workers whose last probe could not be read get no input until it reads alive. */
   private readonly probeUnknown = new Set<string>();
   private shuttingDown = false;
@@ -1659,22 +1685,49 @@ export class Server {
         if (reported === "idle" && handle.refreshModelCatalog && worker.model_catalog_json &&
             !this.activeTurn.has(worker.worker_id) && !this.modelSwitching.has(worker.worker_id)) {
           const current = parseWorkerModelCatalog(worker.model_catalog_json);
-          const due = this.catalogRetry.get(handle) ?? Date.parse(current?.fetched_at ?? "") + 15 * 60_000;
-          if (current && !this.catalogLoading.has(handle) &&
-              // Explicit requests clear refresh_error. Sign-in waits recover via the adapter probe.
-              (current.refresh_status === "pending" ? !current.refresh_error : this.now().getTime() >= due)) {
+          const nowMs = this.now().getTime();
+          const baseFetchedMs = Date.parse(current?.fetched_at ?? "");
+          const refreshSpread = catalogJitterMs(worker.worker_id, CATALOG_REFRESH_JITTER_MS);
+          const due = this.catalogRetry.get(handle) ??
+            (Number.isFinite(baseFetchedMs) ? baseFetchedMs + CATALOG_REFRESH_INTERVAL_MS + refreshSpread : 0);
+          // Explicit requests clear refresh_error. Sign-in waits recover via the adapter probe.
+          const explicitRefresh = Boolean(current && current.refresh_status === "pending" && !current.refresh_error);
+          const scheduledDue = Boolean(current && current.refresh_status !== "pending" && nowMs >= due);
+          const canStartRefresh = Boolean(
+            current &&
+            !this.catalogLoading.has(handle) &&
+            this.catalogLoading.size < MAX_CONCURRENT_CATALOG_REFRESHES &&
+            (explicitRefresh || (scheduledDue && this.scheduledCatalogLoading < MAX_CONCURRENT_SCHEDULED_CATALOG_REFRESHES))
+          );
+          if (current && canStartRefresh) {
             this.catalogLoading.add(handle);
-            this.catalogRetry.set(handle, this.now().getTime() + 15 * 60_000);
-            void handle.refreshModelCatalog().catch(error => {
+            if (!explicitRefresh) this.scheduledCatalogLoading++;
+            this.catalogRetry.set(handle, nowMs + CATALOG_REFRESH_INTERVAL_MS + refreshSpread);
+            void handle.refreshModelCatalog().then(() => {
+              this.catalogFailureStreak.delete(handle);
+              this.catalogRetry.set(handle, this.now().getTime() + CATALOG_REFRESH_INTERVAL_MS + refreshSpread);
+            }).catch(error => {
               if (error instanceof CatalogFailure && error.stage === "superseded") return;
               const stage = error instanceof CatalogFailure ? error.diagnostic : "internal";
+              if (stage === "account/read:auth") {
+                this.catalogRetry.set(handle, this.now().getTime() + CATALOG_REFRESH_INTERVAL_MS + refreshSpread);
+              } else {
+                const streak = (this.catalogFailureStreak.get(handle) ?? 0) + 1;
+                this.catalogFailureStreak.set(handle, streak);
+                const backoff = Math.min(CATALOG_RETRY_MAX_MS, CATALOG_RETRY_BASE_MS * Math.pow(2, streak - 1));
+                const retrySpread = catalogJitterMs(worker.worker_id, CATALOG_RETRY_JITTER_MS);
+                this.catalogRetry.set(handle, this.now().getTime() + backoff + retrySpread);
+              }
               if (this.handles.get(worker.worker_id) === handle &&
                   this.store.worker(worker.worker_id)?.model_catalog_json === worker.model_catalog_json) {
                 this.saveCatalog(worker.worker_id, handle, { ...current, refresh_status: "failed",
                   refresh_error: "Reload failed [" + stage + "]. " +
                     (current.models.length ? "Showing last known catalog." : "No cached catalog available.") });
               }
-            }).finally(() => this.catalogLoading.delete(handle));
+            }).finally(() => {
+              this.catalogLoading.delete(handle);
+              if (!explicitRefresh) this.scheduledCatalogLoading = Math.max(0, this.scheduledCatalogLoading - 1);
+            });
           }
         }
         this.recoverMembership(worker, handle);
@@ -2327,6 +2380,13 @@ export class Server {
         }
         if (Object.keys(fields).length) this.store.updateGeneration(workerId, generation, fields);
         if (event.catalog) {
+          if (!event.catalog.refresh_status || event.catalog.refresh_status === "fresh") {
+            this.catalogFailureStreak.delete(handle);
+            this.catalogRetry.set(
+              handle,
+              this.now().getTime() + CATALOG_REFRESH_INTERVAL_MS + catalogJitterMs(workerId, CATALOG_REFRESH_JITTER_MS)
+            );
+          }
           if (handle.catalogRevision) this.saveCatalog(workerId, handle, event.catalog);
           else this.store.updateWorkerModelCatalog(workerId, event.catalog);
         }
