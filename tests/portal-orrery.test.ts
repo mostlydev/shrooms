@@ -10814,7 +10814,7 @@ test("G54 Members model popover: busy workers queue through plans, compound and 
   await t.click(choice("model-y-high"));
   await sleep(20);
   expect(calls[0]!.args.edit).toMatchObject({ model: "model-y-high", effort: "high" });
-  // Its Undo restores both prior axes (observed effort "medium"), so the server accepts it.
+  // Its Undo restores both prior axes exactly: no saved model or effort pin, so both reset.
   calls.length = 0;
   await t.pushFrame("room", room(busyModel({ fence: "fence-busy-4", configured: "model-y-high", thread: "model-y", thread_effort: "high", change: {
     request_id: "c".repeat(64), revision: 2, mode: "next_turn", requested_model: "model-y-high", target_model: "model-y-high",
@@ -10822,14 +10822,32 @@ test("G54 Members model popover: busy workers queue through plans, compound and 
   } })));
   await t.click(t.byKey("portal-toast:undo")!);
   await sleep(20);
-  expect(calls[0]!.args.edit).toMatchObject({ model: null, effort: "medium" });
-  // With no known prior effort, a compound choice offers no Undo at all.
-  calls.length = 0;
-  await t.pushFrame("room", room(busyModel({ fence: "fence-busy-4b", thread_effort: null })));
-  await t.click(choice("model-y-high"));
-  await sleep(20);
-  expect(calls.map(c => c.name)).toEqual(["models.preview", "models.apply"]);
-  expect(t.byKey("portal-toast:undo")).toBeUndefined();
+  expect(calls[0]!.args.edit).toMatchObject({ model: null, effort: null });
+  // A saved effort pin is restored as that pin.
+  const undoAfter = async (fence: string, overrides: Record<string, unknown>) => {
+    calls.length = 0;
+    await t.pushFrame("room", room(busyModel({ fence, ...overrides })));
+    await t.click(choice("model-y-high"));
+    await sleep(20);
+    expect(calls.map(c => c.name)).toEqual(["models.preview", "models.apply"]);
+    const undo = t.byKey("portal-toast:undo");
+    if (!undo) return undefined;
+    calls.length = 0;
+    await t.pushFrame("room", room(busyModel({ fence: fence + "-done", ...overrides, change: {
+      request_id: "c".repeat(64), revision: 2, mode: "next_turn", requested_model: "model-y-high", target_model: "model-y-high",
+      previous_model: null, status: "applied", error: null, plan: { generation: 1, model_omitted: false }
+    } })));
+    await t.click(undo);
+    await sleep(20);
+    return calls[0]!.args.edit;
+  };
+  expect(await undoAfter("fence-pin", { configured: "model-x", configured_effort: "low" }))
+    .toMatchObject({ model: "model-x", effort: "low" });
+  // Unknown saved effort falls back to the observed session effort, like the model axis.
+  expect(await undoAfter("fence-observed", { configured_effort: undefined })).toMatchObject({ model: null, effort: "medium" });
+  // No round trip, no Undo: unknown prior effort, or a default effort the catalog cannot reset to.
+  expect(await undoAfter("fence-unknown", { configured_effort: undefined, thread_effort: null })).toBeUndefined();
+  expect(await undoAfter("fence-noreset", { catalog: { ...catalog("next_turn"), reset_effort: false } })).toBeUndefined();
   calls.length = 0;
   await t.pushFrame("room", room(busyModel({ fence: "fence-busy-5", configured: "model-y", thread: "model-y" })));
   await t.click(choice("__shrooms_default__"));
@@ -10848,7 +10866,33 @@ test("G54 Members model popover: busy workers queue through plans, compound and 
   expect(refusal.textContent).toBe("A model change is already pending. Cancel it above before choosing another.");
   expect(childIndex("model-pop-feedback")).toBeLessThan(childIndex("model-pop-list"));
 
-  // 6. Reopening drops the stale refusal.
+  // 5b. A fast settle: the first frame for the queued request is already terminal. It clears the note,
+  // while frames that have not caught up (no change, another request) keep it.
+  previewRow = { worker: "w-busy", timing: "next_turn", reason: null };
+  const settled = (status: string, fence: string, requestId = "c".repeat(64)) => room(busyModel({ fence, change: {
+    request_id: requestId, revision: 9, mode: "next_turn", requested_model: "model-y", target_model: "model-y",
+    previous_model: null, status, error: status === "failed" ? "boom" : null
+  } }));
+  for (const status of ["applied", "failed"]) {
+    await t.pushFrame("room", room(busyModel({ fence: "fence-fast-" + status })));
+    await t.click(choice("model-y"));
+    await sleep(20);
+    const feedback = () => findAll([pop()], hasClass("model-pop-feedback")).map(n => n.textContent);
+    expect(feedback()).toEqual(["Queued (next turn)."]);
+    await t.pushFrame("room", room(busyModel({ fence: "fence-lag-" + status })));
+    expect(feedback()).toEqual(["Queued (next turn)."]);
+    await t.pushFrame("room", settled("applied", "fence-other-" + status, "other-request"));
+    expect(feedback()).toEqual(["Queued (next turn)."]);
+    await t.pushFrame("room", settled(status, "fence-done-" + status));
+    expect(feedback()).toEqual([]);
+  }
+
+  // 6. Reopening drops a stale refusal.
+  previewRow = { worker: "w-busy", timing: null, reason: "Already applied" };
+  await t.pushFrame("room", room(busyModel({ fence: "fence-busy-6b" })));
+  await t.click(choice("model-y"));
+  await sleep(20);
+  expect(findAll([pop()], hasClass("model-pop-feedback"))[0]!.textContent).toBe("Already applied. That choice is the current model.");
   await t.click(t.byKey("focus-model:worker:w-busy")!);
   await t.click(t.byKey("focus-model:worker:w-busy")!);
   expect(findAll([pop()], hasClass("model-pop-feedback"))).toHaveLength(0);

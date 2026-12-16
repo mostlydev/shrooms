@@ -9093,13 +9093,15 @@
     var nextTurnTimingKind = modelTimingKindOf(model);
 
     // A queued note from this popover stays until its change settles, then the status row takes over.
-    // The snapshot can lag the receipt, so the request must be seen pending before it counts as settled.
+    // Its own request reaching a terminal status settles it, even if no queued frame was ever seen.
+    // A snapshot that has not caught up yet (no change, or another request) keeps the note, unless
+    // this request was already seen pending and has since been cleared or replaced.
     var noteWatch = state.noteChangeStatus;
     if (noteWatch && !state.pending) {
-      var watchedPending = Boolean(change && str(change.request_id) === noteWatch.requestId &&
-        (change.status === "queued" || change.status === "applying"));
+      var watchedChange = change && str(change.request_id) === noteWatch.requestId ? change : null;
+      var watchedPending = Boolean(watchedChange && (watchedChange.status === "queued" || watchedChange.status === "applying"));
       if (watchedPending) noteWatch.seen = true;
-      else if (noteWatch.seen) {
+      else if (watchedChange || noteWatch.seen) {
         state.note = "";
         state.noteChangeStatus = null;
       }
@@ -9430,10 +9432,16 @@
               : list(liveModel.choices).find(function (c) { return str(c.id) === val; }) || null;
             if (picked && picked.base_model && picked.effort) {
               planEdit.effort = str(picked.effort);
-              // Undo must restore both axes too, or the server refuses it. Without a known prior
-              // effort (saved pin or observed session effort), offer no Undo.
-              var prevEffortVal = liveModel.configured_effort || observedEffortOf(liveModel) || null;
-              if (undoEdit && prevEffortVal) undoEdit.effort = str(prevEffortVal);
+              // Undo must restore both prior axes exactly, or the server refuses it. The effort axis
+              // mirrors the model axis: the saved pin when known (null restores the default, which the
+              // catalog must allow), else the observed session effort. Without that, offer no Undo.
+              var prevEffortVal = liveModel.configured_effort !== undefined
+                ? liveModel.configured_effort
+                : (observedEffortOf(liveModel) || undefined);
+              var undoMeta = catalogMetaOf(liveModel);
+              var effortRoundTrip = prevEffortVal !== undefined &&
+                (prevEffortVal !== null || Boolean(undoMeta && undoMeta.reset_effort));
+              if (undoEdit && effortRoundTrip) undoEdit.effort = prevEffortVal === null ? null : str(prevEffortVal);
               else undoEdit = null;
             }
             submitModelPlanInline(liveState, live, planEdit, undoEdit);
