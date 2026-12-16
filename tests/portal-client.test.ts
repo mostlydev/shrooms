@@ -801,7 +801,7 @@ test("theme switching blocks work in flight, carries bounded handoff once, and r
     themes: [{ name: "orrery", title: "Orrery" }, { name: "lens", title: "Lens" }]
   };
   let closeStream: () => void = () => {};
-  let postAction: ((url: string, init: { headers: Record<string, string>; body: string }) => Promise<unknown>) | null = null;
+  let postAction: ((url: string, init: { headers: Record<string, string>; body: string; signal?: AbortSignal }) => Promise<unknown>) | null = null;
   const json = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
   const sandbox: Record<string, unknown> = {
     sessionStorage: {
@@ -818,7 +818,7 @@ test("theme switching blocks work in flight, carries bounded handoff once, and r
     Date: { now: () => 1_000_000 },
     fetch: async (url: string, init: { method?: string; headers: Record<string, string>; body?: string }) => {
       if (init.method === "POST") {
-        if (postAction) return postAction(url, { headers: init.headers, body: init.body! });
+        if (postAction) return postAction(url, { headers: init.headers, body: init.body!, signal: (init as { signal?: AbortSignal }).signal });
         return json(200, { ok: true, theme: { name: "lens", title: "Lens" }, changed: true });
       }
       if (url === "/api/v1/snapshot") return json(200, { api: 1, launch: "launch-1", rev: 1, rooms: [], keepers: [], needs: [] });
@@ -841,7 +841,7 @@ test("theme switching blocks work in flight, carries bounded handoff once, and r
     connect: (h: { onChange?: () => void }) => { stop: () => void };
     themes: () => Array<{ name: string; title: string }>;
     activeTheme: () => string | null;
-    act: (name: string, args: unknown) => Promise<{ ok: boolean; code?: string; request_id?: string }>;
+    act: (name: string, args: unknown, options?: { signal?: AbortSignal; dismissOnAbort?: boolean }) => Promise<{ ok: boolean; code?: string; retry?: boolean; request_id?: string }>;
     dismissRetry: (id?: string) => void;
     busyReason: () => string;
     switchTheme: (name: string, handoff?: Record<string, unknown>) => Promise<{ ok: boolean; code?: string }>;
@@ -865,6 +865,24 @@ test("theme switching blocks work in flight, carries bounded handoff once, and r
   expect(client.busyReason()).toMatch(/unconfirmed action/);
   expect(await client.switchTheme("lens")).toMatchObject({ ok: false, code: "busy" });
   client.dismissRetry(uncertain.request_id);
+  expect(client.busyReason()).toBe("");
+
+  // Abortable transport cleanup: aborting a hanging Portal.act with signal + dismissOnAbort
+  // clears session.inFlight and busyReason immediately without claiming definitive failure.
+  let abortedFetch = false;
+  const ac = new AbortController();
+  postAction = (_url, init) => new Promise((_resolve, reject) => {
+    (init as { signal?: AbortSignal }).signal?.addEventListener("abort", () => {
+      abortedFetch = true;
+      reject(new Error("aborted"));
+    });
+  });
+  const hung = client.act("room.message", { room_id: "r1", body: "hung" }, { signal: ac.signal, dismissOnAbort: true });
+  expect(client.busyReason()).toMatch(/current action/);
+  ac.abort();
+  const abortedAnswer = await hung;
+  expect(abortedFetch).toBe(true);
+  expect(abortedAnswer).toMatchObject({ ok: false, code: "unreachable", retry: true });
   expect(client.busyReason()).toBe("");
 
   // Switching saves a bounded handoff and reloads "/".
