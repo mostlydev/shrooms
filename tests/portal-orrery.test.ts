@@ -2132,10 +2132,10 @@ test("fleet keeps working status static and shows captions without duplicate tot
   expect(arcs("room-a")).toHaveLength(0);
 
   const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
-  // Status marks stay static. The one infinite animation is a working room's slow outline pulse,
-  // which reduced motion turns off (pinned in the working-pulse tests).
+  // Status marks stay static. The one infinite animation is a working room's slow pulse on its existing
+  // overview ring, which reduced motion turns off (pinned in the working-ring tests).
   expect([...css.matchAll(/animation:[^;]*infinite/g)].map(match => match[0]))
-    .toEqual(["animation: room-working-pulse 3600ms ease-in-out infinite", "animation: room-working-pulse 3600ms ease-in-out infinite"]);
+    .toEqual(["animation: room-working-pulse 3600ms ease-in-out infinite"]);
   expect(css).toMatch(/\.arc-held \{ stroke: var\(--held\); stroke-width: 4\.2; \}/);
   expect(css).toMatch(/prefers-reduced-motion: reduce\) \{\s*\.arc-working \{ stroke-width: 4\.8; \}\s*\*, \*::before, \*::after \{\s*animation: none/);
 });
@@ -12747,26 +12747,7 @@ test("G59 PR-C adversarial guards: sole-goal SSE add/replace keeps G1 draft, res
   }
 });
 
-// A recording 2D context for the world-map canvas: what was stroked or filled, with which style.
-function recordingCanvasContext() {
-  const ops: Array<{ op: string; alpha: number; width: number; glow: boolean; r?: number }> = [];
-  const state: Record<string, unknown> = { globalAlpha: 1, lineWidth: 1, strokeStyle: "", fillStyle: "" };
-  const ctx: Record<string, unknown> = new Proxy(state, {
-    get(target, key: string) {
-      if (key in target) return target[key];
-      if (key === "createLinearGradient") return () => ({ glow: true, addColorStop() {} });
-      if (key === "stroke") return () => { ops.push({ op: "stroke", alpha: Number(target.globalAlpha), width: Number(target.lineWidth),
-        glow: Boolean((target.strokeStyle as { glow?: boolean })?.glow) }); };
-      if (key === "fill") return () => { ops.push({ op: "fill", alpha: Number(target.globalAlpha), width: Number(target.lineWidth), glow: false }); };
-      if (key === "arc") return (_x: number, _y: number, r: number) => { ops.push({ op: "arc", alpha: Number(target.globalAlpha), width: 0, glow: false, r }); };
-      return () => undefined;
-    },
-    set(target, key: string, value) { target[key] = value; return true; }
-  });
-  return { ctx, ops };
-}
-
-async function workingPulseWorld(options: { reducedMotion?: boolean } = {}) {
+function workingRingWorld() {
   const base = fixtureSnapshot();
   const westInbox = "a".repeat(64);
   const eastInbox = "b".repeat(64);
@@ -12782,12 +12763,13 @@ async function workingPulseWorld(options: { reducedMotion?: boolean } = {}) {
       { ...base.keepers[0]!, alias: "east-keeper", inbox: eastInbox }
     ],
     rooms: [
-      room("room-work", "cedar", "west-keeper", 2, 0),
+      room("room-work", "cedar", "west-keeper", 4, 0),
       room("room-idle", "maple", "west-keeper", 0, 0),
-      room("room-held", "birch", "east-keeper", 1, 1)
+      room("room-held", "birch", "east-keeper", 1, 1),
+      room("room-part", "oak", "east-keeper", 1, 0)
     ],
     world: {
-      world_id: "pulseworld1", layout_version: 1, terrain_seed: "seed-pulse", topology_revision: 1,
+      world_id: "ringworld1", layout_version: 1, terrain_seed: "seed-ring", topology_revision: 1,
       patches: [
         { key: westInbox, kind: "keeper", alias: "west-keeper", x: -300, y: 0, radius: 136, version: 1 },
         { key: eastInbox, kind: "keeper", alias: "east-keeper", x: 320, y: 0, radius: 136, version: 1 }
@@ -12795,116 +12777,56 @@ async function workingPulseWorld(options: { reducedMotion?: boolean } = {}) {
       rooms: {
         "room-work": { patch_key: westInbox, slot_index: 0, x: -400, y: -60, dx: -100, dy: -60 },
         "room-idle": { patch_key: westInbox, slot_index: 1, x: -200, y: 60, dx: 100, dy: 60 },
-        "room-held": { patch_key: eastInbox, slot_index: 0, x: 420, y: 60, dx: 100, dy: 60 }
+        "room-held": { patch_key: eastInbox, slot_index: 0, x: 420, y: 60, dx: 100, dy: 60 },
+        "room-part": { patch_key: eastInbox, slot_index: 1, x: 220, y: -60, dx: -100, dy: -60 }
       }
     }
   };
-  const rafs = new Map<number, () => void>();
-  const timers = new Map<number, () => void>();
-  let rafId = 0;
-  let now = 1000;
-  const clock = {
-    now: () => now,
-    raf: (cb: () => void) => { rafs.set(++rafId, cb); return rafId; },
-    caf: (id: number) => { rafs.delete(id); },
-    setTimeout: (cb: () => void) => { timers.set(++rafId, cb); return rafId; },
-    clearTimeout: (id: number) => { timers.delete(id); }
-  };
-  const t = await themeWithActions({
-    snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>,
-    storage: { "rooms.portal.pref.orrery.cam.pulseworld1": "0,0,0.95" },
-    actions: () => [{ name: "room.message", confirm: false }],
-    globals: options.reducedMotion
-      ? { matchMedia: (q: string) => ({ matches: q.includes("prefers-reduced-motion: reduce") }) }
-      : { matchMedia: () => ({ matches: false }) }
-  });
-  const orrery = (t.context as unknown as { RoomsOrrery: {
-    setMotionClock: (c: typeof clock | null) => void;
-    getWorkingPulseState: () => { running: boolean; rooms: string[] };
-  } }).RoomsOrrery;
-  orrery.setMotionClock(clock);
-  const recorder = recordingCanvasContext();
-  (t.dom.byId.get("clearing") as unknown as { getContext: () => unknown }).getContext = () => recorder.ctx;
-  const redraw = async (rooms = snap.rooms) => {
-    recorder.ops.length = 0;
-    for (const entry of rooms) await t.pushFrame("room", entry);
-    recorder.ops.length = 0;
-    await t.pushFrame("room", rooms[rooms.length - 1]);
-  };
-  // One paced step of the loop: its timer fires, then the frame it asked for draws.
-  const runFrame = (advanceMs: number) => {
-    now += advanceMs;
-    const due = [...timers.values()];
-    timers.clear();
-    for (const cb of due) cb();
-    const pending = [...rafs.values()];
-    rafs.clear();
-    recorder.ops.length = 0;
-    for (const cb of pending) cb();
-  };
-  const scheduled = () => rafs.size + timers.size;
-  return { t, snap, orrery, recorder, redraw, runFrame, scheduled, room };
+  return { snap, room };
 }
 
-test("only a really working room pulses: its cap outline and a soft glow on its own spoke, stopping the moment work stops", async () => {
-  const w = await workingPulseWorld();
-  await w.redraw();
-  const capOf = (id: string) => w.t.byKey("room:" + id)!;
-  // The working room's cap carries the pulse ring, joined to the shared phase; idle and held rooms are still.
-  expect(capOf("room-work").classList.contains("is-working")).toBe(true);
-  expect(findAll([capOf("room-work")], hasClass("region-cap-pulse"))).toHaveLength(1);
-  expect(capOf("room-work").styles.get("--pulse-delay")).toMatch(/^-\d+ms$/);
-  for (const id of ["room-idle", "room-held"]) {
-    expect(capOf(id).classList.contains("is-working")).toBe(false);
-    expect(findAll([capOf(id)], hasClass("region-cap-pulse"))).toHaveLength(0);
-  }
-  // Exactly one spoke glows (the working room's), and the redraw loop runs for that room only.
-  expect(w.recorder.ops.filter(op => op.glow)).toHaveLength(1);
-  expect(w.orrery.getWorkingPulseState()).toEqual({ running: true, rooms: ["room-work"] });
-  // The glow breathes: two frames a quarter period apart draw it at different strengths.
-  w.runFrame(900);
-  const first = w.recorder.ops.find(op => op.glow)!.alpha;
-  w.runFrame(900);
-  const second = w.recorder.ops.find(op => op.glow)!.alpha;
-  expect(first).not.toBeCloseTo(second, 3);
-  // Spokes are tapered fills, and the west keeper's two real spokes meet at one junction; east has one spoke, no junction.
-  expect(w.recorder.ops.filter(op => op.op === "arc")).toHaveLength(1);
-  // Work stops: no pulse ring, no glow, and the loop's pending frame is cancelled.
-  const idle = w.snap.rooms.map(r => r.id === "room-work" ? w.room("room-work", "cedar", "west-keeper", 0, 0) : r);
-  await w.redraw(idle);
-  expect(capOf("room-work").classList.contains("is-working")).toBe(false);
-  expect(w.recorder.ops.filter(op => op.glow)).toHaveLength(0);
-  expect(w.orrery.getWorkingPulseState()).toEqual({ running: false, rooms: [] });
-  expect(w.scheduled()).toBe(0);
+test("only a really working room's existing overview ring pulses, and it stops when work stops", async () => {
+  const { snap, room } = workingRingWorld();
+  const t = await themeWithActions({
+    snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>,
+    storage: { "rooms.portal.pref.orrery.cam.ringworld1": "0,0,0.95" },
+    actions: () => [{ name: "room.message", confirm: false }]
+  });
+  const cap = (id: string) => t.byKey("room:" + id)!;
+  const active = (id: string) => findAll([cap(id)], hasClass("region-cap-active"));
+  // The pulse marks the existing active ring: a full ring for an all-working room, the arc for a partly working one.
+  expect(cap("room-work").classList.contains("is-working")).toBe(true);
+  expect(active("room-work").map(node => node.tag)).toEqual(["circle"]);
+  expect(cap("room-part").classList.contains("is-working")).toBe(true);
+  expect(active("room-part").map(node => node.tag)).toEqual(["path"]);
+  // Idle and held rooms are unchanged: no working class. A held room keeps its static active arc.
+  expect(cap("room-idle").classList.contains("is-working")).toBe(false);
+  expect(active("room-idle")).toHaveLength(0);
+  expect(cap("room-held").classList.contains("is-working")).toBe(false);
+  expect(active("room-held")).toHaveLength(1);
+  // No geometry is added: each cap keeps its background, outline and (when busy) one active ring.
+  const circles = (id: string) => findAll([cap(id)], node => node.tag === "circle" || node.tag === "path").length;
+  expect(circles("room-work")).toBe(3);
+  expect(circles("room-idle")).toBe(2);
+  // Work stops: the class goes with it.
+  await t.pushFrame("room", room("room-work", "cedar", "west-keeper", 0, 0));
+  expect(cap("room-work").classList.contains("is-working")).toBe(false);
+  expect(active("room-work")).toHaveLength(0);
+  // Many working rooms each pulse the same way.
+  await t.pushFrame("room", room("room-work", "cedar", "west-keeper", 4, 0));
+  await t.pushFrame("room", room("room-idle", "maple", "west-keeper", 1, 0));
+  expect(["room-work", "room-idle", "room-part"].every(id => cap(id).classList.contains("is-working"))).toBe(true);
+  expect(cap("room-held").classList.contains("is-working")).toBe(false);
 });
 
-test("with no working room nothing animates, and many working rooms share one redraw loop", async () => {
-  const w = await workingPulseWorld();
-  const allIdle = w.snap.rooms.map(r => w.room(r.id, r.name, r.keeper, 0, 0));
-  await w.redraw(allIdle);
-  expect(w.orrery.getWorkingPulseState().running).toBe(false);
-  expect(w.scheduled()).toBe(0);
-  expect(findAll([w.t.dom.byId.get("stage")!], hasClass("region-cap-pulse"))).toHaveLength(0);
-  expect(w.recorder.ops.filter(op => op.glow)).toHaveLength(0);
-  const allWorking = w.snap.rooms.map(r => w.room(r.id, r.name, r.keeper, 1, 0));
-  await w.redraw(allWorking);
-  expect(w.orrery.getWorkingPulseState()).toEqual({ running: true, rooms: ["room-held", "room-idle", "room-work"] });
-  // One shared loop for all of them: a single pending timer, no per-room frames.
-  expect(w.scheduled()).toBe(1);
-  expect(w.recorder.ops.filter(op => op.glow)).toHaveLength(3);
-});
-
-test("reduced motion shows a steady, brighter working outline and glow with no redraw loop", async () => {
-  const w = await workingPulseWorld({ reducedMotion: true });
-  await w.redraw();
-  expect(findAll([w.t.byKey("room:room-work")!], hasClass("region-cap-pulse"))).toHaveLength(1);
-  const glows = w.recorder.ops.filter(op => op.glow);
-  expect(glows).toHaveLength(1);
-  expect(glows[0]!.alpha).toBeCloseTo(0.42, 5);
-  expect(w.orrery.getWorkingPulseState().running).toBe(false);
-  expect(w.scheduled()).toBe(0);
+test("the working pulse is CSS only, on the overview active ring, and reduced motion holds a steady brighter ring", () => {
   const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
-  expect(css).toMatch(/@keyframes room-working-pulse/);
-  expect(css).toMatch(/\.region-cap-pulse \{[^}]*animation: room-working-pulse 3600ms ease-in-out infinite;/);
-  expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\) \{\s*\.region-cap-pulse,\s*\.room-orb\.is-working:not\(\.is-region-cap\) \.orb-dial::after \{\s*animation: none;\s*opacity: 0\.72;/);
+  expect(css).toMatch(/@keyframes room-working-pulse \{\s*0%, 100% \{ opacity: 1; \}\s*50% \{ opacity: 0\.55; \}\s*\}/);
+  expect(css).toMatch(/body\.has-world \.room-orb\.is-working \.region-cap-active \{\s*animation: room-working-pulse 3600ms ease-in-out infinite;\s*\}/);
+  expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\) \{\s*body\.has-world \.room-orb\.is-working \.region-cap-active \{ animation: none; opacity: 1; \}\s*body\.has-world \.room-orb\.is-working \.region-cap-outline \{ stroke-opacity: 0\.86; \}\s*\}/);
+  // Nothing in the theme drives it from script: no hover trigger and no animation loop for it.
+  const js = fs.readFileSync(path.join(THEME_DIR, "theme.js"), "utf8");
+  expect(js).not.toMatch(/room-working-pulse/);
+  expect(css).not.toMatch(/:hover[^{]*is-working|is-working[^{]*:hover/);
 });
+

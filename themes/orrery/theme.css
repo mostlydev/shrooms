@@ -5277,33 +5277,16 @@ body.is-placing-patch .orbit-group {
   }
 }
 
-/* A working room: a slow, restrained pulse on its outline, in step with its spoke glow on the map.
-   Only real work starts it; idle, held and down rooms are still. Reduced motion holds a steady, brighter ring. */
+/* A working room on the overview: its existing active ring pulses slowly and subtly. Only real work
+   starts it, idle and held rooms are unchanged, and reduced motion holds a steady, slightly brighter ring. */
 @keyframes room-working-pulse {
-  0%, 100% { opacity: 0.18; transform: scale(1); }
-  50% { opacity: 0.62; transform: scale(1.08); }
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
 }
-.region-cap-pulse {
-  transform-box: fill-box;
-  transform-origin: center;
+body.has-world .room-orb.is-working .region-cap-active {
   animation: room-working-pulse 3600ms ease-in-out infinite;
-  animation-delay: var(--pulse-delay, 0ms);
-}
-.room-orb.is-working:not(.is-region-cap) .orb-dial::after {
-  content: "";
-  position: absolute;
-  inset: -5px;
-  border-radius: 50%;
-  border: 1.5px solid var(--working);
-  pointer-events: none;
-  animation: room-working-pulse 3600ms ease-in-out infinite;
-  animation-delay: var(--pulse-delay, 0ms);
 }
 @media (prefers-reduced-motion: reduce) {
-  .region-cap-pulse,
-  .room-orb.is-working:not(.is-region-cap) .orb-dial::after {
-    animation: none;
-    opacity: 0.72;
-    transform: none;
-  }
+  body.has-world .room-orb.is-working .region-cap-active { animation: none; opacity: 1; }
+  body.has-world .room-orb.is-working .region-cap-outline { stroke-opacity: 0.86; }
 }
