@@ -108,15 +108,7 @@ export interface PortalAvailableSession {
   cwd?: string | null;
   room_id: string | null;
   worker_id: string | null;
-  attach: {
-    action: string;
-    args: Record<string, string | number>;
-    label: string;
-    binds_exact_session: true;
-    effect?: string;
-    note?: string;
-  } | null;
-  attach_reason: string | null;
+  attach_reason: string;
 }
 
 interface PortalAgent {
@@ -823,7 +815,6 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
         cwd: worker.cwd,
         room_id: roomId,
         worker_id: worker.worker_id,
-        attach: null,
         attach_reason: attachReason
       };
     });

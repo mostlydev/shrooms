@@ -1749,16 +1749,16 @@ test("buildPortalSnapshot marks unnamed empty no-keeper rooms as empty_unassigne
       host: service.getHostId(),
       room_id: joinedFree.room_id,
       worker_id: "w-unattached-codex",
-      attach: null,
       attach_reason: expect.stringContaining("read-only")
     })
   );
+  expect("attach" in bySessionId.get("worker:w-unattached-codex")!).toBe(false);
   expect(bySessionId.get("worker:w-restarting-claude")).toEqual(
     expect.objectContaining({
       id: "worker:w-restarting-claude",
       harness: "claude",
-      attach: null,
       attach_reason: expect.stringContaining("read-only")
     })
   );
+  expect("attach" in bySessionId.get("worker:w-restarting-claude")!).toBe(false);
 });
