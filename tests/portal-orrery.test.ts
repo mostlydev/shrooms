@@ -12795,11 +12795,11 @@ test("Orrery keeps unattached sessions and empty no-keeper rooms off maps while 
         harness: "codex",
         host: "host-alpha",
         state: "Ready to bind",
-        room_id: null,
+        room_id: "room-kept",
         worker_id: null,
         attach: {
           action: "session.attach",
-          args: { session_id: "exact:bindable-1", room_id: "room-kept" },
+          args: { session_id: "exact:bindable-1", room_id: "room-kept", revision: 1 },
           label: "Attach",
           binds_exact_session: true,
           effect: "Bind exact session bindable-codex-session to room-kept"
@@ -12909,7 +12909,33 @@ test("Orrery keeps unattached sessions and empty no-keeper rooms off maps while 
   expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
   expect(composeBody.value).toBe("Draft preserved while using tray");
 
-  // 7. Optional drag onto room cap opens the exact same Attach confirmation without mutating on drop; Confirm dispatches exact session.attach and awaits confirmed join readback.
+  // 7a. Dropping a session pinned to room-kept onto a DIFFERENT room (room-free-active) MUST refuse, never fall back to room-kept.
+  const freeCap = t.byKey("room:room-free-active")!;
+  (freeCap.listeners.drop ?? []).forEach(fn => fn({
+    preventDefault() {},
+    stopPropagation() {},
+    dataTransfer: { getData: () => "exact:bindable-1" }
+  }));
+  expect(calls).toHaveLength(0);
+  expect(t.byKey("session-attach-confirm")!.disabled).toBe(true);
+  expect(sessionsPanel.textContent).toContain("pinned to kept-room and cannot be attached to deliberate-free");
+  await t.click(t.byKey("session-attach-cancel")!);
+
+  // 7b. Target/session drift invalidates an open confirmation and blocks dispatch.
+  await t.click(t.byKey("session-attach:exact:bindable-1")!);
+  expect(t.byKey("session-attach-confirm")!.disabled).toBe(false);
+  const driftedSessions = denseSessions.map((entry, idx) => idx === 0
+    ? { ...entry, attach: { ...entry.attach!, args: { session_id: "exact:bindable-1", room_id: "room-kept", revision: 2 } } }
+    : entry);
+  await t.pushFrame("available_sessions", driftedSessions);
+  expect(t.byKey("session-attach-confirm")!.disabled).toBe(true);
+  expect(sessionsPanel.textContent).toContain("Session or target changed");
+  await t.click(t.byKey("session-attach-confirm")!);
+  expect(calls).toHaveLength(0);
+  await t.click(t.byKey("session-attach-cancel")!);
+  await t.pushFrame("available_sessions", denseSessions);
+
+  // 7c. Optional drag onto matching room-kept opens confirmation without mutating on drop; Confirm dispatches exact session.attach and awaits confirmed join readback.
   const keptCap = t.byKey("room:room-kept")!;
   const dropListeners = keptCap.listeners.drop ?? [];
   expect(dropListeners.length).toBeGreaterThan(0);
@@ -12923,7 +12949,7 @@ test("Orrery keeps unattached sessions and empty no-keeper rooms off maps while 
   await t.click(t.byKey("session-attach-confirm")!);
   expect(calls).toHaveLength(1);
   expect(calls[0]!.name).toBe("session.attach");
-  expect(calls[0]!.args).toEqual({ session_id: "exact:bindable-1", room_id: "room-kept" });
+  expect(calls[0]!.args).toEqual({ session_id: "exact:bindable-1", room_id: "room-kept", revision: 1 });
   expect(calls[0]!.options).toEqual({ confirmed: true });
   expect(sessionsPanel.textContent).toContain("waiting for confirmed room join readback");
 

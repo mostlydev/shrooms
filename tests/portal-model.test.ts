@@ -1712,6 +1712,14 @@ test("buildPortalSnapshot marks unnamed empty no-keeper rooms as empty_unassigne
   );
   store.setDesired("w-unattached-codex", "stopped", OPERATOR, AT);
 
+  // 5. Worker with restart_pending (restart_next = 1) must also never offer Attach.
+  store.addWorker(
+    { worker_id: "w-restarting-claude", harness: "claude", cwd: activeFreeDir, permissions: { harness: "claude", mode: "default" }, env: [] },
+    OPERATOR,
+    AT
+  );
+  store.requestRestart("w-restarting-claude", false, OPERATOR, AT);
+
   const snapshot = buildPortalSnapshot(
     service,
     { kind: "ready", daemon: "running", workers: readServerWorkers(store.db) },
@@ -1731,8 +1739,9 @@ test("buildPortalSnapshot marks unnamed empty no-keeper rooms as empty_unassigne
   expect(projectedFree.empty_unassigned).toBeUndefined();
   expect(projectedFree.agents.map(a => a.id)).toEqual(["claude:free0001"]);
 
-  // Unattached worker appears in available_sessions strictly read-only (never worker.resume/restart as Attach) and NEVER in room.agents.
-  expect(snapshot.available_sessions).toEqual([
+  // Unattached & restarting workers appear in available_sessions strictly read-only (never Attach) and NEVER in room.agents.
+  const bySessionId = new Map(snapshot.available_sessions.map(s => [s.id, s]));
+  expect(bySessionId.get("worker:w-unattached-codex")).toEqual(
     expect.objectContaining({
       id: "worker:w-unattached-codex",
       label: "w-unattached-codex",
@@ -1743,5 +1752,13 @@ test("buildPortalSnapshot marks unnamed empty no-keeper rooms as empty_unassigne
       attach: null,
       attach_reason: expect.stringContaining("read-only")
     })
-  ]);
+  );
+  expect(bySessionId.get("worker:w-restarting-claude")).toEqual(
+    expect.objectContaining({
+      id: "worker:w-restarting-claude",
+      harness: "claude",
+      attach: null,
+      attach_reason: expect.stringContaining("read-only")
+    })
+  );
 });

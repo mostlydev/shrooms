@@ -16647,17 +16647,43 @@
       !forbiddenStandIns[session.attach.action] &&
       session.attach.args
     ) {
-      var targetRoomId = preferredRoomId || session.room_id || (session.attach.args.room_id ? String(session.attach.args.room_id) : null);
+      var pinnedId = session.room_id || (session.attach.pinned_room && session.attach.args.room_id ? String(session.attach.args.room_id) : null);
+      if (pinnedId && preferredRoomId && preferredRoomId !== pinnedId) {
+        var pinnedRoomObj = roomById(pinnedId);
+        var droppedRoomObj = roomById(preferredRoomId);
+        return {
+          enabled: false,
+          pinnedRoom: true,
+          reason: "This session is pinned to " + (pinnedRoomObj ? pinnedRoomObj.name : pinnedId) +
+            " and cannot be attached to " + (droppedRoomObj ? droppedRoomObj.name : preferredRoomId) + ".",
+          targetRoomId: preferredRoomId,
+          action: null,
+          args: null
+        };
+      }
+      var targetRoomId = pinnedId || preferredRoomId || (session.attach.args.room_id ? String(session.attach.args.room_id) : null);
+      var targetRoomObj = targetRoomId ? roomById(targetRoomId) : null;
+      if (targetRoomId && (!targetRoomObj || targetRoomObj.state !== "open")) {
+        return {
+          enabled: false,
+          pinnedRoom: Boolean(pinnedId),
+          reason: "Target room is unavailable or not open.",
+          targetRoomId: targetRoomId,
+          action: null,
+          args: null
+        };
+      }
       var args = Object.assign({}, session.attach.args);
-      if (preferredRoomId && !session.attach.pinned_room) args.room_id = preferredRoomId;
+      if (!pinnedId && targetRoomId) args.room_id = targetRoomId;
       return {
         enabled: true,
         reason: null,
-        pinnedRoom: Boolean(session.attach.pinned_room || session.room_id),
+        pinnedRoom: Boolean(pinnedId),
         eligibleRooms: roomsList().filter(function (r) { return r && r.state === "open"; }),
         targetRoomId: targetRoomId,
         action: session.attach.action,
         args: args,
+        argsJson: JSON.stringify(args),
         effect: str(session.attach.effect) || ("Bind " + str(session.label) + " to the selected room"),
         note: str(session.attach.note) || "Awaits confirmed room join readback before adding a member marker."
       };
@@ -16697,13 +16723,17 @@
     ui.sessionsOpen = true;
     ui.sessionAttach = {
       sessionId: session.id,
-      targetRoomId: plan.targetRoomId || preferredRoomId || ui.roomId || null,
+      targetRoomId: preferredRoomId || plan.targetRoomId || ui.roomId || null,
+      pinnedAction: plan.enabled ? plan.action : null,
+      pinnedArgsJson: plan.enabled ? plan.argsJson : null,
+      submitToken: 0,
       openerKey: openerKey || ("session-attach:" + session.id),
       pending: false,
+      awaitingJoin: false,
       error: ""
     };
     renderSessionsTray();
-    focusKey("session-attach-confirm");
+    focusKey(plan.enabled ? "session-attach-confirm" : "session-attach-cancel");
   }
 
   function closeSessionAttach(restoreFocus) {
@@ -16826,6 +16856,9 @@
           roomSelect.addEventListener("change", function () {
             if (!ui.sessionAttach) return;
             ui.sessionAttach.targetRoomId = roomSelect.value;
+            var updatedPlan = resolveSessionAttach(targetSession, roomSelect.value);
+            ui.sessionAttach.pinnedAction = updatedPlan.enabled ? updatedPlan.action : null;
+            ui.sessionAttach.pinnedArgsJson = updatedPlan.enabled ? updatedPlan.argsJson : null;
             ui.sessionAttach.error = "";
             renderSessionsTray();
           });
@@ -16837,7 +16870,14 @@
             confirmBox.appendChild(el("p", "sessions-confirm-room", "Room: " + pinnedRoom.name));
           }
         }
-        if (ui.sessionAttach.awaitingJoin) {
+        var drifted = Boolean(
+          plan.enabled &&
+          ui.sessionAttach.pinnedAction &&
+          (plan.action !== ui.sessionAttach.pinnedAction || plan.argsJson !== ui.sessionAttach.pinnedArgsJson)
+        );
+        if (drifted) {
+          confirmBox.appendChild(el("p", "reason", "Session or target changed since opening — cancel and reopen before confirming."));
+        } else if (ui.sessionAttach.awaitingJoin) {
           confirmBox.appendChild(el("p", "sessions-confirm-effect", "Attach accepted — waiting for confirmed room join readback…"));
         } else if (plan.enabled) {
           confirmBox.appendChild(el("p", "sessions-confirm-effect", plan.effect));
@@ -16853,16 +16893,32 @@
         var actions = el("div", "sessions-confirm-actions");
         var confirmBtn = el("button", "pill-btn is-primary", ui.sessionAttach.pending ? "Attaching…" : "Confirm attach");
         confirmBtn.type = "button";
-        confirmBtn.disabled = !plan.enabled || ui.sessionAttach.pending || Boolean(ui.sessionAttach.awaitingJoin);
+        confirmBtn.disabled = !plan.enabled || drifted || ui.sessionAttach.pending || Boolean(ui.sessionAttach.awaitingJoin);
         keep(confirmBtn, "session-attach-confirm");
         confirmBtn.addEventListener("click", function (event) {
           if (event && typeof event.stopPropagation === "function") event.stopPropagation();
-          if (!ui.sessionAttach || ui.sessionAttach.pending || ui.sessionAttach.awaitingJoin || !plan.enabled || !plan.action) return;
+          if (!ui.sessionAttach || ui.sessionAttach.pending || ui.sessionAttach.awaitingJoin) return;
+          var liveSession = availableSessionsList().find(function (item) { return item.id === ui.sessionAttach.sessionId; });
+          var livePlan = resolveSessionAttach(liveSession, ui.sessionAttach.targetRoomId);
+          if (
+            !livePlan.enabled || !livePlan.action ||
+            livePlan.action !== ui.sessionAttach.pinnedAction ||
+            livePlan.argsJson !== ui.sessionAttach.pinnedArgsJson
+          ) {
+            ui.sessionAttach.error = "Session or target changed — cancel and reopen before confirming.";
+            renderSessionsTray();
+            return;
+          }
+          var myToken = (ui.sessionAttach.submitToken || 0) + 1;
+          var boundSessionId = ui.sessionAttach.sessionId;
+          var boundTargetRoomId = ui.sessionAttach.targetRoomId;
+          ui.sessionAttach.submitToken = myToken;
           ui.sessionAttach.pending = true;
           ui.sessionAttach.error = "";
           renderSessionsTray();
-          Promise.resolve(Portal.act(plan.action, plan.args, { confirmed: true })).then(function (res) {
-            if (!ui.sessionAttach) return;
+          Promise.resolve(Portal.act(livePlan.action, livePlan.args, { confirmed: true })).then(function (res) {
+            if (!ui.sessionAttach || ui.sessionAttach.submitToken !== myToken ||
+                ui.sessionAttach.sessionId !== boundSessionId || ui.sessionAttach.targetRoomId !== boundTargetRoomId) return;
             if (res && res.ok === false) {
               ui.sessionAttach.pending = false;
               ui.sessionAttach.error = str(res.message) || "Attach failed.";
@@ -16873,7 +16929,8 @@
             ui.sessionAttach.awaitingJoin = true;
             renderSessionsTray();
           }, function (err) {
-            if (!ui.sessionAttach) return;
+            if (!ui.sessionAttach || ui.sessionAttach.submitToken !== myToken ||
+                ui.sessionAttach.sessionId !== boundSessionId || ui.sessionAttach.targetRoomId !== boundTargetRoomId) return;
             ui.sessionAttach.pending = false;
             ui.sessionAttach.error = err && err.message ? err.message : "Attach failed.";
             renderSessionsTray();
