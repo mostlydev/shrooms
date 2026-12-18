@@ -581,6 +581,10 @@
   var REGION_UNASSIGNED_COLOR = "#849ab2";
   var REGION_NEIGHBOR_MARGIN = 148;
   var REGION_FOREIGN_ARM_CLEARANCE = 54;
+  // A working room's slow pulse: one period, shared by the cap outline (CSS) and its spoke glow (canvas).
+  var WORKING_PULSE_MS = 3600;
+  // The spoke glow is redrawn at most this often while a room works; nothing is redrawn for idle rooms.
+  var WORKING_PULSE_FRAME_MS = 66;
   var REGION_TERRAIN_TILE = 600;
 
   function regionColorForKey(key, isKeeper) {
@@ -1268,6 +1272,103 @@
     ctx.stroke();
   }
 
+  /** Rooms whose members are really working now: open, with a working member, and nobody held. */
+  function workingRoomIdSet() {
+    var ids = new Set();
+    roomsList().forEach(function (room) {
+      if (room && room.id && roomIsWorking(room)) ids.add(room.id);
+    });
+    return ids;
+  }
+
+  function roomIsWorking(room) {
+    var counts = roomCounts(room);
+    return roomState(room) === "open" && counts.working > 0 && !counts.held;
+  }
+
+  /** 0..1 along the shared slow pulse, from a monotonic clock. */
+  function workingPulseLevel(now) {
+    var t = ((Number(now) || 0) % WORKING_PULSE_MS) / WORKING_PULSE_MS;
+    return 0.5 - 0.5 * Math.cos(t * Math.PI * 2);
+  }
+
+  /** A spoke as a filled taper from width w0 at its keeper end to w1 at its room end. */
+  function taperedSpokePath(ctx, sp, w0, w1) {
+    var dx = sp[2] - sp[0], dy = sp[3] - sp[1];
+    var len = Math.hypot(dx, dy);
+    if (!(len > 0)) return;
+    var nx = -dy / len, ny = dx / len;
+    ctx.moveTo(sp[0] + nx * w0 / 2, sp[1] + ny * w0 / 2);
+    ctx.lineTo(sp[2] + nx * w1 / 2, sp[3] + ny * w1 / 2);
+    ctx.lineTo(sp[2] - nx * w1 / 2, sp[3] - ny * w1 / 2);
+    ctx.lineTo(sp[0] - nx * w0 / 2, sp[1] - ny * w0 / 2);
+    ctx.closePath();
+  }
+
+  /**
+   * A soft glow over the room end of a working room's spoke. It breathes with the shared pulse,
+   * or holds steady and a little brighter when reduced motion is preferred.
+   */
+  function drawSpokeGlow(ctx, sp, color, spokeW, pulse, steady, focusDim, isSelectedGroup) {
+    var from = 0.42;
+    var sx = sp[0] + (sp[2] - sp[0]) * from, sy = sp[1] + (sp[3] - sp[1]) * from;
+    var peak = steady ? 0.42 : 0.12 + 0.26 * pulse;
+    var dim = isSelectedGroup ? lerpNum(1, 0.7, focusDim) : lerpNum(1, 0.25, focusDim);
+    ctx.save();
+    var grad = typeof ctx.createLinearGradient === "function" ? ctx.createLinearGradient(sx, sy, sp[2], sp[3]) : null;
+    if (grad) {
+      grad.addColorStop(0, "rgba(0,0,0,0)");
+      grad.addColorStop(1, color);
+      ctx.strokeStyle = grad;
+    } else {
+      ctx.strokeStyle = color;
+    }
+    ctx.globalAlpha = peak * dim;
+    ctx.lineWidth = spokeW * 5;
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.lineTo(sp[2], sp[3]);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  /**
+   * Keeps the spoke-glow redraw loop running only while a drawn spoke belongs to a working room
+   * and motion is allowed. It stops, and cancels its frame, the moment that is no longer true.
+   */
+  function syncWorkingPulse(rooms) {
+    ui.workingPulseRooms = rooms.slice().sort();
+    if (!rooms.length) {
+      stopWorkingPulse();
+      return;
+    }
+    if (ui.workingPulseRaf !== null || ui.workingPulseTimer !== null) return;
+    // Wait out the frame interval on a timer, then draw on the next frame: about 15 wakeups a second, not one per display frame.
+    ui.workingPulseTimer = motionSetTimeout(function () {
+      ui.workingPulseTimer = null;
+      ui.workingPulseRaf = motionRaf(tickWorkingPulse);
+      if (ui.workingPulseRaf === undefined) ui.workingPulseRaf = null;
+    }, WORKING_PULSE_FRAME_MS);
+    if (ui.workingPulseTimer === undefined) ui.workingPulseTimer = null;
+  }
+
+  function stopWorkingPulse() {
+    if (ui.workingPulseTimer !== null) {
+      motionClearTimeout(ui.workingPulseTimer);
+      ui.workingPulseTimer = null;
+    }
+    if (ui.workingPulseRaf !== null) {
+      motionCaf(ui.workingPulseRaf);
+      ui.workingPulseRaf = null;
+    }
+  }
+
+  function tickWorkingPulse() {
+    ui.workingPulseRaf = null;
+    // Redrawing decides again whether any working room is still on the map, and schedules the next frame if so.
+    try { drawRegionsCanvas(clearingCanvas); } catch (error) { syncWorkingPulse([]); }
+  }
+
   function drawRegionsCanvas(canvas) {
     if (!canvas) return;
     var ctx = canvas?.getContext?.("2d");
@@ -1291,6 +1392,7 @@
 
     if (!ui || !ui.camera || !ui.camera.initialized || !isWorldMode()) {
       ctx.restore();
+      syncWorkingPulse([]);
       return;
     }
 
@@ -1350,6 +1452,10 @@
     // 3. Cached world-space unfilled colored region contours + thin solid ownership spokes.
     // Projected from the exact same camera pose in Map, bidirectional transition, and settled Focus.
     var regionGroups = (ui.regionGroups && ui.regionGroups.length) ? ui.regionGroups : [];
+    var workingRoomIds = workingRoomIdSet();
+    var glowingRooms = [];
+    var reducedMotion = prefersReducedMotion();
+    var pulse = reducedMotion ? 1 : workingPulseLevel(motionNow());
     if (regionGroups.length > 0) {
       var geoms = computeRegionsGeometry(regionGroups, regionContourCache);
       for (var gi = 0; gi < regionGroups.length; gi++) {
@@ -1366,19 +1472,36 @@
         ctx.setLineDash(grp.isKeeper ? [] : [5 * invScale, 5 * invScale]);
         strokeSegments(ctx, geom);
         ctx.setLineDash([]);
-        // Thin solid ownership spokes (keepers only, omitted when crossing a foreign node; never fabricated)
+        // Ownership spokes (keepers only, omitted when crossing a foreign node; never fabricated),
+        // drawn as tapering hyphae: fuller at the keeper anchor, fine where they reach each room.
         if (grp.isKeeper && geom.spokes && geom.spokes.length > 0) {
           var focusSpokeAlpha = isSelectedGroup ? 0.38 : 0.10;
-          ctx.strokeStyle = grp.color;
-          ctx.globalAlpha = lerpNum(0.49, focusSpokeAlpha, focusDim);
-          ctx.lineWidth = Math.max(0.75, 1.12 * invScale);
+          var spokeAlpha = lerpNum(0.49, focusSpokeAlpha, focusDim);
+          var spokeW = Math.max(0.75, 1.12 * invScale);
+          var roomAt = new Map();
+          (grp.rooms || []).forEach(function (r) { if (r && r.id) roomAt.set(r.x + "," + r.y, r.id); });
+          // A working room's spoke carries a short soft glow near the room: room activity only, never traffic.
+          for (var gsi = 0; gsi < geom.spokes.length; gsi++) {
+            var gsp = geom.spokes[gsi];
+            var gid = roomAt.get(gsp[2] + "," + gsp[3]);
+            if (!gid || !workingRoomIds.has(gid)) continue;
+            glowingRooms.push(gid);
+            drawSpokeGlow(ctx, gsp, grp.color, spokeW, pulse, reducedMotion, focusDim, isSelectedGroup);
+          }
+          ctx.fillStyle = grp.color;
+          ctx.globalAlpha = spokeAlpha;
           ctx.beginPath();
           for (var si = 0; si < geom.spokes.length; si++) {
-            var sp = geom.spokes[si];
-            ctx.moveTo(sp[0], sp[1]);
-            ctx.lineTo(sp[2], sp[3]);
+            taperedSpokePath(ctx, geom.spokes[si], spokeW * 1.7, spokeW * 0.55);
           }
-          ctx.stroke();
+          ctx.fill();
+          // A junction only where real spokes meet: the keeper anchor of two or more.
+          if (geom.spokes.length >= 2) {
+            ctx.globalAlpha = Math.min(1, spokeAlpha * 1.25);
+            ctx.beginPath();
+            ctx.arc(geom.spokes[0][0], geom.spokes[0][1], spokeW * 1.6, 0, Math.PI * 2);
+            ctx.fill();
+          }
         }
         // Subtle keeper anchor diamond on canvas during Focus/transition so the ownership spoke terminates visibly.
         if (focusDim > 0.02 && isSelectedGroup && grp.isKeeper && Number.isFinite(grp.x) && Number.isFinite(grp.y)) {
@@ -1464,6 +1587,7 @@
       ctx.restore();
     }
     ctx.restore();
+    syncWorkingPulse(reducedMotion ? [] : glowingRooms);
 
     // 4. Dashed curved routes ONLY for real authorized traffic exchanges (never ambient, never fabricated in Focus).
     if ((!ui.roomId || ui.showMap) && !ui.focusTransition) {
@@ -1686,7 +1810,10 @@
     trafficRetrying: false,
     trafficLoadError: "",
     trafficPackets: [],
-    trafficRaf: null
+    trafficRaf: null,
+    workingPulseRaf: null,
+    workingPulseTimer: null,
+    workingPulseRooms: []
   };
 
   // ── Small helpers ─────────────────────────────────────────────────────
@@ -2916,6 +3043,9 @@
 
   root.RoomsOrrery.setMotionClock = function (clock) {
     ui.motionClock = clock || null;
+  };
+  root.RoomsOrrery.getWorkingPulseState = function () {
+    return { running: ui.workingPulseRaf !== null || ui.workingPulseTimer !== null, rooms: ui.workingPulseRooms.slice() };
   };
   root.RoomsOrrery.getMotionState = function () {
     var tr = ui.focusTransition;
@@ -6124,9 +6254,13 @@
     return parts.join(", ");
   }
 
-  function regionCapGraphic(total, busy, color) {
+  function regionCapGraphic(total, busy, color, working) {
     var wrap = el("span", "region-cap-ring");
     var svg = svgEl("svg", { "class": "region-cap-svg", viewBox: "-22 -22 44 44", "aria-hidden": "true" });
+    // A working room's outline breathes slowly just outside the cap; idle and held rooms have none.
+    if (working) {
+      svg.appendChild(svgEl("circle", { "class": "region-cap-pulse", cx: 0, cy: 0, r: 20.5, fill: "none", stroke: color, "stroke-width": 1.6 }));
+    }
     svg.appendChild(svgEl("circle", { cx: 0, cy: 0, r: 19.5, fill: "#080f19" }));
     svg.appendChild(svgEl("circle", {
       cx: 0, cy: 0, r: 18.5, fill: "none",
@@ -6161,9 +6295,12 @@
     var counts = roomCounts(room);
     var state = roomState(room);
     var isRegion = Boolean(regionColor);
+    var working = roomIsWorking(room);
     var orb = el("button", "room-orb" + (isRegion ? " is-region-cap" : "") + (counts.blockers ? " has-blocker" : "") + (counts.held ? " has-held" : "") +
-      (state === "down" ? " is-down" : "") + (!isRegion && layout.scale < 0.75 ? " is-small" : ""));
+      (state === "down" ? " is-down" : "") + (!isRegion && layout.scale < 0.75 ? " is-small" : "") + (working ? " is-working" : ""));
     orb.type = "button";
+    // Joins the shared pulse at its current phase, so the cap and its spoke glow breathe together across redraws.
+    if (working) orb.style.setProperty("--pulse-delay", "-" + Math.round(motionNow() % WORKING_PULSE_MS) + "ms");
     orb.style.setProperty("--orb-d", px(layout.orbD));
     orb.style.setProperty("--label-w", px(Math.max(36, layout.spacing - 10)));
     var work = roomWork(room, counts);
@@ -6175,7 +6312,7 @@
     if (isRegion) {
       var totalMembers = list(room.agents).length;
       var busyMembers = counts.working || 0;
-      orb.appendChild(regionCapGraphic(totalMembers, busyMembers, regionColor));
+      orb.appendChild(regionCapGraphic(totalMembers, busyMembers, regionColor, working));
       var nameLabel = el("span", "orb-label", str(room.name) || "room");
       nameLabel.title = str(room.name) || "room";
       orb.appendChild(nameLabel);
