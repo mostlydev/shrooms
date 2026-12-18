@@ -1674,3 +1674,67 @@ test("G59 PR-A: bidirectional uniqueness rejects duplicate seats in both orders 
     expect(beta.agents.find(a => a.id === "claude:remote01")?.worker_id).toBeNull();
   }
 });
+
+test("buildPortalSnapshot marks empty no-keeper rooms as empty_unassigned, keeps deliberate keeper-free rooms active, and projects unattached workers into available_sessions only", () => {
+  const { dataDir, makeRoomFolder, service } = fixture();
+  const emptyDir = makeRoomFolder("2026-12-18-auto-empty");
+  const activeFreeDir = makeRoomFolder("deliberate-keeper-free");
+
+  // 1. Auto-created empty room with no keeper, no members, no workers, no events.
+  const emptyRoom = service.openRoom({ context_path: emptyDir });
+
+  // 2. Deliberate keeper-free room with a confirmed joined member.
+  const joinedFree = service.joinPath({
+    context_path: activeFreeDir,
+    agent_id: "claude:free0001",
+    process_metadata: {
+      harness_name: "claude",
+      harness_session_id: "harness:free-sess",
+      harness_host_id: service.getHostId(),
+      harness_pid: 301,
+      harness_process_started_at: AT
+    }
+  });
+
+  // 3. Unattached stopped worker configured for activeFreeDir (never joined).
+  const store = new ServerStore(serverPaths(prepareServerRoot(dataDir).dir).database);
+  cleanup.push(() => store.close());
+  store.addWorker(
+    { worker_id: "w-unattached-codex", harness: "codex", cwd: activeFreeDir, permissions: { harness: "codex", sandbox: "workspace-write", approval: "never" }, env: [] },
+    OPERATOR,
+    AT
+  );
+  store.setDesired("w-unattached-codex", "stopped", OPERATOR, AT);
+
+  const snapshot = buildPortalSnapshot(
+    service,
+    { kind: "ready", daemon: "running", workers: readServerWorkers(store.db) },
+    OPERATOR,
+    new Date(AT)
+  );
+
+  const projectedEmpty = snapshot.rooms.find(r => r.id === emptyRoom.room_id)!;
+  expect(projectedEmpty.empty_unassigned).toBe(true);
+  expect(projectedEmpty.agents).toHaveLength(0);
+
+  const projectedFree = snapshot.rooms.find(r => r.id === joinedFree.room_id)!;
+  expect(projectedFree.empty_unassigned).toBeUndefined();
+  expect(projectedFree.agents.map(a => a.id)).toEqual(["claude:free0001"]);
+
+  // Unattached worker appears in available_sessions with host, harness, and authorized worker.resume attach — NEVER in room.agents.
+  expect(snapshot.available_sessions).toEqual([
+    expect.objectContaining({
+      id: "worker:w-unattached-codex",
+      label: "w-unattached-codex",
+      harness: "codex",
+      host: service.getHostId(),
+      room_id: joinedFree.room_id,
+      worker_id: "w-unattached-codex",
+      attach: expect.objectContaining({
+        action: "worker.resume",
+        args: expect.objectContaining({ worker_id: "w-unattached-codex", room_id: joinedFree.room_id })
+      }),
+      attach_reason: null
+    })
+  ]);
+});

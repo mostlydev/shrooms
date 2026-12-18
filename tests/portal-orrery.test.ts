@@ -12743,3 +12743,192 @@ test("G59 PR-C adversarial guards: sole-goal SSE add/replace keeps G1 draft, res
     expect(t.body.value).toBe("Keep during expand");
   }
 });
+
+test("Orrery keeps unattached sessions and empty no-keeper rooms off maps while providing collapsed dense Sessions/Empty tray with explicit Attach, drag-to-confirm, keyboard Escape, and Find/Open preservation", async () => {
+  const base = fixtureSnapshot();
+  const keeperRoom = {
+    ...base.rooms[0]!,
+    id: "room-kept",
+    name: "kept-room",
+    keeper: "keeper-one",
+    menu: [{
+      action: "room.invite",
+      label: "Add member",
+      choices: [
+        { args: { room_id: "room-kept", harness: "codex" }, label: "Codex", enabled: true, reason: null },
+        { args: { room_id: "room-kept", harness: "claude" }, label: "Claude", enabled: true, reason: null }
+      ]
+    }]
+  };
+  const deliberateKeeperFree = {
+    ...base.rooms[1]!,
+    id: "room-free-active",
+    name: "deliberate-free",
+    keeper: null
+  };
+  const emptyDatedRooms = Array.from({ length: 25 }, (_, i) => ({
+    ...base.rooms[1]!,
+    id: `room-empty-dated-${i}`,
+    name: `2026-12-18-session-${String(i).padStart(2, "0")}`,
+    path: `/fixture/sessions/2026-12-18-session-${String(i).padStart(2, "0")}`,
+    keeper: null,
+    empty_unassigned: true,
+    stick_holder: null,
+    agents: [],
+    management_workers: [],
+    goals: [],
+    blockers: [],
+    last_message: null,
+    last_activity_at: null,
+    counts: { agents: 0, working: 0, held: 0, stale: 0, folder_missing: 0, lost: 0, open_goals: 0, open_blockers: 0 }
+  }));
+
+  const hosts = ["host-alpha", "host-beta", "host-gamma"];
+  const harnesses = ["codex", "claude", "grok", "antigravity"];
+  const denseSessions = Array.from({ length: 52 }, (_, i) => {
+    const harness = harnesses[i % harnesses.length]!;
+    const host = hosts[i % hosts.length]!;
+    if (i === 0) {
+      return {
+        id: "worker:kept-codex",
+        label: "kept-codex",
+        harness: "codex",
+        host: "host-alpha",
+        state: "Stopped",
+        room_id: "room-kept",
+        worker_id: "kept-codex",
+        attach: {
+          action: "worker.resume",
+          args: { worker_id: "kept-codex", room_id: "room-kept", desired_version: 2, record: "rec-1" },
+          label: "Attach",
+          effect: "Start kept-codex"
+        },
+        attach_reason: null
+      };
+    }
+    if (i === 1) {
+      return {
+        id: "ext:unmanaged-1",
+        label: "external-cli-1",
+        harness: "claude",
+        host: "host-beta",
+        state: "External session",
+        room_id: null,
+        worker_id: null,
+        attach: null,
+        attach_reason: "External unmanaged session — join from its terminal."
+      };
+    }
+    return {
+      id: `session:${i}`,
+      label: `unattached-${harness}-${i}`,
+      harness,
+      host,
+      state: "Unattached",
+      room_id: null,
+      worker_id: null,
+      attach: null,
+      attach_reason: null
+    };
+  });
+
+  const snapshot = {
+    ...base,
+    rooms: [keeperRoom, deliberateKeeperFree, ...emptyDatedRooms],
+    available_sessions: denseSessions
+  };
+
+  const calls: { name: string; args: unknown; options: unknown }[] = [];
+  const t = await loadTheme({
+    snapshot: snapshot as never,
+    act: (...raw: unknown[]) => {
+      calls.push({ name: String(raw[0]), args: raw[1], options: raw[2] });
+      return Promise.resolve({ ok: true });
+    }
+  });
+
+  // 1. World map shows keeper room + deliberate keeper-free room ONLY; 0 empty dated caps, 0 unattached session markers.
+  const stage = t.dom.byId.get("stage")!;
+  expect(t.byKey("room:room-kept")).toBeTruthy();
+  expect(t.byKey("room:room-free-active")).toBeTruthy();
+  for (let i = 0; i < 25; i++) {
+    expect(t.byKey(`room:room-empty-dated-${i}`)).toBeUndefined();
+  }
+  expect(findAll([stage], hasClass("session-row"))).toHaveLength(0);
+
+  // 2. Find room still includes all 25 empty dated no-keeper rooms with an explicit empty cue.
+  const finder = t.dom.byId.get("room-find")!;
+  expect(finder.textContent).toContain("2026-12-18-session-00 · No keeper · empty");
+  expect(finder.textContent).toContain("deliberate-free · No keeper");
+
+  // 3. Collapsed by default with dense counts.
+  const sessionsBtn = t.byKey("sessions-btn")!;
+  const sessionsPanel = t.dom.byId.get("sessions-panel")!;
+  expect(sessionsBtn.hidden).toBe(false);
+  expect(sessionsBtn.attributes.get("aria-expanded")).toBe("false");
+  expect(sessionsBtn.textContent).toBe("Sessions (52) · Empty rooms (25)");
+  expect(sessionsPanel.hidden).toBe(true);
+
+  // 4. Opening a room renders ONLY confirmed explicit joins on the room map (no unattached sessions).
+  await t.click(t.byKey("room:room-kept")!);
+  const focusLayer = t.dom.byId.get("focus-layer")!;
+  const memberOrbs = findAll([focusLayer], hasClass("member-orb")).filter(n => !n.classList.contains("invite-orb"));
+  expect(memberOrbs).toHaveLength(keeperRoom.agents.length);
+  const composeBody = t.dom.byId.get("compose-body")!;
+  composeBody.value = "Draft preserved while using tray";
+  for (const fn of composeBody.listeners.input ?? []) fn({ target: composeBody });
+
+  // 5. Expand tray: verify dense host + harness labels and honest disabled external session.
+  await t.click(sessionsBtn);
+  expect(sessionsPanel.hidden).toBe(false);
+  expect(sessionsBtn.attributes.get("aria-expanded")).toBe("true");
+  expect(findAll([sessionsPanel], hasClass("session-row"))).toHaveLength(52 + 25);
+  expect(sessionsPanel.textContent).toContain("host: host-alpha");
+  expect(sessionsPanel.textContent).toContain("host: host-beta");
+  expect(sessionsPanel.textContent).toContain("host: host-gamma");
+  expect(t.byKey("session-attach:ext:unmanaged-1")!.disabled).toBe(true);
+
+  // 6. Clicking Attach opens confirmation with ZERO Portal.act calls; 1st Esc closes confirmation, 2nd Esc closes tray & preserves room + draft.
+  await t.click(t.byKey("session-attach:worker:kept-codex")!);
+  expect(calls).toHaveLength(0);
+  expect(t.byKey("session-attach-confirm")).toBeTruthy();
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  expect(t.byKey("session-attach-confirm")).toBeUndefined();
+  expect(sessionsPanel.hidden).toBe(false);
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  expect(sessionsPanel.hidden).toBe(true);
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
+  expect(composeBody.value).toBe("Draft preserved while using tray");
+
+  // 7. Explicit Confirm attach dispatches ONLY the existing authorized action.
+  await t.click(sessionsBtn);
+  await t.click(t.byKey("session-attach:worker:kept-codex")!);
+  await t.click(t.byKey("session-attach-confirm")!);
+  expect(calls).toHaveLength(1);
+  expect(calls[0]!.name).toBe("worker.resume");
+  expect(calls[0]!.args).toEqual({ worker_id: "kept-codex", room_id: "room-kept", desired_version: 2, record: "rec-1" });
+  expect(calls[0]!.options).toEqual({ confirmed: true });
+
+  // 8. Optional drag onto room cap opens the exact same Attach confirmation without mutating on drop.
+  const keptCap = t.byKey("room:room-kept")!;
+  const dropListeners = keptCap.listeners.drop ?? [];
+  expect(dropListeners.length).toBeGreaterThan(0);
+  dropListeners.forEach(fn => fn({
+    preventDefault() {},
+    stopPropagation() {},
+    dataTransfer: { getData: () => "session:4" }
+  }));
+  expect(calls).toHaveLength(1);
+  expect(t.byKey("session-attach-confirm")).toBeTruthy();
+  expect(sessionsPanel.textContent).toContain("unattached-codex-4");
+  await t.click(t.byKey("session-attach-confirm")!);
+  expect(calls).toHaveLength(2);
+  expect(calls[1]!.name).toBe("room.invite");
+  expect(calls[1]!.args).toEqual({ room_id: "room-kept", harness: "codex" });
+  expect(calls[1]!.options).toEqual({ confirmed: true });
+
+  // 9. Opening an empty dated no-keeper room from the tray focuses it cleanly.
+  await t.click(t.byKey("empty-room-open:room-empty-dated-0")!);
+  expect(sessionsPanel.hidden).toBe(true);
+  expect(t.dom.byId.get("sheet-title")!.textContent).toBe("2026-12-18-session-00");
+});

@@ -22,6 +22,7 @@ export type PortalRemovedKind = "room" | "keeper" | "worker" | "set" | "shared_g
 export type PortalStreamEventKind =
   | "room"
   | "archived_rooms"
+  | "available_sessions"
   | "keeper"
   | "keeper_roster"
   | "worker"
@@ -121,6 +122,7 @@ export function filterPortalSnapshot(
   if (allowedData.has("workers")) {
     out.workers = snapshot.workers;
     out.workers_problem = snapshot.workers_problem;
+    out.available_sessions = snapshot.available_sessions;
   }
   if (hasPortalWorldAccess(allowedData) && snapshot.world !== undefined) {
     out.world = snapshot.world;
@@ -149,6 +151,7 @@ export function eventMatchesAllowedData(
     case "room": return allowedData.has("rooms");
     case "keeper_roster":
     case "keeper": return allowedData.has("keepers");
+    case "available_sessions":
     case "worker": return allowedData.has("workers");
     case "set": return allowedData.has("sets");
     case "shared_goal": return allowedData.has("shared_goals");
@@ -501,6 +504,9 @@ export class PortalStream {
     const roster = (snapshot: PortalSnapshot) => ({ starting_keepers: snapshot.starting_keepers, keeper_menu: snapshot.keeper_menu });
     if (JSON.stringify(roster(prev)) !== JSON.stringify(roster(next))) this.pushEvent("keeper_roster", roster(next));
     this.diffCollection("worker", prev.workers, next.workers, item => item.id);
+    if (JSON.stringify(prev.available_sessions ?? []) !== JSON.stringify(next.available_sessions ?? [])) {
+      this.pushEvent("available_sessions", next.available_sessions ?? []);
+    }
     this.diffCollection("set", prev.sets, next.sets, item => item.name);
     this.diffCollection("shared_goal", prev.shared_goals, next.shared_goals, item => item.id);
 

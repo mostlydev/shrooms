@@ -97,6 +97,25 @@ function workerManagementMenu(roomId: string, worker: ServerWorkerStatus,
       `Remove ${worker.worker_id}`)];
 }
 
+export interface PortalAvailableSession {
+  id: string;
+  label: string;
+  harness: string;
+  host: string;
+  state: string;
+  cwd?: string | null;
+  room_id: string | null;
+  worker_id: string | null;
+  attach: {
+    action: string;
+    args: Record<string, string | number>;
+    label: string;
+    effect?: string;
+    note?: string;
+  } | null;
+  attach_reason: string | null;
+}
+
 interface PortalAgent {
   id: string;
   harness: string;
@@ -538,8 +557,17 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
     const downAttempt = room.lifecycle === "down" ? service.getRoomDown(room.room_id)?.attempt_id ?? null : null;
     const state = read.move === "moving" ? "moving" : room.state === "closed" || room.lifecycle === "down" ? "down" : "open";
     const roles = buildPortalRoomRoles(service, room.room_id, room.canonical_path, read.members, service.getDataDir());
+    const emptyUnassigned = !read.keeper &&
+      agents.length === 0 &&
+      managementWorkers.length === 0 &&
+      goals.length === 0 &&
+      blockers.length === 0 &&
+      !message &&
+      !activity &&
+      state !== "moving";
     return {
       id: room.room_id, name, path: room.canonical_path, state, room_state: room.state,
+      ...(emptyUnassigned ? { empty_unassigned: true as const } : {}),
       keeper: read.keeper?.alias ?? null,
       keeper_move: service.getRoomKeeperMoveState(room.room_id),
       stick_holder: room.owner, agents: agentsWithMenus, roles, goals, blockers,
@@ -753,6 +781,57 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
     });
   const archived = new Set(archivedRooms.map(room => room.id));
   const routedById = new Map(routed.map(worker => [worker.worker_id, worker]));
+  const localHost = service?.getHostId() ?? "local";
+  const joinedWorkerIds = new Set<string>();
+  const roomById = new Map(rooms.map(room => [room.id, room]));
+  for (const room of rooms) {
+    for (const agent of room.agents) {
+      if (agent.worker_id) joinedWorkerIds.add(agent.worker_id);
+    }
+  }
+  const availableSessions: PortalAvailableSession[] = (server.kind === "ready" ? server.workers : [])
+    .filter(worker => {
+      if (worker.keeper) return false;
+      if (joinedWorkerIds.has(worker.worker_id)) return false;
+      const roomId = routedById.get(worker.worker_id)?.room_id ?? null;
+      return !roomId || !archived.has(roomId);
+    })
+    .map(worker => {
+      const routedWorker = routedById.get(worker.worker_id);
+      const roomId = routedWorker?.room_id ?? null;
+      const status = unlinkedWorkerStatus(worker, serverUp);
+      const room = roomId ? roomById.get(roomId) : undefined;
+      const mgmtWorker = room?.management_workers.find(entry => entry.id === worker.worker_id);
+      const attachChoice = mgmtWorker?.menu.find(item => item.action === "worker.resume" || item.action === "worker.restart");
+      const attach = attachChoice && attachChoice.enabled
+        ? {
+          action: attachChoice.action,
+          args: attachChoice.args,
+          label: "Attach",
+          ...(attachChoice.effect ? { effect: attachChoice.effect } : {}),
+          ...(attachChoice.note ? { note: attachChoice.note } : {})
+        }
+        : null;
+      const attachReason = attach
+        ? null
+        : attachChoice?.reason ??
+          (worker.hold_reason ? `Held (${worker.hold_reason}) — clear hold before attaching`
+            : status.running ? "Waiting to join room"
+              : !roomId ? "No target room configured"
+                : "No authorized attach action available");
+      return {
+        id: `worker:${worker.worker_id}`,
+        label: worker.worker_id,
+        harness: worker.harness,
+        host: localHost,
+        state: status.status_label,
+        cwd: worker.cwd,
+        room_id: roomId,
+        worker_id: worker.worker_id,
+        attach,
+        attach_reason: attachReason
+      };
+    });
   const ackReminderSupported = serverUp && Boolean(server.kind === "ready" && server.capabilities?.includes("ack_reminder"));
   const keepers = (service?.listKeepers({ conversationTokens: true }) ?? []).map(keeper => {
     const run = serverRun.get(keeper.alias);
@@ -838,6 +917,7 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
       };
     }),
     workers_problem: snapshotProblem(server),
+    available_sessions: availableSessions,
     ...(world ? { world } : {})
   };
 }

@@ -542,6 +542,24 @@
     };
   }
 
+  /**
+   * True when a room has no keeper, no joined/lost members, no configured workers,
+   * no goals/blockers, and no message/event history (e.g. an auto-created empty
+   * session directory). Kept off the world map while remaining accessible via
+   * Find room, direct open, Reopen, and the collapsed tray.
+   */
+  function isEmptyUnassignedRoom(room) {
+    if (!room || room.empty_unassigned !== true) return false;
+    if (typeof room.keeper === "string" && room.keeper) return false;
+    if (room.state === "moving") return false;
+    if (Array.isArray(room.agents) && room.agents.length > 0) return false;
+    if (Array.isArray(room.management_workers) && room.management_workers.length > 0) return false;
+    if (Array.isArray(room.goals) && room.goals.length > 0) return false;
+    if (Array.isArray(room.blockers) && room.blockers.length > 0) return false;
+    if (room.last_message || room.last_activity_at) return false;
+    return true;
+  }
+
   /** Orbits in snapshot order: each keeper, any alias a room names that is not a known keeper, then unassigned rooms. */
   function fleetOrbits(rooms, keepers) {
     var orbits = [];
@@ -556,7 +574,10 @@
     (rooms || []).forEach(function (room) {
       if (!room) return;
       var alias = typeof room.keeper === "string" && room.keeper ? room.keeper : null;
-      if (!alias) { unassigned.rooms.push(room); return; }
+      if (!alias) {
+        if (!isEmptyUnassignedRoom(room)) unassigned.rooms.push(room);
+        return;
+      }
       if (!byAlias.has(alias)) {
         var orbit = { id: "keeper:" + alias, alias: alias, keeper: null, rooms: [] };
         byAlias.set(alias, orbit);
@@ -1196,6 +1217,7 @@
     computeFleetLayout: computeFleetLayout,
     computeFocusLayout: computeFocusLayout,
     fleetOrbits: fleetOrbits,
+    isEmptyUnassignedRoom: isEmptyUnassignedRoom,
     clampCameraScale: clampCameraScale,
     worldCameraStorageKey: worldCameraStorageKey,
     worldToScreen: worldToScreen,
@@ -1536,6 +1558,8 @@
   var composeRoom = byId("compose-room");
   var composePrivate = byId("compose-private");
   var composeScopeNote = byId("compose-scope-note");
+  var sessionsBtn = byId("sessions-btn");
+  var sessionsPanelEl = byId("sessions-panel");
   var trafficBtn = byId("traffic-btn");
   var trafficLayerEl = byId("traffic-layer");
   var trafficPreviewEl = byId("traffic-preview");
@@ -1686,7 +1710,11 @@
     trafficRetrying: false,
     trafficLoadError: "",
     trafficPackets: [],
-    trafficRaf: null
+    trafficRaf: null,
+    sessionsOpen: false,
+    sessionsOpenerKey: null,
+    sessionAttach: null,
+    sessionDragId: null
   };
 
   // ── Small helpers ─────────────────────────────────────────────────────
@@ -5310,7 +5338,8 @@
     finder.hidden = !rooms.length || Boolean(ui.visit);
     keep(finder, "room-find");
     var items = rooms.map(function (room) {
-      return [room.id, room.name + " · " + (room.keeper || "No keeper")];
+      var suffix = room.keeper || (isEmptyUnassignedRoom(room) ? "No keeper · empty" : "No keeper");
+      return [room.id, room.name + " · " + suffix];
     }).sort(function (a, b) { return a[1].localeCompare(b[1]); });
     var signature = JSON.stringify(items);
     if (signature === finderItems) return;
@@ -5440,6 +5469,7 @@
     renderEdges();
     syncTrafficMotion();
     renderTrafficUi();
+    renderSessionsTray();
     if (ui.focusTransition && !ui.inPreRender) {
       // External data, slot move, dock change, or resize arrived mid-flight: retarget smoothly from current pose.
       retargetActiveTransition();
@@ -6172,6 +6202,7 @@
     orb.title = summary;
     keep(orb, "room:" + room.id);
     orb.setAttribute("data-room-id", room.id);
+    wireSessionDropTarget(orb, room.id);
     if (isRegion) {
       var totalMembers = list(room.agents).length;
       var busyMembers = counts.working || 0;
@@ -6880,6 +6911,9 @@
     } else if (rooms.length === 0 && keepers.length === 0 && !startable) {
       emptyTitle = "No rooms yet.";
       emptyDetail = "Rooms appear here when an agent joins one.";
+    } else if (rooms.length > 0 && keepers.length === 0 && !startable && rooms.every(isEmptyUnassignedRoom)) {
+      emptyTitle = "No active rooms on map.";
+      emptyDetail = "Empty keeper-free rooms are available in Find room and the Sessions tray.";
     }
     stageEmpty.hidden = !emptyTitle;
     stageEmptyTitle.textContent = emptyTitle;
@@ -11599,6 +11633,7 @@
       if (event && typeof event.stopPropagation === "function") event.stopPropagation();
     });
     wireManagement(core, { kind: "room", room: room.id, id: room.id, label: room.name });
+    wireSessionDropTarget(core, room.id);
     focusLayer.appendChild(core);
 
     agents.forEach(function (agent, i) {
@@ -15738,6 +15773,9 @@
         !(event.target && event.target.closest && event.target.closest(".traffic-packet"))) {
       closeTrafficPanel(false);
     }
+    if (ui.sessionsOpen && !containsNode(sessionsPanelEl, event.target) && !containsNode(sessionsBtn, event.target)) {
+      closeSessionsTray(false);
+    }
     if ((!ui.archiveOpen && !ui.keeperOpen && !ui.startRoom) || ui.dragging ||
         event.target?.closest?.(".keeper-plus, .keeper-open-panel, .archive-box, .archive-panel, .room-start-orb, .room-start-inline, .is-unassigned-action, .keeper-sheet-start, .room-start-panel")) return;
     if (ui.keeperOpen && Portal.hasKeeperNameDraft(ui.keeperOpenView)) return;
@@ -15892,6 +15930,18 @@
     if (ui.settingsOpen) {
       if (typeof event.preventDefault === "function") event.preventDefault();
       requestCloseSettingsGrid();
+      return;
+    }
+    if (ui.sessionAttach) {
+      if (!ui.sessionAttach.pending) {
+        if (typeof event.preventDefault === "function") event.preventDefault();
+        closeSessionAttach(true);
+      }
+      return;
+    }
+    if (ui.sessionsOpen) {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      closeSessionsTray(true);
       return;
     }
     if (ui.rolePopover) {
@@ -16573,6 +16623,388 @@
     if (isWorldMode() && (!ui.roomId || ui.showMap)) {
       try { drawRegionsCanvas(clearingCanvas); } catch (error) { /* ignore */ }
     }
+  }
+
+  // ── Collapsed Available sessions & Empty rooms tray ───────────────────
+  function availableSessionsList() {
+    return list(data.available_sessions).filter(function (item) { return item && typeof item.id === "string"; });
+  }
+
+  function emptyUnassignedRoomsList() {
+    return roomsList().filter(isEmptyUnassignedRoom);
+  }
+
+  function findInviteChoiceForSession(room, harness) {
+    if (!room || !harness) return null;
+    var wanted = String(harness).trim().toLowerCase();
+    var groups = list(room.menu);
+    for (var i = 0; i < groups.length; i += 1) {
+      var group = groups[i];
+      if (!group || group.action !== "room.invite") continue;
+      var choices = list(group.choices);
+      for (var j = 0; j < choices.length; j += 1) {
+        var choice = choices[j];
+        var chHarness = choice && choice.args && choice.args.harness ? String(choice.args.harness).trim().toLowerCase() : "";
+        if (chHarness === wanted) return choice;
+      }
+    }
+    return null;
+  }
+
+  function resolveSessionAttach(session, preferredRoomId) {
+    if (!session) return { enabled: false, reason: "Session is no longer available.", targetRoomId: null, action: null, args: null };
+    if (session.attach && typeof session.attach.action === "string" && session.attach.args) {
+      return {
+        enabled: true,
+        reason: null,
+        pinnedRoom: true,
+        targetRoomId: session.room_id || (session.attach.args.room_id ? String(session.attach.args.room_id) : null),
+        action: session.attach.action,
+        args: Object.assign({}, session.attach.args),
+        effect: str(session.attach.effect) || ("Attach " + str(session.label) + " via " + session.attach.action),
+        note: str(session.attach.note) || ""
+      };
+    }
+    if (session.attach_reason) {
+      return { enabled: false, reason: str(session.attach_reason), targetRoomId: session.room_id || null, action: null, args: null };
+    }
+    var rooms = roomsList();
+    var eligible = [];
+    var firstReason = "";
+    for (var i = 0; i < rooms.length; i += 1) {
+      var room = rooms[i];
+      var choice = findInviteChoiceForSession(room, session.harness);
+      if (choice && choice.enabled) {
+        eligible.push({ room: room, choice: choice });
+      } else if (choice && choice.reason && !firstReason) {
+        firstReason = str(choice.reason);
+      }
+    }
+    if (eligible.length === 0) {
+      return {
+        enabled: false,
+        reason: firstReason || "No authorized live attach path for this session.",
+        targetRoomId: preferredRoomId || session.room_id || null,
+        action: null,
+        args: null
+      };
+    }
+    var picked = null;
+    if (preferredRoomId) {
+      picked = eligible.find(function (entry) { return entry.room.id === preferredRoomId; }) || null;
+    }
+    if (!picked && ui.roomId) {
+      picked = eligible.find(function (entry) { return entry.room.id === ui.roomId; }) || null;
+    }
+    if (!picked && session.room_id) {
+      picked = eligible.find(function (entry) { return entry.room.id === session.room_id; }) || null;
+    }
+    if (!picked) picked = eligible[0];
+    return {
+      enabled: true,
+      reason: null,
+      pinnedRoom: false,
+      eligibleRooms: eligible.map(function (entry) { return entry.room; }),
+      targetRoomId: picked.room.id,
+      action: "room.invite",
+      args: Object.assign({}, picked.choice.args),
+      effect: str(picked.choice.effect) || ("Attach " + str(session.harness) + " member to " + str(picked.room.name) + " via room.invite"),
+      note: "Uses the authorized room invite path; unattached sessions are never auto-adopted."
+    };
+  }
+
+  function openSessionsTray(openerKey) {
+    ui.sessionsOpen = true;
+    ui.sessionsOpenerKey = openerKey || "sessions-btn";
+    renderSessionsTray();
+    if (sessionsPanelEl && typeof sessionsPanelEl.querySelector === "function") {
+      var focusTarget = sessionsPanelEl.querySelector("#sessions-heading, button:not([disabled])");
+      if (focusTarget && typeof focusTarget.focus === "function") focusTarget.focus();
+    }
+  }
+
+  function closeSessionsTray(restoreFocus) {
+    if (!ui.sessionsOpen && !ui.sessionAttach) return;
+    var opener = ui.sessionsOpenerKey || "sessions-btn";
+    ui.sessionAttach = null;
+    ui.sessionsOpen = false;
+    renderSessionsTray();
+    if (restoreFocus) focusKey(opener);
+  }
+
+  function openSessionAttach(sessionId, preferredRoomId, openerKey) {
+    var session = availableSessionsList().find(function (item) { return item.id === sessionId; });
+    if (!session) return;
+    var plan = resolveSessionAttach(session, preferredRoomId);
+    ui.sessionsOpen = true;
+    ui.sessionAttach = {
+      sessionId: session.id,
+      targetRoomId: plan.targetRoomId || preferredRoomId || ui.roomId || null,
+      openerKey: openerKey || ("session-attach:" + session.id),
+      pending: false,
+      error: ""
+    };
+    renderSessionsTray();
+    focusKey("session-attach-confirm");
+  }
+
+  function closeSessionAttach(restoreFocus) {
+    if (!ui.sessionAttach) return;
+    var opener = ui.sessionAttach.openerKey || "sessions-btn";
+    ui.sessionAttach = null;
+    renderSessionsTray();
+    if (restoreFocus) focusKey(opener);
+  }
+
+  function wireSessionDropTarget(node, roomId) {
+    if (!node || typeof node.addEventListener !== "function") return;
+    node.addEventListener("dragover", function (event) {
+      if (!ui.sessionDragId) return;
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "link";
+      node.classList.add("is-session-drop");
+    });
+    node.addEventListener("dragleave", function () {
+      node.classList.remove("is-session-drop");
+    });
+    node.addEventListener("drop", function (event) {
+      node.classList.remove("is-session-drop");
+      var droppedId = ui.sessionDragId;
+      if (!droppedId && event && event.dataTransfer && typeof event.dataTransfer.getData === "function") {
+        droppedId = event.dataTransfer.getData("text/x-shrooms-session") || "";
+      }
+      ui.sessionDragId = null;
+      if (!droppedId) return;
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      if (typeof event.stopPropagation === "function") event.stopPropagation();
+      // Drag is only a shortcut to the exact same explicit Attach confirmation.
+      openSessionAttach(droppedId, roomId, "sessions-btn");
+    });
+  }
+
+  function renderSessionsTray() {
+    if (!sessionsBtn || !sessionsPanelEl) return;
+    var sessions = availableSessionsList();
+    var emptyRooms = emptyUnassignedRoomsList();
+    var hasAny = sessions.length > 0 || emptyRooms.length > 0;
+    sessionsBtn.hidden = !hasAny || Boolean(ui.visit);
+    if (!hasAny) {
+      ui.sessionsOpen = false;
+      ui.sessionAttach = null;
+      sessionsPanelEl.hidden = true;
+      sessionsPanelEl.textContent = "";
+      return;
+    }
+    keep(sessionsBtn, "sessions-btn");
+    sessionsBtn.setAttribute("aria-expanded", ui.sessionsOpen ? "true" : "false");
+    sessionsBtn.classList.toggle("is-active", ui.sessionsOpen);
+    var labelParts = [];
+    if (sessions.length > 0) labelParts.push("Sessions (" + sessions.length + ")");
+    if (emptyRooms.length > 0) labelParts.push("Empty rooms (" + emptyRooms.length + ")");
+    sessionsBtn.textContent = labelParts.join(" · ");
+    sessionsPanelEl.hidden = !ui.sessionsOpen;
+    if (!ui.sessionsOpen) return;
+
+    sessionsPanelEl.textContent = "";
+    var head = el("div", "sessions-panel-head");
+    var titleWrap = el("div");
+    var heading = el("h2", "sessions-heading", "Available sessions");
+    heading.id = "sessions-heading";
+    heading.tabIndex = -1;
+    titleWrap.appendChild(heading);
+    titleWrap.appendChild(el("p", "sessions-sub", "Unattached sessions stay off maps until explicitly joined."));
+    var closeBtn = el("button", "icon-btn sessions-close", "×");
+    closeBtn.type = "button";
+    closeBtn.setAttribute("aria-label", "Close sessions tray");
+    keep(closeBtn, "sessions-close");
+    closeBtn.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+      closeSessionsTray(true);
+    });
+    head.append(titleWrap, closeBtn);
+    sessionsPanelEl.appendChild(head);
+
+    if (ui.sessionAttach) {
+      var targetSession = sessions.find(function (item) { return item.id === ui.sessionAttach.sessionId; });
+      if (!targetSession) {
+        ui.sessionAttach = null;
+      } else {
+        var plan = resolveSessionAttach(targetSession, ui.sessionAttach.targetRoomId);
+        var confirmBox = el("section", "sessions-confirm");
+        confirmBox.setAttribute("aria-label", "Confirm attach");
+        confirmBox.appendChild(el("h3", "sessions-confirm-title", "Attach " + str(targetSession.label)));
+        confirmBox.appendChild(el("p", "sessions-confirm-meta",
+          str(targetSession.harness) + " · host: " + str(targetSession.host || "local") +
+          (targetSession.state ? " · " + str(targetSession.state) : "")));
+        if (!plan.pinnedRoom && Array.isArray(plan.eligibleRooms) && plan.eligibleRooms.length > 0) {
+          var roomLabel = el("label", "sessions-confirm-field");
+          roomLabel.appendChild(el("span", null, "Target room"));
+          var roomSelect = el("select", "sessions-room-select");
+          roomSelect.setAttribute("aria-label", "Target room");
+          keep(roomSelect, "session-attach-room");
+          plan.eligibleRooms.forEach(function (room) {
+            var opt = el("option", null, room.name + " · " + (room.keeper || "No keeper"));
+            opt.value = room.id;
+            if (room.id === plan.targetRoomId) opt.selected = true;
+            roomSelect.appendChild(opt);
+          });
+          roomSelect.addEventListener("change", function () {
+            if (!ui.sessionAttach) return;
+            ui.sessionAttach.targetRoomId = roomSelect.value;
+            ui.sessionAttach.error = "";
+            renderSessionsTray();
+          });
+          roomLabel.appendChild(roomSelect);
+          confirmBox.appendChild(roomLabel);
+        } else if (plan.targetRoomId) {
+          var pinnedRoom = roomById(plan.targetRoomId);
+          if (pinnedRoom) {
+            confirmBox.appendChild(el("p", "sessions-confirm-room", "Room: " + pinnedRoom.name));
+          }
+        }
+        if (plan.enabled) {
+          confirmBox.appendChild(el("p", "sessions-confirm-effect", plan.effect));
+          if (plan.note) confirmBox.appendChild(el("p", "sessions-confirm-note", plan.note));
+        } else {
+          confirmBox.appendChild(el("p", "reason", plan.reason || "No authorized attach path available."));
+        }
+        if (ui.sessionAttach.error) {
+          var errEl = el("p", "reason", ui.sessionAttach.error);
+          errEl.setAttribute("role", "alert");
+          confirmBox.appendChild(errEl);
+        }
+        var actions = el("div", "sessions-confirm-actions");
+        var confirmBtn = el("button", "pill-btn is-primary", ui.sessionAttach.pending ? "Attaching…" : "Confirm attach");
+        confirmBtn.type = "button";
+        confirmBtn.disabled = !plan.enabled || ui.sessionAttach.pending;
+        keep(confirmBtn, "session-attach-confirm");
+        confirmBtn.addEventListener("click", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+          if (!ui.sessionAttach || ui.sessionAttach.pending || !plan.enabled || !plan.action) return;
+          ui.sessionAttach.pending = true;
+          ui.sessionAttach.error = "";
+          renderSessionsTray();
+          Promise.resolve(Portal.act(plan.action, plan.args, { confirmed: true })).then(function (res) {
+            if (!ui.sessionAttach) return;
+            if (res && res.ok === false) {
+              ui.sessionAttach.pending = false;
+              ui.sessionAttach.error = str(res.message) || "Attach failed.";
+              renderSessionsTray();
+              return;
+            }
+            closeSessionAttach(true);
+          }, function (err) {
+            if (!ui.sessionAttach) return;
+            ui.sessionAttach.pending = false;
+            ui.sessionAttach.error = err && err.message ? err.message : "Attach failed.";
+            renderSessionsTray();
+          });
+        });
+        var cancelBtn = el("button", "pill-btn", "Cancel");
+        cancelBtn.type = "button";
+        cancelBtn.disabled = ui.sessionAttach.pending;
+        keep(cancelBtn, "session-attach-cancel");
+        cancelBtn.addEventListener("click", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+          closeSessionAttach(true);
+        });
+        actions.append(confirmBtn, cancelBtn);
+        confirmBox.appendChild(actions);
+        sessionsPanelEl.appendChild(confirmBox);
+      }
+    }
+
+    if (sessions.length > 0) {
+      var sec = el("section", "sessions-section");
+      var secHead = el("div", "sessions-section-head");
+      secHead.append(el("h3", "sessions-section-title", "Unattached sessions"), el("span", "sessions-count", String(sessions.length)));
+      sec.appendChild(secHead);
+      var ul = el("ul", "sessions-list");
+      sessions.forEach(function (session) {
+        var plan = resolveSessionAttach(session, ui.roomId || session.room_id || null);
+        var li = el("li", "session-row" + (plan.enabled ? " is-attachable" : " is-disabled"));
+        li.setAttribute("data-session-id", session.id);
+        if (plan.enabled) {
+          li.draggable = true;
+          li.addEventListener("dragstart", function (event) {
+            ui.sessionDragId = session.id;
+            if (event && event.dataTransfer) {
+              event.dataTransfer.effectAllowed = "link";
+              try { event.dataTransfer.setData("text/x-shrooms-session", session.id); } catch (e) { /* ignore */ }
+            }
+          });
+          li.addEventListener("dragend", function () { ui.sessionDragId = null; });
+        }
+        var meta = el("div", "session-row-meta");
+        var topLine = el("div", "session-row-top");
+        topLine.append(
+          el("span", "session-harness", str(session.harness) || "agent"),
+          el("span", "session-label", str(session.label) || session.id)
+        );
+        var subLine = el("div", "session-row-sub");
+        subLine.append(
+          el("span", "session-host", "host: " + (str(session.host) || "local")),
+          el("span", "session-state", str(session.state) || "Unattached")
+        );
+        meta.append(topLine, subLine);
+        var attachBtn = el("button", "pill-btn session-attach-btn", "Attach…");
+        attachBtn.type = "button";
+        attachBtn.disabled = !plan.enabled;
+        attachBtn.title = plan.enabled ? plan.effect : (plan.reason || "No authorized attach path");
+        attachBtn.setAttribute("aria-label", "Attach " + str(session.label) + " (" + str(session.harness) + " on " + (str(session.host) || "local") + ")");
+        keep(attachBtn, "session-attach:" + session.id);
+        attachBtn.addEventListener("click", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+          openSessionAttach(session.id, ui.roomId || session.room_id || null, "session-attach:" + session.id);
+        });
+        li.append(meta, attachBtn);
+        ul.appendChild(li);
+      });
+      sec.appendChild(ul);
+      sessionsPanelEl.appendChild(sec);
+    }
+
+    if (emptyRooms.length > 0) {
+      var emptySec = el("section", "sessions-section");
+      var emptyHead = el("div", "sessions-section-head");
+      emptyHead.append(el("h3", "sessions-section-title", "Empty rooms (No keeper)"), el("span", "sessions-count", String(emptyRooms.length)));
+      emptySec.appendChild(emptyHead);
+      var emptyUl = el("ul", "sessions-list is-empty-rooms");
+      emptyRooms.forEach(function (room) {
+        var li = el("li", "session-row is-empty-room");
+        var meta = el("div", "session-row-meta");
+        meta.append(
+          el("span", "session-label", str(room.name) || room.id),
+          el("span", "session-state", (room.state === "down" ? "Down · " : "") + "0 members · No keeper")
+        );
+        var openBtn = el("button", "pill-btn", "Open");
+        openBtn.type = "button";
+        openBtn.setAttribute("aria-label", "Open empty room " + str(room.name));
+        keep(openBtn, "empty-room-open:" + room.id);
+        openBtn.addEventListener("click", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+          closeSessionsTray(false);
+          openRoom(room.id);
+        });
+        li.append(meta, openBtn);
+        emptyUl.appendChild(li);
+      });
+      emptySec.appendChild(emptyUl);
+      sessionsPanelEl.appendChild(emptySec);
+    }
+  }
+
+  if (sessionsPanelEl) {
+    sessionsPanelEl.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+    });
+  }
+  if (sessionsBtn) {
+    sessionsBtn.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+      if (ui.sessionsOpen) closeSessionsTray(true);
+      else openSessionsTray("sessions-btn");
+    });
   }
 
   if (trafficPanelEl) {
