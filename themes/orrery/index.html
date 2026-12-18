@@ -24,6 +24,7 @@
       </span>
       <h1 class="brand-title">shrooms</h1>
       <select id="room-find" class="room-find" aria-label="Find room" hidden></select>
+      <button class="glass-btn sessions-btn" id="sessions-btn" type="button" aria-expanded="false" aria-controls="sessions-panel" hidden>Sessions</button>
       <button class="glass-btn traffic-btn" id="traffic-btn" type="button" aria-expanded="false" aria-controls="traffic-panel" hidden>Messages</button>
       <button class="glass-btn back-pill" id="back-btn" type="button" hidden>← All rooms</button>
     </div>
@@ -89,6 +90,7 @@
       <p class="reason" id="traffic-status"></p>
     </div>
   </aside>
+  <aside class="sessions-panel" id="sessions-panel" aria-labelledby="sessions-heading" hidden></aside>
   <div class="stage-empty" id="stage-empty" hidden>
     <p class="stage-empty-title" id="stage-empty-title"></p>
     <p class="stage-empty-detail" id="stage-empty-detail"></p>

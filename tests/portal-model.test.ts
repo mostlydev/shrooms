@@ -1674,3 +1674,91 @@ test("G59 PR-A: bidirectional uniqueness rejects duplicate seats in both orders 
     expect(beta.agents.find(a => a.id === "claude:remote01")?.worker_id).toBeNull();
   }
 });
+
+test("buildPortalSnapshot marks unnamed empty no-keeper rooms as empty_unassigned, preserves deliberate named or active keeper-free rooms, and keeps available_sessions read-only without lifecycle stand-ins", () => {
+  const { dataDir, makeRoomFolder, service } = fixture();
+  const emptyDir = makeRoomFolder("2026-12-18-auto-empty");
+  const namedEmptyDir = makeRoomFolder("2026-12-18-named-empty");
+  const activeFreeDir = makeRoomFolder("deliberate-keeper-free");
+
+  // 1. Auto-created empty room with no keeper, no members, no workers, no events, no declared name.
+  const emptyRoom = service.openRoom({ context_path: emptyDir });
+
+  // 2. Deliberately declared named empty room (provenance signal in .talking-stick/room.toml, not directory name).
+  fs.mkdirSync(path.join(namedEmptyDir, ".talking-stick"), { recursive: true });
+  fs.writeFileSync(path.join(namedEmptyDir, ".talking-stick", "room.toml"), 'id = "11111111-1111-4111-8111-111111111111"\nname = "deliberate-empty"\n');
+  const namedEmptyRoom = service.openRoom({ context_path: namedEmptyDir });
+
+  // 3. Deliberate keeper-free room with a confirmed joined member.
+  const joinedFree = service.joinPath({
+    context_path: activeFreeDir,
+    agent_id: "claude:free0001",
+    process_metadata: {
+      harness_name: "claude",
+      harness_session_id: "harness:free-sess",
+      harness_host_id: service.getHostId(),
+      harness_pid: 301,
+      harness_process_started_at: AT
+    }
+  });
+
+  // 4. Unattached stopped worker configured for activeFreeDir (never joined).
+  const store = new ServerStore(serverPaths(prepareServerRoot(dataDir).dir).database);
+  cleanup.push(() => store.close());
+  store.addWorker(
+    { worker_id: "w-unattached-codex", harness: "codex", cwd: activeFreeDir, permissions: { harness: "codex", sandbox: "workspace-write", approval: "never" }, env: [] },
+    OPERATOR,
+    AT
+  );
+  store.setDesired("w-unattached-codex", "stopped", OPERATOR, AT);
+
+  // 5. Worker with restart_pending (restart_next = 1) must also never offer Attach.
+  store.addWorker(
+    { worker_id: "w-restarting-claude", harness: "claude", cwd: activeFreeDir, permissions: { harness: "claude", mode: "default" }, env: [] },
+    OPERATOR,
+    AT
+  );
+  store.requestRestart("w-restarting-claude", false, OPERATOR, AT);
+
+  const snapshot = buildPortalSnapshot(
+    service,
+    { kind: "ready", daemon: "running", workers: readServerWorkers(store.db) },
+    OPERATOR,
+    new Date(AT)
+  );
+
+  const projectedEmpty = snapshot.rooms.find(r => r.id === emptyRoom.room_id)!;
+  expect(projectedEmpty.empty_unassigned).toBe(true);
+  expect(projectedEmpty.agents).toHaveLength(0);
+
+  // Deliberate named empty room is preserved on the world map by declaration provenance, not name guessing.
+  const projectedNamedEmpty = snapshot.rooms.find(r => r.id === namedEmptyRoom.room_id)!;
+  expect(projectedNamedEmpty.empty_unassigned).toBeUndefined();
+
+  const projectedFree = snapshot.rooms.find(r => r.id === joinedFree.room_id)!;
+  expect(projectedFree.empty_unassigned).toBeUndefined();
+  expect(projectedFree.agents.map(a => a.id)).toEqual(["claude:free0001"]);
+
+  // Unattached & restarting workers appear in available_sessions strictly read-only (never Attach) and NEVER in room.agents.
+  const bySessionId = new Map(snapshot.available_sessions.map(s => [s.id, s]));
+  expect(bySessionId.get("worker:w-unattached-codex")).toEqual(
+    expect.objectContaining({
+      id: "worker:w-unattached-codex",
+      label: "w-unattached-codex",
+      harness: "codex",
+      host: service.getHostId(),
+      room_id: joinedFree.room_id,
+      worker_id: "w-unattached-codex",
+      attach_reason: expect.stringContaining("read-only")
+    })
+  );
+  expect("attach" in bySessionId.get("worker:w-unattached-codex")!).toBe(false);
+  expect(bySessionId.get("worker:w-restarting-claude")).toEqual(
+    expect.objectContaining({
+      id: "worker:w-restarting-claude",
+      harness: "claude",
+      attach_reason: expect.stringContaining("read-only")
+    })
+  );
+  expect("attach" in bySessionId.get("worker:w-restarting-claude")!).toBe(false);
+});

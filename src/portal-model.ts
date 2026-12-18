@@ -7,6 +7,8 @@ import { getForeignHostedWorkers, resolveForeignHostedMembers } from "./portal/f
 import { buildPortalRoomRoles } from "./portal/room-roles.js";
 import { shortMemberLabel } from "./service.js";
 import fs from "node:fs";
+import path from "node:path";
+import { ROOM_DECLARATION_FILE, readDeclaration } from "./path-resolution.js";
 import { resolveDataDir } from "./config.js";
 import { resolveDatabasePath } from "./db.js";
 import { deriveHumanCliIdentity } from "./identity.js";
@@ -95,6 +97,18 @@ function workerManagementMenu(roomId: string, worker: ServerWorkerStatus,
         "Start", workerStartRefusal(worker, room, daemonRunning), `Start ${worker.worker_id}`)]),
     menuItem("worker.remove", { room_id: roomId, worker_id: worker.worker_id }, "Remove", reason,
       `Remove ${worker.worker_id}`)];
+}
+
+export interface PortalAvailableSession {
+  id: string;
+  label: string;
+  harness: string;
+  host: string;
+  state: string;
+  cwd?: string | null;
+  room_id: string | null;
+  worker_id: string | null;
+  attach_reason: string;
 }
 
 interface PortalAgent {
@@ -389,6 +403,7 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
   const localHost = service.getHostId();
   const resolve = roomResolver(context_path => service.peekRoomForPath({ context_path }));
   const foreignWorkerRecords = server.kind === "ready" ? getForeignHostedWorkers(server) : null;
+  const setRoomIds = new Set(service.listRoomSets().flatMap(set => set.members.map(member => member.room_id)));
   const rooms = roster.map(read => {
     const room = read.room;
     const name = roomShortName(room);
@@ -538,8 +553,22 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
     const downAttempt = room.lifecycle === "down" ? service.getRoomDown(room.room_id)?.attempt_id ?? null : null;
     const state = read.move === "moving" ? "moving" : room.state === "closed" || room.lifecycle === "down" ? "down" : "open";
     const roles = buildPortalRoomRoles(service, room.room_id, room.canonical_path, read.members, service.getDataDir());
+    const declarationPath = path.join(room.canonical_path, ROOM_DECLARATION_FILE);
+    const declaredName = fs.existsSync(declarationPath) ? readDeclaration(declarationPath).name : null;
+    const emptyUnassigned = !read.keeper &&
+      agents.length === 0 &&
+      managementWorkers.length === 0 &&
+      goals.length === 0 &&
+      blockers.length === 0 &&
+      !message &&
+      !activity &&
+      state === "open" &&
+      roles.version === 0 &&
+      !setRoomIds.has(room.room_id) &&
+      !declaredName;
     return {
       id: room.room_id, name, path: room.canonical_path, state, room_state: room.state,
+      ...(emptyUnassigned ? { empty_unassigned: true as const } : {}),
       keeper: read.keeper?.alias ?? null,
       keeper_move: service.getRoomKeeperMoveState(room.room_id),
       stick_holder: room.owner, agents: agentsWithMenus, roles, goals, blockers,
@@ -753,6 +782,42 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
     });
   const archived = new Set(archivedRooms.map(room => room.id));
   const routedById = new Map(routed.map(worker => [worker.worker_id, worker]));
+  const localHost = service?.getHostId() ?? "local";
+  const joinedWorkerIds = new Set<string>();
+  for (const room of rooms) {
+    for (const agent of room.agents) {
+      if (agent.worker_id) joinedWorkerIds.add(agent.worker_id);
+    }
+  }
+  const availableSessions: PortalAvailableSession[] = (server.kind === "ready" ? server.workers : [])
+    .filter(worker => {
+      if (worker.keeper) return false;
+      if (joinedWorkerIds.has(worker.worker_id)) return false;
+      const roomId = routedById.get(worker.worker_id)?.room_id ?? null;
+      return !roomId || !archived.has(roomId);
+    })
+    .map(worker => {
+      const routedWorker = routedById.get(worker.worker_id);
+      const roomId = routedWorker?.room_id ?? null;
+      const status = unlinkedWorkerStatus(worker, serverUp);
+      // Lifecycle actions (worker.resume / worker.restart) and fresh invites (room.invite)
+      // must never stand in for exact-session Attach. Keep the inventory read-only until an
+      // authorized operation binds the exact discovered session with confirmed join readback.
+      const attachReason = worker.hold_reason
+        ? `Held (${worker.hold_reason}) — read-only here; resolve the hold or use the room's + menu to add a member.`
+        : "Exact-session attach is unavailable in this portal — read-only inventory. Use a room's + menu to start/add a member, or join from the session's terminal.";
+      return {
+        id: `worker:${worker.worker_id}`,
+        label: worker.worker_id,
+        harness: worker.harness,
+        host: localHost,
+        state: status.status_label,
+        cwd: worker.cwd,
+        room_id: roomId,
+        worker_id: worker.worker_id,
+        attach_reason: attachReason
+      };
+    });
   const ackReminderSupported = serverUp && Boolean(server.kind === "ready" && server.capabilities?.includes("ack_reminder"));
   const keepers = (service?.listKeepers({ conversationTokens: true }) ?? []).map(keeper => {
     const run = serverRun.get(keeper.alias);
@@ -838,6 +903,7 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
       };
     }),
     workers_problem: snapshotProblem(server),
+    available_sessions: availableSessions,
     ...(world ? { world } : {})
   };
 }

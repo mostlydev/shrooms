@@ -542,6 +542,24 @@
     };
   }
 
+  /**
+   * True when a room has no keeper, no joined/lost members, no configured workers,
+   * no goals/blockers, and no message/event history (e.g. an auto-created empty
+   * session directory). Kept off the world map while remaining accessible via
+   * Find room, direct open, Reopen, and the collapsed tray.
+   */
+  function isEmptyUnassignedRoom(room) {
+    if (!room || room.empty_unassigned !== true) return false;
+    if (typeof room.keeper === "string" && room.keeper) return false;
+    if (room.state === "moving") return false;
+    if (Array.isArray(room.agents) && room.agents.length > 0) return false;
+    if (Array.isArray(room.management_workers) && room.management_workers.length > 0) return false;
+    if (Array.isArray(room.goals) && room.goals.length > 0) return false;
+    if (Array.isArray(room.blockers) && room.blockers.length > 0) return false;
+    if (room.last_message || room.last_activity_at) return false;
+    return true;
+  }
+
   /** Orbits in snapshot order: each keeper, any alias a room names that is not a known keeper, then unassigned rooms. */
   function fleetOrbits(rooms, keepers) {
     var orbits = [];
@@ -556,7 +574,10 @@
     (rooms || []).forEach(function (room) {
       if (!room) return;
       var alias = typeof room.keeper === "string" && room.keeper ? room.keeper : null;
-      if (!alias) { unassigned.rooms.push(room); return; }
+      if (!alias) {
+        if (!isEmptyUnassignedRoom(room)) unassigned.rooms.push(room);
+        return;
+      }
       if (!byAlias.has(alias)) {
         var orbit = { id: "keeper:" + alias, alias: alias, keeper: null, rooms: [] };
         byAlias.set(alias, orbit);
@@ -1196,6 +1217,7 @@
     computeFleetLayout: computeFleetLayout,
     computeFocusLayout: computeFocusLayout,
     fleetOrbits: fleetOrbits,
+    isEmptyUnassignedRoom: isEmptyUnassignedRoom,
     clampCameraScale: clampCameraScale,
     worldCameraStorageKey: worldCameraStorageKey,
     worldToScreen: worldToScreen,
@@ -1536,6 +1558,8 @@
   var composeRoom = byId("compose-room");
   var composePrivate = byId("compose-private");
   var composeScopeNote = byId("compose-scope-note");
+  var sessionsBtn = byId("sessions-btn");
+  var sessionsPanelEl = byId("sessions-panel");
   var trafficBtn = byId("traffic-btn");
   var trafficLayerEl = byId("traffic-layer");
   var trafficPreviewEl = byId("traffic-preview");
@@ -1686,7 +1710,9 @@
     trafficRetrying: false,
     trafficLoadError: "",
     trafficPackets: [],
-    trafficRaf: null
+    trafficRaf: null,
+    sessionsOpen: false,
+    sessionsOpenerKey: null
   };
 
   // ── Small helpers ─────────────────────────────────────────────────────
@@ -5310,7 +5336,8 @@
     finder.hidden = !rooms.length || Boolean(ui.visit);
     keep(finder, "room-find");
     var items = rooms.map(function (room) {
-      return [room.id, room.name + " · " + (room.keeper || "No keeper")];
+      var suffix = room.keeper || (isEmptyUnassignedRoom(room) ? "No keeper · empty" : "No keeper");
+      return [room.id, room.name + " · " + suffix];
     }).sort(function (a, b) { return a[1].localeCompare(b[1]); });
     var signature = JSON.stringify(items);
     if (signature === finderItems) return;
@@ -5440,6 +5467,7 @@
     renderEdges();
     syncTrafficMotion();
     renderTrafficUi();
+    renderSessionsTray();
     if (ui.focusTransition && !ui.inPreRender) {
       // External data, slot move, dock change, or resize arrived mid-flight: retarget smoothly from current pose.
       retargetActiveTransition();
@@ -6880,6 +6908,9 @@
     } else if (rooms.length === 0 && keepers.length === 0 && !startable) {
       emptyTitle = "No rooms yet.";
       emptyDetail = "Rooms appear here when an agent joins one.";
+    } else if (rooms.length > 0 && keepers.length === 0 && !startable && rooms.every(isEmptyUnassignedRoom)) {
+      emptyTitle = "No active rooms on map.";
+      emptyDetail = "Empty keeper-free rooms are available in Find room and the Sessions tray.";
     }
     stageEmpty.hidden = !emptyTitle;
     stageEmptyTitle.textContent = emptyTitle;
@@ -15738,6 +15769,9 @@
         !(event.target && event.target.closest && event.target.closest(".traffic-packet"))) {
       closeTrafficPanel(false);
     }
+    if (ui.sessionsOpen && !containsNode(sessionsPanelEl, event.target) && !containsNode(sessionsBtn, event.target)) {
+      closeSessionsTray(false);
+    }
     if ((!ui.archiveOpen && !ui.keeperOpen && !ui.startRoom) || ui.dragging ||
         event.target?.closest?.(".keeper-plus, .keeper-open-panel, .archive-box, .archive-panel, .room-start-orb, .room-start-inline, .is-unassigned-action, .keeper-sheet-start, .room-start-panel")) return;
     if (ui.keeperOpen && Portal.hasKeeperNameDraft(ui.keeperOpenView)) return;
@@ -15892,6 +15926,11 @@
     if (ui.settingsOpen) {
       if (typeof event.preventDefault === "function") event.preventDefault();
       requestCloseSettingsGrid();
+      return;
+    }
+    if (ui.sessionsOpen) {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      closeSessionsTray(true);
       return;
     }
     if (ui.rolePopover) {
@@ -16573,6 +16612,148 @@
     if (isWorldMode() && (!ui.roomId || ui.showMap)) {
       try { drawRegionsCanvas(clearingCanvas); } catch (error) { /* ignore */ }
     }
+  }
+
+  // ── Collapsed Available sessions & Empty rooms tray (read-only) ───────
+  function availableSessionsList() {
+    return list(data.available_sessions).filter(function (item) { return item && typeof item.id === "string"; });
+  }
+
+  function emptyUnassignedRoomsList() {
+    return roomsList().filter(isEmptyUnassignedRoom);
+  }
+
+  function openSessionsTray(openerKey) {
+    ui.sessionsOpen = true;
+    ui.sessionsOpenerKey = openerKey || "sessions-btn";
+    renderSessionsTray();
+    if (sessionsPanelEl && typeof sessionsPanelEl.querySelector === "function") {
+      var focusTarget = sessionsPanelEl.querySelector("#sessions-heading, button:not([disabled])");
+      if (focusTarget && typeof focusTarget.focus === "function") focusTarget.focus();
+    }
+  }
+
+  function closeSessionsTray(restoreFocus) {
+    if (!ui.sessionsOpen) return;
+    var opener = ui.sessionsOpenerKey || "sessions-btn";
+    ui.sessionsOpen = false;
+    renderSessionsTray();
+    if (restoreFocus) focusKey(opener);
+  }
+
+  function renderSessionsTray() {
+    if (!sessionsBtn || !sessionsPanelEl) return;
+    var sessions = availableSessionsList();
+    var emptyRooms = emptyUnassignedRoomsList();
+    var hasAny = sessions.length > 0 || emptyRooms.length > 0;
+    sessionsBtn.hidden = !hasAny || Boolean(ui.visit);
+    if (!hasAny) {
+      ui.sessionsOpen = false;
+      sessionsPanelEl.hidden = true;
+      sessionsPanelEl.textContent = "";
+      return;
+    }
+    keep(sessionsBtn, "sessions-btn");
+    sessionsBtn.setAttribute("aria-expanded", ui.sessionsOpen ? "true" : "false");
+    sessionsBtn.classList.toggle("is-active", ui.sessionsOpen);
+    var labelParts = [];
+    if (sessions.length > 0) labelParts.push("Sessions (" + sessions.length + ")");
+    if (emptyRooms.length > 0) labelParts.push("Empty rooms (" + emptyRooms.length + ")");
+    sessionsBtn.textContent = labelParts.join(" · ");
+    sessionsPanelEl.hidden = !ui.sessionsOpen;
+    if (!ui.sessionsOpen) return;
+
+    sessionsPanelEl.textContent = "";
+    var head = el("div", "sessions-panel-head");
+    var titleWrap = el("div");
+    var heading = el("h2", "sessions-heading", "Available sessions");
+    heading.id = "sessions-heading";
+    heading.tabIndex = -1;
+    titleWrap.appendChild(heading);
+    titleWrap.appendChild(el("p", "sessions-sub", "Unattached sessions stay off maps until explicitly joined."));
+    var closeBtn = el("button", "icon-btn sessions-close", "×");
+    closeBtn.type = "button";
+    closeBtn.setAttribute("aria-label", "Close sessions tray");
+    keep(closeBtn, "sessions-close");
+    closeBtn.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+      closeSessionsTray(true);
+    });
+    head.append(titleWrap, closeBtn);
+    sessionsPanelEl.appendChild(head);
+
+    if (sessions.length > 0) {
+      var sec = el("section", "sessions-section");
+      var secHead = el("div", "sessions-section-head");
+      secHead.append(el("h3", "sessions-section-title", "Unattached sessions"), el("span", "sessions-count", String(sessions.length)));
+      sec.appendChild(secHead);
+      sec.appendChild(el("p", "sessions-sub", "Read-only inventory: exact-session attach is unavailable in this portal. Use a room's + menu to start or add a member, or join from the session's terminal."));
+      var ul = el("ul", "sessions-list");
+      sessions.forEach(function (session) {
+        var li = el("li", "session-row is-readonly");
+        li.setAttribute("data-session-id", session.id);
+        var meta = el("div", "session-row-meta");
+        var topLine = el("div", "session-row-top");
+        topLine.append(
+          el("span", "session-harness", str(session.harness) || "agent"),
+          el("span", "session-label", str(session.label) || session.id)
+        );
+        var subLine = el("div", "session-row-sub");
+        subLine.append(
+          el("span", "session-host", "host: " + (str(session.host) || "local")),
+          el("span", "session-state", str(session.state) || "Unattached")
+        );
+        meta.append(topLine, subLine);
+        var roTag = el("span", "session-readonly", "Read-only");
+        roTag.title = str(session.attach_reason) || "Exact-session attach is unavailable in this portal.";
+        li.append(meta, roTag);
+        ul.appendChild(li);
+      });
+      sec.appendChild(ul);
+      sessionsPanelEl.appendChild(sec);
+    }
+
+    if (emptyRooms.length > 0) {
+      var emptySec = el("section", "sessions-section");
+      var emptyHead = el("div", "sessions-section-head");
+      emptyHead.append(el("h3", "sessions-section-title", "Empty rooms (No keeper)"), el("span", "sessions-count", String(emptyRooms.length)));
+      emptySec.appendChild(emptyHead);
+      var emptyUl = el("ul", "sessions-list is-empty-rooms");
+      emptyRooms.forEach(function (room) {
+        var li = el("li", "session-row is-empty-room");
+        var meta = el("div", "session-row-meta");
+        meta.append(
+          el("span", "session-label", str(room.name) || room.id),
+          el("span", "session-state", (room.state === "down" ? "Down · " : "") + "0 members · No keeper")
+        );
+        var openBtn = el("button", "pill-btn", "Open");
+        openBtn.type = "button";
+        openBtn.setAttribute("aria-label", "Open empty room " + str(room.name));
+        keep(openBtn, "empty-room-open:" + room.id);
+        openBtn.addEventListener("click", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+          closeSessionsTray(false);
+          openRoom(room.id);
+        });
+        li.append(meta, openBtn);
+        emptyUl.appendChild(li);
+      });
+      emptySec.appendChild(emptyUl);
+      sessionsPanelEl.appendChild(emptySec);
+    }
+  }
+
+  if (sessionsPanelEl) {
+    sessionsPanelEl.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+    });
+  }
+  if (sessionsBtn) {
+    sessionsBtn.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+      if (ui.sessionsOpen) closeSessionsTray(true);
+      else openSessionsTray("sessions-btn");
+    });
   }
 
   if (trafficPanelEl) {
