@@ -1675,15 +1675,21 @@ test("G59 PR-A: bidirectional uniqueness rejects duplicate seats in both orders 
   }
 });
 
-test("buildPortalSnapshot marks empty no-keeper rooms as empty_unassigned, keeps deliberate keeper-free rooms active, and projects unattached workers into available_sessions only", () => {
+test("buildPortalSnapshot marks unnamed empty no-keeper rooms as empty_unassigned, preserves deliberate named or active keeper-free rooms, and keeps available_sessions read-only without lifecycle stand-ins", () => {
   const { dataDir, makeRoomFolder, service } = fixture();
   const emptyDir = makeRoomFolder("2026-12-18-auto-empty");
+  const namedEmptyDir = makeRoomFolder("2026-12-18-named-empty");
   const activeFreeDir = makeRoomFolder("deliberate-keeper-free");
 
-  // 1. Auto-created empty room with no keeper, no members, no workers, no events.
+  // 1. Auto-created empty room with no keeper, no members, no workers, no events, no declared name.
   const emptyRoom = service.openRoom({ context_path: emptyDir });
 
-  // 2. Deliberate keeper-free room with a confirmed joined member.
+  // 2. Deliberately declared named empty room (provenance signal in .talking-stick/room.toml, not directory name).
+  fs.mkdirSync(path.join(namedEmptyDir, ".talking-stick"), { recursive: true });
+  fs.writeFileSync(path.join(namedEmptyDir, ".talking-stick", "room.toml"), 'id = "11111111-1111-4111-8111-111111111111"\nname = "deliberate-empty"\n');
+  const namedEmptyRoom = service.openRoom({ context_path: namedEmptyDir });
+
+  // 3. Deliberate keeper-free room with a confirmed joined member.
   const joinedFree = service.joinPath({
     context_path: activeFreeDir,
     agent_id: "claude:free0001",
@@ -1696,7 +1702,7 @@ test("buildPortalSnapshot marks empty no-keeper rooms as empty_unassigned, keeps
     }
   });
 
-  // 3. Unattached stopped worker configured for activeFreeDir (never joined).
+  // 4. Unattached stopped worker configured for activeFreeDir (never joined).
   const store = new ServerStore(serverPaths(prepareServerRoot(dataDir).dir).database);
   cleanup.push(() => store.close());
   store.addWorker(
@@ -1717,11 +1723,15 @@ test("buildPortalSnapshot marks empty no-keeper rooms as empty_unassigned, keeps
   expect(projectedEmpty.empty_unassigned).toBe(true);
   expect(projectedEmpty.agents).toHaveLength(0);
 
+  // Deliberate named empty room is preserved on the world map by declaration provenance, not name guessing.
+  const projectedNamedEmpty = snapshot.rooms.find(r => r.id === namedEmptyRoom.room_id)!;
+  expect(projectedNamedEmpty.empty_unassigned).toBeUndefined();
+
   const projectedFree = snapshot.rooms.find(r => r.id === joinedFree.room_id)!;
   expect(projectedFree.empty_unassigned).toBeUndefined();
   expect(projectedFree.agents.map(a => a.id)).toEqual(["claude:free0001"]);
 
-  // Unattached worker appears in available_sessions with host, harness, and authorized worker.resume attach — NEVER in room.agents.
+  // Unattached worker appears in available_sessions strictly read-only (never worker.resume/restart as Attach) and NEVER in room.agents.
   expect(snapshot.available_sessions).toEqual([
     expect.objectContaining({
       id: "worker:w-unattached-codex",
@@ -1730,11 +1740,8 @@ test("buildPortalSnapshot marks empty no-keeper rooms as empty_unassigned, keeps
       host: service.getHostId(),
       room_id: joinedFree.room_id,
       worker_id: "w-unattached-codex",
-      attach: expect.objectContaining({
-        action: "worker.resume",
-        args: expect.objectContaining({ worker_id: "w-unattached-codex", room_id: joinedFree.room_id })
-      }),
-      attach_reason: null
+      attach: null,
+      attach_reason: expect.stringContaining("read-only")
     })
   ]);
 });

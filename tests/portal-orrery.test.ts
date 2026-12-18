@@ -12790,33 +12790,40 @@ test("Orrery keeps unattached sessions and empty no-keeper rooms off maps while 
     const host = hosts[i % hosts.length]!;
     if (i === 0) {
       return {
-        id: "worker:kept-codex",
-        label: "kept-codex",
+        id: "exact:bindable-1",
+        label: "bindable-codex-session",
         harness: "codex",
         host: "host-alpha",
-        state: "Stopped",
-        room_id: "room-kept",
-        worker_id: "kept-codex",
+        state: "Ready to bind",
+        room_id: null,
+        worker_id: null,
         attach: {
-          action: "worker.resume",
-          args: { worker_id: "kept-codex", room_id: "room-kept", desired_version: 2, record: "rec-1" },
+          action: "session.attach",
+          args: { session_id: "exact:bindable-1", room_id: "room-kept" },
           label: "Attach",
-          effect: "Start kept-codex"
+          binds_exact_session: true,
+          effect: "Bind exact session bindable-codex-session to room-kept"
         },
         attach_reason: null
       };
     }
     if (i === 1) {
+      // Lifecycle actions like worker.resume must NEVER stand in for Attach even if present in a payload.
       return {
-        id: "ext:unmanaged-1",
-        label: "external-cli-1",
-        harness: "claude",
+        id: "worker:lifecycle-only",
+        label: "lifecycle-codex-worker",
+        harness: "codex",
         host: "host-beta",
-        state: "External session",
-        room_id: null,
-        worker_id: null,
-        attach: null,
-        attach_reason: "External unmanaged session — join from its terminal."
+        state: "Stopped",
+        room_id: "room-kept",
+        worker_id: "lifecycle-codex-worker",
+        attach: {
+          action: "worker.resume",
+          args: { worker_id: "lifecycle-codex-worker", room_id: "room-kept" },
+          label: "Attach",
+          binds_exact_session: true
+        },
+        attach_reason: "Lifecycle resume cannot stand in for exact-session Attach."
       };
     }
     return {
@@ -12878,7 +12885,7 @@ test("Orrery keeps unattached sessions and empty no-keeper rooms off maps while 
   composeBody.value = "Draft preserved while using tray";
   for (const fn of composeBody.listeners.input ?? []) fn({ target: composeBody });
 
-  // 5. Expand tray: verify dense host + harness labels and honest disabled external session.
+  // 5. Expand tray: verify dense host + harness labels, read-only rows for non-bindable sessions, and refusal of worker.resume stand-in.
   await t.click(sessionsBtn);
   expect(sessionsPanel.hidden).toBe(false);
   expect(sessionsBtn.attributes.get("aria-expanded")).toBe("true");
@@ -12886,10 +12893,12 @@ test("Orrery keeps unattached sessions and empty no-keeper rooms off maps while 
   expect(sessionsPanel.textContent).toContain("host: host-alpha");
   expect(sessionsPanel.textContent).toContain("host: host-beta");
   expect(sessionsPanel.textContent).toContain("host: host-gamma");
-  expect(t.byKey("session-attach:ext:unmanaged-1")!.disabled).toBe(true);
+  expect(t.byKey("session-attach:worker:lifecycle-only")).toBeUndefined();
+  expect(t.byKey("session-attach:session:2")).toBeUndefined();
+  expect(t.byKey("session-attach:exact:bindable-1")).toBeTruthy();
 
   // 6. Clicking Attach opens confirmation with ZERO Portal.act calls; 1st Esc closes confirmation, 2nd Esc closes tray & preserves room + draft.
-  await t.click(t.byKey("session-attach:worker:kept-codex")!);
+  await t.click(t.byKey("session-attach:exact:bindable-1")!);
   expect(calls).toHaveLength(0);
   expect(t.byKey("session-attach-confirm")).toBeTruthy();
   for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {}, stopPropagation() {} });
@@ -12900,34 +12909,30 @@ test("Orrery keeps unattached sessions and empty no-keeper rooms off maps while 
   expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
   expect(composeBody.value).toBe("Draft preserved while using tray");
 
-  // 7. Explicit Confirm attach dispatches ONLY the existing authorized action.
-  await t.click(sessionsBtn);
-  await t.click(t.byKey("session-attach:worker:kept-codex")!);
-  await t.click(t.byKey("session-attach-confirm")!);
-  expect(calls).toHaveLength(1);
-  expect(calls[0]!.name).toBe("worker.resume");
-  expect(calls[0]!.args).toEqual({ worker_id: "kept-codex", room_id: "room-kept", desired_version: 2, record: "rec-1" });
-  expect(calls[0]!.options).toEqual({ confirmed: true });
-
-  // 8. Optional drag onto room cap opens the exact same Attach confirmation without mutating on drop.
+  // 7. Optional drag onto room cap opens the exact same Attach confirmation without mutating on drop; Confirm dispatches exact session.attach and awaits confirmed join readback.
   const keptCap = t.byKey("room:room-kept")!;
   const dropListeners = keptCap.listeners.drop ?? [];
   expect(dropListeners.length).toBeGreaterThan(0);
   dropListeners.forEach(fn => fn({
     preventDefault() {},
     stopPropagation() {},
-    dataTransfer: { getData: () => "session:4" }
+    dataTransfer: { getData: () => "exact:bindable-1" }
   }));
-  expect(calls).toHaveLength(1);
+  expect(calls).toHaveLength(0);
   expect(t.byKey("session-attach-confirm")).toBeTruthy();
-  expect(sessionsPanel.textContent).toContain("unattached-codex-4");
   await t.click(t.byKey("session-attach-confirm")!);
-  expect(calls).toHaveLength(2);
-  expect(calls[1]!.name).toBe("room.invite");
-  expect(calls[1]!.args).toEqual({ room_id: "room-kept", harness: "codex" });
-  expect(calls[1]!.options).toEqual({ confirmed: true });
+  expect(calls).toHaveLength(1);
+  expect(calls[0]!.name).toBe("session.attach");
+  expect(calls[0]!.args).toEqual({ session_id: "exact:bindable-1", room_id: "room-kept" });
+  expect(calls[0]!.options).toEqual({ confirmed: true });
+  expect(sessionsPanel.textContent).toContain("waiting for confirmed room join readback");
 
-  // 9. Opening an empty dated no-keeper room from the tray focuses it cleanly.
+  // Snapshot readback removing the session from available_sessions confirms the join.
+  await t.pushFrame("available_sessions", denseSessions.slice(1));
+  expect(sessionsPanel.textContent).toContain("Confirmed join in kept-room");
+  await t.click(t.byKey("session-attach-cancel")!);
+
+  // 8. Opening an empty dated no-keeper room from the tray focuses it cleanly.
   await t.click(t.byKey("empty-room-open:room-empty-dated-0")!);
   expect(sessionsPanel.hidden).toBe(true);
   expect(t.dom.byId.get("sheet-title")!.textContent).toBe("2026-12-18-session-00");

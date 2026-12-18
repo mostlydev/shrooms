@@ -7,6 +7,8 @@ import { getForeignHostedWorkers, resolveForeignHostedMembers } from "./portal/f
 import { buildPortalRoomRoles } from "./portal/room-roles.js";
 import { shortMemberLabel } from "./service.js";
 import fs from "node:fs";
+import path from "node:path";
+import { ROOM_DECLARATION_FILE, readDeclaration } from "./path-resolution.js";
 import { resolveDataDir } from "./config.js";
 import { resolveDatabasePath } from "./db.js";
 import { deriveHumanCliIdentity } from "./identity.js";
@@ -110,6 +112,7 @@ export interface PortalAvailableSession {
     action: string;
     args: Record<string, string | number>;
     label: string;
+    binds_exact_session: true;
     effect?: string;
     note?: string;
   } | null;
@@ -408,6 +411,7 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
   const localHost = service.getHostId();
   const resolve = roomResolver(context_path => service.peekRoomForPath({ context_path }));
   const foreignWorkerRecords = server.kind === "ready" ? getForeignHostedWorkers(server) : null;
+  const setRoomIds = new Set(service.listRoomSets().flatMap(set => set.members.map(member => member.room_id)));
   const rooms = roster.map(read => {
     const room = read.room;
     const name = roomShortName(room);
@@ -557,6 +561,8 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
     const downAttempt = room.lifecycle === "down" ? service.getRoomDown(room.room_id)?.attempt_id ?? null : null;
     const state = read.move === "moving" ? "moving" : room.state === "closed" || room.lifecycle === "down" ? "down" : "open";
     const roles = buildPortalRoomRoles(service, room.room_id, room.canonical_path, read.members, service.getDataDir());
+    const declarationPath = path.join(room.canonical_path, ROOM_DECLARATION_FILE);
+    const declaredName = fs.existsSync(declarationPath) ? readDeclaration(declarationPath).name : null;
     const emptyUnassigned = !read.keeper &&
       agents.length === 0 &&
       managementWorkers.length === 0 &&
@@ -564,7 +570,10 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
       blockers.length === 0 &&
       !message &&
       !activity &&
-      state !== "moving";
+      state === "open" &&
+      roles.version === 0 &&
+      !setRoomIds.has(room.room_id) &&
+      !declaredName;
     return {
       id: room.room_id, name, path: room.canonical_path, state, room_state: room.state,
       ...(emptyUnassigned ? { empty_unassigned: true as const } : {}),
@@ -783,7 +792,6 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
   const routedById = new Map(routed.map(worker => [worker.worker_id, worker]));
   const localHost = service?.getHostId() ?? "local";
   const joinedWorkerIds = new Set<string>();
-  const roomById = new Map(rooms.map(room => [room.id, room]));
   for (const room of rooms) {
     for (const agent of room.agents) {
       if (agent.worker_id) joinedWorkerIds.add(agent.worker_id);
@@ -800,25 +808,12 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
       const routedWorker = routedById.get(worker.worker_id);
       const roomId = routedWorker?.room_id ?? null;
       const status = unlinkedWorkerStatus(worker, serverUp);
-      const room = roomId ? roomById.get(roomId) : undefined;
-      const mgmtWorker = room?.management_workers.find(entry => entry.id === worker.worker_id);
-      const attachChoice = mgmtWorker?.menu.find(item => item.action === "worker.resume" || item.action === "worker.restart");
-      const attach = attachChoice && attachChoice.enabled
-        ? {
-          action: attachChoice.action,
-          args: attachChoice.args,
-          label: "Attach",
-          ...(attachChoice.effect ? { effect: attachChoice.effect } : {}),
-          ...(attachChoice.note ? { note: attachChoice.note } : {})
-        }
-        : null;
-      const attachReason = attach
-        ? null
-        : attachChoice?.reason ??
-          (worker.hold_reason ? `Held (${worker.hold_reason}) — clear hold before attaching`
-            : status.running ? "Waiting to join room"
-              : !roomId ? "No target room configured"
-                : "No authorized attach action available");
+      // Lifecycle actions (worker.resume / worker.restart) and fresh invites (room.invite)
+      // must never stand in for exact-session Attach. Keep the inventory read-only until an
+      // authorized operation binds the exact discovered session with confirmed join readback.
+      const attachReason = worker.hold_reason
+        ? `Held (${worker.hold_reason}) — read-only here; resolve the hold or use the room's + menu to add a member.`
+        : "Exact-session attach is unavailable in this portal — read-only inventory. Use a room's + menu to start/add a member, or join from the session's terminal.";
       return {
         id: `worker:${worker.worker_id}`,
         label: worker.worker_id,
@@ -828,7 +823,7 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
         cwd: worker.cwd,
         room_id: roomId,
         worker_id: worker.worker_id,
-        attach,
+        attach: null,
         attach_reason: attachReason
       };
     });
