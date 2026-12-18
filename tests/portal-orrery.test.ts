@@ -2132,7 +2132,10 @@ test("fleet keeps working status static and shows captions without duplicate tot
   expect(arcs("room-a")).toHaveLength(0);
 
   const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
-  expect(css).not.toMatch(/animation:[^;]*infinite/);
+  // Status marks stay static. The one infinite animation is a working room's slow pulse on its existing
+  // overview ring, which reduced motion turns off (pinned in the working-ring tests).
+  expect([...css.matchAll(/animation:[^;]*infinite/g)].map(match => match[0]))
+    .toEqual(["animation: room-working-pulse 3600ms ease-in-out infinite"]);
   expect(css).toMatch(/\.arc-held \{ stroke: var\(--held\); stroke-width: 4\.2; \}/);
   expect(css).toMatch(/prefers-reduced-motion: reduce\) \{\s*\.arc-working \{ stroke-width: 4\.8; \}\s*\*, \*::before, \*::after \{\s*animation: none/);
 });
@@ -12743,3 +12746,87 @@ test("G59 PR-C adversarial guards: sole-goal SSE add/replace keeps G1 draft, res
     expect(t.body.value).toBe("Keep during expand");
   }
 });
+
+function workingRingWorld() {
+  const base = fixtureSnapshot();
+  const westInbox = "a".repeat(64);
+  const eastInbox = "b".repeat(64);
+  const room = (id: string, name: string, keeper: string | null, working: number, held: number) => ({
+    ...base.rooms[0]!, id, name, keeper, state: "open",
+    counts: { ...base.rooms[0]!.counts, working, held, open_blockers: 0 }
+  });
+  const snap = {
+    ...base,
+    needs: [],
+    keepers: [
+      { ...base.keepers[0]!, alias: "west-keeper", inbox: westInbox },
+      { ...base.keepers[0]!, alias: "east-keeper", inbox: eastInbox }
+    ],
+    rooms: [
+      room("room-work", "cedar", "west-keeper", 4, 0),
+      room("room-idle", "maple", "west-keeper", 0, 0),
+      room("room-held", "birch", "east-keeper", 1, 1),
+      room("room-part", "oak", "east-keeper", 1, 0)
+    ],
+    world: {
+      world_id: "ringworld1", layout_version: 1, terrain_seed: "seed-ring", topology_revision: 1,
+      patches: [
+        { key: westInbox, kind: "keeper", alias: "west-keeper", x: -300, y: 0, radius: 136, version: 1 },
+        { key: eastInbox, kind: "keeper", alias: "east-keeper", x: 320, y: 0, radius: 136, version: 1 }
+      ],
+      rooms: {
+        "room-work": { patch_key: westInbox, slot_index: 0, x: -400, y: -60, dx: -100, dy: -60 },
+        "room-idle": { patch_key: westInbox, slot_index: 1, x: -200, y: 60, dx: 100, dy: 60 },
+        "room-held": { patch_key: eastInbox, slot_index: 0, x: 420, y: 60, dx: 100, dy: 60 },
+        "room-part": { patch_key: eastInbox, slot_index: 1, x: 220, y: -60, dx: -100, dy: -60 }
+      }
+    }
+  };
+  return { snap, room };
+}
+
+test("only a really working room's existing overview ring pulses, and it stops when work stops", async () => {
+  const { snap, room } = workingRingWorld();
+  const t = await themeWithActions({
+    snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>,
+    storage: { "rooms.portal.pref.orrery.cam.ringworld1": "0,0,0.95" },
+    actions: () => [{ name: "room.message", confirm: false }]
+  });
+  const cap = (id: string) => t.byKey("room:" + id)!;
+  const active = (id: string) => findAll([cap(id)], hasClass("region-cap-active"));
+  // The pulse marks the existing active ring: a full ring for an all-working room, the arc for a partly working one.
+  expect(cap("room-work").classList.contains("is-working")).toBe(true);
+  expect(active("room-work").map(node => node.tag)).toEqual(["circle"]);
+  expect(cap("room-part").classList.contains("is-working")).toBe(true);
+  expect(active("room-part").map(node => node.tag)).toEqual(["path"]);
+  // Idle and held rooms are unchanged: no working class. A held room keeps its static active arc.
+  expect(cap("room-idle").classList.contains("is-working")).toBe(false);
+  expect(active("room-idle")).toHaveLength(0);
+  expect(cap("room-held").classList.contains("is-working")).toBe(false);
+  expect(active("room-held")).toHaveLength(1);
+  // No geometry is added: each cap keeps its background, outline and (when busy) one active ring.
+  const circles = (id: string) => findAll([cap(id)], node => node.tag === "circle" || node.tag === "path").length;
+  expect(circles("room-work")).toBe(3);
+  expect(circles("room-idle")).toBe(2);
+  // Work stops: the class goes with it.
+  await t.pushFrame("room", room("room-work", "cedar", "west-keeper", 0, 0));
+  expect(cap("room-work").classList.contains("is-working")).toBe(false);
+  expect(active("room-work")).toHaveLength(0);
+  // Many working rooms each pulse the same way.
+  await t.pushFrame("room", room("room-work", "cedar", "west-keeper", 4, 0));
+  await t.pushFrame("room", room("room-idle", "maple", "west-keeper", 1, 0));
+  expect(["room-work", "room-idle", "room-part"].every(id => cap(id).classList.contains("is-working"))).toBe(true);
+  expect(cap("room-held").classList.contains("is-working")).toBe(false);
+});
+
+test("the working pulse is CSS only, on the overview active ring, and reduced motion holds a steady brighter ring", () => {
+  const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
+  expect(css).toMatch(/@keyframes room-working-pulse \{\s*0%, 100% \{ opacity: 1; \}\s*50% \{ opacity: 0\.55; \}\s*\}/);
+  expect(css).toMatch(/body\.has-world \.room-orb\.is-working \.region-cap-active \{\s*animation: room-working-pulse 3600ms ease-in-out infinite;\s*\}/);
+  expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\) \{\s*body\.has-world \.room-orb\.is-working \.region-cap-active \{ animation: none; opacity: 1; \}\s*body\.has-world \.room-orb\.is-working \.region-cap-outline \{ stroke-opacity: 0\.86; \}\s*\}/);
+  // Nothing in the theme drives it from script: no hover trigger and no animation loop for it.
+  const js = fs.readFileSync(path.join(THEME_DIR, "theme.js"), "utf8");
+  expect(js).not.toMatch(/room-working-pulse/);
+  expect(css).not.toMatch(/:hover[^{]*is-working|is-working[^{]*:hover/);
+});
+

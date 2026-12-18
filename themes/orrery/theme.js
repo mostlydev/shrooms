@@ -6129,7 +6129,7 @@
     var svg = svgEl("svg", { "class": "region-cap-svg", viewBox: "-22 -22 44 44", "aria-hidden": "true" });
     svg.appendChild(svgEl("circle", { cx: 0, cy: 0, r: 19.5, fill: "#080f19" }));
     svg.appendChild(svgEl("circle", {
-      cx: 0, cy: 0, r: 18.5, fill: "none",
+      "class": "region-cap-outline", cx: 0, cy: 0, r: 18.5, fill: "none",
       stroke: color, "stroke-width": 1.25, "stroke-opacity": busy > 0 && total > 0 ? 0.49 : 0.86
     }));
     // Active fraction arc: strictly omitted when count === 0 or busy === 0.
@@ -6137,7 +6137,7 @@
       var frac = Math.min(1, busy / total);
       if (frac >= 0.999) {
         svg.appendChild(svgEl("circle", {
-          cx: 0, cy: 0, r: 18.5, fill: "none", stroke: color, "stroke-width": 3, "stroke-opacity": 1
+          "class": "region-cap-active", cx: 0, cy: 0, r: 18.5, fill: "none", stroke: color, "stroke-width": 3, "stroke-opacity": 1
         }));
       } else {
         var r = 18.5;
@@ -6147,6 +6147,7 @@
         var x1 = r * Math.cos(a1), y1 = r * Math.sin(a1);
         var large = frac > 0.5 ? 1 : 0;
         svg.appendChild(svgEl("path", {
+          "class": "region-cap-active",
           d: "M " + x0.toFixed(2) + " " + y0.toFixed(2) + " A " + r + " " + r + " 0 " + large + " 1 " + x1.toFixed(2) + " " + y1.toFixed(2),
           fill: "none", stroke: color, "stroke-width": 3, "stroke-linecap": "round", "stroke-opacity": 1
         }));
@@ -6161,8 +6162,10 @@
     var counts = roomCounts(room);
     var state = roomState(room);
     var isRegion = Boolean(regionColor);
+    // A room with a really working member, open and with nobody held: its existing active ring pulses slowly.
+    var working = state === "open" && counts.working > 0 && !counts.held;
     var orb = el("button", "room-orb" + (isRegion ? " is-region-cap" : "") + (counts.blockers ? " has-blocker" : "") + (counts.held ? " has-held" : "") +
-      (state === "down" ? " is-down" : "") + (!isRegion && layout.scale < 0.75 ? " is-small" : ""));
+      (state === "down" ? " is-down" : "") + (!isRegion && layout.scale < 0.75 ? " is-small" : "") + (working ? " is-working" : ""));
     orb.type = "button";
     orb.style.setProperty("--orb-d", px(layout.orbD));
     orb.style.setProperty("--label-w", px(Math.max(36, layout.spacing - 10)));
