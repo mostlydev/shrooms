@@ -5276,3 +5276,74 @@ body.is-placing-patch .orbit-group {
     justify-content: flex-end;
   }
 }
+
+/* The room panel narrows by its own width, not the window's. Its one column never grows past the
+   panel, so a long title or a long line can never push Actions, Map, Close or Send out of view. */
+.sheet {
+  grid-template-columns: minmax(0, 1fr);
+  container: sheet / inline-size;
+}
+.sheet-reader-expand .sheet-control-glyph { display: none; }
+.sheet-control-glyph {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+/* A long title gives up its space before the keeper name does. */
+.sheet.is-room-chat .sheet-title { flex: 0 1 auto; }
+.sheet.is-room-chat .sheet-sub { flex: 0 0 auto; max-width: 55%; flex-wrap: nowrap; }
+.sheet.is-room-chat .sheet-status-note { flex: 0 100 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sheet.is-room-chat .sheet-sub .keeper-link { flex: 0 1 auto; }
+.sheet.is-room-chat .sheet-sub .keeper-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+/* Narrow panel: Goals, Notices and Members become a glyph and a count, Following its live dot,
+   Expand a glyph, and keeper or room status a small mark. Each keeps its name and tooltip. */
+@container sheet (max-width: 440px) {
+  .sheet.is-room-chat :is(.room-badge-label, .sheet-control-label, .room-fly-hide span) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+  .sheet.is-room-chat .room-badges { gap: 4px; padding-inline: 8px; }
+  .sheet.is-room-chat .room-badge { gap: 4px; padding: 0 8px; }
+  .sheet.is-room-chat .sheet-actions .sheet-follow-btn { min-width: 29px; justify-content: center; padding: 0 6px; }
+  .sheet.is-room-chat .sheet-follow-btn.paused::before {
+    display: block;
+    content: "↓";
+    width: auto;
+    height: auto;
+    background: none;
+    font-size: 13px;
+  }
+  .sheet.is-room-chat .sheet-reader-expand { min-width: 29px; display: inline-flex; align-items: center; justify-content: center; }
+  .sheet.is-room-chat .sheet-reader-expand .sheet-control-glyph { display: block; }
+  .sheet.is-room-chat .sheet-sub .keeper-link { max-width: 9em; }
+  .sheet.is-room-chat .sheet-status-note {
+    flex: none;
+    font-size: 0;
+    line-height: 0;
+  }
+  .sheet.is-room-chat .sheet-status-note::before {
+    content: "";
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--blocker, #ffc282);
+  }
+  .sheet.is-room-chat .sheet-title { min-width: 3em; }
+}
