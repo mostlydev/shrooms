@@ -467,20 +467,19 @@ test("fail-closed positive ownership proof rejects every single missing, mismatc
     fx.roomDb.prepare("DELETE FROM member_wake_endpoints WHERE room_id = ?").run(fx.ownerRoomId);
   });
 
-  // 18. Two active matching owner rooms O1 and O2 (ambiguous ownership).
-  await check(fx => {
-    const secondOwner = path.join(fx.root, "owner-room-2");
-    fs.mkdirSync(secondOwner);
-    fs.writeFileSync(path.join(secondOwner, "package.json"), "{}");
-    const joined2 = fx.service.joinPath({ agent_id: AGENT_ID, context_path: secondOwner, process_metadata: fx.metadata });
-    fx.roomDb.prepare(`INSERT OR REPLACE INTO member_wake_endpoints
-      (room_id, agent_id, transport, address, secret, harness_session_id, host_id, generation, recorded_at, wake_pending, awaiting_wait)
-      VALUES (?, ?, 'server', ?, ?, ?, ?, 1, ?, 0, 0)`)
-      .run(joined2.room_id, AGENT_ID, fx.address, SECRET, SESSION_ID, HOST, AT);
-    recordManagedMembership(fx.roomDb, {
-      host_id: HOST, address: fx.address, secret: SECRET, harness_session_id: SESSION_ID, room_id: joined2.room_id, agent_id: AGENT_ID
-    });
-  });
+  // 18. Two active owner rooms BOTH corroborated by worker.cwd (true ambiguous ownership).
+  {
+    const fx = await setupStrandedFixture();
+    const candidates = fx.service.inspectForeignHostedCandidates(fx.strandedRoomId);
+    expect(candidates).toHaveLength(1);
+    const owner = candidates[0]!.owners[0]!;
+    const duplicateOwnerCandidate = {
+      ...candidates[0]!,
+      owners: [owner, { ...owner, room_id: "duplicate-corroborated-owner" }]
+    };
+    const resolve = roomResolver(context_path => fx.service.peekRoomForPath({ context_path }));
+    expect(resolveForeignHostedMembers([duplicateOwnerCandidate], readForeignHostedWorkerRecords(fx.store), fx.strandedDir, resolve).size).toBe(0);
+  }
 
   // 19. spec.cwd disagrees with authoritative owner room O.
   await check(fx => {
@@ -820,18 +819,14 @@ test("reopen and reattach on a fresh service and new worker generation preserves
     .toThrow(/removed from the room/i);
 });
 
-test("ambiguous multiple active owner rooms fail closed on preview and detach (G2)", async () => {
-  const fx = await setupStrandedFixture({ removeScratchFolder: true });
-  const snapBefore = readPortalSnapshot(fx.dataDir).rooms.find(r => r.id === fx.strandedRoomId)!;
-  const detachArgs = snapBefore.agents[0]!.menu[0]!.args as {
-    room_id: string; agent_id: string; joined_at: string; owner_room_id: string; fence: string;
-  };
-
-  // Enroll the exact same live generation/endpoint tuple in a second active room O2.
-  const secondOwnerDir = path.join(fx.root, "second-owner-room");
-  fs.mkdirSync(secondOwnerDir);
-  fs.writeFileSync(path.join(secondOwnerDir, "package.json"), "{}");
-  const secondJoin = fx.service.joinPath({ agent_id: AGENT_ID, context_path: secondOwnerDir, process_metadata: fx.metadata });
+test("live worker visiting multiple foreign rooms still detaches and archives each dormant foreign room without touching its owning main room", async () => {
+  // Reproduces shrooms-g54-1-focus: worker W owned by main room O (worker.cwd -> O) is also an active
+  // managed member of two dormant, keeperless foreign rooms R1 and R2 whose folders still exist.
+  const fx = await setupStrandedFixture({ removeScratchFolder: false });
+  const secondForeignDir = path.join(fx.root, "second-foreign-scratch");
+  fs.mkdirSync(secondForeignDir);
+  fs.writeFileSync(path.join(secondForeignDir, "package.json"), "{}");
+  const secondJoin = fx.service.joinPath({ agent_id: AGENT_ID, context_path: secondForeignDir, process_metadata: fx.metadata });
   fx.roomDb.prepare(`INSERT OR REPLACE INTO member_wake_endpoints
     (room_id, agent_id, transport, address, secret, harness_session_id, host_id, generation, recorded_at, wake_pending, awaiting_wait)
     VALUES (?, ?, 'server', ?, ?, ?, ?, 1, ?, 0, 0)`)
@@ -839,30 +834,72 @@ test("ambiguous multiple active owner rooms fail closed on preview and detach (G
   recordManagedMembership(fx.roomDb, {
     host_id: HOST, address: fx.address, secret: SECRET, harness_session_id: SESSION_ID, room_id: secondJoin.room_id, agent_id: AGENT_ID
   });
+  fx.service.sendMessage({ room_id: fx.strandedRoomId, agent_id: AGENT_ID, body: "Preserve this dormant room history" });
 
-  // Order O1 (matching worker.cwd) first so mutating `owners.length !== 1` to `< 1` would wrongly resolve O1.
+  // Both R1 (strandedRoomId) and R2 (secondJoin.room_id) see 2 entries in candidate.owners,
+  // yet worker.cwd uniquely corroborates O (fx.ownerRoomId) as the sole owner room.
   const candidates = fx.service.inspectForeignHostedCandidates(fx.strandedRoomId);
   expect(candidates).toHaveLength(1);
   expect(candidates[0]!.owners).toHaveLength(2);
-  const orderedOwners = [
-    candidates[0]!.owners.find(o => o.room_id === fx.ownerRoomId)!,
-    candidates[0]!.owners.find(o => o.room_id === secondJoin.room_id)!
-  ];
+
+  const snapBefore = readPortalSnapshot(fx.dataDir);
+  const r1Before = snapBefore.rooms.find(r => r.id === fx.strandedRoomId)!;
+  const r2Before = snapBefore.rooms.find(r => r.id === secondJoin.room_id)!;
+  const ownerBefore = snapBefore.rooms.find(r => r.id === fx.ownerRoomId)!;
+
+  // Owner room O never offers foreign member.detach for its own worker.
+  expect(ownerBefore.agents.find(a => a.id === AGENT_ID)!.menu.find(i => i.action === "member.detach")).toBeUndefined();
+
+  // Dormant foreign room R1 offers BOTH explicit member.detach AND enabled archive Close room.
+  const r1Detach = r1Before.agents.find(a => a.id === AGENT_ID)!.menu.find(i => i.action === "member.detach");
+  expect(r1Detach?.enabled).toBe(true);
+  expect(r1Before.management_menu.find(i => i.action === "room.close" && i.args.then === "archive")?.enabled).toBe(true);
+  expect(r2Before.agents.find(a => a.id === AGENT_ID)!.menu.find(i => i.action === "member.detach")?.enabled).toBe(true);
+
+  // Step 1: Explicit room-only detach from R1 removes ONLY R1's seat; O, W, and R2 stay untouched.
+  const detachArgs = r1Detach!.args as {
+    room_id: string; agent_id: string; joined_at: string; owner_room_id: string; fence: string;
+  };
+  expect(detachArgs.owner_room_id).toBe(fx.ownerRoomId);
+  detachPortalForeignMember(fx.commands, fx.dataDir, OPERATOR, detachArgs);
+  expect(fx.service.getRoomState({ room_id: fx.strandedRoomId, read_only: true }).members).toEqual([]);
+  expect(fx.service.getRoomState({ room_id: fx.ownerRoomId, read_only: true }).members.map(m => m.agent_id)).toEqual([AGENT_ID]);
+  expect(fx.service.getRoomState({ room_id: secondJoin.room_id, read_only: true }).members.map(m => m.agent_id)).toEqual([AGENT_ID]);
+  expect(fx.store.worker(WORKER_ID)!.desired).toBe("running");
+  expect(fx.store.worker(WORKER_ID)!.desired_version).toBe(1);
+
+  // Step 2: Close/archive R1 succeeds cleanly and preserves its history.
+  const snapAfterDetach = readPortalSnapshot(fx.dataDir);
+  const r1Close = snapAfterDetach.rooms.find(r => r.id === fx.strandedRoomId)!.management_menu
+    .find(i => i.action === "room.close" && i.args.then === "archive")!;
+  expect(r1Close.enabled).toBe(true);
+  await closePortalRoom(fx.commands, fx.dataDir, { operator: OPERATOR }, r1Close.args as { room_id: string; name: string; members: string; then: "archive" });
+  expect(fx.service.getRecentRoomEvents({ room_id: fx.strandedRoomId, event_types: ["message_sent"], limit: 5 }).map(e => e.payload?.body))
+    .toContain("Preserve this dormant room history");
+
+  // Step 3: Direct archive Close on R2 detaches its foreign seat and archives R2 without stopping or detaching O's worker.
+  const r2Close = readPortalSnapshot(fx.dataDir).rooms.find(r => r.id === secondJoin.room_id)!.management_menu
+    .find(i => i.action === "room.close" && i.args.then === "archive")!;
+  expect(r2Close.enabled).toBe(true);
+  await closePortalRoom(fx.commands, fx.dataDir, { operator: OPERATOR }, r2Close.args as { room_id: string; name: string; members: string; then: "archive" });
+  expect(fx.service.getRoomState({ room_id: fx.ownerRoomId, read_only: true }).members.map(m => m.agent_id)).toEqual([AGENT_ID]);
+  expect(fx.store.worker(WORKER_ID)!.desired).toBe("running");
+  expect(fx.store.worker(WORKER_ID)!.desired_version).toBe(1);
+});
+
+test("ambiguous multiple cwd-corroborated owner rooms still fail closed (G2)", async () => {
+  const fx = await setupStrandedFixture({ removeScratchFolder: true });
+  const candidates = fx.service.inspectForeignHostedCandidates(fx.strandedRoomId);
+  expect(candidates).toHaveLength(1);
+  const realOwner = candidates[0]!.owners[0]!;
   const resolve = roomResolver(context_path => fx.service.peekRoomForPath({ context_path }));
   const proofs = resolveForeignHostedMembers(
-    [{ ...candidates[0]!, owners: orderedOwners }],
+    [{ ...candidates[0]!, owners: [realOwner, { ...realOwner, room_id: "second-corroborated-owner" }] }],
     readForeignHostedWorkerRecords(fx.store),
     fx.strandedDir,
     resolve
   );
   expect(proofs.size).toBe(0);
-
-  // End-to-end preview and apply both fail closed with zero writes.
-  const snapAfter = readPortalSnapshot(fx.dataDir).rooms.find(r => r.id === fx.strandedRoomId)!;
-  expect(snapAfter.agents.find(a => a.id === AGENT_ID)!.menu.find(i => i.action === "member.detach")).toBeUndefined();
-  expect(snapAfter.management_menu.find(i => i.action === "room.close" && i.args.then === "archive")!.enabled).toBe(false);
-  expect(() => detachPortalForeignMember(fx.commands, fx.dataDir, OPERATOR, detachArgs)).toThrow(/changed/);
-  expect(fx.service.getRoomState({ room_id: fx.strandedRoomId, read_only: true }).members.map(m => m.agent_id)).toEqual([AGENT_ID]);
 });
 
 test("write-time rechecks in detachForeignHostedMemberWrite refuse stick, guard, and pending delivery independently (G10, G11, G12)", async () => {
