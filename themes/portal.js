@@ -1340,9 +1340,10 @@
     };
 
     // Sends one invite. The request, its retry fence and the permission it carries are the same in every layout.
-    async function send(choice, continuing) {
+    async function send(choice, continuing, restricted) {
       var harness = choice.args.harness;
-      var args = { room_id: room.id, harness: harness, restricted: Boolean(view.restricted) };
+      var carried = restricted === undefined ? Boolean(view.restricted) : Boolean(restricted);
+      var args = { room_id: room.id, harness: harness, restricted: carried };
       var requestOptions = continuing ? { requestId: view.retry.id } : {};
       view.pending = true;
       view.note = "Requesting " + choice.label + "…";
@@ -1352,7 +1353,7 @@
         if (answer.code === "theme_changed") return;
         view.invited = answer.ok && answer.result && answer.result.worker_id
           ? { worker: answer.result.worker_id, label: choice.label } : null;
-        view.retry = answer.retry && answer.request_id ? { harness: harness, id: answer.request_id } : null;
+        view.retry = answer.retry && answer.request_id ? { harness: harness, id: answer.request_id, restricted: carried } : null;
         if (answer.ok) view.harness = null;
         view.note = answer.ok ? "Invited " + choice.label + " · waiting to join" :
           view.retry ? "Outcome unknown · retry checks the same request" :
@@ -1452,6 +1453,9 @@
     // The popover layout: choose a harness first, then the permission beside one Start button.
     // Choosing never starts anything; only Start sends the invite.
     function invitePopover() {
+      // Every drawing of the popover is a new epoch. A control from an earlier drawing never acts.
+      view.epoch = (view.epoch || 0) + 1;
+      var epoch = view.epoch;
       var locked = Boolean(view.pending || view.retry);
       if (view.retry) view.harness = view.retry.harness;
       var selected = values.find(function (choice) { return choice.args.harness === view.harness; }) || null;
@@ -1567,12 +1571,32 @@
       start.textContent = !selected ? "Start" : (continuing ? "Retry " : "Start ") + selected.label;
       start.disabled = !offered || offered.confirm || !selected || Boolean(view.pending) || Boolean(view.retry && !continuing);
       if (retainFocus) retainFocus(start, "start");
+      // What this Start shows is exactly what it may send: this room, this harness, this permission and,
+      // for a retry, this request id.
+      var intent = selected ? {
+        room: room.id, harness: selected.args.harness, label: selected.label, restricted: Boolean(view.restricted),
+        retry: continuing ? view.retry.id : null
+      } : null;
       start.addEventListener("click", function (event) {
         if (event && typeof event.preventDefault === "function") event.preventDefault();
-        if (start.disabled || view.pending || !selected) return;
-        if (Boolean(view.retry) !== continuing) return;
-        send(selected, continuing);
+        if (start.disabled || view.pending || !intent || !currentIntent()) return;
+        send(selected, continuing, intent.restricted);
       });
+      function currentIntent() {
+        if (view.epoch !== epoch) return false;
+        if (options.isOpen && !options.isOpen()) return false;
+        if (view.harness !== intent.harness || Boolean(view.restricted) !== intent.restricted) return false;
+        if (intent.retry ? !(view.retry && view.retry.id === intent.retry && view.retry.harness === intent.harness &&
+          view.retry.restricted === intent.restricted) : Boolean(view.retry)) return false;
+        // The seat and the action must still be on offer now, not only when the popover was drawn.
+        var live = options.currentRoom ? options.currentRoom() : room;
+        if (!live || live.id !== intent.room) return false;
+        var liveMenu = memberInviteMenu(live);
+        var liveChoice = liveMenu && liveMenu.choices.find(function (choice) { return choice.args.harness === intent.harness; });
+        if (!liveChoice || liveChoice.enabled !== true || liveChoice.label !== intent.label) return false;
+        var liveOffer = root.RoomsPortal.actions().find(function (action) { return action.name === "room.invite"; });
+        return Boolean(liveOffer && !liveOffer.confirm);
+      }
       bar.appendChild(start);
       box.appendChild(bar);
 

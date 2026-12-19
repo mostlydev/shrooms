@@ -12737,7 +12737,9 @@
     }, {
       layout: "popover",
       glyph: function (harness) { return harnessMark({ harness: harness }); },
-      onClose: closeInvitePicker
+      onClose: closeInvitePicker,
+      isOpen: function () { return ui.inviteRoom === room.id; },
+      currentRoom: function () { return roomById(room.id); }
     });
     picker.id = "room-invite-picker";
     return picker;

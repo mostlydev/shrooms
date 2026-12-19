@@ -12818,3 +12818,86 @@ test("the Add member popover is an inset card with focus rings, not a full-bleed
   expect(css).toMatch(/:is\(\.invite-harness, \.invite-access-btn, \.invite-start, \.invite-pop-close\):focus-visible \{ outline: 2px solid var\(--accent\);/);
   expect(css).toMatch(/\.invite-harness\.is-occupied \{ color: var\(--text-3\); cursor: default; \}/);
 });
+
+test("a Start captured from an earlier drawing never sends, and Start or Retry sends exactly what it shows", async () => {
+  const snapshot = fixtureSnapshot();
+  const choices = [
+    { label: "grok", args: { harness: "grok" }, enabled: true, reason: null as string | null },
+    { label: "agy", args: { harness: "antigravity" }, enabled: true, reason: null as string | null }
+  ];
+  const alpha = { ...snapshot.rooms[0]!, menu: [{ action: "room.invite", choices }] };
+  snapshot.rooms[0] = alpha;
+  const requests: unknown[][] = [];
+  let answer: Record<string, unknown> = { ok: false, code: "uncertain", retry: true, request_id: "req-1" };
+  let offer = [{ name: "room.invite", confirm: false }];
+  const t = await loadTheme({ snapshot, actions: () => offer,
+    act: (...args) => { requests.push(args); return answer; } });
+  await t.click(t.byKey("room:room-a")!);
+  await t.click(t.byKey("invite-orbit")!);
+  const stale = async (node: MockNode) => { for (const fn of node.listeners.click ?? []) await fn({ preventDefault() {} }); };
+
+  // Start grok under Restricted, then change the harness and the permission: the old Start sends nothing.
+  await t.click(t.byKey("invite:access:restricted")!);
+  await t.click(t.byKey("invite:harness:grok")!);
+  const grokRestricted = t.byKey("invite:start")!;
+  expect(grokRestricted._text).toBe("Start grok");
+  await t.click(t.byKey("invite:harness:antigravity")!);
+  await t.click(t.byKey("invite:access:full")!);
+  await stale(grokRestricted);
+  expect(requests).toHaveLength(0);
+  // A permission change alone also retires the old Start.
+  const agyFull = t.byKey("invite:start")!;
+  await t.click(t.byKey("invite:access:restricted")!);
+  await stale(agyFull);
+  expect(requests).toHaveLength(0);
+
+  // Even when the choice is set back to what it was, a Start from an earlier drawing stays retired.
+  await t.click(t.byKey("invite:harness:grok")!);
+  await stale(grokRestricted);
+  expect(requests).toHaveLength(0);
+
+  // A seat taken while the pointer is held on Start (so the redraw is deferred) is refused at dispatch.
+  const heldStart = t.byKey("invite:start")!;
+  for (const fn of t.dom.documentListeners.pointerdown ?? []) fn({ pointerId: 11 });
+  await t.pushFrame("room", { ...alpha, menu: [{ action: "room.invite", choices: [{ ...choices[0]!, enabled: false, reason: "Seat occupied" }, choices[1]!] }] });
+  expect(t.byKey("invite:start")).toBe(heldStart);
+  await t.click(heldStart);
+  expect(requests).toHaveLength(0);
+  for (const fn of t.dom.documentListeners.pointerup ?? []) fn({ pointerId: 11 });
+  await t.pushFrame("room", alpha);
+  // The same holds if the action stops being offered without asking first.
+  await t.click(t.byKey("invite:harness:grok")!);
+  offer = [{ name: "room.invite", confirm: true }];
+  await t.click(t.byKey("invite:start")!);
+  expect(requests).toHaveLength(0);
+  offer = [{ name: "room.invite", confirm: false }];
+
+  // After the picker closes, its last Start sends nothing.
+  const beforeClose = t.byKey("invite:start")!;
+  await t.click(t.byKey("invite:close")!);
+  await stale(beforeClose);
+  expect(requests).toHaveLength(0);
+
+  // If the offered seat is taken after drawing, the Start that offered it sends nothing.
+  await t.click(t.byKey("invite-orbit")!);
+  await t.click(t.byKey("invite:harness:grok")!);
+  const grokBeforeTaken = t.byKey("invite:start")!;
+  await t.pushFrame("room", { ...alpha, menu: [{ action: "room.invite", choices: [{ ...choices[0]!, enabled: false, reason: "Seat occupied" }, choices[1]!] }] });
+  await stale(grokBeforeTaken);
+  expect(requests).toHaveLength(0);
+
+  // The current Start sends exactly the displayed harness and permission.
+  await t.pushFrame("room", alpha);
+  await t.click(t.byKey("invite:harness:antigravity")!);
+  expect(t.byKey("invite:access:restricted")!.attributes.get("aria-checked")).toBe("true");
+  await t.click(t.byKey("invite:start")!);
+  expect(requests).toEqual([["room.invite", { room_id: "room-a", harness: "antigravity", restricted: true }, {}]]);
+  // A retry repeats the same request id and payload; an earlier Retry control cannot.
+  const retry = t.byKey("invite:start")!;
+  expect(retry._text).toBe("Retry agy");
+  answer = { ok: true, result: {} };
+  await t.click(retry);
+  expect(requests[1]).toEqual(["room.invite", { room_id: "room-a", harness: "antigravity", restricted: true }, { requestId: "req-1" }]);
+  await stale(retry);
+  expect(requests).toHaveLength(2);
+});
