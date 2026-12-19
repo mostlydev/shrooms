@@ -13607,6 +13607,7 @@
     });
     newer.disabled = stop >= all.length;
     var pill, follow, expandBtn, roomHeaderControls = null;
+    var followLabel = null;
     if (room) {
       var actStore = sheetHeaderState.actionNodes;
       var nextScope = "room:" + room.id;
@@ -13634,7 +13635,9 @@
       if (!followEntry) {
         var followBtn = el("button", "reader-button sheet-follow-btn", "");
         followBtn.type = "button";
-        followEntry = { node: followBtn, onClick: null };
+        var followText = el("span", "sheet-control-label", "");
+        followBtn.appendChild(followText);
+        followEntry = { node: followBtn, label: followText, onClick: null };
         followBtn.addEventListener("click", function () {
           if (!isMountedHeaderControl(actStore, "room-reader-follow", followBtn, nextScope)) return;
           if (followEntry.onClick) followEntry.onClick();
@@ -13646,13 +13649,20 @@
         else { thread.paused = true; thread.end = thread.last; update(); }
       };
       follow = followEntry.node;
+      followLabel = followEntry.label;
       keep(follow, "reader-follow");
 
       var expandEntry = actStore.get("room-reader-expand");
       if (!expandEntry) {
-        var expBtn = el("button", "reader-button", "Expand");
+        var expBtn = el("button", "reader-button sheet-reader-expand");
         expBtn.type = "button";
-        expandEntry = { node: expBtn, onClick: null };
+        var expIcon = svgEl("svg", { viewBox: "0 0 24 24", "aria-hidden": "true", "class": "sheet-control-glyph" });
+        var expPath = svgEl("path", { d: "" });
+        expIcon.appendChild(expPath);
+        var expText = el("span", "sheet-control-label", "Expand");
+        expBtn.appendChild(expIcon);
+        expBtn.appendChild(expText);
+        expandEntry = { node: expBtn, label: expText, path: expPath, onClick: null };
         expBtn.addEventListener("click", function () {
           if (!isMountedHeaderControl(actStore, "room-reader-expand", expBtn, nextScope)) return;
           if (expandEntry.onClick) expandEntry.onClick();
@@ -13665,7 +13675,12 @@
         focusKey("reader-expand");
       };
       expandBtn = expandEntry.node;
-      setNodeTextIfChanged(expandBtn, ui.reading === view ? "Restore" : "Expand");
+      var restoring = ui.reading === view;
+      setNodeTextIfChanged(expandEntry.label, restoring ? "Restore" : "Expand");
+      setNodeAttrIfChanged(expandBtn, "title", restoring ? "Restore the panel" : "Expand the conversation");
+      setNodeAttrIfChanged(expandEntry.path, "d", restoring
+        ? "M4 14h6v6M20 10h-6V4M14 10l6-6M10 14l-6 6"
+        : "M14 4h6v6M10 20H4v-6M20 4l-6 6M4 20l6-6");
       keep(expandBtn, "reader-expand");
 
       roomHeaderControls = [pill, follow, expandBtn];
@@ -13719,8 +13734,9 @@
 
     function update() {
       var paused = Boolean(thread.paused || thread.end);
-      setNodeTextIfChanged(follow, paused ? (room ? "↓ Latest" : "Paused") : "Following");
+      setNodeTextIfChanged(followLabel || follow, paused ? (room ? "↓ Latest" : "Paused") : "Following");
       setNodeAttrIfChanged(follow, "aria-label", paused ? "Resume at latest message" : "Pause live following");
+      if (followLabel) setNodeAttrIfChanged(follow, "title", paused ? "Resume at latest message" : "Following live · click to pause");
       setNodeAttrIfChanged(follow, "aria-pressed", paused ? "false" : "true");
       follow.classList.toggle("paused", paused);
       if (!paused) thread.seen = newest;
@@ -15034,10 +15050,11 @@
         var statusText = keeper ? " · unreachable" : " · not registered";
         var statusNode = subStore.get("keeper-offline");
         if (!statusNode) {
-          statusNode = el("span", "reach is-offline", statusText);
+          statusNode = el("span", "reach is-offline sheet-status-note", statusText);
           subStore.set("keeper-offline", statusNode);
         }
         setNodeTextIfChanged(statusNode, statusText);
+        setNodeAttrIfChanged(statusNode, "title", "Keeper " + room.keeper + statusText);
         desiredSub.push(statusNode);
         activeSubKeys.add("keeper-offline");
       }
@@ -15050,10 +15067,11 @@
       var downText = " · Room down" + (offered ? " · Reopen room in the ⋯ menu" : "");
       var downNode = subStore.get("room-down-note");
       if (!downNode) {
-        downNode = el("span", "reach is-offline", downText);
+        downNode = el("span", "reach is-offline sheet-status-note", downText);
         subStore.set("room-down-note", downNode);
       }
       setNodeTextIfChanged(downNode, downText);
+      setNodeAttrIfChanged(downNode, "title", downText.replace(/^ · /, ""));
       keep(downNode, "room-down-note");
       desiredSub.push(downNode);
       activeSubKeys.add("room-down-note");
@@ -15156,7 +15174,7 @@
         var btn = el("button", "room-badge");
         btn.type = "button";
         btn.appendChild(svgBadgeIcon(iconKind));
-        var lbl = el("span", null, label);
+        var lbl = el("span", "room-badge-label", label);
         var cnt = el("b", null, String(count));
         btn.appendChild(lbl);
         btn.appendChild(cnt);
@@ -15171,6 +15189,9 @@
       entry.node.className = "room-badge" + (warn ? " is-warn" : "");
       setNodeTextIfChanged(entry.lbl, label);
       setNodeTextIfChanged(entry.cnt, String(count));
+      // A narrow panel shows only the glyph and count, so the name and tooltip carry the label.
+      setNodeAttrIfChanged(entry.node, "aria-label", label + ", " + count);
+      setNodeAttrIfChanged(entry.node, "title", label + " (" + count + ")");
       setNodeAttrIfChanged(entry.node, "aria-expanded", ui.roomPanel === panel ? "true" : "false");
       keep(entry.node, key);
       desired.push(entry.node);
@@ -15432,7 +15453,8 @@
     sheetBody.textContent = "";
     sheetGoals.textContent = "";
     if (!room && !alias) clearSheetHeaderState();
-    sheetTitle.title = room ? str(room.path) : "";
+    // A narrow panel truncates the title, so its tooltip carries the full name as well as the folder.
+    sheetTitle.title = room ? [str(room.name), str(room.path)].filter(Boolean).join("\n") : "";
     if (room) {
       sheetEl.setAttribute("aria-label", "Room " + str(room.name));
       setNodeTextIfChanged(sheetTitle, str(room.name) || "room");
