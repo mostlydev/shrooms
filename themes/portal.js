@@ -1309,10 +1309,11 @@
 
   // Both themes render the same room-scoped choices and reuse the same intent
   // after an uncertain answer. Selection never enlarges the action's arguments.
-  function memberInvitePicker(room, view, redraw, retainFocus) {
+  function memberInvitePicker(room, view, redraw, retainFocus, options) {
     var menu = memberInviteMenu(room);
     if (!menu) return null;
     var doc = root.document;
+    var popover = Boolean(options && options.layout === "popover");
     if (view.invited && Array.isArray(room.agents) && room.agents.some(function (agent) {
       return agent.worker_id === view.invited.worker && agent.state !== "lost";
     })) {
@@ -1330,6 +1331,69 @@
           : "Invite not confirmed · check the room before trying again";
       }
     }
+    var values = menu.choices;
+    var commonReason = values.length && values[0].reason && values.every(function (choice) { return choice.reason === values[0].reason; })
+      ? values[0].reason : "";
+    var offered = root.RoomsPortal.actions().find(function (action) { return action.name === "room.invite"; });
+    var accessCopy = function () {
+      return view.restricted ? "Tools that need permission are refused." : "Starts a worker that can spend tokens and run tools.";
+    };
+
+    // Sends one invite. The request, its retry fence and the permission it carries are the same in every layout.
+    async function send(choice, continuing) {
+      var harness = choice.args.harness;
+      var args = { room_id: room.id, harness: harness, restricted: Boolean(view.restricted) };
+      var requestOptions = continuing ? { requestId: view.retry.id } : {};
+      view.pending = true;
+      view.note = "Requesting " + choice.label + "…";
+      redraw();
+      try {
+        var answer = await root.RoomsPortal.act("room.invite", args, requestOptions);
+        if (answer.code === "theme_changed") return;
+        view.invited = answer.ok && answer.result && answer.result.worker_id
+          ? { worker: answer.result.worker_id, label: choice.label } : null;
+        view.retry = answer.retry && answer.request_id ? { harness: harness, id: answer.request_id } : null;
+        if (answer.ok) view.harness = null;
+        view.note = answer.ok ? "Invited " + choice.label + " · waiting to join" :
+          view.retry ? "Outcome unknown · retry checks the same request" :
+            answer.message || "The invite was refused.";
+      } catch (error) {
+        view.retry = null;
+        view.note = "Invite not confirmed. Check the room before trying again.";
+      } finally {
+        view.pending = false;
+        redraw();
+      }
+    }
+
+    function dismissButton(picker) {
+      if (!view.retry || view.pending) return;
+      var dismiss = doc.createElement("button");
+      dismiss.type = "button";
+      dismiss.className = "pill-btn";
+      dismiss.textContent = "Dismiss retry";
+      if (retainFocus) retainFocus(dismiss, "dismiss");
+      dismiss.addEventListener("click", function () {
+        if (!view.retry || view.pending) return;
+        dismissRetry(view.retry.id);
+        view.retry = null;
+        view.note = "Invite not confirmed · check the room before trying again";
+        redraw();
+      });
+      picker.appendChild(dismiss);
+    }
+
+    function statusLine(picker) {
+      var status = doc.createElement("p");
+      status.className = "invite-note";
+      status.setAttribute("role", "status");
+      status.textContent = view.note || commonReason || (!offered ? "Adding members is not available." : "");
+      status.hidden = !status.textContent;
+      picker.appendChild(status);
+    }
+
+    if (popover) return invitePopover();
+
     var picker = doc.createElement("div");
     picker.className = "invite-picker";
     var mode = doc.createElement("label");
@@ -1352,17 +1416,13 @@
     picker.appendChild(mode);
     var access = doc.createElement("p");
     access.className = "invite-note";
-    access.textContent = view.restricted ? "Tools that need permission are refused." : "Starts a worker that can spend tokens and run tools.";
+    access.textContent = accessCopy();
     picker.appendChild(access);
     var choices = doc.createElement("div");
     choices.className = "invite-choices";
     var caption = doc.createElement("span");
     caption.textContent = "Add:";
     choices.appendChild(caption);
-    var values = menu.choices;
-    var commonReason = values.length && values[0].reason && values.every(function (choice) { return choice.reason === values[0].reason; })
-      ? values[0].reason : "";
-    var offered = root.RoomsPortal.actions().find(function (action) { return action.name === "room.invite"; });
     values.forEach(function (choice) {
       var harness = choice.args.harness;
       var continuing = Boolean(view.retry && view.retry.harness === harness);
@@ -1377,56 +1437,153 @@
       if (choice.effect) button.textContent += " · new session";
       var detail = choice.reason || choice.effect;
       if (detail) button.title = detail;
-      button.addEventListener("click", async function () {
+      button.addEventListener("click", function () {
         if (button.disabled || view.pending || continuing !== Boolean(view.retry && view.retry.harness === harness) ||
             (view.retry && !continuing)) return;
-        var args = { room_id: room.id, harness: harness, restricted: Boolean(view.restricted) };
-        var options = continuing ? { requestId: view.retry.id } : {};
-        view.pending = true;
-        view.note = "Requesting " + choice.label + "…";
-        redraw();
-        try {
-          var answer = await root.RoomsPortal.act("room.invite", args, options);
-          if (answer.code === "theme_changed") return;
-          view.invited = answer.ok && answer.result && answer.result.worker_id
-            ? { worker: answer.result.worker_id, label: choice.label } : null;
-          view.retry = answer.retry && answer.request_id ? { harness: harness, id: answer.request_id } : null;
-          view.note = answer.ok ? "Invited " + choice.label + " · waiting to join" :
-            view.retry ? "Outcome unknown · retry checks the same request" :
-              answer.message || "The invite was refused.";
-        } catch (error) {
-          view.retry = null;
-          view.note = "Invite not confirmed. Check the room before trying again.";
-        } finally {
-          view.pending = false;
-          redraw();
-        }
+        send(choice, continuing);
       });
       choices.appendChild(button);
     });
     picker.appendChild(choices);
-    if (view.retry && !view.pending) {
-      var dismiss = doc.createElement("button");
-      dismiss.type = "button";
-      dismiss.className = "pill-btn";
-      dismiss.textContent = "Dismiss retry";
-      if (retainFocus) retainFocus(dismiss, "dismiss");
-      dismiss.addEventListener("click", function () {
-        if (!view.retry || view.pending) return;
-        dismissRetry(view.retry.id);
-        view.retry = null;
-        view.note = "Invite not confirmed · check the room before trying again";
-        redraw();
-      });
-      picker.appendChild(dismiss);
-    }
-    var status = doc.createElement("p");
-    status.className = "invite-note";
-    status.setAttribute("role", "status");
-    status.textContent = view.note || commonReason || (!offered ? "Adding members is not available." : "");
-    status.hidden = !status.textContent;
-    picker.appendChild(status);
+    dismissButton(picker);
+    statusLine(picker);
     return picker;
+
+    // The popover layout: choose a harness first, then the permission beside one Start button.
+    // Choosing never starts anything; only Start sends the invite.
+    function invitePopover() {
+      var locked = Boolean(view.pending || view.retry);
+      if (view.retry) view.harness = view.retry.harness;
+      var selected = values.find(function (choice) { return choice.args.harness === view.harness; }) || null;
+      if (selected && selected.enabled !== true) selected = null;
+      if (!selected) view.harness = null;
+      var box = doc.createElement("div");
+      box.className = "invite-picker is-popover";
+      box.setAttribute("role", "group");
+      var head = doc.createElement("div");
+      head.className = "invite-pop-head";
+      var title = doc.createElement("p");
+      title.className = "invite-pop-title";
+      title.id = "invite-pop-title-" + room.id;
+      title.textContent = "Start a new worker";
+      box.setAttribute("aria-labelledby", title.id);
+      head.appendChild(title);
+      if (options.onClose) {
+        var close = doc.createElement("button");
+        close.type = "button";
+        close.className = "invite-pop-close";
+        close.setAttribute("aria-label", "Close Add member");
+        close.title = "Close (Esc)";
+        close.textContent = "×";
+        if (retainFocus) retainFocus(close, "close");
+        close.addEventListener("click", function () { options.onClose(); });
+        head.appendChild(close);
+      }
+      box.appendChild(head);
+
+      var rows = doc.createElement("div");
+      rows.className = "invite-harnesses";
+      rows.setAttribute("role", "radiogroup");
+      rows.setAttribute("aria-label", "Harness");
+      var rowButtons = [];
+      values.forEach(function (choice) {
+        var harness = choice.args.harness;
+        var row = doc.createElement("button");
+        row.type = "button";
+        var occupied = choice.enabled !== true;
+        var picked = Boolean(selected && selected.args.harness === harness);
+        row.className = "invite-harness" + (occupied ? " is-occupied" : "") + (picked ? " is-selected" : "");
+        row.setAttribute("role", "radio");
+        row.setAttribute("aria-checked", picked ? "true" : "false");
+        row.disabled = occupied || (locked && !picked);
+        if (options.glyph) {
+          var glyph = options.glyph(harness);
+          if (glyph) row.appendChild(glyph);
+        }
+        var name = doc.createElement("span");
+        name.className = "invite-harness-name";
+        name.textContent = choice.label;
+        row.appendChild(name);
+        var hint = occupied ? (choice.reason === "Seat occupied" ? "Occupied" : choice.reason || "Unavailable") :
+          choice.effect ? "new session" : "";
+        if (hint) {
+          var hintNode = doc.createElement("span");
+          hintNode.className = "invite-harness-hint";
+          hintNode.textContent = hint;
+          row.appendChild(hintNode);
+        }
+        var detail = choice.reason || choice.effect;
+        if (detail) row.title = detail;
+        if (retainFocus) retainFocus(row, "harness:" + harness);
+        row.addEventListener("click", function () {
+          if (row.disabled || view.pending || view.retry) return;
+          view.harness = harness;
+          view.note = "";
+          redraw();
+        });
+        row.addEventListener("keydown", function (event) {
+          var step = event.key === "ArrowDown" || event.key === "ArrowRight" ? 1 :
+            event.key === "ArrowUp" || event.key === "ArrowLeft" ? -1 : 0;
+          if (!step) return;
+          var live = rowButtons.filter(function (button) { return !button.disabled; });
+          var at = live.indexOf(row);
+          if (at < 0 || !live.length) return;
+          if (typeof event.preventDefault === "function") event.preventDefault();
+          live[(at + step + live.length) % live.length].focus();
+        });
+        rowButtons.push(row);
+        rows.appendChild(row);
+      });
+      box.appendChild(rows);
+
+      var bar = doc.createElement("div");
+      bar.className = "invite-start-row";
+      var accessGroup = doc.createElement("div");
+      accessGroup.className = "invite-access";
+      accessGroup.setAttribute("role", "radiogroup");
+      accessGroup.setAttribute("aria-label", "Permissions");
+      [["full", "Full access", false], ["restricted", "Restricted", true]].forEach(function (entry) {
+        var on = Boolean(view.restricted) === entry[2];
+        var button = doc.createElement("button");
+        button.type = "button";
+        button.className = "invite-access-btn" + (on ? " is-active" : "");
+        button.setAttribute("role", "radio");
+        button.setAttribute("aria-checked", on ? "true" : "false");
+        button.textContent = entry[1];
+        button.disabled = locked;
+        if (retainFocus) retainFocus(button, "access:" + entry[0]);
+        button.addEventListener("click", function () {
+          if (button.disabled || Boolean(view.restricted) === entry[2]) return;
+          view.restricted = entry[2];
+          redraw();
+        });
+        accessGroup.appendChild(button);
+      });
+      bar.appendChild(accessGroup);
+      var continuing = Boolean(view.retry && selected && view.retry.harness === selected.args.harness);
+      var start = doc.createElement("button");
+      start.type = "button";
+      start.className = "invite-start";
+      start.textContent = !selected ? "Start" : (continuing ? "Retry " : "Start ") + selected.label;
+      start.disabled = !offered || offered.confirm || !selected || Boolean(view.pending) || Boolean(view.retry && !continuing);
+      if (retainFocus) retainFocus(start, "start");
+      start.addEventListener("click", function (event) {
+        if (event && typeof event.preventDefault === "function") event.preventDefault();
+        if (start.disabled || view.pending || !selected) return;
+        if (Boolean(view.retry) !== continuing) return;
+        send(selected, continuing);
+      });
+      bar.appendChild(start);
+      box.appendChild(bar);
+
+      var access = doc.createElement("p");
+      access.className = "invite-note invite-access-note";
+      access.textContent = accessCopy();
+      box.appendChild(access);
+      dismissButton(box);
+      statusLine(box);
+      return box;
+    }
   }
 
   function keeperOpenMenu(state) {
