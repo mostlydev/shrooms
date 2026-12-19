@@ -1061,6 +1061,17 @@ export class ServerStore {
   }
 
   /**
+   * Reconciles a bootstrap input whose RPC dispatch timed out as uncertain after
+   * the worker already proved live room enrollment on the exact same generation.
+   */
+  completeEnrolledBootstrap(inputId: string, workerId: string, generation: number, at: string): boolean {
+    const result = this.db.prepare(`UPDATE inputs SET state = 'completed', turn_outcome = 'success', updated_at = ?
+      WHERE input_id = ? AND worker_id = ? AND generation = ? AND source = 'bootstrap' AND state = 'uncertain'`)
+      .run(at, inputId, workerId, generation);
+    return result.changes === 1;
+  }
+
+  /**
    * An operator's restart: the running generation stops and the next one
    * resumes its session, or with fresh, begins a new conversation.
    */

@@ -256,6 +256,7 @@ class CodexHandle implements WorkerHandle {
   private thread: string | null = null;
   private turn: string | null = null;
   private inputStarting: string | null = null;
+  private readonly inputStartedTurn = new Map<string, string>();
   private listeners: Array<(event: WorkerEvent) => void> = [];
   private queued: WorkerEvent[] = [];
   private pendingApprovals = new Map<string, PendingApproval>();
@@ -611,6 +612,9 @@ class CodexHandle implements WorkerHandle {
         if (explicitModel && !this.turnModels.has(id)) {
           this.recordTurnModel(id, { model: explicitModel, source: "observed" });
         }
+        if (this.inputStarting && !this.inputStartedTurn.has(this.inputStarting)) {
+          this.inputStartedTurn.set(this.inputStarting, id);
+        }
         this.emit({ type: "turn_started", native_turn_id: id, ...(this.inputStarting ? { input_id: this.inputStarting } : {}) });
       }
     } else if (method === "turn/completed") {
@@ -750,9 +754,23 @@ class CodexHandle implements WorkerHandle {
       return "accepted";
     } catch (error) {
       if (error instanceof RpcError && error.auth) { this.authRequired = true; this.emit({ type: "state", state: "auth_required" }); }
+      const startedId = input.mode === "start_turn" ? this.inputStartedTurn.get(input.input_id) : undefined;
+      if (error instanceof RpcTimeoutError && startedId) {
+        this.emit({ type: "input", input_id: input.input_id, outcome: "accepted", native_turn_id: startedId });
+        const completed = this.completed.get(startedId);
+        if (completed) {
+          this.emit({ type: "turn_completed", native_turn_id: startedId, outcome: completed });
+          if (this.authRequired) this.emit({ type: "state", state: "auth_required" });
+          else if (this.disconnected) this.emit({ type: "state", state: "disconnected" });
+        }
+        return "accepted";
+      }
       return error instanceof RpcError && error.unsent ? "rejected" : "uncertain";
     }
-    finally { this.inputStarting = null; }
+    finally {
+      this.inputStartedTurn.delete(input.input_id);
+      this.inputStarting = null;
+    }
   }
   async interrupt(expectedTurnId?: string): Promise<InterruptOutcome> {
     const turn = this.turn;

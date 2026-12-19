@@ -164,6 +164,13 @@ input.on("line", line => {
   if (m.method === "thread/read") return reply(m.id, { thread: { id: thread, ...(activeModel ? { model: activeModel } : {}), status: { type: unloaded ? "notLoaded" : turn ? "active" : "idle" } } });
   if (m.method === "turn/start") {
     if (mode === "no-reply") return;
+    if (mode === "started-no-reply") {
+      turn = `turn-${++counter}`;
+      const id = turn;
+      notify("turn/started", { turn: { id, status: "inProgress" } });
+      if (m.params.input[0].text === "fast") complete("completed");
+      return;
+    }
     const text = m.params.input[0].text;
     if (text === "reject-rpc") {
       return output({ id: m.id, error: { code: -32000, message: "model unavailable" } });

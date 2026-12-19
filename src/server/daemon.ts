@@ -351,7 +351,7 @@ export class Server {
     }
     // A daemon crash must not silently lose enrolment between reserving it
     // and writing it, or replay a possibly accepted bootstrap prompt.
-    for (const row of this.store.db.prepare<[], { worker_id: string }>(`SELECT DISTINCT b.worker_id
+    for (const row of this.store.db.prepare<[], { worker_id: string; generation: number }>(`SELECT DISTINCT b.worker_id, g.generation
       FROM bootstrap_sessions b JOIN inputs i ON i.input_id = b.input_id
       JOIN generations g ON g.worker_id = b.worker_id AND g.session_id = b.session_id
       JOIN workers w ON w.worker_id = b.worker_id
@@ -359,7 +359,7 @@ export class Server {
         AND g.generation = (SELECT MAX(generation) FROM generations WHERE worker_id = b.worker_id)`).all()) {
       // A keeper's registration line is safe to send twice, so its next start sends it again.
       if (this.keeperSpec(row.worker_id)) continue;
-      this.store.hold(row.worker_id, "bootstrap_failed", this.at());
+      this.holdBootstrapFailed(row.worker_id, row.generation, "startup_incomplete");
     }
     // Reclassify old pre-spawn failures without silently resuming a held worker.
     for (const worker of this.store.workers()) {
@@ -2155,6 +2155,22 @@ export class Server {
     }
   }
 
+  private holdBootstrapFailed(
+    workerId: string,
+    generation: number | null,
+    step: string,
+    detail: Record<string, unknown> = {},
+    at = this.at()
+  ): void {
+    this.store.hold(workerId, "bootstrap_failed", at);
+    this.store.audit(at, "server", "bootstrap_failed_detail", workerId, {
+      ...(generation !== null ? { generation } : {}),
+      step,
+      ...detail
+    });
+    process.emitWarning(`Bootstrap failed for ${workerId}${generation !== null ? ` gen ${generation}` : ""} [${step}].`);
+  }
+
   private bootstrapWorker(handle: WorkerHandle, workerId: string): void {
     const session = handle.sessionId();
     const worker = this.store.worker(workerId);
@@ -2170,9 +2186,23 @@ export class Server {
       // Registering twice from one session is harmless, so a failed attempt may be repeated by the next generation.
       if (!this.store.claimBootstrap(workerId, session, inputId, handle.generation, this.at(), { replaceAny: true })) return;
       void this.dispatchInput(handle, workerId, inputId, keeperServerLine(keeper.alias), "start_turn").then((result) => {
-        if (result.outcome === "uncertain" || result.outcome === "rejected") this.store.hold(workerId, "bootstrap_failed", this.at());
-      }).catch(() => {
-        if (this.store.db.open) this.store.hold(workerId, "bootstrap_failed", this.at());
+        if (!this.store.db.open) return;
+        if (result.outcome === "uncertain" && this.handles.get(workerId) === handle && this.completeEnrollment(workerId, handle) &&
+            this.store.completeEnrolledBootstrap(inputId, workerId, handle.generation, this.at())) {
+          this.store.audit(this.at(), "server", "bootstrap_enrolled_after_timeout", workerId, {
+            generation: handle.generation, input_id: inputId, outcome: result.outcome
+          });
+          return;
+        }
+        if (result.outcome === "uncertain" || result.outcome === "rejected") {
+          this.holdBootstrapFailed(workerId, handle.generation, `dispatch_${result.outcome}`, { input_id: inputId });
+        }
+      }).catch((error) => {
+        if (this.store.db.open) {
+          this.holdBootstrapFailed(workerId, handle.generation, "dispatch_error", {
+            input_id: inputId, error: error instanceof Error ? error.message : String(error)
+          });
+        }
       });
       return;
     }
@@ -2190,10 +2220,25 @@ export class Server {
       "You have no task yet: use `tt standby --json`, or one `tt wait --park --json` if it cannot self-wake. " +
       "Do not claim the stick or start work; wait for instructions from the operator in tt chat or from this room's designated keeper.";
     void this.dispatchInput(handle, workerId, inputId, text, "start_turn").then((result) => {
-      if (result.outcome === "uncertain" || result.outcome === "rejected") this.store.hold(workerId, "bootstrap_failed", this.at());
-    }).catch(() => {
+      if (!this.store.db.open) return;
+      if (result.outcome === "uncertain" && this.handles.get(workerId) === handle && this.completeEnrollment(workerId, handle) &&
+          this.store.completeEnrolledBootstrap(inputId, workerId, handle.generation, this.at())) {
+        // The harness already joined the room on this exact live generation before the turn/start RPC timed out.
+        this.store.audit(this.at(), "server", "bootstrap_enrolled_after_timeout", workerId, {
+          generation: handle.generation, input_id: inputId, outcome: result.outcome
+        });
+        return;
+      }
+      if (result.outcome === "uncertain" || result.outcome === "rejected") {
+        this.holdBootstrapFailed(workerId, handle.generation, `dispatch_${result.outcome}`, { input_id: inputId });
+      }
+    }).catch((error) => {
       // Never turn a failed bootstrap into an unjournalled retry.
-      if (this.store.db.open) this.store.hold(workerId, "bootstrap_failed", this.at());
+      if (this.store.db.open) {
+        this.holdBootstrapFailed(workerId, handle.generation, "dispatch_error", {
+          input_id: inputId, error: error instanceof Error ? error.message : String(error)
+        });
+      }
     });
   }
 
@@ -2415,7 +2460,13 @@ export class Server {
             WHERE worker_id = ? AND generation = ? AND native_turn_id = ? AND source = 'bootstrap'`)
             .get(workerId, generation, event.native_turn_id) &&
             (event.outcome !== "success" || !this.completeEnrollment(workerId, handle))) {
-            this.store.hold(workerId, "bootstrap_failed", at);
+            this.holdBootstrapFailed(
+              workerId,
+              generation,
+              event.outcome !== "success" ? `turn_outcome:${event.outcome}` : "not_enrolled",
+              { native_turn_id: event.native_turn_id },
+              at
+            );
           }
         };
         if (alreadyCompleted) {
@@ -2593,7 +2644,9 @@ export class Server {
     const worker = this.store.worker(workerId);
     if (!worker?.fresh_next && !this.keeperSpec(workerId) && this.store.db.prepare(`SELECT 1 FROM inputs WHERE worker_id = ? AND generation = ?
       AND source = 'bootstrap' AND (state != 'completed' OR turn_outcome != 'success')`)
-      .get(workerId, handle.generation)) this.store.hold(workerId, "bootstrap_failed", this.at());
+      .get(workerId, handle.generation)) {
+      this.holdBootstrapFailed(workerId, handle.generation, "exited_before_completion", { exit_reason: exit.reason ?? null });
+    }
     const requested = this.shuttingDown || exit.reason === "stopped" || this.stopping.has(workerId);
     if (worker?.desired === "running" && !requested) this.crashed(workerId, exit);
   }
