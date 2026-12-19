@@ -165,16 +165,11 @@ input.on("line", line => {
   if (m.method === "turn/start") {
     if (mode === "no-reply") return;
     const text = m.params.input[0].text;
-    if (text === "dup-started-no-reply" && counter > 0) {
-      // Emit a stale/duplicate turn/started for the previous turn and withhold the RPC reply.
-      notify("turn/started", { turn: { id: `turn-${counter}`, status: "inProgress" } });
-      return;
-    }
-    if (mode === "started-no-reply") {
-      turn = `turn-${++counter}`;
-      const id = turn;
-      notify("turn/started", { turn: { id, status: "inProgress" } });
-      if (text === "fast") complete("completed");
+    if (text === "timeout-no-reply") return;
+    if (text === "late-a-then-timeout") {
+      // Simulate a late, uncorrelated turn/started arriving from an earlier timed-out
+      // turn/start while a second input awaits its own RPC reply, which also times out.
+      notify("turn/started", { turn: { id: `turn-late-${++counter}`, status: "inProgress" } });
       return;
     }
     if (text === "reject-rpc") {

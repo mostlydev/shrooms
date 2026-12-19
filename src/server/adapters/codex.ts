@@ -256,8 +256,6 @@ class CodexHandle implements WorkerHandle {
   private thread: string | null = null;
   private turn: string | null = null;
   private inputStarting: string | null = null;
-  private inputStartingMode: InputMode | null = null;
-  private readonly inputStartedTurn = new Map<string, string>();
   private listeners: Array<(event: WorkerEvent) => void> = [];
   private queued: WorkerEvent[] = [];
   private pendingApprovals = new Map<string, PendingApproval>();
@@ -607,18 +605,11 @@ class CodexHandle implements WorkerHandle {
       const turn = object(params.turn);
       const id = turn.id;
       if (typeof id === "string") {
-        // Ignore late or duplicate turn/started notifications for an already-seen
-        // or completed turn so they cannot hijack the active turn or bind to a
-        // subsequent input's start_turn timeout.
-        if (this.seenTurns.has(id) || this.completed.has(id)) return;
         this.turn = id;
         this.recordSeenTurn(id);
         const explicitModel = typeof turn.model === "string" && turn.model.trim() ? turn.model.trim() : null;
         if (explicitModel && !this.turnModels.has(id)) {
           this.recordTurnModel(id, { model: explicitModel, source: "observed" });
-        }
-        if (this.inputStarting && this.inputStartingMode === "start_turn" && !this.inputStartedTurn.has(this.inputStarting)) {
-          this.inputStartedTurn.set(this.inputStarting, id);
         }
         this.emit({ type: "turn_started", native_turn_id: id, ...(this.inputStarting ? { input_id: this.inputStarting } : {}) });
       }
@@ -731,7 +722,6 @@ class CodexHandle implements WorkerHandle {
       this.pendingEffort = undefined;
     }
     this.inputStarting = input.input_id;
-    this.inputStartingMode = input.mode;
     try {
       const result = await this.rpc.request(input.mode === "steer" ? "turn/steer" : "turn/start", {
         threadId: this.thread, input: [{ type: "text", text: input.text }], clientUserMessageId: input.input_id,
@@ -760,24 +750,9 @@ class CodexHandle implements WorkerHandle {
       return "accepted";
     } catch (error) {
       if (error instanceof RpcError && error.auth) { this.authRequired = true; this.emit({ type: "state", state: "auth_required" }); }
-      const startedId = input.mode === "start_turn" ? this.inputStartedTurn.get(input.input_id) : undefined;
-      if (error instanceof RpcTimeoutError && startedId) {
-        this.emit({ type: "input", input_id: input.input_id, outcome: "accepted", native_turn_id: startedId });
-        const completed = this.completed.get(startedId);
-        if (completed) {
-          this.emit({ type: "turn_completed", native_turn_id: startedId, outcome: completed });
-          if (this.authRequired) this.emit({ type: "state", state: "auth_required" });
-          else if (this.disconnected) this.emit({ type: "state", state: "disconnected" });
-        }
-        return "accepted";
-      }
       return error instanceof RpcError && error.unsent ? "rejected" : "uncertain";
     }
-    finally {
-      this.inputStartedTurn.delete(input.input_id);
-      this.inputStarting = null;
-      this.inputStartingMode = null;
-    }
+    finally { this.inputStarting = null; }
   }
   async interrupt(expectedTurnId?: string): Promise<InterruptOutcome> {
     const turn = this.turn;

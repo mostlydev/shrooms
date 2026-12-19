@@ -444,44 +444,35 @@ describe("CodexAdapter turn/started promotion on RPC timeout", () => {
     return { spec, adapter };
   }
 
-  test("promotes a timed-out turn/start to accepted when turn/started already arrived", async () => {
-    const { spec, adapter } = codexFixture("started-no-reply");
-    const handle = await adapter.start(spec, 1, () => {});
-    cleanup.push(() => handle.stop(100));
-    const events: WorkerEvent[] = [];
-    handle.onEvent((event) => events.push(event));
-
-    const outcome = await handle.submit({ input_id: "in-1", text: "fast", mode: "start_turn" });
-    expect(outcome).toBe("accepted");
-    expect(events).toContainEqual(expect.objectContaining({ type: "input", input_id: "in-1", outcome: "accepted", native_turn_id: "turn-1" }));
-    expect(events).toContainEqual(expect.objectContaining({ type: "turn_completed", native_turn_id: "turn-1", outcome: "success" }));
-  });
-
-  test("still returns uncertain when turn/start times out before turn/started", async () => {
-    const { spec, adapter } = codexFixture("no-reply");
-    const handle = await adapter.start(spec, 1, () => {});
-    cleanup.push(() => handle.stop(100));
-
-    const outcome = await handle.submit({ input_id: "in-2", text: "slow", mode: "start_turn" });
-    expect(outcome).toBe("uncertain");
-  });
-
-  test("ignores a duplicate same-thread turn/started for a prior completed turn and returns uncertain on timeout", async () => {
+  test("keeps turn/start uncertain when a late uncorrelated turn/started from A arrives during B's timeout", async () => {
     const { spec, adapter } = codexFixture("");
     const handle = await adapter.start(spec, 1, () => {});
     cleanup.push(() => handle.stop(100));
     const events: WorkerEvent[] = [];
     handle.onEvent((event) => events.push(event));
 
-    const first = await handle.submit({ input_id: "in-a", text: "fast", mode: "start_turn" });
-    expect(first).toBe("accepted");
-    const completionsAfterFirst = events.filter((e) => e.type === "turn_completed").length;
-    expect(completionsAfterFirst).toBeGreaterThanOrEqual(1);
+    // Input A times out before any turn/started arrives.
+    const first = await handle.submit({ input_id: "in-a", text: "timeout-no-reply", mode: "start_turn" });
+    expect(first).toBe("uncertain");
 
-    const second = await handle.submit({ input_id: "in-b", text: "dup-started-no-reply", mode: "start_turn" });
+    // While input B awaits its own reply, an unseen turn/started arrives (late from A) and B times out.
+    // Without per-input correlation on turn/started, B must remain uncertain.
+    const second = await handle.submit({ input_id: "in-b", text: "late-a-then-timeout", mode: "start_turn" });
     expect(second).toBe("uncertain");
     expect(events.some((e) => e.type === "input" && e.input_id === "in-b" && e.outcome === "accepted")).toBe(false);
-    expect(events.filter((e) => e.type === "turn_completed")).toHaveLength(completionsAfterFirst);
+  });
+
+  test("preserves ordinary accepted and turn_completed processing for genuine native starts", async () => {
+    const { spec, adapter } = codexFixture("");
+    const handle = await adapter.start(spec, 1, () => {});
+    cleanup.push(() => handle.stop(100));
+    const events: WorkerEvent[] = [];
+    handle.onEvent((event) => events.push(event));
+
+    const outcome = await handle.submit({ input_id: "in-ok", text: "fast", mode: "start_turn" });
+    expect(outcome).toBe("accepted");
+    expect(events).toContainEqual(expect.objectContaining({ type: "input", input_id: "in-ok", outcome: "accepted", native_turn_id: "turn-1" }));
+    expect(events).toContainEqual(expect.objectContaining({ type: "turn_completed", native_turn_id: "turn-1", outcome: "success" }));
   });
 });
 
