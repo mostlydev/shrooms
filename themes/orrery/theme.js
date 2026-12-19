@@ -12700,16 +12700,46 @@
       ui.inviteRoom = opening ? room.id : null;
       ui.inviteOpener = opening ? key : null;
       render();
-      focusKey(opening ? "invite:mode" : key);
+      if (opening) focusInvitePicker(room); else focusKey(key);
     });
     return button;
   }
 
+  function inviteView(room) {
+    if (!ui.inviteViews.has(room.id)) ui.inviteViews.set(room.id, {});
+    return ui.inviteViews.get(room.id);
+  }
+
+  // Closes only the Add member popover and returns focus to whatever opened it.
+  function closeInvitePicker() {
+    var back = ui.inviteOpener || "invite-sheet";
+    ui.inviteRoom = null;
+    ui.inviteOpener = null;
+    render();
+    if (!focusKey(back)) focusKey("invite-sheet");
+  }
+
+  // Focus lands on the chosen harness, else the first one that can start, else the popover's close button.
+  function focusInvitePicker(room) {
+    var menu = roomInviteMenu(room);
+    var view = inviteView(room);
+    var choices = menu ? menu.choices : [];
+    var first = choices.find(function (choice) { return choice.args.harness === view.harness && choice.enabled === true; }) ||
+      choices.find(function (choice) { return choice.enabled === true; });
+    if (first && focusKey("invite:harness:" + first.args.harness)) return;
+    focusKey("invite:close");
+  }
+
   function renderInvitePicker(room) {
     if (!roomInviteMenu(room) || ui.inviteRoom !== room.id) return null;
-    if (!ui.inviteViews.has(room.id)) ui.inviteViews.set(room.id, {});
-    var picker = Portal.memberInvitePicker(room, ui.inviteViews.get(room.id), render, function (node, key) {
+    var picker = Portal.memberInvitePicker(room, inviteView(room), render, function (node, key) {
       keep(node, "invite:" + key);
+    }, {
+      layout: "popover",
+      glyph: function (harness) { return harnessMark({ harness: harness }); },
+      onClose: closeInvitePicker,
+      isOpen: function () { return ui.inviteRoom === room.id; },
+      currentRoom: function () { return roomById(room.id); }
     });
     picker.id = "room-invite-picker";
     return picker;
@@ -14219,7 +14249,7 @@
         ui.inviteRoom = room.id;
         ui.inviteOpener = "compose-body";
         render();
-        focusKey("invite:mode");
+        focusInvitePicker(room);
         return;
       }
       var choice = inviteMenu.choices.find(function (c) {
@@ -14231,10 +14261,11 @@
       // stay visible before explicit operator selection (never dispatch directly from /invite <harness>).
       clear();
       ui.reading = null;
+      if (!inviteView(room).retry) inviteView(room).harness = choice.args.harness;
       ui.inviteRoom = room.id;
       ui.inviteOpener = "compose-body";
       render();
-      if (!focusKey("invite:harness:" + choice.args.harness)) focusKey("invite:mode");
+      focusInvitePicker(room);
       return;
     }
     if (name === "keeper") {
@@ -15474,12 +15505,15 @@
               ui.inviteRoom = opening ? room.id : null;
               ui.inviteOpener = opening ? "invite-sheet" : null;
               render();
-              focusKey(opening ? "invite:mode" : "invite-sheet");
+              if (opening) focusInvitePicker(room); else focusKey("invite-sheet");
             });
             mHead.appendChild(addBtn);
             flyList.appendChild(mHead);
+            // The picker is a small card anchored directly under + Add. The members panel already lies over
+            // the conversation, so opening it never pushes the chat down.
+            if (picker) flyList.appendChild(picker);
           }
-          flyList.appendChild(membersBlock(room, picker));
+          flyList.appendChild(membersBlock(room, roomInviteMenu(room) ? null : picker));
         }
         fly.appendChild(subhead);
         fly.appendChild(flyList);
@@ -15492,7 +15526,7 @@
       } else {
         var inlinePicker = renderInvitePicker(room);
         if (inlinePicker) {
-          var pickerFly = el("aside", "room-fly");
+          var pickerFly = el("aside", "room-fly is-invite-only");
           pickerFly.id = "room-fly";
           pickerFly.setAttribute("aria-label", "Add member");
           var pickerList = el("div", "room-fly-list");
@@ -15916,11 +15950,7 @@
     if (ui.inviteRoom) {
       if (typeof event.preventDefault === "function") event.preventDefault();
       if (typeof event.stopPropagation === "function") event.stopPropagation();
-      var inviteReturn = ui.inviteOpener || "invite-sheet";
-      ui.inviteRoom = null;
-      ui.inviteOpener = null;
-      render();
-      if (!focusKey(inviteReturn)) focusKey("invite-sheet");
+      closeInvitePicker();
       return;
     }
     if (ui.field) {
