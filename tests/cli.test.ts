@@ -2080,6 +2080,40 @@ describe("tt notes", () => {
     }
   });
 
+  test("keeper notice inspection and mark-reviewed round-trip through the CLI on a fresh profile", async () => {
+    const { project } = setupIsolatedCli(tempDirs);
+    const thread = "019c0000-0000-7000-8000-0000000000cd";
+    vi.stubEnv("CODEX_THREAD_ID", thread);
+    const service = new TalkingStickService();
+    try {
+      const caller = deriveHarnessCliIdentity()!;
+      const meta = caller.process_metadata;
+      const actor = { agent_id: "human:fixture", context_path: project };
+      const { room_id } = service.joinPath(actor);
+      service.registerKeeper({ alias: "review", agent_id: caller.agent_id, endpoint: {
+        transport: "codex_queue", address: thread, host_id: meta.host_id!, harness_session_id: meta.harness_session_id!,
+        pid: meta.harness_pid!, process_started_at: meta.harness_process_started_at!, secret: null
+      } });
+      service.setRoomKeeper({ room_id, agent_id: actor.agent_id, alias: "review" });
+      const { goal_id } = service.addGoal({ ...actor, room_id, brief: "Build", completion_criterion: "Tests" });
+      const { closure_event_seq } = service.closeGoal({ ...actor, room_id, goal_id, status: "done", evidence: "Verified" });
+      service.db.exec("UPDATE keeper_deliveries SET status='failed', recovery_provenance='legacy', auto_rearm_eligible=0");
+      const notice = async (...flags: string[]) => JSON.parse(await captureStdout([
+        "keeper", "notice", String(closure_event_seq), "--json", ...flags
+      ]));
+      const before = await notice();
+      expect(before).toMatchObject({ reviewed_at: null, evidence: "Verified" });
+      const receipt = await notice("--mark-reviewed", before.fingerprint);
+      expect(receipt.reviewed_at).toBeTruthy();
+      expect(await notice()).toEqual(receipt);
+      expect(service.db.prepare("SELECT status, acknowledged_at FROM keeper_deliveries").all())
+        .toEqual([{ status: "failed", acknowledged_at: null }]);
+    } finally {
+      service.close();
+      vi.unstubAllEnvs();
+    }
+  });
+
   test("an outside caller can still resolve a blocker without joining when no keeper is designated", async () => {
     const { project } = setupIsolatedCli(tempDirs);
     const call = async (...args: string[]) => JSON.parse(await captureStdout([...args, "--json"]));

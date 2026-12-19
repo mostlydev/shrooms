@@ -74,7 +74,7 @@ import {
   EMPTY_HEADLESS_VIEW, createHeadlessLookups, headlessBusyMembers, headlessCountParts, headlessCounts, headlessMarker, headlessTransitions, headlessWhoLines,
   routeHeadlessWorkers, unopenedHeadlessRooms, workersInRoom, type HeadlessView, type HeadlessWorker
 } from "./chat-server.js";
-import { createDeclaredRoom, formatReconfirmed, serverKeeperStartLines } from "./room-admin.js";
+import { createDeclaredRoom, formatKeeperNotice, formatReconfirmed, serverKeeperStartLines } from "./room-admin.js";
 import { inviteToRoom, parseInviteHarness, renderHeadlessInvite, renderChatPaneInvite, type InviteCommandOptions } from "./room-invite.js";
 import type { InviteMode } from "../types.js";
 import type { LaunchAgent } from "../workspace-launch.js";
@@ -155,7 +155,7 @@ import {
 } from "./parser.js";
 import type { Runtime } from "./runtime.js";
 import { ENHANCED_KEYS_OFF, ENHANCED_KEYS_ON } from "./terminal-keys.js";
-import { isOperatorShellIdentity } from "./identity.js";
+import { deriveCliIdentity, isOperatorShellIdentity } from "./identity.js";
 import { readClipboardText } from "../clipboard.js";
 
 const DEFAULT_HISTORY = 20;
@@ -249,6 +249,8 @@ export interface ChatSessionOptions {
   room_management?: boolean;
   /** Optional harness-environment detector override for operator-shell checks (defaults to runningInsideHarness). */
   inside_harness?: () => boolean;
+  /** Chat membership is human. Only the native caller of this command may inspect a failed notice. */
+  noticeCaller?: () => DerivedIdentity;
   input: Readable;
   output: Writable;
   terminal: boolean;
@@ -349,6 +351,7 @@ export async function handleChatCommand(
     color: terminal && !process.env.NO_COLOR,
     profile_notices: terminal && !shouldUseJson(parsed) && operator,
     profile_gc_apply: operator,
+    noticeCaller: !operator && !hasOption(parsed, "agent") ? () => deriveCliIdentity(parsed) : undefined,
     room_management: operator,
     theme_source: themeSource,
     history: parseOptionalInteger(parsed, "history") ?? DEFAULT_HISTORY,
@@ -2901,10 +2904,19 @@ export async function runChatSession(
         if (!verb) {
           refreshMembers();
           print([describeKeeper(), "Chat privately with /keeper message <alias> <text> or read /keeper messages <alias>."].join("\n"));
+        } else if (verb === "notice") {
+          if (!alias || !/^[1-9]\d*$/.test(alias) ||
+              (rest.length && (rest.length !== 2 || rest[0] !== "--mark-reviewed" || !/^[a-f0-9]{64}$/.test(rest[1]!)))) {
+            print("Usage: /keeper notice <event-seq> [--mark-reviewed <fingerprint>]");
+          } else if (!options.noticeCaller) {
+            print("Only the registered keeper session can inspect this notice. Run tt keeper notice " + alias + " there.");
+          } else {
+            print(formatKeeperNotice(runtime.commands.keeperNotice(options.noticeCaller(), Number(alias), rest[1])));
+          }
         } else if (verb === "inbox" && !alias) {
           // Human chat can inspect routing and ACK state, never another session's private return channel.
           print([describeKeeper(), ...keeperListLines(runtime.commands.listKeepers()),
-            "Only the registered keeper can read its notices and visitor replies. In that session run tt keeper inbox --json or add --timeout 30 to wait. A queued delivery still needs acknowledgement."].join("\n"));
+            "Only the registered keeper can read its notices and visitor replies. In that session run tt keeper inbox --json or add --timeout 30 to wait. A queued delivery still needs acknowledgement. Inspect a failed legacy closure with /keeper notice <event-seq>."].join("\n"));
         } else if (verb === "list" && !alias) {
           const serverRun = listServerKeepers(resolveDataDir());
           const registered = runtime.commands.listKeepers();
@@ -3096,7 +3108,7 @@ export async function runChatSession(
           refreshMembers();
           redraw();
         } else {
-          print("Usage: /keeper [list|inbox|set [alias]|clear|start <alias>|stop <alias>|restart <alias>|rename <alias> <new-alias>|place [<alias> [<x> <y>]]|message <alias> <text>|messages <alias>]");
+          print("Usage: /keeper [list|inbox|notice|set [alias]|clear|start <alias>|stop <alias>|restart <alias>|rename <alias> <new-alias>|place [<alias> [<x> <y>]]|message <alias> <text>|messages <alias>]");
         }
         return;
       }

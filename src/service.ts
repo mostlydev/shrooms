@@ -7787,6 +7787,86 @@ export class TalkingStickService {
     return inbox ? this.publicKeeper(inbox) : null;
   }
 
+  // Historical read-only profiles are never migrated by keeper inbox.
+  private hasNoticeReviews(): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='keeper_notice_reviews'").get());
+  }
+
+  // A later failure of the same delivery needs a new review. Keep prior reviews
+  // as audit history and use the same exact match for inspection and counts.
+  private noticeReviewMatch(): string {
+    return `d.status = 'failed' AND v.event_seq = d.event_seq AND v.inbox_id = d.inbox_id
+      AND v.agent_id = d.agent_id AND v.harness_session_id = d.harness_session_id
+      AND v.host_id = d.host_id AND v.transport = d.transport
+      AND v.attempted_at IS d.attempted_at AND v.error IS d.error`;
+  }
+
+  private unreviewedNotice(): string {
+    if (!this.hasNoticeReviews()) return "1";
+    return `NOT EXISTS (SELECT 1 FROM keeper_notice_reviews v WHERE ${this.noticeReviewMatch()})`;
+  }
+
+  // Only a durable closure corroborated by the goal itself is reviewable.
+  // The listing never returns evidence, transport tokens or failure details.
+  private reviewableClosures(inbox: KeeperInboxRow, seq: number | null) {
+    if (!this.hasNoticeReviews() || !this.hasTableColumn("keeper_deliveries", "recovery_provenance") ||
+        !this.hasTableColumn("room_keepers", "designation_epoch")) return [];
+    return this.db.prepare<unknown[], {
+      event_seq: number; room_id: string; goal_id: string; status: string; evidence: string;
+      designation_epoch: string; event_id: string; attempted_at: string | null; error: string | null;
+      token: string; error_detail: string | null; delivery_mode: string | null; reviewed_at: string | null;
+    }>(`
+      SELECT d.event_seq, d.room_id, 'G' || g.id AS goal_id, g.status, g.evidence, k.designation_epoch,
+        e.event_id, d.attempted_at, d.error, d.token, d.error_detail, d.delivery_mode,
+        (SELECT MAX(v.reviewed_at) FROM keeper_notice_reviews v WHERE ${this.noticeReviewMatch()}) AS reviewed_at
+      FROM keeper_deliveries d
+      JOIN room_keepers k USING (room_id, inbox_id)
+      JOIN path_rooms p USING (room_id)
+      JOIN room_events e ON e.room_id = d.room_id AND e.event_seq = d.event_seq
+      JOIN room_goals g ON g.room_id = d.room_id AND g.closure_event_seq = d.event_seq
+      WHERE d.inbox_id = ? AND d.agent_id = ? AND d.host_id = ? AND d.harness_session_id = ? AND d.transport = ?
+        AND d.keeper_inbox = ? AND d.event_seq > 0 AND p.archived_at IS NULL AND d.acknowledged_at IS NULL
+        AND d.digest_boot IS NULL AND d.digest_body IS NULL AND d.status = 'failed'
+        AND d.auto_rearm_eligible = 0 AND d.recovery_provenance = 'legacy'
+        AND (d.error IS NULL OR d.error NOT IN ('superseded', 'keeper_changed', 'keeper_changed_in_flight', 'digest_invalid'))
+        AND e.event_type = 'goal_closed' AND g.status IN ('done', 'failed', 'withdrawn')
+        AND CASE WHEN json_valid(e.payload_json) THEN
+          json_extract(e.payload_json, '$.goal_id') = 'G' || g.id
+          AND json_extract(e.payload_json, '$.status') = g.status
+          AND json_extract(e.payload_json, '$.evidence') = g.evidence END
+        AND ${seq === null ? this.unreviewedNotice() : "d.event_seq = ?"}
+      ORDER BY d.event_seq`).all(inbox.inbox_id, inbox.agent_id, inbox.host_id, inbox.harness_session_id,
+        inbox.transport, this.keeperConversationInbox(inbox), ...(seq === null ? [] : [seq]));
+  }
+
+  keeperNotice(input: { agent_id: string; process_metadata?: ProcessMetadata }, seq: number, markReviewed?: string) {
+    const inspect = () => {
+      const keeper = this.verifiedRegisteredKeeper(input);
+      const invalid = new ProtocolError("invalid_input", "No matching legacy closure for this registered keeper. Check tt keeper inbox.");
+      if (!keeper || keeper.row.host_id !== this.hostId || !Number.isSafeInteger(seq) || seq <= 0) throw invalid;
+      const rows = this.reviewableClosures(keeper.row, seq);
+      if (rows.length !== 1) throw invalid;
+      const { reviewed_at, ...failure } = rows[0]!;
+      const fingerprint = createHash("sha256").update(JSON.stringify([this.keeperIncarnation(keeper.row), failure])).digest("hex");
+      let reviewedAt = reviewed_at;
+      if (markReviewed !== undefined) {
+        if (markReviewed !== fingerprint) throw new ProtocolError("invalid_input", "Notice changed. Inspect this notice again.");
+        if (!reviewedAt) {
+          reviewedAt = this.now().toISOString();
+          this.db.prepare(`INSERT INTO keeper_notice_reviews
+            (event_seq, inbox_id, agent_id, harness_session_id, host_id, transport, attempted_at, error, fingerprint, reviewed_at)
+            SELECT event_seq, inbox_id, agent_id, harness_session_id, host_id, transport, attempted_at, error, ?, ?
+            FROM keeper_deliveries WHERE event_seq = ?`).run(fingerprint, reviewedAt, seq);
+        }
+      }
+      return { event_seq: seq, event_type: "goal_closed", room_id: failure.room_id, goal_id: failure.goal_id,
+        status: failure.status, evidence: failure.evidence, fingerprint, reviewed_at: reviewedAt };
+    };
+    if (markReviewed !== undefined) return this.writeTransaction(inspect);
+    this.db.exec("BEGIN");
+    try { return inspect(); } finally { this.db.exec("ROLLBACK"); }
+  }
+
   getRoomKeeper(roomId: string): RoomKeeperSummary | null {
     const inbox = this.designatedKeeper(roomId);
     if (!inbox) return null;
@@ -7797,8 +7877,8 @@ export class TalkingStickService {
       SELECT COUNT(*) FILTER (WHERE status = 'pending' AND acknowledged_at IS NULL) AS pending,
         COUNT(*) FILTER (WHERE status IN ('dispatching', 'queued', 'woken', 'ambiguous') AND acknowledged_at IS NULL) AS unconfirmed,
         COUNT(*) FILTER (WHERE status = 'failed' AND acknowledged_at IS NULL AND (error IS NULL OR error NOT IN ('superseded', 'keeper_changed', 'keeper_changed_in_flight', 'digest_invalid'))) AS failed
-      FROM keeper_deliveries
-      WHERE room_id = ? AND inbox_id = ? AND agent_id = ? AND harness_session_id = ? AND host_id = ? AND transport = ?`)
+      FROM keeper_deliveries d
+      WHERE ${this.unreviewedNotice()} AND room_id = ? AND inbox_id = ? AND agent_id = ? AND harness_session_id = ? AND host_id = ? AND transport = ?`)
       .get(roomId, inbox.inbox_id, inbox.agent_id, inbox.harness_session_id, inbox.host_id, inbox.transport)!;
 
     const eligibleExpr = this.hasTableColumn("keeper_deliveries", "auto_rearm_eligible")
@@ -7814,7 +7894,7 @@ export class TalkingStickService {
       SELECT d.event_seq, d.room_id, d.status, d.delivery_mode, d.error, d.error_detail, ${eligibleExpr}, ${provenanceExpr}, d.digest_body
       FROM keeper_deliveries d
       WHERE d.room_id = ? AND d.inbox_id = ? AND d.agent_id = ? AND d.harness_session_id = ? AND d.host_id = ? AND d.transport = ?
-        AND d.acknowledged_at IS NULL
+        AND ${this.unreviewedNotice()} AND d.acknowledged_at IS NULL
         AND (
           (d.status = 'failed' AND (d.error IS NULL OR d.error NOT IN ('superseded', 'keeper_changed', 'keeper_changed_in_flight', 'digest_invalid')))
           OR (d.status = 'dispatching' AND (d.delivery_mode IS NULL OR d.delivery_mode != 'codex_queue_held'))
@@ -8803,7 +8883,7 @@ export class TalkingStickService {
     );
   }
 
-  private hasTableColumn(table: "keeper_deliveries" | "visitor_reply_deliveries" | "visitor_requests", column: string): boolean {
+  private hasTableColumn(table: "room_keepers" | "keeper_deliveries" | "visitor_reply_deliveries" | "visitor_requests", column: string): boolean {
     const rows = this.db.prepare<[], { name: string }>(`PRAGMA table_info(${table})`).all();
     return rows.some((row) => row.name === column);
   }
@@ -8829,7 +8909,7 @@ export class TalkingStickService {
       JOIN room_keepers k ON k.room_id = d.room_id AND k.inbox_id = d.inbox_id
       WHERE d.inbox_id = ? AND d.agent_id = ? AND d.host_id = ? AND d.harness_session_id = ? AND d.transport = ?
         AND p.archived_at IS NULL
-        AND d.acknowledged_at IS NULL
+        AND ${this.unreviewedNotice()} AND d.acknowledged_at IS NULL
         AND (
           d.status = 'pending'
           OR (d.status = 'failed' AND (d.error IS NULL OR d.error NOT IN ('superseded', 'keeper_changed', 'keeper_changed_in_flight', 'digest_invalid')))
@@ -9068,6 +9148,7 @@ export class TalkingStickService {
           status: row.status, token: row.token, text: text ??
             `Read oversized reply with tt room replies ${row.request_id} --after ${row.event_seq - 1} before tt ack ${row.token}` };
       });
+      const reviewable = this.reviewableClosures(keeper.row, null).map(({ event_seq }) => ({ event_seq, event_type: "goal_closed" }));
       const deliveryGaps = this.readKeeperDeliveryGaps(keeper.row);
       const overdueBlockers = this.listOverdueBlockers({
         inbox_id: keeper.row.inbox_id,
@@ -9077,6 +9158,7 @@ export class TalkingStickService {
       return {
         items,
         has_more: rows.length > limit,
+        ...(reviewable.length ? { reviewable_notices: reviewable } : {}),
         ...(deliveryGaps ? { delivery_gaps: deliveryGaps } : {}),
         ...(overdueBlockers.length > 0 ? { overdue_blockers: overdueBlockers } : {})
       };

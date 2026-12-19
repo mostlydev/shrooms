@@ -112,7 +112,7 @@ export const CHAT_COMMANDS: ChatCommandInfo[] = [
   { name: "model", usage: "/model <worker>|--harness H [--model ID] [--effort ID] [--confirm ID]", description: "preview model and effort, --refresh-catalog, --result ID, or <worker> <model> restart|fresh --yes" },
   { name: "roles", usage: "/roles", description: "edit assignments and harness defaults (Tab switches scope; Enter applies)" },
   { name: "gc", usage: "/gc [apply|vacuum]", description: "preview profile cleanup, apply it, or clean and compact the databases" },
-  { name: "keeper", usage: "/keeper [list|inbox|set|clear|start|stop|restart|rename|place|actions|message|messages]", description: "show or change the room’s keeper, place its map patch, start, stop or rename one, or open a private keeper conversation" },
+  { name: "keeper", usage: "/keeper [list|inbox|notice|set|clear|start|stop|restart|rename|place|actions|message|messages]", description: "show or change the room’s keeper, place its map patch, start, stop or rename one, or open a private keeper conversation" },
   { name: "up", usage: "/up [held-worker]", description: "reopen this room, optionally retry its held worker" },
   { name: "rooms", usage: "/rooms [room | start <path> [--agents ...] [--keeper ...] [--create] [--restricted]]", description: "browse host rooms, switch to one, or start a new room; / filter, Tab views (Ctrl+T)" },
   { name: "archive", usage: "/archive [room]", description: "close a room: stop its workers, remove its members, keep its history" },

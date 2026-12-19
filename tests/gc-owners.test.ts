@@ -176,10 +176,22 @@ describe("GC owner completeness and orphan cleanup (G7 slice b)", () => {
         (999999, 'tok-orphan-dispatching', ?, 'gone-inbox', 'codex:gone', 'harness:gone', ?, 'codex_queue', 'dispatching')`)
       .run(roomA, HOST, roomA, HOST);
 
+    // Plant a real reviewed closure for each owner. Removing alpha must cascade
+    // through its delivery without losing beta's durable review.
+    for (const [alias, pid, room_id] of [["alpha", 4001, roomA], ["beta", 4002, roomB]] as const) {
+      const actor = { room_id, agent_id: OPERATOR };
+      const goal = service.addGoal({ ...actor, brief: "Review", completion_criterion: "Verified" });
+      const seq = service.closeGoal({ ...actor, goal_id: goal.goal_id, status: "done", evidence: "Verified" }).closure_event_seq!;
+      service.db.prepare(`UPDATE keeper_deliveries SET status='failed', error='keeper_process_unverified',
+        recovery_provenance='legacy', auto_rearm_eligible=0 WHERE event_seq=?`).run(seq);
+      const caller = { agent_id: `codex:${alias}`, process_metadata: endpoint(alias, pid) };
+      service.keeperNotice(caller, seq, service.keeperNotice(caller, seq).fingerprint);
+    }
+
     const inboxTables = tablesWithColumn(service.db, "inbox_id");
     expect(inboxTables).toEqual(expect.arrayContaining([
       "keeper_inboxes", "room_keepers", "set_keepers", "keeper_deliveries",
-      "keeper_conversation_messages", "keeper_blocker_waits", "keeper_blocker_checks"
+      "keeper_conversation_messages", "keeper_blocker_waits", "keeper_blocker_checks", "keeper_notice_reviews"
     ]));
 
     expect(service.unregisterKeeper({ alias: "alpha", agent_id: OPERATOR })).toBe(true);
