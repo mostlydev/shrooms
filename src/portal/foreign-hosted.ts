@@ -250,10 +250,8 @@ export function resolveForeignHostedMembers(
   const byId = new Map(workers.map(worker => [worker.worker_id, worker]));
 
   for (const candidate of candidates) {
-    // 1. Require exactly one active, non-archived owner room O from managed_room_memberships + live O membership/endpoint.
-    if (candidate.owners.length !== 1) continue;
-    const owner = candidate.owners[0]!;
-    if (owner.room_id === candidate.room_id) continue;
+    // 1. Require at least one other active, non-archived room in managed_room_memberships + live membership/endpoint.
+    if (candidate.owners.length === 0) continue;
 
     // 2. Look up the exact server worker W named by the wake endpoint.
     const worker = byId.get(candidate.worker_id);
@@ -287,8 +285,15 @@ export function resolveForeignHostedMembers(
     ));
     if (ambiguousWorker) continue;
 
-    // 6. Corroborate authoritative owner room O against worker.cwd (disagreement fails closed; cwd alone never suffices).
-    if (!workerBelongsToRoom(worker.cwd, owner.canonical_path, resolve)) continue;
+    // 6. Corroborate authoritative owner room O against worker.cwd (cwd alone never suffices: O must
+    // also have active non-archived managed_room_memberships + live membership/endpoint). A worker
+    // visiting multiple foreign rooms still resolves uniquely to its sole cwd-corroborated owner room;
+    // 0 or >1 corroborated owners fail closed.
+    const matchingOwners = candidate.owners.filter(owner =>
+      owner.room_id !== candidate.room_id && workerBelongsToRoom(worker.cwd, owner.canonical_path, resolve)
+    );
+    if (matchingOwners.length !== 1) continue;
+    const owner = matchingOwners[0]!;
 
     const ownerRoomName = roomShortName({ canonical_path: owner.canonical_path });
     const base = {
