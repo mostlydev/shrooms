@@ -2171,6 +2171,13 @@ export class Server {
     process.emitWarning(`Bootstrap failed for ${workerId}${generation !== null ? ` gen ${generation}` : ""} [${step}].`);
   }
 
+  private isCurrentBootstrapOwner(workerId: string, handle: WorkerHandle, expectedDesiredVersion: number): boolean {
+    if (!this.store.db.open || this.shuttingDown || this.stopping.has(workerId)) return false;
+    if (this.handles.get(workerId) !== handle) return false;
+    const current = this.store.worker(workerId);
+    return Boolean(current && current.desired === "running" && current.desired_version === expectedDesiredVersion && !current.restart_next);
+  }
+
   private bootstrapWorker(handle: WorkerHandle, workerId: string): void {
     const session = handle.sessionId();
     const worker = this.store.worker(workerId);
@@ -2181,13 +2188,14 @@ export class Server {
           worker.hold_reason || this.reportedState.get(workerId) !== "idle" ||
           this.bridge.keeperRegistered({ alias: keeper.alias, session_id: session, pid: handle.pid,
             process_started_at: handle.processStartedAt })) return;
+      const expectedDesiredVersion = worker.desired_version;
       const inputId = this.newId();
       // Each new process has a new inbox, so every generation registers again.
       // Registering twice from one session is harmless, so a failed attempt may be repeated by the next generation.
       if (!this.store.claimBootstrap(workerId, session, inputId, handle.generation, this.at(), { replaceAny: true })) return;
       void this.dispatchInput(handle, workerId, inputId, keeperServerLine(keeper.alias), "start_turn").then((result) => {
-        if (!this.store.db.open) return;
-        if (result.outcome === "uncertain" && this.handles.get(workerId) === handle && this.completeEnrollment(workerId, handle) &&
+        if (!this.isCurrentBootstrapOwner(workerId, handle, expectedDesiredVersion)) return;
+        if (result.outcome === "uncertain" && this.completeEnrollment(workerId, handle) &&
             this.store.completeEnrolledBootstrap(inputId, workerId, handle.generation, this.at())) {
           this.store.audit(this.at(), "server", "bootstrap_enrolled_after_timeout", workerId, {
             generation: handle.generation, input_id: inputId, outcome: result.outcome
@@ -2195,13 +2203,11 @@ export class Server {
           return;
         }
         if (result.outcome === "uncertain" || result.outcome === "rejected") {
-          this.holdBootstrapFailed(workerId, handle.generation, `dispatch_${result.outcome}`, { input_id: inputId });
+          this.holdBootstrapFailed(workerId, handle.generation, `dispatch_${result.outcome}`, { input_id: inputId, outcome: result.outcome });
         }
-      }).catch((error) => {
-        if (this.store.db.open) {
-          this.holdBootstrapFailed(workerId, handle.generation, "dispatch_error", {
-            input_id: inputId, error: error instanceof Error ? error.message : String(error)
-          });
+      }).catch(() => {
+        if (this.isCurrentBootstrapOwner(workerId, handle, expectedDesiredVersion)) {
+          this.holdBootstrapFailed(workerId, handle.generation, "dispatch_error", { input_id: inputId, outcome: "error" });
         }
       });
       return;
@@ -2209,6 +2215,7 @@ export class Server {
     if (!this.bootstrap || !this.bridge || !this.deliveryTokens.has(workerId) || !session || !worker ||
         this.shuttingDown || this.stopping.has(workerId) || this.probeUnknown.has(workerId) ||
         worker.desired !== "running" || worker.hold_reason || this.reportedState.get(workerId) !== "idle") return;
+    const expectedDesiredVersion = worker.desired_version;
     const inputId = this.newId();
     // A resumed session that is already in the room keeps its one prompt.
     // One that is not gets that prompt again; an uncertain attempt still does not.
@@ -2220,8 +2227,8 @@ export class Server {
       "You have no task yet: use `tt standby --json`, or one `tt wait --park --json` if it cannot self-wake. " +
       "Do not claim the stick or start work; wait for instructions from the operator in tt chat or from this room's designated keeper.";
     void this.dispatchInput(handle, workerId, inputId, text, "start_turn").then((result) => {
-      if (!this.store.db.open) return;
-      if (result.outcome === "uncertain" && this.handles.get(workerId) === handle && this.completeEnrollment(workerId, handle) &&
+      if (!this.isCurrentBootstrapOwner(workerId, handle, expectedDesiredVersion)) return;
+      if (result.outcome === "uncertain" && this.completeEnrollment(workerId, handle) &&
           this.store.completeEnrolledBootstrap(inputId, workerId, handle.generation, this.at())) {
         // The harness already joined the room on this exact live generation before the turn/start RPC timed out.
         this.store.audit(this.at(), "server", "bootstrap_enrolled_after_timeout", workerId, {
@@ -2230,14 +2237,12 @@ export class Server {
         return;
       }
       if (result.outcome === "uncertain" || result.outcome === "rejected") {
-        this.holdBootstrapFailed(workerId, handle.generation, `dispatch_${result.outcome}`, { input_id: inputId });
+        this.holdBootstrapFailed(workerId, handle.generation, `dispatch_${result.outcome}`, { input_id: inputId, outcome: result.outcome });
       }
-    }).catch((error) => {
+    }).catch(() => {
       // Never turn a failed bootstrap into an unjournalled retry.
-      if (this.store.db.open) {
-        this.holdBootstrapFailed(workerId, handle.generation, "dispatch_error", {
-          input_id: inputId, error: error instanceof Error ? error.message : String(error)
-        });
+      if (this.isCurrentBootstrapOwner(workerId, handle, expectedDesiredVersion)) {
+        this.holdBootstrapFailed(workerId, handle.generation, "dispatch_error", { input_id: inputId, outcome: "error" });
       }
     });
   }

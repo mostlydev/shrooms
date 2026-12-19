@@ -258,6 +258,168 @@ describe("bootstrap turn/start timeout after enrollment", () => {
     await server.tick();
     expect(adapter.handles[0]?.submitted).toHaveLength(1);
   });
+
+  test("ignores a late bootstrap result from a superseded generation so it cannot hold the replacement", async () => {
+    const root = tempDir("tt-g62-superseded-");
+    const repoDir = path.join(root, "repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    const dataDir = path.join(root, "data");
+    fs.mkdirSync(dataDir, { recursive: true });
+
+    const service = new TalkingStickService({
+      dbPath: path.join(dataDir, "rooms.sqlite"),
+      nativeWakeTransport: createSystemNativeWakeTransport()
+    });
+    cleanup.push(() => service.close());
+    const commands = new TalkingStickCommands(service);
+
+    const store = new ServerStore(serverDatabasePath(dataDir));
+    cleanup.push(() => store.close());
+
+    const socketPath = path.join(root, "server.sock");
+    const spec: WorkerSpec = {
+      worker_id: "tablet-codex",
+      harness: "codex",
+      cwd: repoDir,
+      permissions: { harness: "codex", sandbox: "workspace-write", approval: "on-request" },
+      env: [],
+      server_env: { TALKING_STICK_DATA_DIR: dataDir },
+      state_dir: path.join(root, "state")
+    };
+    store.addWorker(spec, "human:op", "2026-12-18T22:11:01.000Z");
+
+    const hostId = os.hostname();
+    const bridge = createRoomBridge(service, { dataDir, hostId });
+
+    let resolveGen1!: (value: "accepted" | "rejected" | "uncertain") => void;
+    const adapter = makeStubAdapter(async (handle, input) => {
+      if (handle.generation === 1) {
+        return new Promise<"accepted" | "rejected" | "uncertain">((resolve) => {
+          resolveGen1 = resolve;
+        });
+      }
+      const meta: ProcessMetadata = {
+        host_id: hostId,
+        pid: handle.pid,
+        process_started_at: handle.processStartedAt,
+        session_kind: "harness_cli",
+        display_name: "codex",
+        harness_name: "codex",
+        harness_session_id: "harness:thread-g62",
+        harness_host_id: hostId,
+        harness_pid: handle.pid,
+        harness_process_started_at: handle.processStartedAt
+      };
+      const joined = service.joinPath({
+        agent_id: "codex:gen2seat",
+        context_path: repoDir,
+        process_metadata: meta,
+        recover: true
+      });
+      commands.registerNativeWakeEndpoints(
+        { agent_id: "codex:gen2seat", process_metadata: meta },
+        { room_id: joined.room_id, env: handle.spec.server_env ?? {}, host_id: hostId }
+      );
+      handle.emit({ type: "turn_started", native_turn_id: "turn-gen2", input_id: input.input_id });
+      handle.emit({ type: "turn_completed", native_turn_id: "turn-gen2", outcome: "success" });
+      return "accepted";
+    });
+
+    const warnSpy = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+    const server = new Server({
+      store,
+      adapters: { codex: adapter },
+      processLiveness: () => "alive",
+      bridge,
+      socketPath,
+      bootstrap: true
+    });
+
+    server.reconcileStartup();
+    await server.tick();
+    expect(adapter.handles).toHaveLength(1);
+    expect(adapter.handles[0]?.submitted).toHaveLength(1);
+
+    // Stop generation 1 and start generation 2 while generation 1's bootstrap promise is still pending.
+    store.setDesired("tablet-codex", "stopped", "human:op", "2026-12-18T22:12:00.000Z");
+    await server.tick();
+    store.setDesired("tablet-codex", "running", "human:op", "2026-12-18T22:13:00.000Z", true);
+    await server.tick();
+    expect(adapter.handles).toHaveLength(2);
+    expect(store.worker("tablet-codex")?.hold_reason).toBeNull();
+
+    // Late uncertain result from superseded generation 1 must not hold generation 2.
+    resolveGen1("uncertain");
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(store.worker("tablet-codex")?.hold_reason).toBeNull();
+    const gen2Holds = store.db.prepare(
+      "SELECT detail FROM audit WHERE worker_id = ? AND action = 'bootstrap_failed_detail'"
+    ).all("tablet-codex") as Array<{ detail: string }>;
+    expect(gen2Holds.some((row) => JSON.parse(row.detail).generation === 2)).toBe(false);
+    expect(gen2Holds.some((row) => JSON.parse(row.detail).step === "dispatch_uncertain")).toBe(false);
+    expect(warnSpy).not.toHaveBeenCalledWith(expect.stringContaining("[dispatch_uncertain]"));
+  });
+
+  test("records sanitized step and outcome on dispatch_error without leaking raw error messages", async () => {
+    const root = tempDir("tt-g62-err-");
+    const repoDir = path.join(root, "repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    const dataDir = path.join(root, "data");
+    fs.mkdirSync(dataDir, { recursive: true });
+
+    const service = new TalkingStickService({
+      dbPath: path.join(dataDir, "rooms.sqlite"),
+      nativeWakeTransport: createSystemNativeWakeTransport()
+    });
+    cleanup.push(() => service.close());
+
+    const store = new ServerStore(serverDatabasePath(dataDir));
+    cleanup.push(() => store.close());
+
+    const spec: WorkerSpec = {
+      worker_id: "tablet-codex",
+      harness: "codex",
+      cwd: repoDir,
+      permissions: { harness: "codex", sandbox: "workspace-write", approval: "on-request" },
+      env: [],
+      server_env: { TALKING_STICK_DATA_DIR: dataDir },
+      state_dir: path.join(root, "state")
+    };
+    store.addWorker(spec, "human:op", "2026-12-18T22:11:01.000Z");
+
+    const adapter = makeStubAdapter(async () => {
+      throw new Error("raw-sensitive-stderr-payload");
+    });
+
+    const warnSpy = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+    const server = new Server({
+      store,
+      adapters: { codex: adapter },
+      processLiveness: () => "alive",
+      bridge: createRoomBridge(service, { dataDir, hostId: os.hostname() }),
+      socketPath: path.join(root, "server.sock"),
+      bootstrap: true
+    });
+
+    server.reconcileStartup();
+    await server.tick();
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(store.worker("tablet-codex")?.hold_reason).toBe("bootstrap_failed");
+    const detailAudit = store.db.prepare(
+      "SELECT detail FROM audit WHERE worker_id = ? AND action = 'bootstrap_failed_detail' ORDER BY id DESC LIMIT 1"
+    ).get("tablet-codex") as { detail: string } | undefined;
+    expect(detailAudit).toBeTruthy();
+    expect(JSON.parse(detailAudit!.detail)).toMatchObject({
+      generation: 1,
+      step: "dispatch_uncertain",
+      outcome: "uncertain"
+    });
+    expect(detailAudit!.detail).not.toContain("raw-sensitive-stderr-payload");
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("[dispatch_uncertain]"));
+    expect(warnSpy).not.toHaveBeenCalledWith(expect.stringContaining("raw-sensitive-stderr-payload"));
+  });
 });
 
 describe("CodexAdapter turn/started promotion on RPC timeout", () => {
@@ -302,6 +464,24 @@ describe("CodexAdapter turn/started promotion on RPC timeout", () => {
 
     const outcome = await handle.submit({ input_id: "in-2", text: "slow", mode: "start_turn" });
     expect(outcome).toBe("uncertain");
+  });
+
+  test("ignores a duplicate same-thread turn/started for a prior completed turn and returns uncertain on timeout", async () => {
+    const { spec, adapter } = codexFixture("");
+    const handle = await adapter.start(spec, 1, () => {});
+    cleanup.push(() => handle.stop(100));
+    const events: WorkerEvent[] = [];
+    handle.onEvent((event) => events.push(event));
+
+    const first = await handle.submit({ input_id: "in-a", text: "fast", mode: "start_turn" });
+    expect(first).toBe("accepted");
+    const completionsAfterFirst = events.filter((e) => e.type === "turn_completed").length;
+    expect(completionsAfterFirst).toBeGreaterThanOrEqual(1);
+
+    const second = await handle.submit({ input_id: "in-b", text: "dup-started-no-reply", mode: "start_turn" });
+    expect(second).toBe("uncertain");
+    expect(events.some((e) => e.type === "input" && e.input_id === "in-b" && e.outcome === "accepted")).toBe(false);
+    expect(events.filter((e) => e.type === "turn_completed")).toHaveLength(completionsAfterFirst);
   });
 });
 

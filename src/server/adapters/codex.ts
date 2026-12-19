@@ -256,6 +256,7 @@ class CodexHandle implements WorkerHandle {
   private thread: string | null = null;
   private turn: string | null = null;
   private inputStarting: string | null = null;
+  private inputStartingMode: InputMode | null = null;
   private readonly inputStartedTurn = new Map<string, string>();
   private listeners: Array<(event: WorkerEvent) => void> = [];
   private queued: WorkerEvent[] = [];
@@ -606,13 +607,17 @@ class CodexHandle implements WorkerHandle {
       const turn = object(params.turn);
       const id = turn.id;
       if (typeof id === "string") {
+        // Ignore late or duplicate turn/started notifications for an already-seen
+        // or completed turn so they cannot hijack the active turn or bind to a
+        // subsequent input's start_turn timeout.
+        if (this.seenTurns.has(id) || this.completed.has(id)) return;
         this.turn = id;
         this.recordSeenTurn(id);
         const explicitModel = typeof turn.model === "string" && turn.model.trim() ? turn.model.trim() : null;
         if (explicitModel && !this.turnModels.has(id)) {
           this.recordTurnModel(id, { model: explicitModel, source: "observed" });
         }
-        if (this.inputStarting && !this.inputStartedTurn.has(this.inputStarting)) {
+        if (this.inputStarting && this.inputStartingMode === "start_turn" && !this.inputStartedTurn.has(this.inputStarting)) {
           this.inputStartedTurn.set(this.inputStarting, id);
         }
         this.emit({ type: "turn_started", native_turn_id: id, ...(this.inputStarting ? { input_id: this.inputStarting } : {}) });
@@ -726,6 +731,7 @@ class CodexHandle implements WorkerHandle {
       this.pendingEffort = undefined;
     }
     this.inputStarting = input.input_id;
+    this.inputStartingMode = input.mode;
     try {
       const result = await this.rpc.request(input.mode === "steer" ? "turn/steer" : "turn/start", {
         threadId: this.thread, input: [{ type: "text", text: input.text }], clientUserMessageId: input.input_id,
@@ -770,6 +776,7 @@ class CodexHandle implements WorkerHandle {
     finally {
       this.inputStartedTurn.delete(input.input_id);
       this.inputStarting = null;
+      this.inputStartingMode = null;
     }
   }
   async interrupt(expectedTurnId?: string): Promise<InterruptOutcome> {
