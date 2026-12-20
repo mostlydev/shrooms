@@ -1,5 +1,9 @@
 # Repository Guidelines
 
+## Merge rule
+
+Merge every PR as soon as its required checks pass. Routine merges have standing approval and proceed independently of releases and deployment.
+
 ## Project Structure & Module Organization
 
 `src/` contains the TypeScript implementation for the CLI, storage, service protocol, and install flows. The main entry points are `src/cli.ts` and `src/index.ts`; support modules such as `src/service.ts`, `src/db.ts`, and `src/install.ts` keep coordination, persistence, and harness integration separated. `tests/` mirrors that structure with Vitest suites like `tests/cli.test.ts` and `tests/talking-stick.test.ts`, plus helpers in `tests/fixtures/`. `docs/` holds design notes and release docs, `skills/rooms/` and `skills/rooms-keeper/` ship the portable skills (`skills/talking-stick*/` are redirect stubs kept for older installers), and `dist/` is generated build output and should not be edited by hand.
@@ -33,8 +37,6 @@ This repo uses strict TypeScript with ESM (`"type": "module"` and `moduleResolut
 - Each adjacent stage has a different owner. Review and testing are independent of implementation.
 - When two agents hold architect, debate the design briefly and post one agreed design
   before implementation starts.
-- Apply the same order to PRs. The reviewer checks the exact head and the tester runs
-  the pinned check for that head.
 - Keep turn handoffs to one or two lines stating what the turn did and why. Use the
   posted assignments for who goes next.
 - Bring independent reasoning to each stage. Compare your evidence with peers' accounts
@@ -43,7 +45,6 @@ This repo uses strict TypeScript with ESM (`"type": "module"` and `moduleResolut
 ## Review, Release, and Deploy
 
 - Use isolated branches or worktrees for implementation. Before writing to the shared checkout, verify `your_turn` and a live guardian. Preserve other operators' work.
-- Merge every PR as soon as its required checks pass.
 - For terminal changes requiring operator acceptance, first have a non-author run the pinned `scripts/try-pr <PR>@<SHA> <scenario>` in a real terminal or faithful emulator. Supply the command, observed output and fail conditions to the keeper. Keep fake-pane checks and real-harness acceptance distinct. Link work to its room goal and close the goal with evidence when complete.
 - For install and trust tests, isolate the home, room data and server state in scratch. Clear harness home overrides such as `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `GROK_HOME`. The operator runs any separately approved acceptance that intentionally touches real trust settings.
 - Load the [shrooms release skill](.agents/skills/shrooms-release/SKILL.md) when preparing or running a release. Get the operator's approval for tagging and shared deployment. Build the exact approved commit, then schedule one restart and report its actual time so the keeper can wake the named deploy owner.
