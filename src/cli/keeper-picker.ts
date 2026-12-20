@@ -28,6 +28,12 @@ function keeps(keeper: KeeperListEntry): string {
 export function keeperListHint(keepers: readonly KeeperListEntry[]): string | null {
   const stale = keepers.filter((keeper) => !keeper.reachable);
   if (!stale.length) return null;
+  const server = stale.filter(k => k.transport === "server_codex");
+  if (server.length) {
+    const other = keeperListHint(stale.filter(k => k.transport !== "server_codex"));
+    return [...server.map(k => `Unreachable: ${k.alias}. Check rooms keeper list and resume with rooms keeper restart ${k.alias}.`),
+      ...(other ? [other] : [])].join(" ");
+  }
   const aliases = stale.map((keeper) => keeper.alias).join(", ");
   const codex = stale.some(keeper => keeper.transport === "codex_queue") ? ` ${codexRecovery("<alias>")}` : "";
   if (stale.some((keeper) => keeper.transport === "claude_inbox")) {
@@ -304,7 +310,9 @@ export function renderKeeperPicker(picker: KeeperPicker, height: number, width: 
             ? ["Same Codex thread, operator approval", "rooms keeper register <alias>", "Check rooms keeper inbox --json"]
             : [codexRecovery(keeper.alias)]
           : []),
-        ...(!keeper.reachable && keeper.transport === "claude_inbox"
+        ...(!keeper.reachable && keeper.transport === "server_codex"
+          ? [`server: check rooms keeper list and resume with rooms keeper restart ${keeper.alias}`]
+          : !keeper.reachable && keeper.transport === "claude_inbox"
           ? [`reattach: resume session and run rooms keeper register ${keeper.alias}`]
           : [])
       ]

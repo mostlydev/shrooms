@@ -852,7 +852,8 @@ function serverKeeperMenu(keeper: ServerKeeper, rooms: readonly string[] = []): 
     menuItem("keeper.restart", { alias: keeper.alias }, resume ? "Resume" : "Restart", stopping,
       resume ? `Resume ${keeper.alias} in its session` : `Restart ${keeper.alias} in the same session`),
     menuItem("keeper.stop", { alias: keeper.alias }, "Remove keeper", stopping, `Stop and remove ${keeper.alias}`,
-      `${keptRoomsNote(rooms)}Its session ends. It stays in Claude’s session list until you archive it there.`)
+      keeper.harness === "codex" ? `${keptRoomsNote(rooms)}Its session ends. The private profile stays on disk.`
+        : `${keptRoomsNote(rooms)}Its session ends. It stays in Claude’s session list until you archive it there.`)
   ];
 }
 
@@ -1012,6 +1013,10 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
       { action: "keeper.start" as const, label: "Start", choices: [{
         args: { harness: "claude" }, label: "Start", enabled: serverUp,
         reason: serverUp ? null : "The rooms server is not running", effect: "Runs Claude Code on the rooms server and registers itself"
+      }, {
+        args: { harness: "codex" }, label: "Start Codex", enabled: serverUp && process.platform === "darwin",
+        reason: !serverUp ? "The rooms server is not running" : process.platform !== "darwin" ? "Requires macOS isolation" : null,
+        effect: "Private Codex profile with operator sign-in. Read-only, no terminal or remote control."
       }] },
       { action: "keeper.open" as const, label: "New keeper", choices: keeperOpenChoices() }
     ],

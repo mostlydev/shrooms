@@ -261,7 +261,7 @@ export function workerState(worker: ServerWorkerStatus, daemon: ServerDaemonStat
     ? staleRemedy(worker.worker_id, worker.stale_reason, worker.hold_reason, worker.desired, worker.start_remedy, worker.harness) : null;
   if (worker.hold_reason) {
     return { state: `held: ${worker.hold_reason}`, held: worker.hold_reason, blocked: true,
-      remedy: worker.pin_unavailable && worker.start_remedy
+      remedy: (worker.pin_unavailable || (worker.keeper && worker.harness === "codex")) && worker.start_remedy
         ? worker.start_remedy
         : stale ?? holdRemedy(worker.worker_id, worker.hold_reason, worker.harness) };
   }

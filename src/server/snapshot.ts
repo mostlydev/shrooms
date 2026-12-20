@@ -176,6 +176,10 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?:
       const codeSuffix = lastTurnError?.code !== null && lastTurnError?.code !== undefined ? ` (code ${lastTurnError.code})` : "";
       holdDetails.start_error = `Provider usage or quota exhausted during session/prompt${codeSuffix}.`;
       holdDetails.start_remedy = holdRemedy(row.worker_id, "provider_exhausted", spec.harness);
+    } else if (spec.harness === "codex" && spec.keeper && (effectiveHold === "auth_required" || effectiveHold === "wrong_auth_mode")) {
+      holdDetails.start_remedy = `Run rooms keeper sign-in ${spec.keeper.alias} in an operator terminal.`;
+    } else if (spec.harness === "codex" && spec.keeper && effectiveHold === "resume_failed") {
+      holdDetails.start_remedy = "Restore the original private profile and thread before resuming this keeper.";
     } else if (executableEnv) {
       holdDetails.start_error = `Cannot resolve the ${spec.harness} executable (${executableEnv}).`;
       holdDetails.start_remedy = pinnedPath

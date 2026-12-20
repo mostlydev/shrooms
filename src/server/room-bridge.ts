@@ -1,3 +1,4 @@
+import type { CodexKeeperOwner } from "../keeper-link.js";
 import { outstandingWork, type WorkerQueue } from "../managed-work.js";
 import os from "node:os";
 import type { HeldDelivery } from "../held-delivery.js";
@@ -69,6 +70,10 @@ export interface RoomBridge {
   forgetGuard?(guard: ManagedGuard): void;
   isEnrolled(input: { harness: Harness; session_id: string | null; pid: number; process_started_at: string;
     endpoint_address: string }): boolean;
+  codexKeeper?: {
+    attach(owner: CodexKeeperOwner): void;
+    claim(owner: CodexKeeperOwner): { request_id: string; body: string; canSend(): boolean; check(reply?: string): boolean } | null;
+  };
   /** Whether a keeper the server runs has registered its inbox from this native session. */
   keeperRegistered?(input: { alias: string; session_id: string; pid: number; process_started_at: string }): boolean;
   /** The name on the inbox one of these processes registered: the keeper's name, whatever the server's record says. */
@@ -385,6 +390,10 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
           !!service.db.prepare(`SELECT 1 FROM member_wake_endpoints WHERE room_id = ? AND agent_id = ?
             AND transport = 'server' AND address = ? AND host_id = ?`)
             .get(member.room_id, member.agent_id, input.endpoint_address, hostId));
+    },
+    codexKeeper: {
+      attach: owner => service.attachCodexKeeper(owner),
+      claim: owner => service.claimCodexQuestion(owner)
     },
     keeperRegistered(input) { return service.keeperRegisteredTo(input); },
     unregisterKeeper(input) { return service.unregisterServerKeeper(input); },

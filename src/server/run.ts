@@ -7,7 +7,7 @@ import { createSystemWakeTransport } from "../wake.js";
 import { createSystemNativeWakeTransport } from "../native-wake.js";
 import { createSystemProcessInspector, getCurrentProcessStartedAt } from "../process-utils.js";
 import type { Harness, HarnessAdapter } from "./adapter.js";
-import { Server, SERVER_CONTROL_CAPABILITIES, acquireServerOwnerLock, type ProcessLivenessReader } from "./daemon.js";
+import { Server, SERVER_CONTROL_CAPABILITIES, acquireServerOwnerLock, readServerOwnerLock, type ProcessLivenessReader } from "./daemon.js";
 import { startIntakeServer } from "./intake.js";
 import { createRoomBridge } from "./room-bridge.js";
 import { ServerStore, serverDatabasePath } from "./state.js";
@@ -163,6 +163,11 @@ export async function runServer(options: RunServerOptions): Promise<void> {
       queueNoticeMs: noticeThreshold(env.TT_SERVER_QUEUED_INPUT_MS, DEFAULT_QUEUE_NOTICE_MS),
       bridge: createRoomBridge(service, { dataDir: options.dataDir }), socketPath: resolvedSocket.socketPath,
       priorSocketPaths, dataDir: options.dataDir, bootstrap: true, bootDigest: true,
+      ownsKeeperServer: () => {
+        const owner = readServerOwnerLock(paths.lock);
+        return typeof owner === "object" && owner.pid === ownerSelf.pid &&
+          owner.process_started_at === selfStartedAt && owner.socket_path === resolvedSocket.socketPath;
+      },
       stateDir: workerStateDirectory(root), guardInspector: createSystemProcessInspector({ cacheTtlMs: 0 }) });
     cleanups.push(() => server.shutdown());
     const intake = await startIntakeServer(resolvedSocket.socketPath, (message) => server.acceptIntake(message));

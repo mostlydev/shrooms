@@ -33,7 +33,7 @@ import { deriveCliIdentity, isKnownHarnessCliEnv, isOperatorShellIdentity } from
 import { runningInsideHarness } from "../identity.js";
 import { keeperOpenLines, openKeeperSession, planKeeperOpen } from "../keeper-open.js";
 import { keeperRenameLines, keeperRenameNoticeLine, renameKeeper, tellRenamedKeeper } from "../keeper-rename.js";
-import { listServerKeepers, restartServerKeeper, serverKeeperLine, startServerKeeper, stopServerKeeper, type ServerKeeper } from "../keeper-server.js";
+import { signInServerKeeper, listServerKeepers, restartServerKeeper, serverKeeperLine, startServerKeeper, stopServerKeeper, type ServerKeeper } from "../keeper-server.js";
 import { readAllStdin, rejectTextWithStdin } from "./handoff.js";
 import { askRoom, readReplies } from "./visitor-commands.js";
 import { sanitizeChatText } from "./chat-format.js";
@@ -140,7 +140,7 @@ export const KEEPER_USAGE = [
   "tt keeper notice <event-seq> [--mark-reviewed <fingerprint>] (registered session only)",
   "tt keeper inbox [--limit 1..100] [--timeout 0..60s] [--json] (registered session only)",
   "tt keeper list | register <alias> | unregister <alias> | rename <alias> <new-alias>",
-  "tt keeper start <alias> [--restricted|--full] [--no-remote] | stop <alias> | restart <alias>",
+  "tt keeper start <alias> [--harness claude|codex] [--restricted|--full] [--no-remote] | sign-in <alias> (private Codex, macOS only) | stop <alias> | restart <alias>",
   "tt keeper open <alias> [--harness claude|codex] [--print]",
   "tt keeper set <alias> [--in ROOM] | show [--in ROOM] | clear [--in ROOM]",
   "tt keeper set <alias> --set SET | show --set SET | clear --set SET"
@@ -301,6 +301,12 @@ export async function handleKeeperCommand(
     });
     return;
   }
+  if (action === "sign-in") {
+    if (!alias || rest.length || parsed.options.size) throw new Error("Usage: rooms keeper sign-in <alias>");
+    const identity = deriveCliIdentity(parsed);
+    if (!isOperatorShellIdentity(identity)) throw new Error("Run keeper sign-in from an operator terminal.");
+    return signInServerKeeper(resolveDataDir(), alias, identity.agent_id);
+  }
   if (action === "open") return openKeeper(runtime, parsed, alias, rest);
   if (action === "start" || action === "stop" || action === "restart") return serverKeeper(runtime, parsed, action, alias, rest);
   if (action === "rename") return renameKeeperCommand(runtime, parsed, alias, rest);
@@ -419,7 +425,7 @@ export async function serverKeeper(
   deps: { insideHarness: () => boolean } = { insideHarness: () => runningInsideHarness() !== null }
 ): Promise<void> {
   if (!alias || rest.length) throw new Error(KEEPER_USAGE);
-  const allowed = action === "start" ? ["restricted", "full", "no-remote", "json", "text"] : ["json", "text"];
+  const allowed = action === "start" ? ["harness", "restricted", "full", "no-remote", "json", "text"] : ["json", "text"];
   for (const flag of parsed.options.keys()) {
     if (!allowed.includes(flag)) throw new Error(`keeper ${action} takes no --${flag}.\n${KEEPER_USAGE}`);
   }
@@ -432,8 +438,10 @@ export async function serverKeeper(
   if (action === "start") {
     const name = alias.trim().toLowerCase();
     const registered = runtime.commands.listKeepers().find(keeper => keeper.alias === name);
+    const harness = hasOption(parsed, "harness") ? getStringOption(parsed, "harness") : "claude";
+    if (harness !== "claude" && harness !== "codex") throw new Error("Choose --harness claude or codex.");
     const result = startServerKeeper(dataDir, {
-      alias, actor, full: hasOption(parsed, "full"), remote: !hasOption(parsed, "no-remote"),
+      alias, actor, harness, full: hasOption(parsed, "full"), remote: harness === "claude" && !hasOption(parsed, "no-remote"),
       registration: registered ? { reachable: registered.reachable } : null,
       roomCovers: folder => runtime.commands.peekRoomForPath({ context_path: folder }).room !== null
     });
@@ -447,7 +455,9 @@ export async function serverKeeper(
     : `Keeper ${keeper.alias} restarts in the same session; rooms keeper list shows it when it is back.`);
 }
 
-export function serverKeeperStartLines(status: "started" | "resumed" | "running", keeper: ServerKeeper): string[] {
+export function serverKeeperStartLines(status: "started" | "resumed" | "running" | "sign_in_needed", keeper: ServerKeeper): string[] {
+  if (status === "sign_in_needed") return [serverKeeperLine(keeper)];
+  if (keeper.harness === "codex") return [`Codex keeper ${keeper.alias} · ${status} · private profile, read-only, no terminal or remote control.`];
   const head = status === "running" ? `Keeper ${keeper.alias} is already running on the server.`
     : status === "resumed" ? `Keeper ${keeper.alias} continues in its own session.`
       : `Keeper ${keeper.alias} is starting on the server. It registers itself within about a minute; rooms keeper list shows it.`;

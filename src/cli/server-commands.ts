@@ -1228,6 +1228,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
           `${w.denied_requests ? `  ${w.denied_requests} denied` : ""}`,
           // A stale worker's choices, removal included.
           ...(w.down_room_id ? [`  ${DOWN_ROOM_WORKER_REASON}${w.can_bring_room_up ? ` Bring room up: ${downRoomRecoveryCommand(w.worker_id)}` : ""}`] :
+            w.keeper && w.harness === "codex" && w.start_remedy ? (isAuthHold(w.hold_reason) ? [`  next: ${w.start_remedy}`] : []) :
             w.stale_reason && !w.pin_unavailable ? [`  next: ${staleRemedy(w.worker_id, w.stale_reason, w.hold_reason, w.desired, undefined, w.harness)}`] :
             isAuthHold(w.hold_reason) ? [`  next: ${holdRemedy(w.worker_id, w.hold_reason, w.harness)}`] : []),
           ...(w.held_delivery ? [`  next: ${heldDeliveryRemedy(w.worker_id, w.held_delivery.token)}`] : [])]);

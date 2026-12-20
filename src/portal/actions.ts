@@ -160,7 +160,7 @@ type ActionInput =
   | { name: "keeper.message"; args: { alias: string; body: string; inbox?: string } }
   | { name: "keeper.assign"; args: { room_id: string; alias: string | null; if_unassigned?: true; inbox?: string; move_fence?: RoomKeeperMoveFence } }
   | { name: "keeper.open"; args: { alias: string; harness: string } }
-  | { name: "keeper.start"; args: { alias: string; full: boolean } }
+  | { name: "keeper.start"; args: { alias: string; harness: "claude" | "codex"; full: boolean } }
   | { name: "keeper.restart" | "keeper.stop"; args: { alias: string } }
   | { name: "keeper.remove"; args: { alias: string; inbox?: string } }
   | { name: "keeper.rename"; args: { alias: string; new_alias: string; inbox?: string } }
@@ -656,11 +656,13 @@ function parseRequest(name: ActionName, value: unknown): Request {
       break;
     }
     case "keeper.start": {
-      const args = object(root.args, ["alias", "full"]);
+      const args = object(root.args, ["alias", "harness", "full"]);
+      if (args.harness !== undefined && args.harness !== "claude" && args.harness !== "codex")
+        throw new ProtocolError("invalid_input", "Choose claude or codex.");
       if (args.full !== undefined && typeof args.full !== "boolean") {
         throw new ProtocolError("invalid_input", "When present, full must be true or false.");
       }
-      input = { name, args: { alias: string(args, "alias", 80), full: args.full === true } };
+      input = { name, args: { alias: string(args, "alias", 80), harness: args.harness ?? "claude", full: args.full === true } };
       break;
     }
     case "keeper.restart":
@@ -1247,7 +1249,7 @@ export class PortalActions {
         const name = input.args.alias.trim().toLowerCase();
         const registered = commands.listKeepers().find(keeper => keeper.alias === name);
         const started = startServerKeeper(this.dataDir, {
-          alias: input.args.alias, actor: this.operator.agent_id, full: input.args.full,
+          alias: input.args.alias, actor: this.operator.agent_id, harness: input.args.harness, full: input.args.full,
           registration: registered ? { reachable: registered.reachable } : null,
           roomCovers: folder => commands.peekRoomForPath({ context_path: folder }).room !== null,
           now: () => new Date(this.now()).toISOString()
