@@ -13,7 +13,7 @@ import { catalogId } from "./server/adapters/catalog.js";
 import { preflightWorkerExecutable } from "./server/executable.js";
 import { prepareServerRoot, workerStateDirectory } from "./server/root.js";
 import { hasUnrestrictedPermissions, readServerSnapshot } from "./server/snapshot.js";
-import { ServerStore, serverDatabasePath, type HoldReason } from "./server/state.js";
+import { harnessSupportsKeeperRemoteControl, ServerStore, serverDatabasePath, type HoldReason, type KeeperRemoteLiveState } from "./server/state.js";
 import { requestWorkerControl } from "./server/worker-control.js";
 import { openSqlite } from "./sqlite.js";
 
@@ -34,14 +34,23 @@ export interface ServerKeeper {
   harness: Harness;
   worker_id: string;
   desired: "running" | "paused" | "stopped";
+  desired_version: number;
   /** Its own session has registered its inbox. The keeper's name is then the one on that inbox. */
   registered: boolean;
   hold_reason: HoldReason | null;
   /** The running generation's state, or null when none runs. */
   state: string | null;
+  /** Current live generation number, or null when none runs. */
+  generation: number | null;
+  /** Current live generation's native session id, or null when not bound. */
+  session_id: string | null;
   restricted: boolean;
-  /** on: the link opens it. off: not asked for. unavailable: asked for and refused. pending: not answered yet. */
-  remote: "on" | "off" | "unavailable" | "pending";
+  /** Whether the operator currently wants remote access enabled for this keeper. */
+  remote_desired: boolean;
+  /** Whether this keeper's harness supports toggling remote access. */
+  remote_supported: boolean;
+  /** on: confirmed link. off: confirmed off. unavailable: refused/unsupported. uncertain: unanswered. pending: awaiting confirmation. */
+  remote: "on" | "off" | "unavailable" | "uncertain" | "pending";
   remote_url: string | null;
   /** The name the harness's session list is known to still show for it, when that is not its current name. */
   remote_title: string | null;
@@ -73,9 +82,10 @@ export function effectiveSpecModel(
 }
 
 interface KeeperRow {
-  worker_id: string; spec_json: string; desired: ServerKeeper["desired"]; hold_reason: HoldReason | null;
-  state: string | null; generation: number | null; remote_url: string | null; remote_error: string | null; remote_generation: number | null;
-  remote_title?: string | null;
+  worker_id: string; spec_json: string; desired: ServerKeeper["desired"]; desired_version: number; hold_reason: HoldReason | null;
+  state: string | null; generation: number | null; session_id: string | null;
+  remote_url: string | null; remote_error: string | null; remote_generation: number | null;
+  remote_title?: string | null; remote_state?: KeeperRemoteLiveState | null; remote_version?: number | null;
   thread_model?: string | null;
   thread_model_source?: string | null;
 }
@@ -91,28 +101,47 @@ function view(row: KeeperRow, registeredAs: string | null): ServerKeeper | null 
   try { spec = JSON.parse(row.spec_json) as WorkerSpec; } catch { return null; }
   if (!spec.keeper) return null;
   const alias = registeredAs ?? spec.keeper.alias;
-  // Only what the running generation reported counts: an earlier one's entry is kept just to be reattached.
-  const answered = row.desired === "running" && row.generation !== null && row.remote_generation === row.generation;
-  const remote = !spec.keeper.remote_control ? "off"
-    : !answered ? "pending" : row.remote_error ? "unavailable" : row.remote_url ? "on" : "pending";
+  const desired = Boolean(spec.keeper.remote_control);
+  // Only what the running generation reported for the current desired_version counts.
+  const liveGen = row.desired === "running" && row.generation !== null && row.remote_generation === row.generation;
+  const versionMatches = row.remote_version === undefined || row.remote_version === null || row.remote_version === row.desired_version;
+  const confirmed = liveGen && versionMatches;
+  let remote: ServerKeeper["remote"];
+  if (!confirmed) {
+    remote = !desired && (!liveGen || row.desired !== "running") ? "off" : "pending";
+  } else if (row.remote_state === "on") {
+    remote = "on";
+  } else if (row.remote_state === "off") {
+    remote = "off";
+  } else if (row.remote_state === "uncertain" || row.remote_error === "uncertain") {
+    remote = "uncertain";
+  } else if (row.remote_state === "refused" || row.remote_state === "unsupported" || row.remote_error) {
+    remote = "unavailable";
+  } else {
+    remote = !desired ? "off" : row.remote_url ? "on" : "pending";
+  }
   const configuredModel = effectiveSpecModel(spec);
   const observedModel = row.generation !== null && row.thread_model_source === "observed" && catalogId(row.thread_model)
     ? row.thread_model
     : null;
   return {
-    alias, harness: spec.harness, worker_id: row.worker_id, desired: row.desired, registered: registeredAs !== null,
-    hold_reason: row.hold_reason, state: row.state,
+    alias, harness: spec.harness, worker_id: row.worker_id, desired: row.desired, desired_version: row.desired_version,
+    registered: registeredAs !== null, hold_reason: row.hold_reason, state: row.state,
+    generation: row.generation, session_id: row.session_id,
     restricted: !hasUnrestrictedPermissions(spec.permissions),
+    remote_desired: desired,
+    remote_supported: harnessSupportsKeeperRemoteControl(spec.harness),
     remote, remote_url: remote === "on" ? row.remote_url : null,
-    remote_title: spec.keeper.remote_control && row.remote_url && row.remote_title && row.remote_title !== keeperRemoteTitle(alias)
+    remote_title: remote === "on" && row.remote_url && row.remote_title && row.remote_title !== keeperRemoteTitle(alias)
       ? row.remote_title : null,
     ...(configuredModel ? { configured_model: configuredModel } : {}),
     ...(observedModel ? { observed_model: observedModel } : {})
   };
 }
 
-const KEEPER_ROWS = `SELECT w.worker_id, w.spec_json, w.desired, w.hold_reason, k.remote_url, k.remote_error, k.remote_title,
-  k.generation AS remote_generation, g.state, g.generation, g.thread_model, g.thread_model_source
+const KEEPER_ROWS = `SELECT w.worker_id, w.spec_json, w.desired, w.desired_version, w.hold_reason,
+  k.remote_url, k.remote_error, k.remote_title, k.remote_state, k.remote_version,
+  k.generation AS remote_generation, g.state, g.generation, g.session_id, g.thread_model, g.thread_model_source
   FROM workers w LEFT JOIN keeper_sessions k ON k.worker_id = w.worker_id
   LEFT JOIN generations g ON g.worker_id = w.worker_id AND g.ended_at IS NULL
     AND g.generation = (SELECT MAX(generation) FROM generations WHERE worker_id = w.worker_id)
@@ -159,10 +188,15 @@ export function listServerKeepers(dataDir: string, env: NodeJS.ProcessEnv = proc
       try {
         rows = db.prepare<[], KeeperRow>(KEEPER_ROWS).all();
       } catch {
-        // A server that has not restarted since the update may lack newer title or model columns.
-        rows = db.prepare<[], KeeperRow>(
-          KEEPER_ROWS.replace(" k.remote_title,", "").replace(", g.thread_model, g.thread_model_source", "")
-        ).all();
+        try {
+          // A server that has not restarted since the remote_state/version migration.
+          rows = db.prepare<[], KeeperRow>(KEEPER_ROWS.replace(" k.remote_state, k.remote_version,", "")).all();
+        } catch {
+          // A server that has not restarted since the update may also lack newer title or model columns.
+          rows = db.prepare<[], KeeperRow>(
+            KEEPER_ROWS.replace(" k.remote_title, k.remote_state, k.remote_version,", "").replace(", g.thread_model, g.thread_model_source", "")
+          ).all();
+        }
       }
       return keeperViews(db, rows, readKeeperRegistrations(dataDir), hostId);
     } finally {
@@ -512,6 +546,52 @@ export function signInServerKeeper(dataDir: string, alias: string, actor: string
   } finally { store.close(); }
 }
 
+/**
+ * Requests toggling remote access for an exact running server-run keeper.
+ * Serializes inside the server write lock against startup, rename, and restart.
+ */
+export function setServerKeeperRemoteControl(dataDir: string, input: {
+  alias: string;
+  worker_id: string;
+  generation: number;
+  session_id: string;
+  expected_version: number;
+  enabled: boolean;
+  actor: string;
+  verifyRegistration?: (keeper: ServerKeeper) => void;
+  env?: NodeJS.ProcessEnv;
+  now?: () => string;
+  hostId?: string;
+}): ServerKeeper {
+  if (!input.actor.startsWith("human:")) {
+    throw new ProtocolError("operator_only", "Only an operator can change keeper remote control.");
+  }
+  const store = openStore(dataDir, input.env ?? process.env);
+  try {
+    return store.transaction(() => {
+      const where = here(dataDir, input.hostId);
+      const keeper = existingKeeper(store, where, input.alias);
+      if (keeper.worker_id !== input.worker_id) {
+        throw new ProtocolError("keeper_changed", `Keeper ${keeper.alias} was replaced. Refresh and try again.`);
+      }
+      input.verifyRegistration?.(keeper);
+      store.setKeeperRemoteControl({
+        worker_id: keeper.worker_id,
+        alias: keeper.alias,
+        generation: input.generation,
+        session_id: input.session_id,
+        expected_version: input.expected_version,
+        enabled: input.enabled,
+        actor: input.actor,
+        at: (input.now ?? (() => new Date().toISOString()))()
+      });
+      return keepersInStore(store, where).find(entry => entry.worker_id === keeper.worker_id)!;
+    });
+  } finally {
+    store.close();
+  }
+}
+
 /** One line of status for a keeper the server runs. */
 export function serverKeeperLine(keeper: ServerKeeper): string {
   if (keeper.harness === "codex" && (keeper.hold_reason === "auth_required" || keeper.hold_reason === "wrong_auth_mode"))
@@ -520,7 +600,11 @@ export function serverKeeperLine(keeper: ServerKeeper): string {
     : keeper.hold_reason ? `held: ${keeper.hold_reason}` : keeper.desired === "paused" ? "paused" : keeper.state ?? "starting";
   const remote = keeper.remote === "on" ? `Remote Control ${keeper.remote_url}`
     : keeper.remote === "off" ? "Remote Control off"
-      : keeper.remote === "unavailable" ? "Remote Control unavailable" : "Remote Control pending";
+      : keeper.remote === "uncertain"
+        ? (keeper.remote_desired === false ? "Remote Control disable uncertain" : "Remote Control uncertain")
+        : keeper.remote === "unavailable"
+          ? (keeper.remote_desired === false ? "Remote Control disable refused" : "Remote Control unavailable")
+          : (keeper.remote_desired === false ? "Remote Control pending (turning off)" : "Remote Control pending");
   // A rename the harness has not taken, or will not take, leaves the old title in its list.
   const title = keeper.remote_title ? ` · Claude's session list still shows "${keeper.remote_title}"` : "";
   return `server-run · ${state} · ${keeper.restricted ? "restricted" : "full access"} · ${remote}${title}`;

@@ -46,7 +46,7 @@ import type { RoomKeeperMoveFence } from "../types.js";
 import { createSystemWakeTransport } from "../wake.js";
 import { openKeeperSession, planKeeperOpen } from "../keeper-open.js";
 import { renameKeeper, tellRenamedKeeper } from "../keeper-rename.js";
-import { listServerKeepers, normalizeKeeperStartModel, restartServerKeeper, startServerKeeper, stopServerKeeper } from "../keeper-server.js";
+import { listServerKeepers, normalizeKeeperStartModel, restartServerKeeper, setServerKeeperRemoteControl, startServerKeeper, stopServerKeeper } from "../keeper-server.js";
 
 const actionInfo = {
   "blocker.answer": false,
@@ -77,6 +77,7 @@ const actionInfo = {
   "keeper.start": false,
   "keeper.restart": true,
   "keeper.stop": true,
+  "keeper.remote_control": true,
   "keeper.remove": true,
   "keeper.rename": false,
   "keeper.unassign": false,
@@ -162,6 +163,18 @@ type ActionInput =
   | { name: "keeper.open"; args: { alias: string; harness: string } }
   | { name: "keeper.start"; args: { alias: string; harness: "claude" | "codex"; full: boolean; model?: string } }
   | { name: "keeper.restart" | "keeper.stop"; args: { alias: string } }
+  | {
+      name: "keeper.remote_control";
+      args: {
+        alias: string;
+        enabled: boolean;
+        worker_id: string;
+        generation: number;
+        session_id: string;
+        expected_version: number;
+        inbox?: string;
+      };
+    }
   | { name: "keeper.remove"; args: { alias: string; inbox?: string } }
   | { name: "keeper.rename"; args: { alias: string; new_alias: string; inbox?: string } }
   | { name: "keeper.unassign"; args: { room_id: string; alias: string; move_fence?: RoomKeeperMoveFence } }
@@ -680,6 +693,42 @@ function parseRequest(name: ActionName, value: unknown): Request {
       input = { name, args: { alias: string(args, "alias", 80) } };
       break;
     }
+    case "keeper.remote_control": {
+      const args = object(root.args, ["alias", "mode", "enabled", "worker_id", "generation", "session_id", "expected_version", "inbox"]);
+      let enabled: boolean;
+      if (args.mode !== undefined) {
+        if (args.enabled !== undefined) {
+          throw new ProtocolError("invalid_input", "Specify mode (on or off), not both mode and enabled.");
+        }
+        if (args.mode !== "on" && args.mode !== "off") {
+          throw new ProtocolError("invalid_input", "Choose on or off for remote control.");
+        }
+        enabled = args.mode === "on";
+      } else if (typeof args.enabled === "boolean") {
+        enabled = args.enabled;
+      } else {
+        throw new ProtocolError("invalid_input", "Choose on or off for remote control.");
+      }
+      if (typeof args.generation !== "number" || !Number.isSafeInteger(args.generation) || args.generation < 1) {
+        throw new ProtocolError("invalid_input", "generation must be a positive integer.");
+      }
+      if (typeof args.expected_version !== "number" || !Number.isSafeInteger(args.expected_version) || args.expected_version < 0) {
+        throw new ProtocolError("invalid_input", "expected_version must be a non-negative integer.");
+      }
+      input = {
+        name,
+        args: {
+          alias: string(args, "alias", 80),
+          enabled,
+          worker_id: string(args, "worker_id", 80),
+          generation: args.generation,
+          session_id: string(args, "session_id", 200),
+          expected_version: args.expected_version,
+          ...(args.inbox === undefined ? {} : { inbox: string(args, "inbox", 128) })
+        }
+      };
+      break;
+    }
     case "keeper.rename": {
       const args = object(root.args, ["alias", "new_alias", "inbox"]);
       input = { name, args: { alias: string(args, "alias", 80), new_alias: string(args, "new_alias", 80),
@@ -1159,7 +1208,7 @@ export class PortalActions {
     if (input.name === "models.refresh") {
       return refreshPortalModelCatalog(this.dataDir, this.operator, input.args.worker_id, input.args.fence);
     }
-    if ("worker_id" in input.args) {
+    if (input.name === "worker.resume" || input.name === "worker.restart" || input.name === "worker.pause" || input.name === "worker.stop") {
       const store = new ServerStore(serverDatabasePath(prepareServerRoot(this.dataDir).dir));
       try {
         const args = input.args;
@@ -1279,6 +1328,41 @@ export class PortalActions {
         const keeper = change(this.dataDir, { alias: input.args.alias, actor: this.operator.agent_id,
           now: () => new Date(this.now()).toISOString() });
         return { alias: keeper.alias, desired: keeper.desired };
+      }
+      case "keeper.remote_control": {
+        if (!this.operator.agent_id.startsWith("human:")) {
+          throw new ProtocolError("operator_only", "Only an operator can change keeper remote control.");
+        }
+        const keeper = setServerKeeperRemoteControl(this.dataDir, {
+          alias: input.args.alias,
+          worker_id: input.args.worker_id,
+          generation: input.args.generation,
+          session_id: input.args.session_id,
+          expected_version: input.args.expected_version,
+          enabled: input.args.enabled,
+          actor: this.operator.agent_id,
+          now: () => new Date(this.now()).toISOString(),
+          verifyRegistration: (current) => {
+            const registered = commands.listKeepers({ conversationTokens: true })
+              .find(entry => entry.alias === current.alias);
+            const actualInbox = registered?.conversation_inbox ?? null;
+            if (current.registered || registered) {
+              if (!registered || !actualInbox || input.args.inbox !== actualInbox) {
+                throw new ProtocolError("keeper_changed", "This keeper's registration changed. Refresh and try again.");
+              }
+            } else if (input.args.inbox !== undefined) {
+              throw new ProtocolError("keeper_changed", "This keeper's registration changed. Refresh and try again.");
+            }
+          }
+        });
+        return {
+          alias: keeper.alias,
+          worker_id: keeper.worker_id,
+          generation: keeper.generation,
+          desired_version: keeper.desired_version,
+          remote_desired: keeper.remote_desired,
+          remote: keeper.remote
+        };
       }
       case "keeper.rename": {
         // `rooms keeper rename`: the same keeper under a new name, and its own session is told.

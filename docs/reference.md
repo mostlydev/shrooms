@@ -55,6 +55,7 @@ tt keeper open <alias> [--harness claude|codex] [--print] # operator shell: open
 tt keeper start <alias> --harness codex [--model <id>] # macOS operator only, private read-only session
 tt keeper sign-in <alias>              # operator terminal only, private Codex device login
 tt keeper start <alias> [--model <id>] [--restricted|--full] [--no-remote] # operator shell: start a Claude keeper on the server; it registers itself
+tt keeper remote <alias> on|off  # operator shell: toggle Remote Control on a running server-run Claude keeper
 tt keeper stop <alias> | restart <alias>                  # operator shell: stop a server-run keeper and remove its inbox, or restart it in the same session
 tt keeper set <alias> [--in ROOM] | show [--in ROOM] | clear [--in ROOM]
 tt keeper set <alias> --set SET | show --set SET | clear --set SET

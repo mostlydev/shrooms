@@ -33,7 +33,7 @@ import { deriveCliIdentity, isKnownHarnessCliEnv, isOperatorShellIdentity } from
 import { runningInsideHarness } from "../identity.js";
 import { keeperOpenLines, openKeeperSession, planKeeperOpen } from "../keeper-open.js";
 import { keeperRenameLines, keeperRenameNoticeLine, renameKeeper, tellRenamedKeeper } from "../keeper-rename.js";
-import { signInServerKeeper, listServerKeepers, restartServerKeeper, serverKeeperLine, startServerKeeper, stopServerKeeper, type ServerKeeper } from "../keeper-server.js";
+import { signInServerKeeper, listServerKeepers, restartServerKeeper, serverKeeperLine, setServerKeeperRemoteControl, startServerKeeper, stopServerKeeper, type ServerKeeper } from "../keeper-server.js";
 import { readAllStdin, rejectTextWithStdin } from "./handoff.js";
 import { askRoom, readReplies } from "./visitor-commands.js";
 import { sanitizeChatText } from "./chat-format.js";
@@ -140,7 +140,7 @@ export const KEEPER_USAGE = [
   "tt keeper notice <event-seq> [--mark-reviewed <fingerprint>] (registered session only)",
   "tt keeper inbox [--limit 1..100] [--timeout 0..60s] [--json] (registered session only)",
   "tt keeper list | register <alias> | unregister <alias> | rename <alias> <new-alias>",
-  "tt keeper start <alias> [--harness claude|codex] [--model <id>] [--restricted|--full] [--no-remote] | sign-in <alias> (private Codex, macOS only) | stop <alias> | restart <alias>",
+  "tt keeper start <alias> [--harness claude|codex] [--model <id>] [--restricted|--full] [--no-remote] | sign-in <alias> (private Codex, macOS only) | stop <alias> | restart <alias> | remote <alias> on|off",
   "tt keeper open <alias> [--harness claude|codex] [--print]",
   "tt keeper set <alias> [--in ROOM] | show [--in ROOM] | clear [--in ROOM]",
   "tt keeper set <alias> --set SET | show --set SET | clear --set SET"
@@ -309,6 +309,7 @@ export async function handleKeeperCommand(
   }
   if (action === "open") return openKeeper(runtime, parsed, alias, rest);
   if (action === "start" || action === "stop" || action === "restart") return serverKeeper(runtime, parsed, action, alias, rest);
+  if (action === "remote") return serverKeeperRemote(runtime, parsed, alias, rest);
   if (action === "rename") return renameKeeperCommand(runtime, parsed, alias, rest);
   if (rest.length || !action || !["register", "unregister", "set", "show", "clear"].includes(action)) throw new Error(KEEPER_USAGE);
   if (Boolean(alias) !== (action === "register" || action === "unregister" || action === "set")) throw new Error(KEEPER_USAGE);
@@ -456,6 +457,58 @@ export async function serverKeeper(
     ? `Keeper ${keeper.alias} is stopping. The server unregisters its inbox once its session has ended.` +
       (keeper.remote === "off" ? "" : `\nIts "keeper ${keeper.alias}" entry stays in Claude's session list until you archive it there.`)
     : `Keeper ${keeper.alias} restarts in the same session; rooms keeper list shows it when it is back.`);
+}
+
+export async function serverKeeperRemote(
+  runtime: Runtime, parsed: ParsedCommand, alias: string | undefined, rest: string[],
+  deps: { insideHarness: () => boolean } = { insideHarness: () => runningInsideHarness() !== null }
+): Promise<void> {
+  const mode = rest[0]?.trim().toLowerCase();
+  if (!alias || rest.length !== 1 || (mode !== "on" && mode !== "off")) throw new Error(KEEPER_USAGE);
+  for (const flag of parsed.options.keys()) {
+    if (!["json", "text"].includes(flag)) throw new Error(`keeper remote takes no --${flag}.\n${KEEPER_USAGE}`);
+  }
+  if (deps.insideHarness()) {
+    throw new Error("Run rooms keeper remote from an operator shell, not inside an agent session.");
+  }
+  const actor = deriveCliIdentity(parsed).agent_id;
+  const dataDir = resolveDataDir();
+  const enabled = mode === "on";
+  const normalized = alias.trim().toLowerCase();
+  const target = listServerKeepers(dataDir).find(entry => entry.alias === normalized);
+  if (!target) {
+    throw new ProtocolError("unknown_target",
+      `The server runs no keeper named ${normalized}. \`rooms keeper list\` shows every keeper.`);
+  }
+  if (target.generation === null || !target.session_id) {
+    throw new ProtocolError("target_active", `Keeper ${target.alias} is not running right now. Refresh and try again.`);
+  }
+  const expectedInbox = runtime.commands.listKeepers({ conversationTokens: true })
+    .find(entry => entry.alias === target.alias)?.conversation_inbox;
+  const keeper = setServerKeeperRemoteControl(dataDir, {
+    alias: target.alias,
+    worker_id: target.worker_id,
+    generation: target.generation,
+    session_id: target.session_id,
+    expected_version: target.desired_version,
+    enabled,
+    actor,
+    verifyRegistration: (current) => {
+      const actual = runtime.commands.listKeepers({ conversationTokens: true })
+        .find(entry => entry.alias === current.alias)?.conversation_inbox;
+      if (actual !== expectedInbox) {
+        throw new ProtocolError("keeper_changed", "This keeper's registration changed. Check rooms keeper list and try again.");
+      }
+    }
+  });
+  printResult(parsed, {
+    alias: keeper.alias,
+    worker_id: keeper.worker_id,
+    generation: keeper.generation,
+    desired_version: keeper.desired_version,
+    remote_desired: keeper.remote_desired,
+    remote: keeper.remote
+  }, () => `Requested remote control ${enabled ? "on" : "off"} for ${keeper.alias}. Check rooms keeper list to confirm live status.`);
 }
 
 export function serverKeeperStartLines(status: "started" | "resumed" | "running" | "sign_in_needed", keeper: ServerKeeper): string[] {
