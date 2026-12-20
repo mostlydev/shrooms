@@ -248,7 +248,7 @@
 
   function emptyState() {
     return {
-      launch: null, rev: 0, operator: null, portal: null, needs: [], rooms: new Map(), archived_rooms: [], keepers: new Map(), workers: new Map(),
+      launch: null, rev: 0, operator: null, portal: null, needs: [], rooms: new Map(), archived_rooms: [], keepers: new Map(), workers: new Map(), available_sessions: [],
       sets: [], shared_goals: [], workers_problem: null, world: null, messages: new Map(), keeper_messages: new Map(), keeper_menu: [],
       starting_keepers: [], message_body_limit: null,
       keeper_arrivals: new Map(), keeper_dropped: new Set(),
@@ -292,6 +292,7 @@
     state.portal = snapshot.portal || null;
     state.needs = snapshot.needs || [];
     state.archived_rooms = Array.isArray(snapshot.archived_rooms) ? snapshot.archived_rooms : [];
+    state.available_sessions = Array.isArray(snapshot.available_sessions) ? snapshot.available_sessions : [];
     state.rooms = new Map((snapshot.rooms || []).map(function (room) { return [room.id, room]; }));
     var keepers = new Map((snapshot.keepers || []).map(function (keeper) { return [keeper.alias, keeper]; }));
     Array.from(state.keeper_messages.keys()).concat(Array.from(state.keeper_arrivals.keys())).forEach(function (alias) {
@@ -351,6 +352,9 @@
         break;
       case "archived_rooms":
         state.archived_rooms = Array.isArray(payload) ? payload : [];
+        break;
+      case "available_sessions":
+        state.available_sessions = Array.isArray(payload) ? payload : [];
         break;
       case "keeper":
         if (payload && payload.alias) {
