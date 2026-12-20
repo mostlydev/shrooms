@@ -1269,7 +1269,7 @@ test("the room sheet reveals open goals only and keeps ended workers reachable f
     act: (...args) => { requests.push(args); return { ok: true, result: {} }; } });
   await view.click(view.byKey("room:room-a")!);
   const sheet = view.dom.byId.get("sheet-body")!;
-  expect(view.dom.byId.get("sheet-title")!.title).toBe(room.path);
+  expect(view.dom.byId.get("sheet-title")!.title).toBe(room.name + "\n" + room.path);
   expect(view.dom.byId.get("sheet-sub")!.textContent).not.toContain(room.path);
   expect(view.byKey("tab-goals")!.textContent).toBe("Goals1");
   expect(sheet.textContent).not.toContain("Completed fixture goal");
@@ -12742,4 +12742,59 @@ test("G59 PR-C adversarial guards: sole-goal SSE add/replace keeps G1 draft, res
     expect(t.byKey("reader-follow")!.attributes.get("aria-pressed")).toBe("false");
     expect(t.body.value).toBe("Keep during expand");
   }
+});
+
+test("a narrowed room panel keeps every header control named, and its labels collapse to glyphs and counts", async () => {
+  const snapshot = fixtureSnapshot();
+  const room = snapshot.rooms[0] as Record<string, unknown>;
+  room.name = "release-train-coordination-for-the-orrery-portal-and-installers";
+  const t = await themeWithActions({ snapshot });
+  await t.click(t.byKey("room:room-a")!);
+  // A truncated title still shows its full name, then its folder, on hover.
+  expect(t.dom.byId.get("sheet-title")!.title).toBe(room.name + "\n/fixture/alpha");
+  // Each badge keeps its visible label in its own span, and names itself with its count.
+  for (const [key, label] of [["tab-goals", "Goals"], ["tab-notices", "Needs you"], ["tab-members", "Members"]] as const) {
+    const badge = t.byKey(key)!;
+    const count = findAll([badge], node => node.tag === "b")[0]!._text;
+    expect(findAll([badge], node => node.className === "room-badge-label")[0]!._text).toBe(label);
+    expect(badge.attributes.get("aria-label")).toBe(label + ", " + count);
+    expect(badge.attributes.get("title")).toBe(label + " (" + count + ")");
+  }
+  // Following and Expand keep their words in a label span the narrow panel hides, plus a name and tooltip.
+  const follow = t.byKey("reader-follow")!;
+  expect(findAll([follow], node => node.className === "sheet-control-label")[0]!._text).toBe("Following");
+  expect(follow.attributes.get("aria-label")).toBe("Pause live following");
+  expect(follow.attributes.get("title")).toBe("Following live · click to pause");
+  const expand = () => t.byKey("reader-expand")!;
+  const glyph = () => findAll([expand()], node => node.tag === "path")[0]!.attributes.get("d");
+  expect(findAll([expand()], node => node.className === "sheet-control-label")[0]!._text).toBe("Expand");
+  expect(expand().attributes.get("title")).toBe("Expand the conversation");
+  const expandGlyph = glyph();
+  await t.click(expand());
+  expect(expand().textContent).toBe("Restore");
+  expect(expand().attributes.get("title")).toBe("Restore the panel");
+  expect(glyph()).not.toBe(expandGlyph);
+  // Keeper status keeps its words and gains a tooltip that names the keeper.
+  await t.pushFrame("keeper", { alias: "keeper-one", inbox: "inbox-one", harness: "claude", reachable: false, rooms: ["room-a"], sets: [], menu: [] });
+  const status = findAll(t.roots(), node => String(node.className).includes("sheet-status-note"))[0]!;
+  expect(status._text).toBe(" · unreachable");
+  expect(status.attributes.get("title")).toBe("Keeper keeper-one · unreachable");
+});
+
+test("the room panel sizes to its own width and compacts by container, never hiding Actions, Map, Close or Send", () => {
+  const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
+  // The single grid column cannot grow past the panel, so long content never pushes controls out.
+  expect(css).toMatch(/\.sheet \{\s*grid-template-columns: minmax\(0, 1fr\);\s*container: sheet \/ inline-size;\s*\}/);
+  const compact = css.match(/@container sheet \(max-width: 440px\) \{([\s\S]*?)\n\}/);
+  expect(compact).not.toBeNull();
+  const block = compact![1]!;
+  // Labels are hidden visually but stay in the accessibility tree.
+  expect(block).toMatch(/:is\(\.room-badge-label, \.sheet-control-label, \.room-fly-hide span\) \{[^}]*clip: rect\(0, 0, 0, 0\);/);
+  expect(block).not.toMatch(/(room-badge-label|sheet-control-label)[^{]*\{[^}]*display: none/);
+  // The controls the operator must always reach are never hidden or shrunk away in the narrow tier.
+  expect(block).not.toMatch(/(compose-send|sheet-close|sheet-map-btn|management-trigger|#sheet-actions)/);
+  // Every compacted control keeps a visible focus ring.
+  expect(css).toMatch(/\.room-badge:focus-visible \{\s*outline: 2px solid var\(--accent\);/);
+  expect(css).toMatch(/\.reader-button:focus-visible[^{]*\{ outline: 2px solid var\(--accent\);/);
+  expect(css).toMatch(/\.sheet\.is-room-chat \.sheet-sub \.keeper-link:focus-visible \{\s*outline: 2px solid var\(--accent\);/);
 });
