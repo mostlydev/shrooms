@@ -16,6 +16,7 @@ import { handleRoomMove, ROOM_MOVE_USAGE } from "./room-move.js";
 import { formatRoomDown, handleRoomDown, ROOM_DOWN_USAGE } from "./room-down.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { ROOM_DECLARATION_FILE, insideNestedRepository, isWithinOrSame, readDeclaration, resolveContextPath } from "../path-resolution.js";
 import { HUMAN_CHAT_SESSION_KIND } from "../types.js";
@@ -1079,7 +1080,8 @@ export function briefTarget(runtime: Runtime, parsed: ParsedCommand, target: str
   return room;
 }
 
-function memberPresence(member: { live: boolean; process_liveness: string }): string {
+function memberPresence(member: { live: boolean; process_liveness: string; worker_hold?: { reason: string } }): string {
+  if (member.worker_hold) return ` (held: ${member.worker_hold.reason})`;
   return member.live ? "" : member.process_liveness === "gone" ? " (gone)" : " (inactive)";
 }
 
@@ -1158,6 +1160,31 @@ function briefRoom(
     .flatMap(worker => worker.held_delivery && worker.held_delivery.room_id === room.room_id ? [[worker.held_delivery.agent_id, {
       token: worker.held_delivery.token, since: worker.held_delivery.since, unread: worker.held_delivery.unread,
       note: `${heldDeliveryLabel(worker.held_delivery)}. Run ${heldDeliveryRemedy(worker.worker_id, worker.held_delivery.token)}` }] as const] : []));
+  const localHost = os.hostname();
+  const workerHoldByAgent = new Map<string, { worker_id: string; reason: string }>();
+  if (serverState.kind === "ready") {
+    const heldWorkersByKey = new Map<string, { worker_id: string; reason: string }[]>();
+    for (const worker of serverState.workers) {
+      if (worker.keeper || !worker.hold_reason) continue;
+      const gen = worker.generation;
+      const started = worker.generation_process_started_at?.trim();
+      const harness = worker.harness?.trim().toLowerCase();
+      if (!harness || !gen || gen.ended_at !== null || !gen.session_id || gen.pid === null || !started) continue;
+      const key = JSON.stringify([localHost, harness, `harness:${gen.session_id}`, gen.pid, started]);
+      const bucket = heldWorkersByKey.get(key);
+      if (bucket) bucket.push({ worker_id: worker.worker_id, reason: worker.hold_reason });
+      else heldWorkersByKey.set(key, [{ worker_id: worker.worker_id, reason: worker.hold_reason }]);
+    }
+    for (const member of state.members) {
+      if (member.agent_id.startsWith("human:") || member.session_kind === HUMAN_CHAT_SESSION_KIND) continue;
+      const started = member.harness_process_started_at?.trim();
+      const harness = member.harness_name?.trim().toLowerCase();
+      if (!harness || member.harness_host_id !== localHost || !member.harness_session_id || member.harness_pid === null || !started) continue;
+      const key = JSON.stringify([member.harness_host_id, harness, member.harness_session_id, member.harness_pid, started]);
+      const matches = heldWorkersByKey.get(key);
+      if (matches && matches.length === 1) workerHoldByAgent.set(member.agent_id, matches[0]!);
+    }
+  }
   const brief = {
     name: roomShortName(room),
     room_id: room.room_id,
@@ -1166,17 +1193,21 @@ function briefRoom(
     owner: state.room.owner,
     reserved_for: state.room.reserved_for,
     lease_expires_at: state.room.lease_expires_at,
-    members: state.members.map((member) => ({
-      agent_id: member.agent_id,
-      kind: member.session_kind === HUMAN_CHAT_SESSION_KIND ? "console" as const : "agent" as const,
-      live: live.has(member.agent_id),
-      status: member.status,
-      process_liveness: member.process_liveness,
-      wait_intent: member.wait_intent,
-      last_seen_at: member.last_seen_at,
-      ...(member.invited_by ? { invited_by: member.invited_by } : {}),
-      ...(heldByAgent.has(member.agent_id) ? { delivery_held: heldByAgent.get(member.agent_id)! } : {})
-    })),
+    members: state.members.map((member) => {
+      const workerHold = workerHoldByAgent.get(member.agent_id);
+      return {
+        agent_id: member.agent_id,
+        kind: member.session_kind === HUMAN_CHAT_SESSION_KIND ? "console" as const : "agent" as const,
+        live: live.has(member.agent_id) && !workerHold,
+        status: member.status,
+        process_liveness: member.process_liveness,
+        wait_intent: member.wait_intent,
+        last_seen_at: member.last_seen_at,
+        ...(member.invited_by ? { invited_by: member.invited_by } : {}),
+        ...(workerHold ? { worker_hold: workerHold } : {}),
+        ...(heldByAgent.has(member.agent_id) ? { delivery_held: heldByAgent.get(member.agent_id)! } : {})
+      };
+    }),
     lost_members: (state.lost_members ?? []).map(listedLostMember),
     last_handoff: activity.last_handoff,
     room_handoff: runtime.commands.roomHandoffPointer(room.room_id),
@@ -1207,7 +1238,7 @@ function briefRoom(
 function formatBrief(brief: {
   name: string; canonical_path: string; room_id: string; state: string; owner: string | null; reserved_for: string | null;
   members: { agent_id: string; kind: string; live: boolean; process_liveness: string; invited_by?: string | null;
-    delivery_held?: { note: string } }[];
+    worker_hold?: { worker_id: string; reason: string }; delivery_held?: { note: string } }[];
   lost_members: ListedLostMember[];
   last_handoff: RoomActivity["last_handoff"];
   room_handoff: ReturnType<Runtime["commands"]["roomHandoffPointer"]>;
