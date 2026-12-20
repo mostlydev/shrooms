@@ -4,7 +4,11 @@ import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { afterEach, expect, test } from "vitest";
+import { TalkingStickCommands } from "../src/commands.js";
+import { acquireLaunchLock } from "../src/launch-record.js";
+import { PortalActions } from "../src/portal/actions.js";
+import { PortalShutdown } from "../src/portal/room-shutdown.js";
+import { afterEach, expect, test, vi } from "vitest";
 import { TalkingStickService } from "../src/service.js";
 import { deliveryTokenHash } from "../src/server/membership-gc.js";
 import { createRoomBridge } from "../src/server/room-bridge.js";
@@ -13,6 +17,8 @@ import { serverPaths } from "../src/server/run.js";
 import { ServerStore } from "../src/server/state.js";
 import { createSystemProcessInspector, getCurrentProcessStartedAt } from "../src/process-utils.js";
 import { formatChatEvent, formatChatStatus } from "../src/cli/chat-format.js";
+import { previewKickStop, stopRoomMember } from "../src/cli/kick-stop.js";
+import { finishRoomDown } from "../src/cli/room-down.js";
 
 const OPERATOR = "human:operator";
 const WORKER = "claude:shutdown-test";
@@ -344,4 +350,431 @@ test("a managed worker can finish the reopen before a later idle resume", () => 
   const resumed = service.getRoomReconfirmation(room);
   expect(resumed.restart_seq).toBeGreaterThan(before.restart_seq);
   expect(resumed).toMatchObject({ goals: [], blockers: [] });
+});
+
+test.skipIf(process.platform === "win32").each(["unchanged", "version", "moved"])(
+  "portal shutdown rechecks a managed generation after collection (%s)", async drift => {
+  const { project, dataDir, service, env, room } = setup();
+  const { pid, processStart, child } = await startTestProcess();
+  const paths = serverPaths(prepareServerRoot(dataDir, env).dir);
+  const store = new ServerStore(paths.database);
+  cleanup.push(() => store.close());
+  const workerId = "shutdown-test-joined";
+  const sessionId = "joined-fixture";
+  const token = "fixture-token";
+  const host = os.hostname();
+  const now = new Date().toISOString();
+  store.addWorker({ worker_id: workerId, harness: "claude", cwd: project, env: [],
+    permissions: { harness: "claude", mode: "default" } }, OPERATOR, now);
+  store.recordGeneration({ worker_id: workerId, generation: 1, state: "idle", started_at: now,
+    pid, pgid: pid, process_started_at: processStart, session_id: sessionId, delivery_token_hash: deliveryTokenHash(token) });
+  service.joinPath({ agent_id: WORKER, context_path: project, process_metadata: {
+    harness_name: "claude", harness_session_id: `harness:${sessionId}`, harness_pid: pid,
+    harness_host_id: host, harness_process_started_at: processStart, session_kind: "harness_cli"
+  } });
+  service.registerNativeWakeEndpoint({ room_id: room, agent_id: WORKER, transport: "server",
+    address: `${paths.legacySocket}#${workerId}@1`, secret: token, host_id: host, harness_session_id: `harness:${sessionId}` });
+
+  vi.stubEnv("TT_SERVER_STATE_DIR", env.TT_SERVER_STATE_DIR);
+  cleanup.push(() => { vi.unstubAllEnvs(); });
+  const actions = new PortalActions(dataDir, new Set(["room.down.preview", "room.down"]), Date.now, undefined, undefined,
+    { agent_id: OPERATOR, process_metadata: {} });
+  cleanup.push(() => actions.close());
+  const preview = await actions.run("room.down.preview", { request_id: "p", args: { room_id: room } });
+  expect(preview).toMatchObject({ status: 200, body: { result: { members: [{ worker: workerId, method: "server" }] } } });
+  if (!preview.body.ok) throw Error(preview.body.message);
+  const { confirmation } = preview.body.result as { confirmation: string };
+  expect(await actions.run("room.down", { request_id: "s", confirmed: true, args: { room_id: room, confirmation } }))
+    .toMatchObject({ status: 200 });
+  if (drift === "version") store.db.prepare("UPDATE workers SET desired_version = desired_version + 1").run();
+  if (drift === "moved") store.db.prepare("UPDATE workers SET spec_json = json_set(spec_json, '$.cwd', ?)").run(dataDir);
+  service.parkRoomDown({ room_id: room, agent_id: WORKER, attempt_id: service.getRoomDown(room)!.attempt_id,
+    report: { git_state: "clean", unpushed: [] } });
+  await expect.poll(() => service.getRoomDown(room)?.phase, { timeout: 5000 }).toBe("down");
+  expect(service.getRoomDown(room)?.members[0].stop_status).toBe(drift === "unchanged" ? "queued" : "unverified");
+  expect(store.worker(workerId)?.desired).toBe(drift === "unchanged" ? "stopped" : "running");
+  expect(child.exitCode).toBeNull();
+});
+
+async function setupManagedPortalRoom(workerCwd?: (ctx: ReturnType<typeof setup>) => string) {
+  const ctx = setup();
+  const { project, dataDir, service, env, room } = ctx;
+  const { pid, processStart, child } = await startTestProcess();
+  const paths = serverPaths(prepareServerRoot(dataDir, env).dir);
+  const store = new ServerStore(paths.database);
+  cleanup.push(() => store.close());
+  const workerId = "shutdown-test-joined";
+  const sessionId = "joined-fixture";
+  const token = "fixture-token";
+  const host = os.hostname();
+  const now = new Date().toISOString();
+  const cwd = workerCwd ? workerCwd(ctx) : project;
+  store.addWorker({ worker_id: workerId, harness: "claude", cwd, env: [],
+    permissions: { harness: "claude", mode: "default" } }, OPERATOR, now);
+  store.recordGeneration({ worker_id: workerId, generation: 1, state: "idle", started_at: now,
+    pid, pgid: pid, process_started_at: processStart, session_id: sessionId, delivery_token_hash: deliveryTokenHash(token) });
+  service.joinPath({ agent_id: WORKER, context_path: project, process_metadata: {
+    harness_name: "claude", harness_session_id: `harness:${sessionId}`, harness_pid: pid,
+    harness_host_id: host, harness_process_started_at: processStart, session_kind: "harness_cli"
+  } });
+  service.registerNativeWakeEndpoint({ room_id: room, agent_id: WORKER, transport: "server",
+    address: `${paths.legacySocket}#${workerId}@1`, secret: token, host_id: host, harness_session_id: `harness:${sessionId}` });
+  vi.stubEnv("TALKING_STICK_DATA_DIR", dataDir);
+  vi.stubEnv("TT_SERVER_STATE_DIR", env.TT_SERVER_STATE_DIR);
+  cleanup.push(() => { vi.unstubAllEnvs(); });
+  return { ...ctx, store, workerId, pid, processStart, child, host, now };
+}
+
+test.skipIf(process.platform === "win32").each(["unchanged", "version", "moved", "missing_fence"] as const)(
+  "CLI resume of a portal shutdown enforces persisted stop fences (%s)", async mode => {
+  const { dataDir, service, room, store, workerId, child } = await setupManagedPortalRoom();
+  const actions = new PortalActions(dataDir, new Set(["room.down.preview", "room.down"]), Date.now, undefined, undefined,
+    { agent_id: OPERATOR, process_metadata: {} });
+  cleanup.push(() => actions.close());
+
+  const preview = await actions.run("room.down.preview", { request_id: "p", args: { room_id: room } });
+  expect(preview).toMatchObject({ status: 200 });
+  if (!preview.body.ok) throw Error(preview.body.message);
+  const { confirmation } = preview.body.result as { confirmation: string };
+  expect(await actions.run("room.down", { request_id: "s", confirmed: true, args: { room_id: room, confirmation } }))
+    .toMatchObject({ status: 200 });
+  const started = service.getRoomDown(room)!;
+  expect(started.attempt_id.startsWith("portal:")).toBe(true);
+  expect(started.members[0].identity?.stop_fence?.worker?.id).toBe(workerId);
+
+  // Interrupt the portal runner during closing before any stop runs.
+  await actions.close();
+
+  if (mode === "version") store.db.prepare("UPDATE workers SET desired_version = desired_version + 1").run();
+  if (mode === "moved") store.db.prepare("UPDATE workers SET spec_json = json_set(spec_json, '$.cwd', ?)").run(dataDir);
+  if (mode === "missing_fence") {
+    service.db.prepare("UPDATE room_down_members SET identity_json = json_remove(identity_json, '$.stop_fence') WHERE attempt_id = ?")
+      .run(started.attempt_id);
+  }
+
+  service.parkRoomDown({ room_id: room, agent_id: WORKER, attempt_id: started.attempt_id,
+    report: { git_state: "clean", unpushed: [] } });
+
+  // Resume through the CLI startRoomDown + finishRoomDown path (no portal guard arg).
+  const commands = new TalkingStickCommands(service);
+  const roomState = commands.getRoomState({ room_id: room, read_only: true }).room;
+  const resumed = commands.startRoomDown({ room_id: room, agent_id: OPERATOR, timeout_ms: 600_000 });
+  expect(resumed.attempt_id).toBe(started.attempt_id);
+  const final = await finishRoomDown({ commands }, roomState, OPERATOR, resumed);
+  expect(final.phase).toBe("down");
+  expect(final.members[0].stop_status).toBe(mode === "unchanged" ? "queued" : "unverified");
+  expect(store.worker(workerId)?.desired).toBe(mode === "unchanged" ? "stopped" : "running");
+  expect(child.exitCode).toBeNull();
+});
+
+test.skipIf(process.platform === "win32")("CLI resume never replays an already-claimed portal stop", async () => {
+  const { dataDir, service, room, store, workerId } = await setupManagedPortalRoom();
+  const actions = new PortalActions(dataDir, new Set(["room.down.preview", "room.down"]), Date.now, undefined, undefined,
+    { agent_id: OPERATOR, process_metadata: {} });
+  cleanup.push(() => actions.close());
+
+  const preview = await actions.run("room.down.preview", { request_id: "p", args: { room_id: room } });
+  if (!preview.body.ok) throw Error(preview.body.message);
+  const { confirmation } = preview.body.result as { confirmation: string };
+  expect(await actions.run("room.down", { request_id: "s", confirmed: true, args: { room_id: room, confirmation } }))
+    .toMatchObject({ status: 200 });
+  const attempt = service.getRoomDown(room)!.attempt_id;
+  await actions.close();
+
+  service.parkRoomDown({ room_id: room, agent_id: WORKER, attempt_id: attempt,
+    report: { git_state: "clean", unpushed: [] } });
+  service.prepareRoomDownStops(room, OPERATOR, attempt, []);
+  expect(service.claimRoomDownStop(room, OPERATOR, attempt, WORKER, "999999:dead-owner")).toBe(true);
+
+  const commands = new TalkingStickCommands(service);
+  const roomState = commands.getRoomState({ room_id: room, read_only: true }).room;
+  const resumed = commands.startRoomDown({ room_id: room, agent_id: OPERATOR, timeout_ms: 600_000 });
+  const final = await finishRoomDown({ commands }, roomState, OPERATOR, resumed);
+  expect(final.phase).toBe("down");
+  expect(final.members[0].stop_status).toBe("unverified");
+  expect(store.worker(workerId)?.desired).toBe("running");
+});
+
+test.skipIf(process.platform === "win32")("portal shutdown refuses symlink retarget during collection and guards requestGenerationStop in-tx", async () => {
+  let workerLink = "";
+  let retargetDir = "";
+  const { root, dataDir, project, service, room, store, workerId, pid, processStart, child } = await setupManagedPortalRoom(ctx => {
+    workerLink = path.join(ctx.root, "worker-cwd-link");
+    retargetDir = path.join(ctx.root, "other-folder");
+    fs.mkdirSync(retargetDir);
+    fs.symlinkSync(ctx.project, workerLink);
+    return workerLink;
+  });
+  expect(root).toBeTruthy();
+  const actions = new PortalActions(dataDir, new Set(["room.down.preview", "room.down"]), Date.now, undefined, undefined,
+    { agent_id: OPERATOR, process_metadata: {} });
+  cleanup.push(() => actions.close());
+
+  const preview = await actions.run("room.down.preview", { request_id: "p", args: { room_id: room } });
+  expect(preview).toMatchObject({ status: 200, body: { result: { members: [{ worker: workerId, method: "server" }] } } });
+  if (!preview.body.ok) throw Error(preview.body.message);
+  const { confirmation } = preview.body.result as { confirmation: string };
+  expect(await actions.run("room.down", { request_id: "s", confirmed: true, args: { room_id: room, confirmation } }))
+    .toMatchObject({ status: 200 });
+
+  // Retarget the symlink to another folder after confirmation and start, before park.
+  fs.unlinkSync(workerLink);
+  fs.symlinkSync(retargetDir, workerLink);
+
+  service.parkRoomDown({ room_id: room, agent_id: WORKER, attempt_id: service.getRoomDown(room)!.attempt_id,
+    report: { git_state: "clean", unpushed: [] } });
+  await expect.poll(() => service.getRoomDown(room)?.phase, { timeout: 5000 }).toBe("down");
+  expect(service.getRoomDown(room)?.members[0].stop_status).toBe("unverified");
+  expect(store.worker(workerId)?.desired).toBe("running");
+  expect(child.exitCode).toBeNull();
+
+  // Direct write-transaction enforcement in requestGenerationStop:
+  const worker = store.worker(workerId)!;
+  const canonicalProject = fs.realpathSync(project);
+  const baseTarget = {
+    worker_id: workerId, generation: 1, pid, process_started_at: processStart,
+    desired_version: worker.desired_version, created_at: worker.created_at,
+    cwd: workerLink, owner_path: canonicalProject, room_path: project
+  };
+  expect(store.requestGenerationStop(baseTarget, OPERATOR, new Date().toISOString(),
+    { reason: "room_down", room_id: room, agent_id: WORKER })).toBe(false);
+  // Restore symlink, then verify created_at and cwd mismatches are still rejected inside the tx.
+  fs.unlinkSync(workerLink);
+  fs.symlinkSync(project, workerLink);
+  expect(store.requestGenerationStop({ ...baseTarget, created_at: "1999-01-01T00:00:00.000Z" }, OPERATOR,
+    new Date().toISOString(), { reason: "room_down", room_id: room, agent_id: WORKER })).toBe(false);
+  expect(store.requestGenerationStop({ ...baseTarget, cwd: project }, OPERATOR,
+    new Date().toISOString(), { reason: "room_down", room_id: room, agent_id: WORKER })).toBe(false);
+  expect(store.worker(workerId)?.desired).toBe("running");
+});
+
+test.skipIf(process.platform === "win32")("portal shutdown refuses unsafe human targets while excluding human_chat observers", async () => {
+  const { dataDir, project, service, room } = setup();
+  const { pid, processStart, child } = await startTestProcess();
+  const host = os.hostname();
+  const actions = new PortalActions(dataDir, new Set(["room.down.preview", "room.down"]), Date.now, undefined, undefined,
+    { agent_id: OPERATOR, process_metadata: {} });
+  cleanup.push(() => actions.close());
+  const commands = new TalkingStickCommands(service);
+
+  // 1. Another active human_guardian with a live local process must never be offered a process stop.
+  service.joinPath({ agent_id: "human:second", context_path: project, process_metadata: {
+    session_kind: "human_guardian", host_id: host, pid, process_started_at: processStart
+  } });
+  service.leaveRoom({ room_id: room, agent_id: WORKER });
+  expect(previewKickStop({ commands }, room, "human:second", OPERATOR, dataDir).method).toBe("none");
+  const guardianPreview = await actions.run("room.down.preview", { request_id: "h1", args: { room_id: room } });
+  expect(guardianPreview).toMatchObject({ status: 409, body: { ok: false, code: "stale_down_attempt" } });
+  expect(service.getRoomDown(room)).toBeNull();
+  expect(child.exitCode).toBeNull();
+
+  // 2. Another human_guardian holding the stick is also refused before any park/wake.
+  const secondTurn = await service.waitForTurn({ room_id: room, agent_id: "human:second", max_wait_ms: 0 });
+  if (secondTurn.status !== "your_turn") throw Error(`Expected your_turn, got ${secondTurn.status}`);
+  const holderPreview = await actions.run("room.down.preview", { request_id: "h2", args: { room_id: room } });
+  expect(holderPreview).toMatchObject({ status: 409, body: { ok: false, code: "stale_down_attempt" } });
+  service.releaseStick({ room_id: room, agent_id: "human:second", lease_id: secondTurn.lease_id,
+    expected_turn_id: secondTurn.turn_id, handoff: { status: "done", next_action: "none" } });
+  // 3. Same-actor operator holding the stick is refused cleanly with 409 (never 500).
+  service.joinPath({ agent_id: OPERATOR, context_path: project });
+  service.leaveRoom({ room_id: room, agent_id: "human:second" });
+  const opTurn = await service.waitForTurn({ room_id: room, agent_id: OPERATOR, max_wait_ms: 0 });
+  if (opTurn.status !== "your_turn") throw Error(`Expected your_turn, got ${opTurn.status}`);
+  const selfHolderPreview = await actions.run("room.down.preview", { request_id: "h3", args: { room_id: room } });
+  expect(selfHolderPreview).toMatchObject({ status: 409, body: { ok: false, code: "stale_down_attempt" } });
+  service.releaseStick({ room_id: room, agent_id: OPERATOR, lease_id: opTurn.lease_id,
+    expected_turn_id: opTurn.turn_id, handoff: { status: "done", next_action: "none" } });
+
+  // 4. human_chat observer stays excluded and allows preview and start.
+  service.joinPath({ agent_id: "human:operator:chat:obs", context_path: project,
+    process_metadata: { session_kind: "human_chat" } });
+  const observerPreview = await actions.run("room.down.preview", { request_id: "h4", args: { room_id: room } });
+  expect(observerPreview).toMatchObject({ status: 200, body: { ok: true, result: { members: [] } } });
+  if (!observerPreview.body.ok) throw Error(observerPreview.body.message);
+  const { confirmation } = observerPreview.body.result as { confirmation: string };
+  expect(await actions.run("room.down", { request_id: "h5", confirmed: true, args: { room_id: room, confirmation } }))
+    .toMatchObject({ status: 200 });
+  await expect.poll(() => service.getRoomDown(room)?.phase, { timeout: 5000 }).toBe("down");
+  expect(service.getRecentRoomEvents({ room_id: room, limit: 20, event_types: ["down_requested"] })).toEqual([]);
+});
+
+test("portal shutdown fails fast on launch lock contention with no leaked paths and succeeds on fresh retry", async () => {
+  const { dataDir, project, service, room } = setup();
+  const actions = new PortalActions(dataDir, new Set(["room.down.preview", "room.down"]), Date.now, undefined, undefined,
+    { agent_id: OPERATOR, process_metadata: {} });
+  cleanup.push(() => actions.close());
+
+  const preview = await actions.run("room.down.preview", { request_id: "lock-p", args: { room_id: room } });
+  expect(preview).toMatchObject({ status: 200 });
+  if (!preview.body.ok) throw Error(preview.body.message);
+  const { confirmation } = preview.body.result as { confirmation: string };
+
+  const canonicalProject = service.getRoomState({ room_id: room, read_only: true }).room.canonical_path;
+  const release = acquireLaunchLock(dataDir, canonicalProject);
+  let released = false;
+  cleanup.push(() => { if (!released) release(); });
+
+  const startedAt = Date.now();
+  const busy = await actions.run("room.down", { request_id: "lock-busy", confirmed: true, args: { room_id: room, confirmation } });
+  const elapsed = Date.now() - startedAt;
+  expect(elapsed).toBeLessThan(1500);
+  expect(busy).toMatchObject({ status: 409, body: { ok: false, code: "target_active" } });
+  if (busy.body.ok) throw Error("Expected lock contention failure");
+  expect(busy.body.message).not.toContain(dataDir);
+  expect(busy.body.message).not.toContain(project);
+  expect(busy.body.message).not.toContain(".lock");
+  expect(service.getRoomDown(room)).toBeNull();
+  expect(service.getRecentRoomEvents({ room_id: room, limit: 10, event_types: ["down_requested"] })).toEqual([]);
+
+  release();
+  released = true;
+  const retry = await actions.run("room.down", { request_id: "lock-retry", confirmed: true, args: { room_id: room, confirmation } });
+  expect(retry).toMatchObject({ status: 200, body: { ok: true, result: { phase: "closing" } } });
+});
+
+test("portal shutdown ignores unrelated starting workers with null pid when a member has no pid", async () => {
+  const { root, dataDir, service, env, room } = setup();
+  const otherDir = path.join(root, "other");
+  fs.mkdirSync(otherDir);
+  const paths = serverPaths(prepareServerRoot(dataDir, env).dir);
+  const store = new ServerStore(paths.database);
+  cleanup.push(() => store.close());
+  const now = new Date().toISOString();
+  store.addWorker({ worker_id: "starting-elsewhere", harness: "claude", cwd: otherDir, env: [],
+    permissions: { harness: "claude", mode: "default" } }, OPERATOR, now);
+  store.recordGeneration({ worker_id: "starting-elsewhere", generation: 1, state: "starting", started_at: now,
+    pid: null, pgid: null, process_started_at: null, session_id: null, delivery_token_hash: null });
+  vi.stubEnv("TT_SERVER_STATE_DIR", env.TT_SERVER_STATE_DIR);
+  cleanup.push(() => { vi.unstubAllEnvs(); });
+
+  const actions = new PortalActions(dataDir, new Set(["room.down.preview"]), Date.now, undefined, undefined,
+    { agent_id: OPERATOR, process_metadata: {} });
+  cleanup.push(() => actions.close());
+  const preview = await actions.run("room.down.preview", { request_id: "null-pid", args: { room_id: room } });
+  expect(preview).toMatchObject({ status: 200, body: { ok: true, result: { members: [{ agent: WORKER, method: "none", worker: null }] } } });
+});
+
+test("PortalShutdown.close bounds wait when an in-flight wake hangs", async () => {
+  const { dataDir, service, room } = setup();
+  const commands = new TalkingStickCommands(service);
+  const shutdown = new PortalShutdown(dataDir, { agent_id: OPERATOR, process_metadata: {} });
+  const preview = shutdown.preview(commands, room);
+  vi.spyOn(commands, "flushWakes").mockImplementation(() => new Promise(() => {}));
+  shutdown.start(commands, room, preview.confirmation);
+
+  const startedAt = Date.now();
+  await shutdown.close(50);
+  expect(Date.now() - startedAt).toBeLessThan(1000);
+});
+
+test.skipIf(process.platform === "win32")("stopRoomMember forwards symlink and creation pins into requestGenerationStop after latest()", async () => {
+  let workerLink = "";
+  let retargetDir = "";
+  const { dataDir, service, room, store, workerId, child } = await setupManagedPortalRoom(ctx => {
+    workerLink = path.join(ctx.root, "worker-tx-link");
+    retargetDir = path.join(ctx.root, "tx-retarget");
+    fs.mkdirSync(retargetDir);
+    fs.symlinkSync(ctx.project, workerLink);
+    return workerLink;
+  });
+  const actions = new PortalActions(dataDir, new Set(["room.down.preview", "room.down"]), Date.now, undefined, undefined,
+    { agent_id: OPERATOR, process_metadata: {} });
+  cleanup.push(() => actions.close());
+
+  const preview = await actions.run("room.down.preview", { request_id: "tx-p", args: { room_id: room } });
+  if (!preview.body.ok) throw Error(preview.body.message);
+  const { confirmation } = preview.body.result as { confirmation: string };
+  expect(await actions.run("room.down", { request_id: "tx-s", confirmed: true, args: { room_id: room, confirmation } }))
+    .toMatchObject({ status: 200 });
+  const started = service.getRoomDown(room)!;
+  await actions.close();
+
+  service.parkRoomDown({ room_id: room, agent_id: WORKER, attempt_id: started.attempt_id,
+    report: { git_state: "clean", unpushed: [] } });
+  const stopping = service.prepareRoomDownStops(room, OPERATOR, started.attempt_id, []);
+  const member = stopping.members[0];
+
+  // Retarget the symlink AFTER prepareKickStop's latest() passes and right BEFORE requestGenerationStop's write tx.
+  const commands = new TalkingStickCommands(service);
+  const origWithPeers = commands.withKickProcessPeers.bind(commands);
+  vi.spyOn(commands, "withKickProcessPeers").mockImplementationOnce((host, pid, startedAt, roomId, agentId, fn) => {
+    fs.unlinkSync(workerLink);
+    fs.symlinkSync(retargetDir, workerLink);
+    return origWithPeers(host, pid, startedAt, roomId, agentId, fn);
+  });
+
+  const retargetResult = await stopRoomMember({ commands }, room, WORKER, OPERATOR,
+    member.identity!, member.server_address, started.attempt_id, dataDir, member.identity!.stop_fence!);
+  expect(retargetResult.status).toBe("unverified");
+  expect(store.worker(workerId)?.desired).toBe("running");
+
+  // Restore symlink, then mutate created_at in that same post-latest() gap before the write tx.
+  fs.unlinkSync(workerLink);
+  fs.symlinkSync(service.getRoomState({ room_id: room, read_only: true }).room.canonical_path, workerLink);
+  vi.spyOn(commands, "withKickProcessPeers").mockImplementationOnce((host, pid, startedAt, roomId, agentId, fn) => {
+    store.db.prepare("UPDATE workers SET created_at = '1999-01-01T00:00:00.000Z' WHERE worker_id = ?").run(workerId);
+    return origWithPeers(host, pid, startedAt, roomId, agentId, fn);
+  });
+
+  const createdResult = await stopRoomMember({ commands }, room, WORKER, OPERATOR,
+    member.identity!, member.server_address, started.attempt_id, dataDir, member.identity!.stop_fence!);
+  expect(createdResult.status).toBe("unverified");
+  expect(store.worker(workerId)?.desired).toBe("running");
+  expect(child.exitCode).toBeNull();
+});
+
+test("PortalShutdown.start rejects room state drift between prepare() and startRoomDown write transaction", async () => {
+  const { dataDir, service, room } = setup();
+  const commands = new TalkingStickCommands(service);
+  const shutdown = new PortalShutdown(dataDir, { agent_id: OPERATOR, process_metadata: {} });
+  cleanup.push(() => shutdown.close());
+
+  const preview = shutdown.preview(commands, room);
+  const origStart = commands.startRoomDown.bind(commands);
+  // Mutate the room's stick ownership AFTER prepare() confirms the preview and
+  // BEFORE startRoomDown's write tx, keeping the exact same member/fence set.
+  let raced = false;
+  vi.spyOn(commands, "startRoomDown").mockImplementationOnce(input => {
+    raced = true;
+    service.db.prepare("UPDATE path_rooms SET owner = ?, turn_id = turn_id + 1, lease_id = 'race-lease' WHERE room_id = ?")
+      .run(WORKER, room);
+    return origStart(input);
+  });
+
+  expect(() => shutdown.start(commands, room, preview.confirmation))
+    .toThrow(expect.objectContaining({ code: "stale_down_attempt" }));
+  expect(raced).toBe(true);
+  expect(service.getRoomDown(room)).toBeNull();
+  expect(service.getRecentRoomEvents({ room_id: room, limit: 10, event_types: ["down_requested"] })).toEqual([]);
+});
+
+test("finishRoomDown stops claiming remaining members immediately when aborted during stopping", async () => {
+  const { dataDir, project, service, room } = setup();
+  const second = "codex:second-member";
+  service.joinPath({ agent_id: second, context_path: project });
+  const closing = service.startRoomDown({ room_id: room, agent_id: OPERATOR, timeout_ms: 0 });
+  const stopping = service.prepareRoomDownStops(room, OPERATOR, closing.attempt_id, []);
+  expect(stopping.phase).toBe("stopping");
+  expect(stopping.members).toHaveLength(2);
+
+  const commands = new TalkingStickCommands(service);
+  const roomState = commands.getRoomState({ room_id: room, read_only: true }).room;
+  const abort = new AbortController();
+  const origRecord = commands.recordRoomDownStop.bind(commands);
+  vi.spyOn(commands, "recordRoomDownStop").mockImplementation((...args) => {
+    origRecord(...args);
+    abort.abort();
+  });
+
+  const partial = await finishRoomDown({ commands }, roomState, OPERATOR, stopping, undefined, undefined, {
+    dataDir, signal: abort.signal
+  });
+  expect(partial.phase).toBe("stopping");
+  const latest = service.getRoomDown(room)!;
+  expect(latest.phase).toBe("stopping");
+  const settled = latest.members.filter(m => m.stop_status !== "pending");
+  const untouched = latest.members.filter(m => m.stop_status === "pending");
+  expect(settled).toHaveLength(1);
+  expect(untouched).toHaveLength(1);
+  expect(untouched[0].stop_owner).toBeNull();
 });

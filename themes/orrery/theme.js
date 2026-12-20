@@ -1759,6 +1759,7 @@
 
   var DESTRUCTIVE_MENU_ACTIONS = {
     "room.delete": true,
+    "room.down": true,
     "room.close": true,
     "room.archive": true,
     "worker.remove": true,
@@ -4632,6 +4633,77 @@
     managementNotice.hidden = !ui.managementNotice || Boolean(ui.manage);
   }
 
+  function roomStopItems(room, view) {
+    var status = room.shutdown;
+    if (!room.shutdown_allowed) return [];
+    if (status) {
+      if (status.phase !== "closing" || !catalogueEntry("room.down.cancel")?.confirm) return [];
+      return [{ action: "room.down.cancel", args: { room_id: room.id, attempt: status.attempt },
+        enabled: true, label: "Cancel stop", effect: "Keep room open", note: "Cancel before workers begin stopping." }];
+    }
+    if (!actionAvailable("room.down.preview") || !catalogueEntry("room.down")?.confirm) return [];
+    var preview = view && view.stopPreview;
+    if (preview && (str(view.confirm).startsWith("room.down|") || str(view.retry?.key).startsWith("room.down|"))) {
+      return [{ action: "room.down", args: { room_id: room.id, confirmation: preview.confirmation },
+        enabled: true, label: "Stop room", effect: "Stop " + room.name, note: view.note }];
+    }
+    return [{ action: "room.down.preview", args: { room_id: room.id }, enabled: !view?.checkingStop,
+      label: view?.checkingStop ? "Checking…" : "Stop room" }];
+  }
+
+  function previewRoomStop(room, key, view) {
+    if (view.checkingStop) return;
+    var menu = ui.manage;
+    view.checkingStop = true;
+    view.note = "";
+    renderManagement();
+    Promise.resolve(Portal.act("room.down.preview", { room_id: room.id })).catch(function () {
+      return null;
+    }).then(function (reply) {
+      view.checkingStop = false;
+      if (ui.manage !== menu || ui.managementViews.get(key) !== view || view.confirm || view.pending || view.retry) return;
+      var current = roomById(room.id);
+      var p = reply && reply.ok && reply.result;
+      if (!current?.shutdown_allowed || current.shutdown || p?.room_id !== room.id ||
+          !p.confirmation || !Array.isArray(p.members) || !Array.isArray(p.unmatched)) {
+        view.note = reply?.message || "Stop unavailable. Check the room and try again.";
+        renderManagement();
+        return;
+      }
+      var lines = ["Wait up to " + Math.ceil(p.timeout_ms / 60000) + " min for check-ins. Stop verified workers and sessions. Keep files and history."];
+      if (p.owner) lines.push("Stick · " + p.owner);
+      if (p.reserved) lines.push("Reservation released · " + p.reserved);
+      if (!p.members.length) lines.push("No members to stop.");
+      p.members.forEach(function (m) {
+        lines.push(m.agent + " · " + (m.worker || (m.method === "none" ? "manual check" : m.method)));
+      });
+      if (p.unmatched.length) lines.push("Left running if active · " + p.unmatched.join(", "));
+      view.stopPreview = p;
+      view.note = lines.join("\n");
+      view.confirm = "room.down|" + JSON.stringify({ room_id: room.id, confirmation: p.confirmation });
+      renderManagement();
+      // Keep an extra Enter from accepting the destructive choice.
+      focusKey("manage:" + key + ":cancel");
+    });
+  }
+
+  function renderRoomStop(room) {
+    var status = room.shutdown;
+    if (!status) return;
+    var block = el("div", "room-stop-progress");
+    block.setAttribute("role", "status");
+    var collecting = status.phase === "closing";
+    var done = status.phase === "down";
+    block.appendChild(el("strong", "", collecting ? "Collecting check-ins" : done ? "Room down" : "Stopping"));
+    list(status.members).forEach(function (member) {
+      var outcome = collecting ? member.park : member.stop;
+      block.appendChild(el("div", "", member.agent + " · " + str(outcome).replace(/_/g, " ")));
+    });
+    if (!done) block.appendChild(el("div", "reach", "If interrupted, inspect with tt down --print in the room folder, then run tt down to continue."));
+    managementBox.appendChild(block);
+  }
+
+
   function managementItems(target) {
     if (target.kind === "keeper") {
       var keeper = data.keepers.get(target.id);
@@ -4641,7 +4713,11 @@
     }
     var room = roomById(target.room);
     if (!room) return [];
-    if (target.kind === "room") return list(room.management_menu);
+    if (target.kind === "room") {
+      var stops = roomStopItems(room, ui.managementViews.get(managementKey(target)));
+      if (stops[0]?.action === "room.down") return stops;
+      return stops.concat(list(room.management_menu));
+    }
     var objects = target.kind === "member" ? room.agents : room.management_workers;
     return list(list(objects).find(function (entry) { return entry.id === target.id; })?.menu);
   }
@@ -4688,6 +4764,7 @@
     var target = ui.manage.target;
     var key = managementKey(target);
     var items = managementItems(target);
+    var stopReview = items[0]?.action === "room.down";
     var remedyCmd = managementRemedy(target);
     var targetRoom = target.room ? roomById(target.room) : null;
     var room = target.kind === "room" && (items.length || target.sheet) ? targetRoom : null;
@@ -4709,6 +4786,10 @@
     if (!ui.managementViews.has(key)) ui.managementViews.set(key, {});
     // Route keeper.unassign menu items through the same fenced Move preview instead of direct dispatch.
     ui.managementViews.get(key).intercept = function (item) {
+      if (item?.action === "room.down.preview") {
+        if (room && ui.manage && managementKey(ui.manage.target) === key) previewRoomStop(room, key, ui.managementViews.get(key));
+        return true;
+      }
       if (item && item.action === "keeper.unassign" && item.args && typeof item.args.room_id === "string") {
         var expectedAlias = typeof item.args.alias === "string" && item.args.alias ? item.args.alias : null;
         openMovePreview(item.args.room_id, null, ui.manage ? (ui.manage.focusKey || ui.manage.opener) : null, null, {
@@ -4801,12 +4882,17 @@
         keptNormal.forEach(function (node) { actions.appendChild(node); });
         if (keptNormal.length) primaryRows.push(actions);
         destructiveGroup = el("div", "management-actions is-destructive-group");
+        if (stopReview) {
+          destructiveGroup.classList.add("room-stop-review");
+          trailingNodes.reverse().forEach(function (node) { destructiveGroup.appendChild(node); });
+        }
         destructiveNodes.forEach(function (node) { destructiveGroup.appendChild(node); });
-        trailingNodes.forEach(function (node) { destructiveGroup.appendChild(node); });
+        if (!stopReview) trailingNodes.forEach(function (node) { destructiveGroup.appendChild(node); });
       } else {
         primaryRows.push(actions);
       }
     }
+    if (room) renderRoomStop(room);
     primaryRows.forEach(function (node) { managementBox.appendChild(node); });
     if (remedyCmd) {
       var copyBtn = el("button", "pill-btn", "Copy CLI command");
@@ -4855,7 +4941,7 @@
       });
       managementBox.appendChild(members);
     }
-    if (room) {
+    if (room && !stopReview) {
       managementBox.appendChild(keeperControls(room));
       if (viewport().w >= 900) list(room.management_workers).forEach(function (worker) {
         if (!list(worker.menu).length) return;
@@ -18018,6 +18104,13 @@
       }
     }
 
+    if (room.shutdown?.phase === "closing" || room.shutdown?.phase === "stopping") {
+      var progress = room.shutdown;
+      var count = list(progress.members).filter(function (m) { return m.park === "parked"; }).length;
+      var progressNode = el("span", "reach", progress.phase === "closing"
+        ? " · Checking in " + count + "/" + progress.members.length : " · Stopping");
+      desiredSub.push(progressNode);
+    }
     if (roomState(room) === "down") {
       var offered = list(room.management_menu).some(function (item) {
         return item && item.action === "room.reopen" && item.enabled === true;

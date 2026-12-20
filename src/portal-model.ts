@@ -1,3 +1,4 @@
+import { shutdownStatus } from "./portal/room-shutdown.js";
 import { MAX_MESSAGE_BODY_BYTES, MESSAGE_BODY_BYTE_WARNING } from "./message-limits.js";
 import { workerRemovalFingerprint, workerStartFingerprint } from "./portal/worker-removal.js";
 import { DOWN_ROOM_WORKER_REASON, downRoomRecoveryCommand } from "./server/down-room-recovery.js";
@@ -646,7 +647,8 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
     const [message] = service.getRecentRoomEvents({ room_id: room.room_id, limit: 1, event_types: ["message_sent"] });
     const [activity] = service.getRecentRoomEvents({ room_id: room.room_id, limit: 1 });
     // The confirmation is for this shutdown; another one after it is a different question.
-    const downAttempt = room.lifecycle === "down" ? service.getRoomDown(room.room_id)?.attempt_id ?? null : null;
+    const progress = room.lifecycle ? service.getRoomDown(room.room_id) : null;
+    const downAttempt = progress?.phase === "down" ? progress.attempt_id : null;
     const state = read.move === "moving" ? "moving" : room.state === "closed" || room.lifecycle === "down" ? "down" : "open";
     const roles = buildPortalRoomRoles(service, room.room_id, room.canonical_path, read.members, service.getDataDir());
     const declarationPath = path.join(room.canonical_path, ROOM_DECLARATION_FILE);
@@ -670,6 +672,8 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
       stick_holder: room.owner, agents: agentsWithMenus, roles, goals, blockers,
       menu: inviteMenu(read, read.move, server, availability, resolve),
       // A room that was shut down is opened again from here. It starts nobody.
+      shutdown: progress ? shutdownStatus(progress) : null,
+      shutdown_allowed: !read.move && room.state !== "closed" && !room.archived_at,
       management_menu: [...(room.lifecycle === "down" && !read.move && downAttempt ? [menuItem("room.reopen",
         { room_id: room.room_id, attempt: downAttempt }, "Reopen room",
         null, `Reopen ${name}`, "The room opens again. No members are started: add or resume them afterwards.")] : []),

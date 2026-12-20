@@ -2688,3 +2688,35 @@ test("models.batch_preview and models.batch_status skip synchronous syncNow and 
   expect(statusRes.status).toBe(200);
   expect(syncSpy).not.toHaveBeenCalled();
 });
+
+test("portal shutdown from Orrery requires confirmation, survives a new portal and cancels without replay", async () => {
+  const { service, dataDir, makeRoomDir } = makeFixture();
+  const { room_id } = service.joinPath({ context_path: makeRoomDir("room-stop"), agent_id: "claude:fixture" });
+  const start = () => startServer(dataDir, { theme: resolveBuiltinThemeByName("orrery") });
+  const post = async (portal: PortalServerHandle, name: string, args = {}, confirmed = false) => {
+    const reply = await rawRequest(portal.port, {
+      method: "POST", path: "/api/v1/actions/" + name,
+      headers: { Host: portal.host, Origin: portal.url, "X-Portal-Token": portal.token, "Content-Type": "application/json" },
+      body: JSON.stringify({ request_id: "req." + Math.random(), args: { room_id, ...args }, ...(confirmed ? { confirmed } : {}) })
+    });
+    return { status: reply.status, ...JSON.parse(reply.body) };
+  };
+  const first = await start();
+  const preview = await post(first, "room.down.preview");
+  expect(preview).toMatchObject({ status: 200, ok: true });
+  const { confirmation } = preview.result;
+  expect(await post(first, "room.down", { confirmation })).toMatchObject({ status: 409, code: "confirmation_required" });
+  const started = await post(first, "room.down", { confirmation }, true);
+  expect(started).toMatchObject({ status: 200, result: { phase: "closing" } });
+  const { attempt } = started.result;
+  await first.close();
+  const next = await start();
+  const snapshot = await rawRequest(next.port, { path: "/api/v1/snapshot",
+    headers: { Host: next.host, "X-Portal-Token": next.token } });
+  expect(JSON.parse(snapshot.body).rooms).toContainEqual(expect.objectContaining({
+    id: room_id, shutdown: expect.objectContaining({ phase: "closing", attempt })
+  }));
+  expect(await post(next, "room.down", { confirmation }, true)).toMatchObject({ status: 409 });
+  expect(await post(next, "room.down.cancel", { attempt }, true)).toMatchObject({ status: 200, result: { phase: "cancelled" } });
+  expect(service.getRoomDown(room_id)?.phase).toBe("cancelled");
+});
