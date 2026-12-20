@@ -1977,3 +1977,78 @@ test("portal shutdown uses the selected profile and never stops unmatched worker
   ] }));
   expect(store.worker("unattached")?.desired).toBe("running");
 });
+
+test("keeper_menu advisory model_choices use fresh same-harness catalogs with sanitized labels, stable IDs only, and zero worker metadata", () => {
+  const { dataDir, service, makeRoomFolder } = fixture();
+  const store = new ServerStore(serverPaths(prepareServerRoot(dataDir).dir).database);
+  cleanup.push(() => store.close());
+  const room = makeRoomFolder("room-cat");
+
+  // Fresh running Claude worker with control chars in label + one invalid model ID (leading '-').
+  store.addWorker({ worker_id: "w-claude-fresh", harness: "claude", cwd: room, permissions: { harness: "claude", mode: "default" }, env: [] }, OPERATOR, AT);
+  store.recordGeneration({ worker_id: "w-claude-fresh", generation: 1, pid: 301, process_started_at: AT, pgid: 301, session_id: "claude-f1", state: "idle", started_at: AT });
+  store.updateWorkerModelCatalog("w-claude-fresh", {
+    models: [
+      { id: "claude-opus-4-6", label: "Opus\u0007 4.6\u202e" },
+      { id: "-bad-flag", label: "Flag" },
+      { id: "has space", label: "Spaced" },
+      { id: "claude-sonnet-4-6", label: "Sonnet 4.6" }
+    ],
+    default_model: "claude-sonnet-4-6",
+    account_binding: "secret-acct-hash",
+    refresh_status: "fresh",
+    fetched_at: AT
+  });
+
+  // Stale running Claude worker AND unstarted Claude worker must NOT contribute advisory choices!
+  store.addWorker({ worker_id: "w-claude-stale", harness: "claude", cwd: room, permissions: { harness: "claude", mode: "default" }, env: [] }, OPERATOR, AT);
+  store.recordGeneration({ worker_id: "w-claude-stale", generation: 1, pid: 302, process_started_at: AT, pgid: 302, session_id: "claude-s1", state: "idle", started_at: AT });
+  store.updateWorkerModelCatalog("w-claude-stale", {
+    models: [{ id: "claude-stale-only", label: "Stale" }],
+    default_model: "claude-stale-only",
+    refresh_status: "stale",
+    fetched_at: AT
+  });
+  store.addWorker({ worker_id: "w-claude-offline", harness: "claude", cwd: room, permissions: { harness: "claude", mode: "default" }, env: [] }, OPERATOR, AT);
+  store.updateWorkerModelCatalog("w-claude-offline", {
+    models: [{ id: "claude-offline-only", label: "Offline" }],
+    default_model: "claude-offline-only",
+    refresh_status: "fresh",
+    fetched_at: AT
+  });
+
+  // Fresh running Codex worker contributes ONLY to codex choices (not claude!).
+  store.addWorker({ worker_id: "w-codex-fresh", harness: "codex", cwd: room, permissions: { harness: "codex", sandbox: "workspace-write", approval: "on-request" }, env: [] }, OPERATOR, AT);
+  store.recordGeneration({ worker_id: "w-codex-fresh", generation: 1, pid: 303, process_started_at: AT, pgid: 303, session_id: "codex-f1", state: "idle", started_at: AT });
+  store.updateWorkerModelCatalog("w-codex-fresh", {
+    models: [{ id: "gpt-5.3-codex", label: "GPT-5.3 Codex" }],
+    default_model: "gpt-5.3-codex",
+    account_binding: "codex-acct-secret",
+    refresh_status: "fresh",
+    fetched_at: AT
+  });
+
+  const workers = readServerWorkers(store.db);
+  // P04: inject raw control/bidi chars after readServerWorkers so advisoryStartModels' own catalogLabel sanitization is pinned!
+  const freshClaude = workers.find(w => w.worker_id === "w-claude-fresh")!;
+  freshClaude.model!.choices[0]!.label = "Raw\u0007\u202eOpus 4.6";
+  const snap = buildPortalSnapshot(service, { kind: "ready", daemon: "running", workers }, OPERATOR, new Date(AT));
+  const startMenu = snap.keeper_menu.find(entry => entry.action === "keeper.start")!;
+  const claudeChoice = startMenu.choices.find(c => c.args.harness === "claude")!;
+  const codexChoice = startMenu.choices.find(c => c.args.harness === "codex")!;
+
+  expect(claudeChoice.model_choices).toEqual([
+    { id: "claude-opus-4-6", label: "Raw  Opus 4.6" },
+    { id: "claude-sonnet-4-6", label: "Sonnet 4.6" }
+  ]);
+  expect(codexChoice.model_choices).toEqual([
+    { id: "gpt-5.3-codex", label: "GPT-5.3 Codex" }
+  ]);
+  // Verify zero worker metadata or account bindings leaked into keeper_menu!
+  const serialized = JSON.stringify(startMenu);
+  expect(serialized).not.toContain("w-claude-fresh");
+  expect(serialized).not.toContain("secret-acct-hash");
+  expect(serialized).not.toContain("codex-acct-secret");
+  expect(serialized).not.toContain("claude-stale-only");
+  expect(serialized).not.toContain("claude-offline-only");
+});

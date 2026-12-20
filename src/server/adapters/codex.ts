@@ -331,8 +331,16 @@ class CodexHandle implements WorkerHandle {
       capabilities: { experimentalApi: true } }, timeout);
     await this.rpc.send({ method: "initialized", params: {} });
     if (this.keeperSession) {
-      this.thread = await this.keeperSession.open();
+      const opened = await this.keeperSession.open();
+      this.thread = opened.threadId;
+      this.threadModel = opened.threadModel;
       this.emit({ type: "session", session_id: this.thread });
+      this.emit({
+        type: "model",
+        thread_model: opened.threadModel,
+        thread_model_source: opened.threadModelSource,
+        thread_effort: opened.threadEffort
+      });
       this.initialized = true;
       return;
     }

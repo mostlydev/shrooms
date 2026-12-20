@@ -42,9 +42,9 @@ Use `rooms room archive <room>` (also `rooms archive <room>`) to close a room an
 rooms keeper inbox --json [--timeout 30]          # this registered session's unacknowledged deliveries
 rooms keeper list --json                         # every registered inbox: reachable, last ack, rooms and sets it keeps
 rooms keeper open <alias> [--harness claude|codex] [--print] # operator shell only (refused in agent sessions unless --print): open a desktop keeper session
-rooms keeper start <alias> --harness codex # operator, macOS only. Private read-only profile
-rooms keeper sign-in <alias> # operator terminal only. Then repeat the Codex start command
-rooms keeper start <alias> [--restricted|--full] [--no-remote] # operator shell only: start a Claude keeper on the rooms server; it registers itself
+rooms keeper start <alias> --harness codex [--model <id>] # operator, macOS only. Private read-only profile
+rooms keeper sign-in <alias> # operator terminal only. Then repeat the Codex start command (omitting --model preserves the stored choice)
+rooms keeper start <alias> [--model <id>] [--restricted|--full] [--no-remote] # operator shell only: start a Claude keeper on the rooms server; it registers itself
 rooms keeper stop <alias> | restart <alias>      # operator shell only: stop a server-run keeper and remove its inbox, or restart it in the same session
 rooms keeper rename <alias> <new-alias>          # operator shell only: rename a keeper; its rooms, sets and conversation carry over
 rooms keeper register <alias>                    # register this session's native inbox outside rooms

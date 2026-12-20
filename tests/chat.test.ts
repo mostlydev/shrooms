@@ -4446,14 +4446,20 @@ describe("/keeper list and the /keeper set picker", () => {
       await until(() => state.out.includes("The rooms server is not running"));
       expect(state.out).toContain("rooms keeper open <name>");
       input.write("/keeper start lead --everything\r");
-      await until(() => state.out.includes("Usage: /keeper start <alias> [--harness claude|codex] [--restricted|--full] [--no-remote]"));
+      await until(() => state.out.includes("Usage: /keeper start <alias> [--harness claude|codex] [--model <id>] [--restricted|--full] [--no-remote]"));
 
       new ServerStore(paths.database).close();
       fs.writeFileSync(paths.lock, JSON.stringify({ pid: process.pid, process_started_at: getCurrentProcessStartedAt() }));
       process.env.PATH = [bin, "/usr/bin", "/bin"].join(path.delimiter);
-      input.write("/keeper start lead\r");
-      await until(() => state.out.includes("Keeper lead is starting on the server."));
+      input.write("/keeper start lead --model -bad\r");
+      await until(() => state.out.includes("Model ID must be a single non-empty token"));
+      input.write("/keeper start lead --model\r");
+      await until(() => state.out.includes("Usage: /keeper start <alias> [--harness claude|codex] [--model <id>]"));
+      input.write("/keeper start lead --model claude-opus-4-6\r");
+      await until(() => state.out.includes("Keeper lead is starting on the server · configured model claude-opus-4-6."));
       expect(state.out).toContain("Then /keeper set lead gives it this room.");
+      input.write("/keeper start lead --model claude-sonnet-4-6\r");
+      await until(() => state.out.includes("already has configured model claude-opus-4-6"));
       input.write("/keeper list\r");
       await until(() => state.out.includes("lead · not registered yet · server-run · starting · restricted · Remote Control pending"));
       input.write("/keeper restart lead\r");
@@ -4462,7 +4468,7 @@ describe("/keeper list and the /keeper set picker", () => {
       await until(() => state.out.includes("Keeper lead is stopping."));
       input.write("/keeper start private --harness codex --full\r");
       await until(() => state.out.includes("Codex keepers do not support full access"));
-      input.write("/keeper start private --harness codex\r");
+      input.write("/keeper start private --harness codex --model gpt-5.3-codex\r");
       await until(() => state.out.includes(process.platform === "darwin" ? "rooms keeper sign-in private" : "isolation requires macOS"));
       input.write("/keeper stop lead-other\r");
       await until(() => state.out.includes("The server runs no keeper named lead-other"));
