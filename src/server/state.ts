@@ -2,10 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { openSqlite, type SqliteDatabase } from "../sqlite.js";
+import { ProtocolError } from "../errors.js";
 import { withImmediateTransaction } from "../db.js";
 import { hasSharedGeneration, sharingGenerations } from "./membership-gc.js";
 import { censusServerHistory, emptyServerHistoryCounts, HISTORY_PRUNE_BATCH, pruneServerHistoryBatch, RECENT_APPROVALS_SHOWN, addHistoryCount, type ServerHistoryPruneResult, type ServerHistoryTable, emptyServerHistoryResult } from "./history.js";
-import type { InputMode, InputOutcome, InterruptOutcome, TurnErrorInfo, TurnErrorKind, TurnPhase, WorkerModelCatalog, WorkerSpec } from "./adapter.js";
+import type { Harness, InputMode, InputOutcome, InterruptOutcome, TurnErrorInfo, TurnErrorKind, TurnPhase, WorkerModelCatalog, WorkerSpec } from "./adapter.js";
 
 export type SanitizedTurnError = TurnErrorInfo & { at: string };
 export type TurnOutcome = "success" | "error" | "interrupted";
@@ -54,6 +55,20 @@ export function parseTurnErrorInfo(raw: unknown): SanitizedTurnError | null {
 export function parseTurnOutcome(raw: unknown): TurnOutcome | null {
   return raw === "success" || raw === "error" || raw === "interrupted" ? raw : null;
 }
+
+export type KeeperRemoteLiveState = "on" | "off" | "refused" | "uncertain" | "unsupported";
+
+export function harnessSupportsKeeperRemoteControl(harness: Harness): boolean {
+  return harness === "claude";
+}
+
+export type KeeperRemoteRecord =
+  | { state: "on"; remote_session_id: string; remote_url: string; version?: number }
+  | { state: "off"; clear_session?: boolean; version?: number }
+  | { state: "refused" | "uncertain" | "unsupported"; remote_error: string; version?: number }
+  | { remote_session_id: string; remote_url: string }
+  | { remote_error: string }
+  | null;
 
 export type ModelChangeMode = "next_turn" | "restart_same_session" | "restart_fresh";
 export type ModelChangeStatus = "queued" | "applying" | "applied" | "failed";
@@ -195,6 +210,10 @@ export interface KeeperSessionRow {
   remote_title: string | null;
   /** A name the harness would not take, so it is not asked again for the same process. */
   remote_title_tried: string | null;
+  /** Last confirmed live outcome for remote control on this generation. */
+  remote_state: KeeperRemoteLiveState | null;
+  /** Worker desired_version that remote_state answered, or null for pre-toggle startup rows. */
+  remote_version: number | null;
 }
 
 /** A sibling generation the room already found eligible to stop, fenced by identity and desired version. */
@@ -585,6 +604,11 @@ const MIGRATIONS: Array<{ id: number; up: string }> = [{
   id: 20,
   up: `ALTER TABLE generations ADD COLUMN last_turn_outcome TEXT;
   ALTER TABLE generations ADD COLUMN last_turn_error_json TEXT;`
+}, {
+  // Separates confirmed live remote-control state and reconciled desired_version from desired spec.
+  id: 21,
+  up: `ALTER TABLE keeper_sessions ADD COLUMN remote_state TEXT;
+  ALTER TABLE keeper_sessions ADD COLUMN remote_version INTEGER;`
 }];
 
 export function serverDatabasePath(dataDir: string): string {
@@ -686,22 +710,128 @@ export class ServerStore {
     return this.db.prepare<[], KeeperSessionRow>("SELECT * FROM keeper_sessions ORDER BY alias").all();
   }
 
-  /** Records what became of turning remote access on; an error keeps the last known entry for the next reattach. */
+  /** Records what became of a remote-control request; failures and uncertainty never erase a prior entry or prove disable. */
   recordKeeperRemote(workerId: string, alias: string, generation: number, at: string,
-    remote: { remote_session_id: string; remote_url: string } | { remote_error: string } | null): void {
+    remote: KeeperRemoteRecord): void {
     // Each new process may be asked once more for a name the last one would not take.
     this.db.prepare(`INSERT INTO keeper_sessions (worker_id, alias, generation, updated_at) VALUES (?, ?, ?, ?)
       ON CONFLICT(worker_id) DO UPDATE SET alias = excluded.alias, generation = excluded.generation, updated_at = excluded.updated_at,
         remote_title_tried = NULL`)
       .run(workerId, alias, generation, at);
     if (remote === null) {
-      this.db.prepare("UPDATE keeper_sessions SET remote_session_id = NULL, remote_url = NULL, remote_error = NULL WHERE worker_id = ?").run(workerId);
+      this.db.prepare(`UPDATE keeper_sessions
+        SET remote_session_id = NULL, remote_url = NULL, remote_error = NULL, remote_state = 'off', remote_version = NULL
+        WHERE worker_id = ?`).run(workerId);
+    } else if ("state" in remote) {
+      const version = remote.version ?? null;
+      if (remote.state === "on") {
+        this.db.prepare(`UPDATE keeper_sessions
+          SET remote_session_id = ?, remote_url = ?, remote_error = NULL, remote_state = 'on', remote_version = ?
+          WHERE worker_id = ?`).run(remote.remote_session_id, remote.remote_url, version, workerId);
+      } else if (remote.state === "off") {
+        if (remote.clear_session) {
+          this.db.prepare(`UPDATE keeper_sessions
+            SET remote_session_id = NULL, remote_url = NULL, remote_error = NULL, remote_state = 'off', remote_version = ?
+            WHERE worker_id = ?`).run(version, workerId);
+        } else {
+          this.db.prepare(`UPDATE keeper_sessions
+            SET remote_url = NULL, remote_error = NULL, remote_state = 'off', remote_version = ?
+            WHERE worker_id = ?`).run(version, workerId);
+        }
+      } else {
+        this.db.prepare(`UPDATE keeper_sessions
+          SET remote_error = ?, remote_state = ?, remote_version = ?
+          WHERE worker_id = ?`).run(remote.remote_error, remote.state, version, workerId);
+      }
     } else if ("remote_error" in remote) {
-      this.db.prepare("UPDATE keeper_sessions SET remote_error = ? WHERE worker_id = ?").run(remote.remote_error, workerId);
+      const inferred: KeeperRemoteLiveState = remote.remote_error === "unsupported" ? "unsupported"
+        : remote.remote_error === "uncertain" ? "uncertain" : "refused";
+      this.db.prepare("UPDATE keeper_sessions SET remote_error = ?, remote_state = ?, remote_version = NULL WHERE worker_id = ?")
+        .run(remote.remote_error, inferred, workerId);
     } else {
-      this.db.prepare("UPDATE keeper_sessions SET remote_session_id = ?, remote_url = ?, remote_error = NULL WHERE worker_id = ?")
-        .run(remote.remote_session_id, remote.remote_url, workerId);
+      this.db.prepare(`UPDATE keeper_sessions
+        SET remote_session_id = ?, remote_url = ?, remote_error = NULL, remote_state = 'on', remote_version = NULL
+        WHERE worker_id = ?`).run(remote.remote_session_id, remote.remote_url, workerId);
     }
+  }
+
+  /**
+   * Requests a live remote-control change for an exact running server-run keeper.
+   * Updates only desired state (`spec.keeper.remote_control`) and bumps `desired_version`;
+   * live confirmation happens in the daemon and is recorded separately in `keeper_sessions`.
+   */
+  setKeeperRemoteControl(input: {
+    worker_id: string;
+    alias: string;
+    generation: number;
+    session_id: string;
+    expected_version: number;
+    enabled: boolean;
+    actor: string;
+    at: string;
+  }): WorkerRow {
+    const worker = this.worker(input.worker_id);
+    if (!worker) throw new ProtocolError("unknown_target", "No server-run keeper matches that target.");
+    let spec: WorkerSpec;
+    try { spec = JSON.parse(worker.spec_json) as WorkerSpec; }
+    catch { throw new ProtocolError("unknown_target", "Keeper configuration could not be read."); }
+    if (!spec.keeper) throw new ProtocolError("unknown_target", "Remote control toggle is only available for server-run keepers.");
+    if (spec.keeper.alias !== input.alias) {
+      throw new ProtocolError("keeper_changed", "This keeper was renamed or replaced. Refresh and try again.");
+    }
+    if (!harnessSupportsKeeperRemoteControl(spec.harness)) {
+      throw new ProtocolError("unsupported", `Remote control is not supported for ${spec.harness} keepers.`);
+    }
+    if (worker.desired !== "running" || worker.hold_reason || worker.restart_next) {
+      throw new ProtocolError("target_active", `Keeper ${input.alias} is not running right now. Refresh and try again.`);
+    }
+    if (worker.desired_version !== input.expected_version) {
+      throw new ProtocolError("target_active", `Keeper ${input.alias} changed. Refresh and try again.`);
+    }
+    const gen = this.latestGeneration(input.worker_id);
+    if (!gen || gen.ended_at !== null || gen.generation !== input.generation ||
+        !gen.session_id || gen.session_id !== input.session_id) {
+      throw new ProtocolError("target_active", `Keeper ${input.alias} restarted or changed sessions. Refresh and try again.`);
+    }
+    if (gen.state === "starting") {
+      throw new ProtocolError("target_active", `Keeper ${input.alias} is still starting. Wait for it to finish starting.`);
+    }
+    const session = this.keeperSession(input.worker_id);
+    if (!session || session.generation !== gen.generation) {
+      throw new ProtocolError("target_active", `Keeper ${input.alias} is still initializing remote control. Wait a moment and try again.`);
+    }
+    if (session.remote_version !== null && session.remote_version !== worker.desired_version) {
+      throw new ProtocolError("target_active", `A remote control change is already in progress for ${input.alias}.`);
+    }
+    const liveState: KeeperRemoteLiveState | null = session.remote_state
+      ?? (session.remote_error === "unsupported" ? "unsupported"
+        : session.remote_error === "uncertain" ? "uncertain"
+          : session.remote_error ? "refused"
+            : session.remote_url ? "on"
+              : !spec.keeper.remote_control ? "off" : null);
+    if (input.enabled && liveState === "unsupported") {
+      throw new ProtocolError("unsupported", `Remote control is not supported for ${input.alias}.`);
+    }
+    if (input.enabled && liveState === "uncertain") {
+      throw new ProtocolError("target_active",
+        `Remote control state for ${input.alias} is uncertain after an unanswered request. Restart the keeper before turning remote control on again.`);
+    }
+    if (spec.keeper.remote_control === input.enabled &&
+        ((input.enabled && liveState === "on") || (!input.enabled && liveState === "off"))) {
+      throw new ProtocolError("target_active", `Remote control is already ${input.enabled ? "on" : "off"} for ${input.alias}.`);
+    }
+    const nextSpec: WorkerSpec = { ...spec, keeper: { ...spec.keeper, remote_control: input.enabled } };
+    const nextVersion = worker.desired_version + 1;
+    const changed = this.db.prepare(`UPDATE workers
+      SET spec_json = ?, desired_version = ?
+      WHERE worker_id = ? AND desired = 'running' AND desired_version = ? AND hold_reason IS NULL AND restart_next = 0`)
+      .run(JSON.stringify(nextSpec), nextVersion, input.worker_id, input.expected_version);
+    if (changed.changes !== 1) {
+      throw new ProtocolError("target_active", `Keeper ${input.alias} changed while updating remote control. Refresh and try again.`);
+    }
+    this.audit(input.at, input.actor, input.enabled ? "keeper_remote_requested_on" : "keeper_remote_requested_off",
+      input.worker_id, { generation: gen.generation, desired_version: nextVersion });
+    return this.worker(input.worker_id)!;
   }
 
   /**

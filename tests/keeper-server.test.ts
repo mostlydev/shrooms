@@ -4,10 +4,11 @@ import path from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { TalkingStickCommands } from "../src/commands.js";
 import { parseCommand } from "../src/cli/parser.js";
-import { handleKeeperCommand, serverKeeper } from "../src/cli/room-admin.js";
+import { handleKeeperCommand, serverKeeper, serverKeeperRemote } from "../src/cli/room-admin.js";
 import type { Runtime } from "../src/cli/runtime.js";
 import {
-  listServerKeepers, renameKeeperRecord, restartServerKeeper, serverKeeperLine, serverKeeperWorkerId, startServerKeeper, stopServerKeeper
+  listServerKeepers, renameKeeperRecord, restartServerKeeper, serverKeeperLine, serverKeeperWorkerId,
+  setServerKeeperRemoteControl, startServerKeeper, stopServerKeeper
 } from "../src/keeper-server.js";
 import { keeperRenameNoticeLine, renameKeeper, tellRenamedKeeper } from "../src/keeper-rename.js";
 import { renameKeeperCommand } from "../src/cli/room-admin.js";
@@ -72,8 +73,11 @@ describe("starting a keeper on the server", () => {
     const f = setup();
     const result = f.start("Night-Desk");
     expect(result.status).toBe("started");
-    expect(result.keeper).toEqual({ alias: "night-desk", harness: "claude", worker_id: "keeper-night-desk", desired: "running", registered: false, hold_reason: null,
-      state: null, restricted: true, remote: "pending", remote_url: null, remote_title: null });
+    expect(result.keeper).toEqual({
+      alias: "night-desk", harness: "claude", worker_id: "keeper-night-desk", desired: "running", desired_version: 1,
+      registered: false, hold_reason: null, state: null, generation: null, session_id: null, restricted: true,
+      remote_desired: true, remote_supported: true, remote: "pending", remote_url: null, remote_title: null
+    });
     const folder = path.join(f.home, ".local", "share", "rooms-keepers");
     expect(f.spec("night-desk")).toEqual({ worker_id: "keeper-night-desk", harness: "claude", cwd: folder,
       permissions: { harness: "claude", mode: "default" }, env: [{ name: "PATH", from: "literal", value: f.bin }],
@@ -534,5 +538,87 @@ describe("rooms keeper start, stop and list", () => {
       const codexOut = await cli(f, () => serverKeeper(f.runtime, parseCommand(["keeper", "start", "priv", "--harness", "codex", "--text"]), "start", "priv", [], shell));
       expect(codexOut).toContain("configured model gpt-5.3-codex, observed model gpt-live-y");
     }
+  });
+});
+
+describe("toggling keeper remote control", () => {
+  test("fences desired vs confirmed live state, enforces operator/target guards, and works from CLI", async () => {
+    const f = setup();
+    const shell = { insideHarness: () => false };
+    f.start("lead");
+    f.store.recordGeneration({
+      worker_id: "keeper-lead", generation: 1, state: "idle", started_at: "2026-11-02T10:00:01.000Z",
+      pid: 4242, pgid: 4242, process_started_at: "exact-start", session_id: "sess-lead", delivery_token_hash: null
+    });
+    f.store.recordKeeperRemote("keeper-lead", "lead", 1, "2026-11-02T10:00:02.000Z", {
+      state: "on", remote_session_id: "rem-1", remote_url: "https://remote.example/code/rem-1", version: 1
+    });
+    // Also add a regular room member and an unsupported Codex keeper record.
+    f.store.addWorker({
+      worker_id: "member-claude", harness: "claude", cwd: f.root,
+      permissions: { harness: "claude", mode: "default" }, env: []
+    }, "human:op", "2026-11-02T10:00:00.000Z");
+    f.store.addWorker({
+      worker_id: "keeper-codex-k", harness: "codex", cwd: f.root,
+      permissions: { harness: "codex", approval: "on-request", sandbox: "workspace-write" }, env: [],
+      keeper: { alias: "codex-k", remote_control: false }
+    }, "human:op", "2026-11-02T10:00:00.000Z");
+    f.store.recordGeneration({
+      worker_id: "keeper-codex-k", generation: 1, state: "idle", started_at: "2026-11-02T10:00:01.000Z",
+      pid: 4343, pgid: 4343, process_started_at: "exact-start-2", session_id: "sess-codex", delivery_token_hash: null
+    });
+    f.store.recordKeeperRemote("keeper-codex-k", "codex-k", 1, "2026-11-02T10:00:02.000Z", { state: "off", version: 1 });
+
+    // Non-operator, room member, external keeper, unsupported harness, and stale fences are rejected.
+    const base = {
+      alias: "lead", worker_id: "keeper-lead", generation: 1, session_id: "sess-lead",
+      expected_version: 1, enabled: false, actor: "human:op", env: f.env
+    };
+    expect(() => setServerKeeperRemoteControl(f.dataDir, { ...base, actor: "claude:agent" }))
+      .toThrow(/Only an operator/);
+    expect(() => f.store.setKeeperRemoteControl({
+      worker_id: "member-claude", alias: "member", generation: 1, session_id: "s", expected_version: 1,
+      enabled: true, actor: "human:op", at: "t"
+    })).toThrow(/only available for server-run keepers/);
+    expect(() => setServerKeeperRemoteControl(f.dataDir, { ...base, alias: "external" }))
+      .toThrow(/runs no keeper/);
+    expect(() => setServerKeeperRemoteControl(f.dataDir, {
+      ...base, alias: "codex-k", worker_id: "keeper-codex-k", session_id: "sess-codex", enabled: true
+    })).toThrow(/not supported/);
+    expect(() => setServerKeeperRemoteControl(f.dataDir, { ...base, worker_id: "keeper-other" }))
+      .toThrow(/replaced/i);
+    expect(() => setServerKeeperRemoteControl(f.dataDir, { ...base, expected_version: 99 }))
+      .toThrow(/changed/);
+    expect(() => setServerKeeperRemoteControl(f.dataDir, { ...base, generation: 2 }))
+      .toThrow(/restarted|changed/);
+    expect(() => setServerKeeperRemoteControl(f.dataDir, { ...base, session_id: "wrong" }))
+      .toThrow(/restarted|changed/);
+    expect(() => setServerKeeperRemoteControl(f.dataDir, { ...base, enabled: true }))
+      .toThrow(/already on/);
+
+    // Request disable: desired flips false, live status becomes pending (NOT off) until confirmed.
+    const requested = setServerKeeperRemoteControl(f.dataDir, base);
+    expect(requested).toMatchObject({ remote_desired: false, remote: "pending", desired_version: 2, remote_url: null });
+    expect(serverKeeperLine(requested)).toContain("Remote Control pending (turning off)");
+
+    // Stale expected_version (1 after bump to 2) is refused and leaves version/state untouched.
+    expect(() => setServerKeeperRemoteControl(f.dataDir, { ...base, expected_version: 1, enabled: false }))
+      .toThrow(/changed/i);
+    expect(f.store.worker("keeper-lead")?.desired_version).toBe(2);
+
+    // Second toggle while pending is rejected.
+    expect(() => setServerKeeperRemoteControl(f.dataDir, { ...base, expected_version: 2, enabled: true }))
+      .toThrow(/already in progress/);
+
+    // Confirm off in store, then toggle on via CLI (rejecting inside harness first).
+    f.store.recordKeeperRemote("keeper-lead", "lead", 1, "2026-11-02T10:00:05.000Z", { state: "off", version: 2 });
+    await expect(serverKeeperRemote(f.runtime, parseCommand(["keeper", "remote", "lead", "on"]), "lead", ["on"],
+      { insideHarness: () => true })).rejects.toThrow("from an operator shell");
+    const out = await cli(f, () =>
+      serverKeeperRemote(f.runtime, parseCommand(["keeper", "remote", "lead", "on", "--text"]), "lead", ["on"], shell));
+    expect(out).toContain("Requested remote control on for lead.");
+    expect(out).not.toContain("https://remote.example");
+    const afterCli = listServerKeepers(f.dataDir, f.env).find(k => k.alias === "lead")!;
+    expect(afterCli).toMatchObject({ remote_desired: true, remote: "pending", desired_version: 3 });
   });
 });

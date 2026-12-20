@@ -45,6 +45,7 @@ rooms keeper open <alias> [--harness claude|codex] [--print] # operator shell on
 rooms keeper start <alias> --harness codex [--model <id>] # operator, macOS only. Private read-only profile
 rooms keeper sign-in <alias> # operator terminal only. Then repeat the Codex start command (omitting --model preserves the stored choice)
 rooms keeper start <alias> [--model <id>] [--restricted|--full] [--no-remote] # operator shell only: start a Claude keeper on the rooms server; it registers itself
+rooms keeper remote <alias> on|off # operator shell only: toggle Remote Control on a running server-run Claude keeper
 rooms keeper stop <alias> | restart <alias>      # operator shell only: stop a server-run keeper and remove its inbox, or restart it in the same session
 rooms keeper rename <alias> <new-alias>          # operator shell only: rename a keeper; its rooms, sets and conversation carry over
 rooms keeper register <alias>                    # register this session's native inbox outside rooms

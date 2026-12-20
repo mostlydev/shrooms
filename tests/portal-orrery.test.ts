@@ -56,7 +56,7 @@ test("orrery manifest validates and declares only what it reads", () => {
   expect(theme.allowedData.has("world")).toBe(true);
   expect(theme.manifest.optional.actions).toEqual([
     "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "keeper.open",
-    "keeper.start", "keeper.restart", "keeper.stop", "keeper.remove", "keeper.rename", "map.place_patch", "goal.confirm", "goal.close",
+    "keeper.start", "keeper.restart", "keeper.stop", "keeper.remote_control", "keeper.remove", "keeper.rename", "map.place_patch", "goal.confirm", "goal.close",
     "worker.resume", "worker.restart", "worker.set_model", "models.preview", "models.apply", "models.result", "models.refresh",
     "models.batch_preview", "models.batch_apply", "models.batch_status", "room.set_roles", "worker.ack_reminder", "room.up", "room.down.preview", "room.down", "room.down.cancel", "room.reopen", "room.invite", "room.start", "worker.pause", "worker.stop", "worker.remove", "worker.stop_remove",
     "room.delete", "room.close", "room.archive", "room.restore", "member.remove", "member.detach", "keeper.unassign", "portal.restart",
@@ -15818,4 +15818,70 @@ test("G10: Orrery renders opt-in auto-interrupt policy on members/unlinked worke
   expect(noticeRow!.textContent).toContain("Restart");
   expect(noticeRow!.className).toContain("model-silence");
   expect(findAll([t.dom.byId.get("needs-list")!], n => n.className.includes("model-silence")).length).toBeGreaterThan(0);
+});
+
+test("G14 keeper remote_control status and confirmed toggle in Orrery and shared portal helper", async () => {
+  const orreryManifest = JSON.parse(fs.readFileSync(path.join(THEME_DIR, "theme.json"), "utf8")) as { optional: { actions: string[] } };
+  expect(orreryManifest.optional.actions).toContain("keeper.remote_control");
+
+  const fencedArgs = {
+    alias: "night-keeper", mode: "off", worker_id: "keeper-night-keeper",
+    generation: 1, session_id: "sess-1", expected_version: 2, inbox: "inbox-tok"
+  };
+  const requests: unknown[][] = [];
+  const snapshot = Object.assign(fixtureSnapshot(), {
+    keepers: [{
+      alias: "night-keeper", inbox: "inbox-tok", harness: "claude", reachable: true, rooms: [], sets: [],
+      server: { state: "idle", hold_reason: null, restricted: true, remote_desired: true, remote_supported: true, remote: "on", remote_url: "https://remote.example/code/x" },
+      menu: [{
+        action: "keeper.remote_control", args: fencedArgs, label: "Turn remote control off",
+        enabled: true, reason: null, effect: "Turn remote control off for night-keeper",
+        note: "Stops remote access to night-keeper from Claude on other devices."
+      }]
+    }]
+  });
+  const view = await loadTheme({
+    snapshot,
+    actions: () => [{ name: "keeper.remote_control", confirm: true }],
+    act: (...args) => {
+      requests.push(args);
+      return { ok: true, result: { alias: "night-keeper", remote_desired: false, remote: "pending" } };
+    }
+  });
+
+  // Verify shared serverKeeperInfo renders separated desired vs confirmed live states honestly
+  // and exposes remote_url ONLY when confirmed live state is "on" (P01).
+  const shared = view.portal as unknown as {
+    serverKeeperInfo(keeper: object): { text: string; url: string | null } | null;
+  };
+  const staleUrl = "https://remote.example/code/stale";
+  const offInfo = shared.serverKeeperInfo({ alias: "k", server: { state: "idle", restricted: true, remote_desired: false, remote: "off", remote_url: staleUrl } })!;
+  expect(offInfo.text).toContain("Remote Control off");
+  expect(offInfo.url).toBeNull();
+  const pendingOff = shared.serverKeeperInfo({ alias: "k", server: { state: "idle", restricted: true, remote_desired: false, remote: "pending", remote_url: staleUrl } })!;
+  expect(pendingOff.text).toContain("Remote Control pending (turning off)");
+  expect(pendingOff.url).toBeNull();
+  const refusedOff = shared.serverKeeperInfo({ alias: "k", server: { state: "idle", restricted: true, remote_desired: false, remote: "unavailable", remote_url: staleUrl } })!;
+  expect(refusedOff.text).toContain("Remote Control disable refused");
+  expect(refusedOff.url).toBeNull();
+  const uncertainOff = shared.serverKeeperInfo({ alias: "k", server: { state: "idle", restricted: true, remote_desired: false, remote: "uncertain", remote_url: staleUrl } })!;
+  expect(uncertainOff.text).toContain("Remote Control disable uncertain");
+  expect(uncertainOff.url).toBeNull();
+  const uncertainOn = shared.serverKeeperInfo({ alias: "k", server: { state: "idle", restricted: true, remote_desired: true, remote: "uncertain", remote_url: staleUrl } })!;
+  expect(uncertainOn.text).toContain("Remote Control uncertain");
+  expect(uncertainOn.url).toBeNull();
+  const liveOn = shared.serverKeeperInfo({ alias: "k", server: { state: "idle", restricted: true, remote_desired: true, remote: "on", remote_url: "https://remote.example/code/live" } })!;
+  expect(liveOn.text).toContain("Remote Control on");
+  expect(liveOn.url).toBe("https://remote.example/code/live");
+
+  // Verify Orrery renders the confirmed keeper.remote_control action from keeper.menu and posts exact fenced args.
+  await view.click(view.byKey("orbit:night-keeper")!);
+  await view.click(view.byKey("manage-trigger:keeper||night-keeper")!);
+  const toggleBtn = findAll(view.roots(), n => n.tag === "button" && n._text === "Turn remote control off")[0]!;
+  await view.click(toggleBtn);
+  expect(requests).toEqual([]);
+  const confirmBtn = findAll(view.roots(), n => n.tag === "button" && n.classList.contains("confirm-go"))[0]
+    ?? findAll(view.roots(), n => n.tag === "button" && (n._text === "Confirm" || n._text.includes("Turn remote control off")))[0]!;
+  await view.click(confirmBtn);
+  expect(requests).toEqual([["keeper.remote_control", fencedArgs, { confirmed: true }]]);
 });

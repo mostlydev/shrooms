@@ -68,7 +68,7 @@ import { readSeatSnapshot, seatHarnessLabel } from "../seat-census.js";
 import { readSetStatus, renderSetStatusText, setStatusReader } from "./set-status.js";
 import { refreshSetPanelView, renderSetPanel, setPanelKey, setPanelText, type SetPanel } from "./set-panel.js";
 import { keeperRenameLines, keeperRenameNoticeLine, renameKeeper, tellRenamedKeeper } from "../keeper-rename.js";
-import { listServerKeepers, restartServerKeeper, serverKeeperLine, startServerKeeper, stopServerKeeper } from "../keeper-server.js";
+import { listServerKeepers, restartServerKeeper, serverKeeperLine, setServerKeeperRemoteControl, startServerKeeper, stopServerKeeper } from "../keeper-server.js";
 import { createKeeperMoveConfirm, createKeeperPicker, keeperListLines, keeperPickerKey, refreshKeeperPicker, renderKeeperPicker, type KeeperPicker } from "./keeper-picker.js";
 import {
   EMPTY_HEADLESS_VIEW, createHeadlessLookups, headlessBusyMembers, headlessCountParts, headlessCounts, headlessMarker, headlessTransitions, headlessWhoLines,
@@ -2973,6 +2973,46 @@ export async function runChatSession(
           } catch (error) {
             print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`);
           }
+        } else if (verb === "remote") {
+          const mode = rest[0]?.trim().toLowerCase();
+          if (!alias || rest.length !== 1 || (mode !== "on" && mode !== "off")) {
+            print("Usage: /keeper remote <alias> on|off");
+            return;
+          }
+          try {
+            const dataDir = resolveDataDir();
+            const normalized = alias.trim().toLowerCase();
+            const target = listServerKeepers(dataDir).find(entry => entry.alias === normalized);
+            if (!target) {
+              print(`! The server runs no keeper named ${sanitizeChatText(normalized)}. Run /keeper list to inspect keepers.`);
+              return;
+            }
+            if (target.generation === null || !target.session_id) {
+              print(`! Keeper ${sanitizeChatText(target.alias)} is not running right now. Run /keeper list and try again.`);
+              return;
+            }
+            const expectedInbox = runtime.commands.listKeepers({ conversationTokens: true })
+              .find(entry => entry.alias === target.alias)?.conversation_inbox;
+            const keeper = setServerKeeperRemoteControl(dataDir, {
+              alias: target.alias,
+              worker_id: target.worker_id,
+              generation: target.generation,
+              session_id: target.session_id,
+              expected_version: target.desired_version,
+              enabled: mode === "on",
+              actor: selfId,
+              verifyRegistration: (current) => {
+                const actual = runtime.commands.listKeepers({ conversationTokens: true })
+                  .find(entry => entry.alias === current.alias)?.conversation_inbox;
+                if (actual !== expectedInbox) {
+                  throw new Error("This keeper's registration changed. Run /keeper list and try again.");
+                }
+              }
+            });
+            print(`Requested remote control ${mode} for ${sanitizeChatText(keeper.alias)} (status: ${sanitizeChatText(keeper.remote)}). Run /keeper list to confirm live status.`);
+          } catch (error) {
+            print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`);
+          }
         } else if (verb === "rename") {
           if (!alias || rest.length !== 1) {
             print("Usage: /keeper rename <alias> <new-alias>");
@@ -3127,7 +3167,7 @@ export async function runChatSession(
           refreshMembers();
           redraw();
         } else {
-          print("Usage: /keeper [list|inbox|notice|set [alias]|clear|start <alias> [--harness claude|codex]|stop <alias>|restart <alias>|rename <alias> <new-alias>|place [<alias> [<x> <y>]]|message <alias> <text>|messages <alias>]");
+          print("Usage: /keeper [list|inbox|notice|set [alias]|clear|start <alias> [--harness claude|codex]|stop <alias>|restart <alias>|remote <alias> on|off|rename <alias> <new-alias>|place [<alias> [<x> <y>]]|message <alias> <text>|messages <alias>]");
         }
         return;
       }

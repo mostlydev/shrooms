@@ -2930,3 +2930,105 @@ test("lens New keeper binds server harness to suggestions and custom model, rese
   await flush();
   expect(byFocus("keeper-open|model")?.value).toBe("");
 });
+
+test("G14 Lens declares keeper.remote_control, shows desired/confirmed status, and confirms fenced toggle", async () => {
+  const lensManifest = JSON.parse(fs.readFileSync(path.join(themeDir, "theme.json"), "utf8")) as { optional: { actions: string[] } };
+  expect(lensManifest.optional.actions).toContain("keeper.remote_control");
+
+  const fencedArgs = {
+    alias: "night-keeper", mode: "off", worker_id: "keeper-night-keeper",
+    generation: 1, session_id: "sess-1", expected_version: 2, inbox: "inbox-tok"
+  };
+  const posted: Array<{ name: string; args: unknown; options: unknown }> = [];
+  const makeNode = (tag: string): Record<string, unknown> => {
+    const children: Array<Record<string, unknown>> = [];
+    const attrs: Record<string, string> = {};
+    const listeners: Record<string, (e?: unknown) => void> = {};
+    const node: Record<string, unknown> = {
+      tag, children, attrs, listeners, className: "", hidden: false, disabled: false,
+      setAttribute: (k: string, v: string) => { attrs[k] = String(v); },
+      getAttribute: (k: string) => attrs[k] ?? null,
+      addEventListener: (k: string, fn: (e?: unknown) => void) => { listeners[k] = fn; },
+      appendChild: (c: Record<string, unknown>) => { children.push(c); return c; },
+      focus: () => {},
+      get textContent(): string { return children.length ? children.map(c => String(c.textContent ?? "")).join(" ") : String(node._text ?? ""); },
+      set textContent(v: string) { node._text = String(v); children.length = 0; }
+    };
+    return node;
+  };
+  const walk = (root: Record<string, unknown>): Array<Record<string, unknown>> =>
+    [root, ...((root.children as Array<Record<string, unknown>> | undefined) ?? []).flatMap(walk)];
+  const ids: Record<string, Record<string, unknown>> = {
+    standing: makeNode("p"), status: makeNode("p"), step: makeNode("button"),
+    stand: makeNode("button"), page: makeNode("main"), "theme-bar": makeNode("footer")
+  };
+  let emitChange: (next: unknown) => void = () => {};
+  const state = {
+    rooms: new Map(), archived_rooms: [], needs: [],
+    keepers: new Map([["night-keeper", {
+      alias: "night-keeper", inbox: "inbox-tok", harness: "claude", reachable: true, rooms: [],
+      server: { state: "idle", restricted: true, remote_desired: false, remote_supported: true, remote: "pending", remote_url: null },
+      menu: [{
+        action: "keeper.remote_control", args: fencedArgs, label: "Turn remote control off",
+        enabled: true, reason: null, effect: "Turn remote control off for night-keeper"
+      }]
+    }]]),
+    starting_keepers: [], keeper_menu: []
+  };
+  const context = vm.createContext({
+    document: { getElementById: (id: string) => ids[id] ?? null, createElement: makeNode, activeElement: null },
+    window: { confirm: () => true },
+    RoomsPortal: {
+      bindComposerSend: () => {},
+      memberLabel: (m: { id?: string } | string) => (typeof m === "string" ? m : m.id ?? ""),
+      memberDetail: (m: { id?: string } | string) => (typeof m === "string" ? m : m.id ?? ""),
+      needText: (n: { summary: string }) => n.summary,
+      actions: () => [{ name: "keeper.remote_control", confirm: true }],
+      act: async (name: string, args: unknown, options: unknown) => {
+        posted.push({ name, args, options });
+        return { ok: true, result: { alias: "night-keeper", remote_desired: false, remote: "pending" } };
+      },
+      themes: () => [{ name: "lens", title: "Lens" }],
+      activeTheme: () => "lens",
+      busyReason: () => null,
+      takeHandoff: () => null,
+      switchTheme: async () => ({ ok: true }),
+      serverKeeperLine: (keeper: { server?: { remote_desired?: boolean; remote?: string } }) => {
+        const p = makeNode("p");
+        p.textContent = keeper.server?.remote === "pending" && keeper.server?.remote_desired === false
+          ? "server-run · idle · restricted · Remote Control pending (turning off)"
+          : "server-run";
+        return p;
+      },
+      managementActions: (items: Array<{ action: string; args: unknown; label: string }>, _sub: unknown, redraw: () => void) => {
+        const wrap = makeNode("div");
+        for (const item of items) {
+          const btn = makeNode("button");
+          btn.textContent = item.label;
+          (btn.listeners as { click?: () => void }).click = () => {
+            void (context.RoomsPortal as { act: (n: string, a: unknown, o: unknown) => Promise<unknown> })
+              .act(item.action, item.args, { confirmed: true });
+            redraw();
+          };
+          (wrap.appendChild as (c: Record<string, unknown>) => void)(btn);
+        }
+        return wrap;
+      },
+      connect: (handlers: { onChange: (next: unknown) => void }) => {
+        emitChange = handlers.onChange;
+        return { state, messages: () => [], keeperMessages: () => [], loadMessages: async () => [], loadKeeperMessages: async () => [], closeKeeperMessages: () => {}, stop: () => {} };
+      }
+    },
+    Date, Map, Set, Array, Object, JSON, Promise, String, Number
+  });
+  vm.runInContext(fs.readFileSync(path.join(themeDir, "labels.js"), "utf8"), context);
+  vm.runInContext(fs.readFileSync(path.join(themeDir, "app.js"), "utf8"), context);
+  emitChange(state);
+  await new Promise(resolve => setImmediate(resolve));
+  expect(String(ids.page!.textContent)).toContain("Remote Control pending (turning off)");
+  const toggleBtn = walk(ids.page!).find(n => n.tag === "button" && n.textContent === "Turn remote control off")!;
+  expect(toggleBtn).toBeDefined();
+  (toggleBtn.listeners as { click: () => void }).click();
+  await new Promise(resolve => setImmediate(resolve));
+  expect(posted).toEqual([{ name: "keeper.remote_control", args: fencedArgs, options: { confirmed: true } }]);
+});

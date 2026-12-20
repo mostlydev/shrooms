@@ -4462,6 +4462,21 @@ describe("/keeper list and the /keeper set picker", () => {
       await until(() => state.out.includes("already has configured model claude-opus-4-6"));
       input.write("/keeper list\r");
       await until(() => state.out.includes("lead · not registered yet · server-run · starting · restricted · Remote Control pending"));
+      // Seed a live running generation with confirmed remote on, then toggle via /keeper remote.
+      const store = new ServerStore(paths.database);
+      try {
+        store.recordGeneration({
+          worker_id: "keeper-lead", generation: 1, state: "idle", started_at: "2026-11-02T10:00:01.000Z",
+          pid: 4242, pgid: 4242, process_started_at: "exact-start", session_id: "sess-lead", delivery_token_hash: null
+        });
+        store.recordKeeperRemote("keeper-lead", "lead", 1, "2026-11-02T10:00:02.000Z", {
+          state: "on", remote_session_id: "rem-1", remote_url: "https://remote.example/code/rem-1", version: 1
+        });
+      } finally { store.close(); }
+      input.write("/keeper remote lead off\r");
+      await until(() => state.out.includes("Requested remote control off for lead (status: pending)."));
+      input.write("/keeper list\r");
+      await until(() => state.out.includes("Remote Control pending (turning off)"));
       input.write("/keeper restart lead\r");
       await until(() => state.out.includes("Keeper lead restarts in the same session"));
       input.write("/keeper stop lead\r");
