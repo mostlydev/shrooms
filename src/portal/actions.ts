@@ -1,3 +1,4 @@
+import { PortalShutdown } from "./room-shutdown.js";
 import { MAX_MESSAGE_BODY_BYTES } from "../message-limits.js";
 import { confirmPortalHeadlessAccess } from "../headless-access.js";
 import { stopAndRemovePortalWorker, workerStartFingerprint, type WorkerRemoval } from "./worker-removal.js";
@@ -52,6 +53,9 @@ const actionInfo = {
   "blocker.confirm": false,
   "room.message": false,
   "room.up": true,
+  "room.down.preview": false,
+  "room.down": true,
+  "room.down.cancel": true,
   "room.reopen": true,
   "room.delete": true,
   "room.close": true,
@@ -138,6 +142,9 @@ type ActionInput =
       };
     }
   | { name: "room.archive" | "room.restore"; args: { room_id: string } }
+  | { name: "room.down.preview"; args: { room_id: string } }
+  | { name: "room.down"; args: { room_id: string; confirmation: string } }
+  | { name: "room.down.cancel"; args: { room_id: string; attempt: string } }
   | { name: "room.reopen"; args: { room_id: string; attempt: string } }
   | { name: "room.delete"; args: { room_id: string; name: string } }
   | { name: "room.close"; args: { room_id: string; name: string; then: "archive" | "delete"; members: string } }
@@ -461,6 +468,16 @@ function parseRequest(name: ActionName, value: unknown): Request {
       };
       break;
     }
+    case "room.down.preview": {
+      input = { name, args: { room_id: scope(object(root.args, ["room_id"])) } };
+      break;
+    }
+    case "room.down": {
+      const args = object(root.args, ["room_id", "confirmation"]);
+      input = { name, args: { room_id: scope(args), confirmation: string(args, "confirmation", 128) } };
+      break;
+    }
+    case "room.down.cancel":
     case "room.reopen": {
       // The shutdown the operator was shown: a later one is not what was confirmed.
       const args = object(root.args, ["room_id", "attempt"]);
@@ -861,12 +878,13 @@ export class PortalActions {
   private service: TalkingStickService | undefined;
   private commands: TalkingStickCommands | undefined;
   private closed = false;
+  private readonly shutdown: PortalShutdown;
 
   constructor(private readonly dataDir: string, private readonly declared: ReadonlySet<string>,
     private readonly now: () => number = Date.now, private readonly idleMs = OBSERVER_IDLE_MS,
     private readonly openKeeper: typeof openKeeperSession = openKeeperSession,
     private readonly operator: DerivedIdentity = deriveHumanCliIdentity(),
-    private readonly portal?: PortalRuntime) {}
+    private readonly portal?: PortalRuntime) { this.shutdown = new PortalShutdown(dataDir, operator); }
 
   async run(name: string, value: unknown, allowed: ReadonlySet<string> = this.declared): Promise<PortalActionReply> {
     if (this.closed) return actionFailure(503, "portal_closed", "Portal is shutting down.");
@@ -1008,6 +1026,9 @@ export class PortalActions {
         room_id: input.args.room_id, archived: input.name === "room.archive" });
       return { room_id: room.room_id, archived_at: room.archived_at ?? null };
     }
+    if (input.name === "room.down.preview") return this.shutdown.preview(this.roomCommands(), input.args.room_id);
+    if (input.name === "room.down") return this.shutdown.start(this.roomCommands(), input.args.room_id, input.args.confirmation);
+    if (input.name === "room.down.cancel") return this.shutdown.cancel(this.roomCommands(), input.args.room_id, input.args.attempt);
     if (input.name === "room.reopen") {
       const room = reopenDownRoom(this.roomCommands(), this.dataDir, this.operator, input.args);
       return { room_id: room.room_id, lifecycle: room.lifecycle ?? null };
@@ -1300,6 +1321,7 @@ export class PortalActions {
     if (this.timer) clearTimeout(this.timer);
     await Promise.all([...this.requests.values()].map(entry => entry.result));
     for (const roomId of this.rooms.keys()) this.leaveRoom(roomId);
+    await this.shutdown.close();
     this.service?.close();
     this.requests.clear();
   }

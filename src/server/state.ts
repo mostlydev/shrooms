@@ -873,16 +873,33 @@ export class ServerStore {
    * change before this transaction commits does not stop a shared host.
    */
   requestGenerationStop(target: { worker_id: string; generation: number; pid: number; process_started_at: string;
-    desired_version: number }, actor: string, at: string, detail: { reason: string; room_id: string; agent_id: string },
+    desired_version: number; created_at?: string; cwd?: string; owner_path?: string; room_path?: string }, actor: string, at: string,
+    detail: { reason: string; room_id: string; agent_id: string },
     census: SharedHostCensus[] = []): boolean {
     return this.transaction(() => {
       const worker = this.worker(target.worker_id);
       const current = this.latestGeneration(target.worker_id);
       if (!worker || worker.desired !== "running" || worker.restart_next || worker.hold_reason?.startsWith("prior_generation_") ||
           worker.desired_version !== target.desired_version ||
+          (target.created_at !== undefined && worker.created_at !== target.created_at) ||
           !current || current.ended_at || current.generation !== target.generation || current.pid !== target.pid ||
           current.process_started_at?.trim() !== target.process_started_at.trim() ||
           !this.sharedCensusMatches(current, census)) return false;
+      if (target.cwd !== undefined || target.owner_path !== undefined) {
+        let workerCwd: unknown;
+        try { workerCwd = (JSON.parse(worker.spec_json) as { cwd?: unknown }).cwd; } catch { return false; }
+        if (typeof workerCwd !== "string" || !workerCwd) return false;
+        if (target.cwd !== undefined && workerCwd !== target.cwd) return false;
+        if (target.owner_path !== undefined) {
+          let workerReal: string;
+          let roomReal: string;
+          try {
+            workerReal = fs.realpathSync(workerCwd);
+            roomReal = fs.realpathSync(target.room_path ?? target.owner_path);
+          } catch { return false; }
+          if (workerReal !== target.owner_path || roomReal !== target.owner_path) return false;
+        }
+      }
       this.db.prepare(`UPDATE workers SET desired = 'stopped', desired_version = desired_version + 1,
         next_start_at = NULL WHERE worker_id = ?`).run(target.worker_id);
       this.audit(at, actor, "membership_stop", target.worker_id, { ...detail, generation: target.generation, pid: target.pid, desired_version: worker.desired_version + 1 });

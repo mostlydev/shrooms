@@ -5,6 +5,42 @@ export type RoomDownPhase = "closing" | "stopping" | "down";
 type AttemptPhase = RoomDownPhase | "cancelled" | "reopened";
 export type ParkStatus = "requested" | "parked" | "timed_out" | "not_joined";
 export type StopStatus = "pending" | "stopped" | "queued" | "unverified" | "manual";
+export type StopFenceMethod = "server" | "pane" | "session" | "process" | "shared_process" | "none";
+
+export interface StopFence {
+  method: StopFenceMethod;
+  owner_path: string;
+  worker?: { id: string; generation: number; created: string; version: number; cwd: string };
+}
+
+export const PORTAL_SHUTDOWN_ATTEMPT_PREFIX = "portal:";
+
+export function isPortalShutdownAttempt(attemptId: string): boolean {
+  return attemptId.startsWith(PORTAL_SHUTDOWN_ATTEMPT_PREFIX);
+}
+
+const VALID_STOP_FENCE_METHODS = new Set<string>(["server", "pane", "session", "process", "shared_process", "none"]);
+
+export function isValidStopFence(value: unknown): value is StopFence {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Record<string, unknown>;
+  if (typeof candidate.method !== "string" || !VALID_STOP_FENCE_METHODS.has(candidate.method)) return false;
+  if (typeof candidate.owner_path !== "string" || !candidate.owner_path) return false;
+  const worker = candidate.worker;
+  if (candidate.method === "server" && (!worker || typeof worker !== "object")) return false;
+  if (worker !== undefined) {
+    if (!worker || typeof worker !== "object") return false;
+    const w = worker as Record<string, unknown>;
+    if (typeof w.id !== "string" || !w.id ||
+        typeof w.generation !== "number" || !Number.isInteger(w.generation) || w.generation < 1 ||
+        typeof w.created !== "string" || !w.created ||
+        typeof w.version !== "number" || !Number.isInteger(w.version) || w.version < 0 ||
+        typeof w.cwd !== "string" || !w.cwd) {
+      return false;
+    }
+  }
+  return true;
+}
 
 export interface ParkReport {
   status?: string;
@@ -45,7 +81,10 @@ interface MemberRow {
   stop_detail: string | null;
 }
 
-type RoomDownIdentity = KickMemberProof & { display_name?: string | null };
+export type RoomDownIdentity = KickMemberProof & {
+  display_name?: string | null;
+  stop_fence?: StopFence | null;
+};
 
 export interface RoomDownMember {
   agent_id: string;

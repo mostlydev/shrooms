@@ -1884,3 +1884,95 @@ test("buildPortalSnapshot marks unnamed empty no-keeper rooms as empty_unassigne
   );
   expect("attach" in bySessionId.get("worker:w-restarting-claude")!).toBe(false);
 });
+
+function portalStopFixture() {
+  const f = fixture();
+  const folder = f.makeRoomFolder("stop-room");
+  const room_id = f.service.openRoom({ context_path: folder }).room_id;
+  const declared = new Set(["room.down.preview", "room.down", "room.down.cancel", "room.reopen"]);
+  const make = (actor = OPERATOR) => {
+    const actions = new PortalActions(f.dataDir, declared, Date.now, 1000, undefined, { agent_id: actor, process_metadata: {} });
+    cleanup.push(() => actions.close());
+    return actions;
+  };
+  const actions = make();
+  const run = (name: string, args = {}, confirmed = true, request_id = "req." + Math.random()) =>
+    actions.run(name, { request_id, args: { room_id, ...args }, ...(confirmed ? { confirmed } : {}) });
+  const preview = async () => {
+    const reply = await run("room.down.preview", {}, false);
+    expect(reply).toMatchObject({ status: 200, body: { ok: true } });
+    if (!reply.body.ok) throw Error(reply.body.message);
+    return reply.body.result as { confirmation: string; members: unknown[]; unmatched: string[] };
+  };
+  const status = () => buildPortalSnapshot(f.service, readServerSnapshot(f.dataDir), OPERATOR, new Date())
+    .rooms.find(room => room.id === room_id)!.shutdown;
+  return { ...f, folder, room_id, actions, make, run, preview, status };
+}
+
+test("portal shutdown requires a human, an exact preview and confirmation, then runs once and preserves history", async () => {
+  const f = portalStopFixture();
+  const { room_id, run, preview, status } = f;
+  expect((await f.make("agy:a").run("room.down.preview", { request_id: "agent", args: { room_id } })).status).toBe(403);
+  const { confirmation } = await preview();
+  expect((await run("room.down", { confirmation }, false)).status).toBe(409);
+  expect((await run("room.down", { confirmation, timeout: 0 })).status).toBe(400);
+  expect(status()).toBeNull();
+  const start = () => run("room.down", { confirmation }, true, "start.one");
+  const [first, duplicate] = await Promise.all([start(), start()]);
+  expect(first).toMatchObject({ status: 200, body: { result: { phase: "closing" } } });
+  expect(duplicate).toEqual(first);
+  expect((await run("room.down", { confirmation })).status).toBe(409);
+  await vi.waitFor(() => expect(status()?.phase).toBe("down"));
+  const attempt = status()!.attempt;
+  expect((await run("room.down.cancel", { attempt })).status).toBe(409);
+  expect((await run("room.reopen", { attempt })).status).toBe(200);
+  expect((await run("room.down", { confirmation })).status).toBe(409);
+  expect(status()).toBeNull();
+  expect(fs.existsSync(path.join(f.folder, "package.json"))).toBe(true);
+  expect(f.service.getRoomEvents({ room_id, include_all: true }).filter(e => e.event_type === "room_down")).toHaveLength(1);
+});
+
+test("portal shutdown rejects changed members, stale cancels and old previews even after cancel", async () => {
+  const f = portalStopFixture();
+  const { room_id, run, preview, status } = f;
+  const stale = await preview();
+  f.service.joinPath({ context_path: f.folder, agent_id: "claude:busy" });
+  expect((await run("room.down", { confirmation: stale.confirmation })).status).toBe(409);
+  expect(f.service.getRoomDown(room_id)).toBeNull();
+  const before = await preview();
+  expect(before.members).toMatchObject([{ agent: "claude:busy", method: "none" }]);
+  expect((await run("room.down", { confirmation: before.confirmation })).status).toBe(200);
+  const attempt = status()!.attempt;
+  expect(status()).toMatchObject({ phase: "closing", members: [{ agent: "claude:busy", park: "requested" }] });
+  expect(JSON.stringify(status())).not.toMatch(/identity|server_address|stop_owner|stop_detail|harness_pid/);
+  expect((await run("room.down.cancel", { attempt })).status).toBe(200);
+  expect((await run("room.down", { confirmation: before.confirmation })).status).toBe(409);
+  const next = await preview();
+  expect((await run("room.down", { confirmation: next.confirmation })).status).toBe(200);
+  const current = status()!.attempt;
+  expect(current).not.toBe(attempt);
+  expect((await run("room.down.cancel", { attempt })).status).toBe(409);
+  expect(status()).toMatchObject({ phase: "closing", attempt: current });
+  f.service.parkRoomDown({ room_id, agent_id: "claude:busy", attempt_id: current,
+    report: { git_state: "clean", unpushed: [], status: "private report" } });
+  await vi.waitFor(() => expect(status()).toMatchObject({ phase: "down", members: [{ park: "parked", stop: "manual" }] }));
+  expect(JSON.stringify(status())).not.toContain("private report");
+});
+
+test("portal shutdown uses the selected profile and never stops unmatched workers", async () => {
+  const f = portalStopFixture();
+  const store = new ServerStore(serverPaths(prepareServerRoot(f.dataDir).dir).database);
+  cleanup.push(() => store.close());
+  vi.stubEnv("TALKING_STICK_DATA_DIR", f.makeRoomFolder("another-profile"));
+  const stale = await f.preview();
+  store.addWorker({ worker_id: "unattached", cwd: f.folder, harness: "claude", env: [],
+    permissions: { harness: "claude", mode: "default" } }, OPERATOR, AT);
+  expect((await f.run("room.down", { confirmation: stale.confirmation })).status).toBe(409);
+  const plan = await f.preview();
+  expect(plan.unmatched).toEqual(["unattached"]);
+  expect((await f.run("room.down", { confirmation: plan.confirmation })).status).toBe(200);
+  await vi.waitFor(() => expect(f.status()).toMatchObject({ phase: "down", members: [
+    { agent: "server:unattached", stop: "unverified" }
+  ] }));
+  expect(store.worker("unattached")?.desired).toBe("running");
+});

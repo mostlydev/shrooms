@@ -3165,7 +3165,30 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
   font-weight: 600;
 }
 
+.object-menu .management-actions.room-stop-review {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px;
+}
+.room-stop-review .management-note {
+  grid-column: 1 / -1;
+  max-width: 34ch;
+  max-height: 40vh;
+  overflow: auto;
+}
+.room-stop-review .pill-btn { overflow-wrap: anywhere; }
+.room-stop-progress {
+  padding: 6px 10px;
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.5;
+  max-height: 30vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
 .management-note {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
   max-width: 28ch;
   padding: 4px 10px 6px;
   font-size: 12px;

@@ -1008,3 +1008,21 @@ test("detachPortalForeignMember verify hook refuses when the fence drifts betwee
   expect(fx.roomDb.prepare("SELECT * FROM managed_room_memberships WHERE room_id = ?").all(fx.strandedRoomId)).toHaveLength(1);
   expect(fx.roomDb.prepare("SELECT * FROM revoked_room_members WHERE room_id = ?").all(fx.strandedRoomId)).toHaveLength(0);
 });
+
+test("portal shutdown rejects a foreign worker even without a peer in its owner room", async () => {
+  const fx = await setupStrandedFixture();
+  const actions = new PortalActions(fx.dataDir, new Set(["room.down.preview", "room.down"]), Date.now, undefined, undefined, OPERATOR);
+  cleanup.push(() => actions.close());
+  const room_id = fx.strandedRoomId;
+  for (const id of ["with-peer", "without-peer"]) {
+    if (id === "without-peer") fx.roomDb.prepare("DELETE FROM room_members WHERE room_id = ? AND agent_id = ?")
+      .run(fx.ownerRoomId, AGENT_ID);
+    const result = await actions.run("room.down.preview", { request_id: id, args: { room_id } });
+    expect(result).toMatchObject({ status: 409, body: { code: "stale_down_attempt" } });
+    expect(JSON.stringify(result)).not.toContain(SECRET);
+    expect((await actions.run("room.down", { request_id: id + "-commit", confirmed: true,
+      args: { room_id, confirmation: "forged" } })).status).toBe(409);
+    expect(fx.service.getRoomDown(room_id)).toBeNull();
+    expect(fx.store.worker(WORKER_ID)?.desired).toBe("running");
+  }
+});
