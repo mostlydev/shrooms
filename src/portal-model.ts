@@ -136,6 +136,7 @@ interface PortalAgent {
   hold: PortalHold | null;
   worker_id: string | null;
   pairing?: "paired" | "foreign" | "external" | "unlinked";
+  auto_interrupt_stalled?: true;
   doing: string | null;
   since: string | null;
   queued?: { unknown?: boolean; idle_only?: boolean; count: number; oldest_at: string | null };
@@ -144,7 +145,7 @@ interface PortalAgent {
 
 interface PortalNeed {
   id: string;
-  kind: "blocker" | "held_worker" | "reconfirm" | "lost_agent" | "long_tool" | "queued_input" | "held_delivery";
+  kind: "blocker" | "held_worker" | "reconfirm" | "lost_agent" | "long_tool" | "model_silence" | "queued_input" | "held_delivery";
   room_id: string | null;
   subject_id: string;
   summary: string;
@@ -545,6 +546,7 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
         return {
           ...agent,
           pairing: "paired" as const,
+          ...(record.auto_interrupt_stalled ? { auto_interrupt_stalled: true as const } : {}),
           menu,
           ...(record.last_turn_outcome ? { last_turn_outcome: record.last_turn_outcome } : {}),
           ...(record.last_turn_error ? { last_turn_error: record.last_turn_error } : {}),
@@ -592,6 +594,7 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
     const managementWorkers = records.filter(worker => !shownWorkers.has(worker.worker_id)).map(worker => ({
       id: worker.worker_id, harness: worker.harness, desired: worker.desired,
       ...unlinkedWorkerStatus(worker, daemonRunning),
+      ...(worker.auto_interrupt_stalled ? { auto_interrupt_stalled: true as const } : {}),
       menu: workerManagementMenu(room.room_id, worker, { lifecycle: room.lifecycle, move: read.move }, daemonRunning),
       ...(worker.last_turn_outcome ? { last_turn_outcome: worker.last_turn_outcome } : {}),
       ...(worker.last_turn_error ? { last_turn_error: worker.last_turn_error } : {}),
@@ -715,7 +718,8 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
 type PortalRoom = ReturnType<typeof buildRoomData>["rooms"][number];
 
 function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[], now: Date, archived: ReadonlySet<string>,
-  ackReminderSupported = false, workerCwdRoom?: (workerId: string) => string | null): PortalNeed[] {
+  ackReminderSupported = false, workerCwdRoom?: (workerId: string) => string | null,
+  workerAttentionSafe?: (workerId: string) => boolean): PortalNeed[] {
   const blockers: PortalNeed[] = [];
   const holds: PortalNeed[] = [];
   const attention: PortalNeed[] = [];
@@ -756,7 +760,27 @@ function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[], now: Date, arc
   }
   for (const worker of workers) {
     if (worker.room_id && archived.has(worker.room_id)) continue;
-    for (const [kind, at] of [["long_tool", worker.long_tool_at], ["queued_input", worker.overdue_queue_at]] as const) {
+    const workerRoom = rooms.find(entry => entry.id === worker.room_id);
+    const modelSilenceSafe = Boolean(
+      worker.model_silence_at &&
+      workerRoom?.state !== "down" &&
+      workerRoom?.state !== "moving" &&
+      (!workerAttentionSafe || workerAttentionSafe(worker.worker_id))
+    );
+    if (modelSilenceSafe) {
+      const age = durationLabel(ageMs(worker.model_silence_at!, now.getTime()));
+      const queuedSuffix = worker.queued_inputs ? ` with ${worker.queued_inputs} waiting` : "";
+      attention.push({
+        id: `model_silence:${worker.worker_id}`,
+        kind: "model_silence",
+        room_id: worker.room_id,
+        subject_id: worker.worker_id,
+        summary: `${worker.worker_id} has had no model activity for ${age}${queuedSuffix}. Check tt server turn ${worker.worker_id} or run tt server interrupt ${worker.worker_id} --or-restart to cancel or, if unconfirmed or unsupported, restart on the same session.`,
+        actions: ["worker.restart"],
+        informational: false
+      });
+    }
+    for (const [kind, at] of [["long_tool", worker.long_tool_at], ["queued_input", modelSilenceSafe ? undefined : worker.overdue_queue_at]] as const) {
       if (!at) continue;
       const age = durationLabel(ageMs(at, now.getTime()));
       const summary = kind === "long_tool" ? `${worker.worker_id} has run a tool for ${age}` :
@@ -966,6 +990,18 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
     needs: buildNeeds(rooms, routed, now, archived, ackReminderSupported, workerId => {
       const record = server.kind === "ready" ? server.workers.find(entry => entry.worker_id === workerId) : undefined;
       return record ? service?.peekRoomForPath({ context_path: record.cwd }).room?.room_id ?? null : null;
+    }, workerId => {
+      if (!service || server.kind !== "ready" || server.daemon !== "running") return false;
+      const record = server.workers.find(entry => entry.worker_id === workerId);
+      if (!record || record.keeper || !record.generation || record.generation.ended_at !== null ||
+          record.generation.pid === null || !record.generation_process_started_at) return false;
+      return Boolean(service.workerAttentionRoomSafe({
+        cwd: record.cwd,
+        harness: record.harness,
+        session_id: record.generation.session_id,
+        pid: record.generation.pid,
+        process_started_at: record.generation_process_started_at
+      }));
     }),
     keepers,
     // Keepers the server has started whose sessions have not registered yet: no inbox, so not among `keepers`.
@@ -1016,6 +1052,8 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
         ...(worker.last_turn_error ? { last_turn_error: worker.last_turn_error } : {}),
         ...(!worker.hold_reason && worker.last_turn_outcome === "error" && worker.last_turn_error
           ? { last_turn_error_label: formatTurnErrorLabel(worker.last_turn_error) } : {}),
+        ...(worker.auto_interrupt_stalled ? { auto_interrupt_stalled: true as const } : {}),
+        ...(worker.model_silence_at ? { model_silence_at: worker.model_silence_at } : {}),
         ...(worker.model ? { model: worker.model } : {})
       };
     }),

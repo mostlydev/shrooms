@@ -15585,3 +15585,54 @@ test("portal shutdown previews once, shows the impact, and requires a second cli
   expect(button("Cancel stop")).toBeUndefined();
   expect(t.calls).toHaveLength(2);
 });
+
+test("G10: Orrery renders opt-in auto-interrupt policy on members/unlinked workers and model_silence notice badge", async () => {
+  const base = fixtureSnapshot();
+  const baseRoom = base.rooms[0]!;
+  const room = {
+    ...baseRoom,
+    id: "room-g10",
+    name: "stall-room",
+    agents: [
+      { ...baseRoom.agents[0]!, id: "claude:opt", worker_id: "w-opt", auto_interrupt_stalled: true },
+      { ...baseRoom.agents[0]!, id: "claude:def", worker_id: "w-def" }
+    ],
+    management_workers: [
+      { id: "w-unlinked-opt", harness: "claude", desired: "running", auto_interrupt_stalled: true, menu: [] }
+    ]
+  };
+  const snap = {
+    ...base,
+    rooms: [room],
+    workers: [
+      { id: "w-opt", harness: "claude", room_id: "room-g10", agent_id: "claude:opt", desired: "running", hold_reason: null, hold: null, remedy: null, generation_state: "busy", queued_inputs: 0, auto_interrupt_stalled: true },
+      { id: "w-def", harness: "claude", room_id: "room-g10", agent_id: "claude:def", desired: "running", hold_reason: null, hold: null, remedy: null, generation_state: "busy", queued_inputs: 0 }
+    ],
+    needs: [
+      {
+        id: "model_silence:w-opt",
+        kind: "model_silence",
+        room_id: "room-g10",
+        subject_id: "w-opt",
+        summary: "w-opt has had no model activity for 5m.",
+        actions: ["worker.restart"],
+        informational: false
+      }
+    ]
+  };
+  const t = await themeWithActions({ snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot> });
+  await t.click(t.byKey("room:room-g10")!);
+  await t.click(t.byKey("tab-members")!);
+  expect(t.byKey("row:claude:opt")!.textContent).toContain("auto-interrupt");
+  expect(t.byKey("row:claude:def")!.textContent).not.toContain("auto-interrupt");
+  const sheetText = t.dom.byId.get("sheet-body")!.textContent;
+  expect(sheetText).toContain("w-unlinked-opt");
+  expect(sheetText).toContain("auto-interrupt");
+  await t.click(t.byKey("tab-notices")!);
+  const noticeRow = t.byKey("room-notice-row:model_silence:w-opt");
+  expect(noticeRow).toBeDefined();
+  expect(noticeRow!.textContent).toContain("has had no model activity for 5m");
+  expect(noticeRow!.textContent).toContain("Restart");
+  expect(noticeRow!.className).toContain("model-silence");
+  expect(findAll([t.dom.byId.get("needs-list")!], n => n.className.includes("model-silence")).length).toBeGreaterThan(0);
+});
