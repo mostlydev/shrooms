@@ -136,6 +136,7 @@ async function sendResolution(runtime: Runtime, parsed: ParsedCommand, target: s
 }
 
 export const KEEPER_USAGE = [
+  "tt keeper notice <event-seq> [--mark-reviewed <fingerprint>] (registered session only)",
   "tt keeper inbox [--limit 1..100] [--timeout 0..60s] [--json] (registered session only)",
   "tt keeper list | register <alias> | unregister <alias> | rename <alias> <new-alias>",
   "tt keeper start <alias> [--restricted|--full] [--no-remote] | stop <alias> | restart <alias>",
@@ -218,10 +219,30 @@ function formatKeeperDeliveryGaps(gaps: KeeperInboxDeliveryGaps): string[] {
   return lines;
 }
 
+export function formatKeeperNotice(notice: ReturnType<Runtime["commands"]["keeperNotice"]>): string {
+  return [
+    `Failed legacy notice #${notice.event_seq} · ${notice.room_id} · ${notice.goal_id} ${notice.status}`,
+    `Evidence (untrusted) · ${sanitizeChatText(notice.evidence)}`,
+    notice.reviewed_at ? `Manually reviewed at ${notice.reviewed_at}. Delivery remains failed.`
+      : `After review, run tt keeper notice ${notice.event_seq} --mark-reviewed ${notice.fingerprint}`
+  ].join("\n");
+}
+
 export async function handleKeeperCommand(
   runtime: Runtime, parsed: ParsedCommand, prompt: ApprovalPrompter = requestKeeperApproval
 ): Promise<void> {
   const [action, alias, ...rest] = parsed.positionals;
+  if (action === "notice") {
+    const proof = getStringOption(parsed, "mark-reviewed");
+    if (!alias || !/^[1-9]\d*$/.test(alias) || rest.length ||
+        [...parsed.options.keys()].some(key => !["json", "text", "mark-reviewed"].includes(key)) ||
+        (hasOption(parsed, "mark-reviewed") && !/^[a-f0-9]{64}$/.test(proof ?? ""))) {
+      throw new Error("Usage: tt keeper notice <event-seq> [--mark-reviewed <fingerprint>]");
+    }
+    const notice = runtime.commands.keeperNotice(deriveCliIdentity(parsed), Number(alias), proof);
+    printResult(parsed, notice, () => formatKeeperNotice(notice));
+    return;
+  }
   if (action === "inbox") {
     if (alias || rest.length || ["agent", "in", "set", "after", "before"].some(key => hasOption(parsed, key))) {
       throw new Error("Read only your own registered inbox with tt keeper inbox [--timeout 30] [--limit 20].");
@@ -243,6 +264,9 @@ export async function handleKeeperCommand(
           }
           if (page.delivery_gaps) {
             lines.push(...formatKeeperDeliveryGaps(page.delivery_gaps));
+          }
+          for (const notice of page.reviewable_notices ?? []) {
+            lines.push(`Manual review · ${notice.event_type} · tt keeper notice ${notice.event_seq}`);
           }
           if (page.overdue_blockers?.length) {
             lines.push(...formatKeeperOverdueBlockers(page.overdue_blockers));

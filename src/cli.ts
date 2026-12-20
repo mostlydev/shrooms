@@ -104,9 +104,11 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
 
   // Catch-up must also work against an existing Desktop profile before an
   // upgrade. No migration, startup maintenance, or unrelated wake flush.
-  if (command.name === "keeper" && parsed.positionals[0] === "inbox") {
+  if (command.name === "keeper" && (parsed.positionals[0] === "inbox" || parsed.positionals[0] === "notice")) {
     const { createInboxReader } = await import("./cli/runtime.js");
-    const runtime = createInboxReader();
+    // Manual review is a single transaction, never a reason to flush unrelated wakes.
+    const runtime = parsed.positionals[0] === "notice" && hasOption(parsed, "mark-reviewed")
+      ? createRuntime() : createInboxReader();
     try { await command.handler({ parsed, runtime, cliEntryUrl: import.meta.url }); }
     finally { runtime.close(); }
     return;

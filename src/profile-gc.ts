@@ -24,7 +24,7 @@ const roomTables = {
     "human_message_acknowledgements", "room_handoff_snapshots", "room_handoff_stories",
     "room_handoff_reads", "codex_turn_activity"
   ],
-  keeper: ["room_keepers", "keeper_deliveries", "keeper_worker_notices", "keeper_digest_rooms", "keeper_automatic_approval_requests", "keeper_blocker_waits", "keeper_blocker_checks"],
+  keeper: ["room_keepers", "keeper_deliveries", "keeper_notice_reviews", "keeper_worker_notices", "keeper_digest_rooms", "keeper_automatic_approval_requests", "keeper_blocker_waits", "keeper_blocker_checks"],
   worker: ["managed_room_memberships", "managed_room_guards"],
   set: ["set_goals", "set_goal_child_archive"]
 };
