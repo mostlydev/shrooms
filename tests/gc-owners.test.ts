@@ -249,6 +249,18 @@ describe("GC owner completeness and orphan cleanup (G7 slice b)", () => {
       store.recordKeeperRemote(id, `keeper-${id}`, 1, at, null);
       store.endGeneration(id, 1, at, { code: 0, signal: null });
     }
+    // Settings batch rows: worker-owned model items for w1, w2, and orphaned w-old, plus a room-scoped role item (worker_id NULL).
+    store.db.prepare(`INSERT INTO settings_batches (operation_id, actor, payload_hash, status, total_targets, created_at, updated_at)
+      VALUES ('op-gc-1', ?, 'hash-gc-1', 'active', 4, ?, ?)`).run(OPERATOR, at, at);
+    for (const id of ["w1", "w2", "w-old"]) {
+      store.db.prepare(`INSERT INTO settings_batch_items
+        (operation_id, item_key, kind, worker_id, room_id, confirmation, payload_json, status, timing, error, updated_at)
+        VALUES ('op-gc-1', ?, 'model', ?, NULL, ?, '{}', 'queued', 'next_turn', NULL, ?)`)
+        .run(`model:${id}`, id, `conf-${id}`, at);
+    }
+    store.db.prepare(`INSERT INTO settings_batch_items
+      (operation_id, item_key, kind, worker_id, room_id, confirmation, payload_json, status, timing, error, updated_at)
+      VALUES ('op-gc-1', 'role:r-gc', 'role', NULL, 'r-gc', NULL, '{}', 'applied', NULL, NULL, ?)`).run(at);
     // Pre-existing orphaned rows for a previously deleted worker.
     store.db.prepare("INSERT INTO crashes (worker_id, at) VALUES ('w-old', ?)").run(at);
     store.db.prepare(`INSERT INTO inputs (input_id, worker_id, generation, mode, source, state, created_at, updated_at)
@@ -259,17 +271,21 @@ describe("GC owner completeness and orphan cleanup (G7 slice b)", () => {
 
     const workerTables = tablesWithColumn(store.db, "worker_id");
     expect(workerTables).toEqual(expect.arrayContaining([
-      "workers", "generations", "bootstrap_sessions", "crashes", "inputs", "approvals", "control_requests", "audit", "keeper_sessions", "worker_read_proofs"
+      "workers", "generations", "bootstrap_sessions", "crashes", "inputs", "approvals", "control_requests", "audit",
+      "keeper_sessions", "worker_read_proofs", "settings_batch_items"
     ]));
 
     expect(store.removeWorker("w1")).toBe(true);
-    expect(store.pruneOrphanedWorkerRecords()).toBe(4);
+    expect(store.pruneOrphanedWorkerRecords()).toBe(5);
 
     for (const table of workerTables) {
       expect(countMatching(store.db, table, "worker_id", "w1"), `server table ${table} retained w1`).toBe(0);
       expect(countMatching(store.db, table, "worker_id", "w-old"), `server table ${table} retained w-old`).toBe(0);
       expect(countMatching(store.db, table, "worker_id", "w2"), `server table ${table} lost w2`).toBeGreaterThan(0);
     }
+    // Room-scoped role batch items have worker_id = NULL and survive worker deletion and orphan pruning.
+    expect(store.db.prepare("SELECT COUNT(*) AS count FROM settings_batch_items WHERE kind = 'role' AND room_id = 'r-gc'").get())
+      .toEqual({ count: 1 });
 
     // Managed memberships and guards in rooms.sqlite: dead departed/released rows purge, live ones stay.
     const ws = path.join(dir, "repo");

@@ -26,6 +26,7 @@ export type PortalStreamEventKind =
   | "keeper"
   | "keeper_roster"
   | "worker"
+  | "settings_batches"
   | "set"
   | "shared_goal"
   | "needs"
@@ -123,6 +124,7 @@ export function filterPortalSnapshot(
     out.workers = snapshot.workers;
     out.workers_problem = snapshot.workers_problem;
     out.available_sessions = snapshot.available_sessions;
+    if (snapshot.settings_batches !== undefined) out.settings_batches = snapshot.settings_batches;
   }
   if (hasPortalWorldAccess(allowedData) && snapshot.world !== undefined) {
     out.world = snapshot.world;
@@ -152,7 +154,8 @@ export function eventMatchesAllowedData(
     case "keeper_roster":
     case "keeper": return allowedData.has("keepers");
     case "available_sessions":
-    case "worker": return allowedData.has("workers");
+    case "worker":
+    case "settings_batches": return allowedData.has("workers");
     case "set": return allowedData.has("sets");
     case "shared_goal": return allowedData.has("shared_goals");
     case "needs": return allowedData.has("needs");
@@ -506,6 +509,9 @@ export class PortalStream {
     this.diffCollection("worker", prev.workers, next.workers, item => item.id);
     if (JSON.stringify(prev.available_sessions ?? []) !== JSON.stringify(next.available_sessions ?? [])) {
       this.pushEvent("available_sessions", next.available_sessions ?? []);
+    }
+    if (JSON.stringify(prev.settings_batches ?? []) !== JSON.stringify(next.settings_batches ?? [])) {
+      this.pushEvent("settings_batches", next.settings_batches ?? []);
     }
     this.diffCollection("set", prev.sets, next.sets, item => item.name);
     this.diffCollection("shared_goal", prev.shared_goals, next.shared_goals, item => item.id);

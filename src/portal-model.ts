@@ -1000,6 +1000,7 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
     }),
     workers_problem: snapshotProblem(server),
     available_sessions: availableSessions,
+    ...(server.kind === "ready" && server.settings_batches?.length ? { settings_batches: server.settings_batches } : {}),
     ...(world ? { world } : {})
   };
 }
