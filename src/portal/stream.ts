@@ -15,6 +15,7 @@ export interface PortalMessage {
   body: string;
   keeper_alias: string | null;
   resolves: string | null;
+  client_request_id?: string;
 }
 
 export type PortalRemovedKind = "room" | "keeper" | "worker" | "set" | "shared_goal";
@@ -89,7 +90,8 @@ export function eventToPortalMessage(event: RoomEvent): PortalMessage {
     at: event.created_at,
     body: event.payload?.body ?? "",
     keeper_alias: event.payload?.keeper_alias ?? null,
-    resolves: event.payload?.resolves ?? null
+    resolves: event.payload?.resolves ?? null,
+    ...(event.payload?.client_request_id ? { client_request_id: event.payload.client_request_id } : {})
   };
 }
 

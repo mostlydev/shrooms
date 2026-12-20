@@ -1184,7 +1184,7 @@ export class PortalActions {
     switch (input.name) {
       case "room.message": {
         this.observeRoom(input.args.room_id, commands);
-        const sent = await commands.sendMessageAndWake(this.observer, input.args);
+        const sent = await commands.sendMessageAndWake(this.observer, { ...input.args, client_request_id: requestId });
         const outcomes = sent.deliveries ?? [];
         const states = outcomes.map(delivery => delivery.state);
         const delivery_status = sent.held?.length || states.includes("ambiguous") ? "held" :
