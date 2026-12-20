@@ -8686,6 +8686,39 @@ export class TalkingStickService {
    * the designated keeper's delivery commit together. Without a room nothing
    * is reserved, so a later tick can still announce it.
    */
+  /**
+   * Verifies that a worker's room is open, not closing/stopping/down, not mid-move,
+   * and that the exact live native process is not joined to a different/shared room.
+   */
+  workerAttentionRoomSafe(input: {
+    cwd: string;
+    harness: string;
+    session_id: string | null;
+    pid: number;
+    process_started_at: string;
+  }): { room_id: string } | null {
+    const room = this.workerRoom(input.cwd);
+    if (!room || room.archived_at) return null;
+    if (this.db.prepare(
+      "SELECT 1 FROM room_down_attempts WHERE room_id = ? AND phase IN ('closing', 'stopping', 'down') LIMIT 1"
+    ).get(room.room_id)) return null;
+    if (this.db.prepare(
+      "SELECT 1 FROM room_moves WHERE completed_at IS NULL AND (source_room_id = ? OR destination_room_id = ? OR destination_path = ?) LIMIT 1"
+    ).get(room.room_id, room.room_id, room.canonical_path)) return null;
+    const started = input.process_started_at.trim();
+    if (started && this.db.prepare(
+      `SELECT 1 FROM room_members
+       WHERE room_id != ? AND harness_host_id = ? AND harness_pid = ? AND TRIM(COALESCE(harness_process_started_at, '')) = ?
+       LIMIT 1`
+    ).get(room.room_id, this.hostId, input.pid, started)) return null;
+    if (input.session_id && this.findMembersForSession({
+      harness_name: input.harness,
+      harness_session_id: `harness:${input.session_id}`
+    }).some(member => member.harness_pid === input.pid &&
+      member.harness_process_started_at?.trim() === started && member.room_id !== room.room_id)) return null;
+    return { room_id: room.room_id };
+  }
+
   recordWorkerHold(input: { worker_id: string; generation: number; hold_reason: string; cwd: string; body: string; keeper_attention?: string;
     attention_worker?: { harness: string; session_id: string | null; pid: number; process_started_at: string } }):
     { room_id: string; event_seq: number } | null {
@@ -8697,9 +8730,10 @@ export class TalkingStickService {
     return this.writeTransaction(() => {
       if (reserved.get(...key) || (input.keeper_attention && !this.designatedKeeper(room.room_id))) return null;
       const worker = input.attention_worker;
-      if (worker?.session_id && this.findMembersForSession({ harness_name: worker.harness,
-        harness_session_id: `harness:${worker.session_id}` }).some(member => member.harness_pid === worker.pid &&
-        member.harness_process_started_at === worker.process_started_at.trim() && member.room_id !== room.room_id)) return null;
+      if (worker) {
+        const safe = this.workerAttentionRoomSafe({ cwd: input.cwd, ...worker });
+        if (!safe || safe.room_id !== room.room_id) return null;
+      }
       const timestamp = this.now().toISOString();
       const seq = this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id,
         event_type: input.keeper_attention ? "worker_attention" : "worker_held",

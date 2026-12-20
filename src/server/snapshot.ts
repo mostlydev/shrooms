@@ -15,7 +15,7 @@ import { holdKind, holdRemedy, staleReason, type StaleReason } from "./hold-reme
 import { holdsSeat, LATEST_PANE_HANDOFF_SQL, parsePaneHandoff } from "./pane-handoff.js";
 import { inspectServerState } from "./root.js";
 import { serverPaths, systemProcessLiveness } from "./run.js";
-import { longToolOverdue, queuedInputOverdue } from "./worker-attention.js";
+import { DEFAULT_MODEL_SILENCE_NOTICE_MS, longToolOverdue, modelSilenceOverdue, queuedInputOverdue } from "./worker-attention.js";
 import {
   MEMBERSHIP_STOP_REASON_SQL, parseTurnErrorInfo, parseTurnOutcome, parseWorkerModelCatalog, parseWorkerModelChange,
   WAITING_INPUT_FILTER, WAITING_JOURNAL,
@@ -216,6 +216,7 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?:
       worker_id: row.worker_id,
       harness: spec.harness,
       ...(hasUnrestrictedPermissions(spec.permissions) ? { unrestricted: true as const } : {}),
+      ...(spec.auto_interrupt_stalled === true ? { auto_interrupt_stalled: true as const } : {}),
       cwd: spec.cwd,
       ...(spec.keeper ? { keeper: spec.keeper.alias } : {}),
       /** When this record was added. A worker removed and added again under the same id is a different record. */
@@ -263,6 +264,9 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?:
       oldest_queued_at: row.oldest_queued_at,
       ...(turn && longToolOverdue(row.tool_started_at, row.last_progress_at ?? row.last_model_activity_at, row.tool_notice_ms, now)
         ? { long_tool_at: row.tool_started_at! } : {}),
+      ...(turn && !spec.keeper && row.generation_state === "busy" &&
+        modelSilenceOverdue(row.turn_started_at, row.last_progress_at ?? row.last_model_activity_at, row.turn_phase, DEFAULT_MODEL_SILENCE_NOTICE_MS, now)
+        ? { model_silence_at: (row.last_progress_at ?? row.last_model_activity_at)! } : {}),
       ...(turn && queuedInputOverdue(oldest, row.last_progress_at ?? row.last_model_activity_at, row.queue_notice_ms, now)
         ? { overdue_queue_at: oldest! } : {}),
       uncertain_inputs: row.uncertain_inputs,

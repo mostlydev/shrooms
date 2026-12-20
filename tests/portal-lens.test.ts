@@ -2636,3 +2636,86 @@ test("lens mutation pins: in-flight Check status replacement (L11), unknown resu
   expect(String(harness.ids.page!.textContent)).not.toContain("Applied");
   expect(String(harness.ids.page!.textContent)).toContain("Worker or session was replaced");
 });
+
+test("lens renders opt-in auto-interrupt policy on paired members and unlinked workers", async () => {
+  type FakeNode = {
+    tag: string; className: string; textContent: string; hidden: boolean; value: string; disabled: boolean; title: string;
+    attrs: Record<string, string>; children: FakeNode[]; listeners: Record<string, () => void>;
+    appendChild: (c: FakeNode) => FakeNode; setAttribute: (k: string, v: string) => void;
+    addEventListener: (ev: string, fn: () => void) => void; focus: () => void;
+  };
+  const makeNode = (tag: string): FakeNode => {
+    const node: FakeNode = {
+      tag, className: "", textContent: "", hidden: false, value: "", disabled: false, title: "",
+      attrs: {}, children: [], listeners: {},
+      appendChild(c) { this.children.push(c); return c; },
+      setAttribute(k, v) { this.attrs[k] = v; },
+      addEventListener(ev, fn) { this.listeners[ev] = fn; },
+      focus() {}
+    };
+    return node;
+  };
+  const allText = (node: FakeNode): string => [node.textContent, ...node.children.map(allText)].filter(Boolean).join(" ");
+  const ids: Record<string, FakeNode> = {
+    standing: makeNode("p"),
+    status: makeNode("p"),
+    step: makeNode("button"),
+    stand: makeNode("button"),
+    page: makeNode("main"),
+    "theme-bar": makeNode("footer")
+  };
+  let emitChange: (next: unknown) => void = () => {};
+  const state = {
+    rooms: new Map([
+      ["room-a", {
+        id: "room-a", name: "alpha", state: "open", keeper: "desk",
+        agents: [
+          { id: "claude:opt", harness: "claude", state: "working", worker_id: "w-opt", auto_interrupt_stalled: true },
+          { id: "claude:def", harness: "claude", state: "working", worker_id: "w-def" }
+        ],
+        management_workers: [
+          { id: "w-unlinked-opt", harness: "claude", desired: "running", auto_interrupt_stalled: true }
+        ]
+      }]
+    ]),
+    workers: new Map([
+      ["w-opt", { id: "w-opt", auto_interrupt_stalled: true }],
+      ["w-def", { id: "w-def" }]
+    ]),
+    archived_rooms: [],
+    keepers: new Map(),
+    needs: []
+  };
+  const context = vm.createContext({
+    document: { getElementById: (id: string) => ids[id] ?? null, createElement: makeNode, activeElement: null },
+    window: { confirm: () => true },
+    RoomsPortal: {
+      bindComposerSend: () => {},
+      memberLabel: (m: { id?: string } | string) => (typeof m === "string" ? m : m.id ?? ""),
+      memberDetail: (m: { id?: string } | string) => (typeof m === "string" ? m : m.id ?? ""),
+      needText: (n: { summary: string }) => n.summary,
+      actions: () => [],
+      act: async () => ({ ok: true }),
+      takeHandoff: () => ({ roomId: "room-a", standing: false, draft: "" }),
+      connect: (handlers: { onChange: (next: unknown) => void }) => {
+        emitChange = handlers.onChange;
+        return { state, messages: () => [], keeperMessages: () => [], loadMessages: async () => [], loadKeeperMessages: async () => [], closeKeeperMessages: () => {}, stop: () => {} };
+      }
+    },
+    Date, Map, Set, Array, Object, JSON, Promise, String, Number
+  });
+  vm.runInContext(fs.readFileSync(path.join(themeDir, "labels.js"), "utf8"), context);
+  vm.runInContext(fs.readFileSync(path.join(themeDir, "app.js"), "utf8"), context);
+  emitChange(state);
+  await new Promise(resolve => setImmediate(resolve));
+  const text = allText(ids.page!);
+  expect(text).toContain("claude:opt");
+  expect(text).toContain("auto-interrupt");
+  expect(text).toContain("w-unlinked-opt · running · auto-interrupt");
+  // Default worker does not claim auto-interrupt.
+  const listItems: FakeNode[] = [];
+  const collectLi = (n: FakeNode) => { if (n.tag === "li") listItems.push(n); for (const c of n.children) collectLi(c); };
+  collectLi(ids.page!);
+  const defRow = listItems.find(li => allText(li).includes("claude:def"))!;
+  expect(allText(defRow)).not.toContain("auto-interrupt");
+});

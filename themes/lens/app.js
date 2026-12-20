@@ -2016,12 +2016,18 @@
       const target = modelSnap.byRowId.get(`member:${room.id}:${agent.id}`) || null;
       appendInlineModelControl(item, target);
       if (agent.last_turn_error_label) item.appendChild(text("span", "muted", ` · last turn failed: ${agent.last_turn_error_label}`));
+      const pairedWorker = agent.worker_id && state.workers && typeof state.workers.get === "function"
+        ? state.workers.get(agent.worker_id) : null;
+      if (agent.auto_interrupt_stalled || (pairedWorker && pairedWorker.auto_interrupt_stalled)) {
+        item.appendChild(text("span", "muted", " · auto-interrupt"));
+      }
       appendManagement(item, room.id + ":member:" + agent.id, agent.menu);
       agents.appendChild(item);
     }
     for (const worker of room.management_workers || []) {
       const workerText = worker.id + " · " + worker.desired +
-        (worker.last_turn_error_label ? ` · last turn failed: ${worker.last_turn_error_label}` : "");
+        (worker.last_turn_error_label ? ` · last turn failed: ${worker.last_turn_error_label}` : "") +
+        (worker.auto_interrupt_stalled ? " · auto-interrupt" : "");
       const item = text("li", worker.desired === "stopped" ? "management-stopped" : "", workerText);
       appendManagement(item, room.id + ":worker:" + worker.id, worker.menu);
       agents.appendChild(item);
