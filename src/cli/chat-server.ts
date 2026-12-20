@@ -61,6 +61,20 @@ export interface HeadlessWorker {
   hold_boot_count?: number;
   /** The operator has to act: held, signed out, or its server isn't running. */
   blocked: boolean;
+  /** An operator restart the server has not finished: the old generation is stopping, or the next has not started. */
+  restart_pending?: true;
+  /** The latest generation's start and end, so a caller can tell how long a restart has taken. */
+  generation_started_at?: string | null;
+  generation_ended_at?: string | null;
+  /** When a waiting start may begin (backoff or the start stagger). */
+  next_start_at?: string | null;
+  /** When the pending restart was accepted. */
+  restart_requested_at?: string | null;
+  /** The accepted restart the latest generation replaced, if it was started for one. */
+  generation_restart_requested_at?: string | null;
+  /** The latest generation's process, so a rejoined member can be matched to it. */
+  generation_pid?: number | null;
+  generation_process_started_at?: string | null;
   /** The command, or step, that unblocks it. */
   remedy: string | null;
   down_room_id?: string;
@@ -421,6 +435,14 @@ export function routeHeadlessWorkers(snapshot: ServerSnapshot, lookups: Headless
       ...(worker.model ? { model: worker.model } : {}),
       ...stateInfo,
       desired: worker.desired,
+      ...(worker.restart_pending ? { restart_pending: true as const } : {}),
+      generation_started_at: worker.generation?.started_at ?? null,
+      generation_ended_at: worker.generation ? worker.generation.ended_at : null,
+      next_start_at: worker.next_start_at ?? null,
+      restart_requested_at: worker.restart_requested_at ?? null,
+      generation_restart_requested_at: worker.generation?.restart_requested_at ?? null,
+      generation_pid: worker.generation?.pid ?? null,
+      generation_process_started_at: worker.generation_process_started_at ?? null,
       folder_missing: worker.folder_missing,
       stale_reason: worker.stale_reason,
       hold_boot_count: worker.hold_boot_count,
