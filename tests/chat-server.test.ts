@@ -58,12 +58,14 @@ describe("headless worker state", () => {
       start_failed: "tt server status",
       protocol_error: "tt server status",
       gate_ineligible: "tt server status",
-      folder_missing: "restore the folder; the server starts it again"
+      folder_missing: "restore the folder; the server starts it again",
+      provider_exhausted: "restore provider usage/quota availability, then run tt server resume w1 (does not replay uncertain inputs)"
     };
     for (const [reason, remedy] of Object.entries(remedies) as Array<[HoldReason, string]>) {
       expect(holdRemedy("w1", reason)).toBe(remedy);
       const contextual = reason === "auth_required" ? "sign in to claude with your subscription (claude, then /login); after signing in, run tt server resume w1"
-        : reason === "wrong_auth_mode" ? "sign in to claude with a subscription (not an API key or another provider); after signing in, run tt server resume w1" : remedy;
+        : reason === "wrong_auth_mode" ? "sign in to claude with a subscription (not an API key or another provider); after signing in, run tt server resume w1"
+        : reason === "provider_exhausted" ? "restore claude usage/quota availability, then run tt server resume w1 (does not replay uncertain inputs)" : remedy;
       expect(workerState(worker({ hold_reason: reason }), "running"))
         .toEqual({ state: `held: ${reason}`, held: reason, blocked: true, remedy: contextual });
     }
