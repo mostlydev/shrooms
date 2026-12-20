@@ -2160,6 +2160,18 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
 }
 .compose-delivery-reason { color: var(--text-3); font-size: 11.5px; overflow-wrap: anywhere; }
 .compose-delivery-actions { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.msg.is-compose-pending.is-sending { opacity: 0.86; }
+.msg.is-compose-pending.is-failed,
+.msg.is-compose-pending.is-unconfirmed,
+.msg.is-compose-pending.is-expired {
+  border-color: color-mix(in srgb, var(--held) 48%, transparent);
+}
+.msg.is-compose-pending .compose-delivery-badge { font-size: 11px; }
+.msg.is-compose-pending.is-failed .compose-delivery-badge { color: var(--blocker); }
+.msg.is-compose-pending.is-unconfirmed .compose-delivery-badge,
+.msg.is-compose-pending.is-expired .compose-delivery-badge { color: var(--held); }
+.msg.is-compose-pending .compose-delivery-reason { margin-top: 4px; }
+.msg.is-compose-pending .compose-delivery-actions { margin-top: 6px; }
 
 .compose-row { display: flex; align-items: flex-end; gap: 8px; width: 100%; }
 

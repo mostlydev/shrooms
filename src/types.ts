@@ -211,6 +211,8 @@ export interface MessagePayload {
   approval_id?: string;
   // A visitor's question (tt room ask), and an answer to one (tt msg reply).
   request_id?: string;
+  /** Portal client request ID bound at persistence time for exact pending-row reconciliation. */
+  client_request_id?: string;
   in_reply_to?: string;
   resolves?: string;
   /** Idle stall episode key bound to a room_idle_check event for dispatch-time stale revalidation. */
@@ -709,6 +711,8 @@ export interface SendMessageInput {
   /** Stored images (see attachments.ts); the body may be empty when present. */
   attachments?: MessageAttachment[];
   resolves?: string;
+  /** Portal client request ID bound at persistence time for exact pending-row reconciliation. */
+  client_request_id?: string;
   process_metadata?: ProcessMetadata;
 }
 
