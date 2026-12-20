@@ -1083,7 +1083,8 @@ button.core-keeper.is-clickable .orbit-mark::after { width: 4px; height: 4px; }
   animation: none;
 }
 
-.member-model-btn {
+.member-model-btn,
+.member-model-status {
   max-width: calc(var(--caption-max-w) + 18px);
   min-height: 20px;
   padding: 2px 7px;
@@ -1102,7 +1103,18 @@ button.core-keeper.is-clickable .orbit-mark::after { width: 4px; height: 4px; }
   transition: border-color 140ms ease, color 140ms ease, background 140ms ease;
 }
 
-.member-seat.is-compact .member-model-btn {
+.member-model-status {
+  cursor: default;
+}
+
+.member-model-status.is-failed,
+.member-row-model-btn.is-failed {
+  border-color: color-mix(in srgb, var(--danger, #e5534b) 55%, transparent);
+  color: var(--danger, #e5534b);
+}
+
+.member-seat.is-compact .member-model-btn,
+.member-seat.is-compact .member-model-status {
   max-width: min(var(--caption-max-w), 108px);
   font-size: 9px;
   padding: 1px 5px;

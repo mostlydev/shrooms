@@ -758,14 +758,19 @@
     var headers = { "X-Portal-Token": session.token, "Content-Type": "application/json" };
     if (session.theme) headers["X-Portal-Theme"] = session.theme;
     var response;
+    var fetchOpts = {
+      method: "POST",
+      headers: headers,
+      body: JSON.stringify(body)
+    };
+    if (options && options.signal) fetchOpts.signal = options.signal;
     session.inFlight += 1;
     try {
-      response = await root.fetch("/api/v1/actions/" + encodeURIComponent(name), {
-        method: "POST",
-        headers: headers,
-        body: JSON.stringify(body)
-      });
+      response = await root.fetch("/api/v1/actions/" + encodeURIComponent(name), fetchOpts);
     } catch (error) {
+      if (options && options.signal && options.signal.aborted && options.dismissOnAbort) {
+        session.issued.delete(requestId);
+      }
       return refused("unreachable", "The portal did not answer. " + text(error && error.message), true);
     } finally {
       session.inFlight = Math.max(0, session.inFlight - 1);

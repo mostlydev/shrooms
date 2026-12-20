@@ -2959,8 +2959,31 @@
   };
 
   // ── Navigation ────────────────────────────────────────────────────────
+  function cancelInFlightModelPreviews() {
+    ui.modelViews.forEach(function (st) {
+      if (st && st.phase === "previewing") {
+        st.submitToken = (st.submitToken || 0) + 1;
+        if (st.previewTimer !== null && st.previewTimer !== undefined) {
+          if (typeof root.clearTimeout === "function") root.clearTimeout(st.previewTimer);
+          st.previewTimer = null;
+        }
+        if (st.previewAbort && typeof st.previewAbort.abort === "function") {
+          try { st.previewAbort.abort(); } catch (_ignored) {}
+          st.previewAbort = null;
+        }
+        st.phase = null;
+        st.pending = false;
+        st.note = "";
+      }
+    });
+  }
+
   function openRoom(roomId) {
     var prevRoomId = ui.roomId;
+    if (prevRoomId !== roomId) {
+      closeModelPopover(false);
+      cancelInFlightModelPreviews();
+    }
     var prevTr = ui.focusTransition;
     var wasExit = Boolean(prevTr && prevTr.mode === "exit-back");
     var wasWorldFocus = Boolean(isWorldMode() && ui.camera.initialized && prevRoomId && !ui.showMap && !wasExit);
@@ -3812,6 +3835,7 @@
   function closeAll() {
     ui.placePatch = null;
     closeModelPopover(false);
+    cancelInFlightModelPreviews();
     closeRolePopover(false);
     var activeRoomId = ui.focusTransition && ui.focusTransition.roomId
       ? ui.focusTransition.roomId
@@ -8388,7 +8412,7 @@
     return wid ? "worker:" + wid : fallbackKey;
   }
 
-  function compactModelSummary(model, targetLabel) {
+  function compactModelSummary(model, targetLabel, workerId) {
     var who = targetLabel ? " for " + targetLabel : "";
     if (!model) {
       return {
@@ -8396,6 +8420,7 @@
         ariaLabel: "Model unknown" + who + " — open model choices",
         title: "Model unknown" + who,
         isPending: false,
+        isFailed: false,
         isUnknown: true,
         isUnsupported: true
       };
@@ -8406,33 +8431,85 @@
     var observedEffort = observedEffortOf(model);
     var effortExplicit = hasExplicitEffortSchema(model);
     var change = model.change || null;
-    var isPending = Boolean(change && (change.status === "queued" || change.status === "applying"));
-    var pendingModel = change ? (str(change.requested_model) || str(change.target_model) || "") : "";
-    var pendingEffort = change && typeof change.requested_effort === "string" ? change.requested_effort.trim() : "";
-    var pendingTarget = [pendingModel, pendingEffort].filter(Boolean).join(" · ") || "default";
+    var wid = workerId || (typeof model.worker_id === "string" ? model.worker_id : "");
+    var viewSt = wid ? ui.modelViews.get("worker:" + wid) : null;
+    var admitted = viewSt && viewSt.admittedReceipt ? viewSt.admittedReceipt : null;
+    if (admitted && change && (str(change.request_id) === admitted.id || (typeof model.revision === "number" && admitted.baseRevision !== null && model.revision > admitted.baseRevision))) {
+      viewSt.admittedReceipt = null;
+      admitted = null;
+    }
+    var isPending = Boolean(
+      (change && (change.status === "queued" || change.status === "applying")) ||
+      (admitted && (admitted.status === "queued" || admitted.status === "applying"))
+    );
+    var isFailed = Boolean(!isPending && change && change.status === "failed");
+    var pendingModelId = change && (change.status === "queued" || change.status === "applying")
+      ? (change.requested_model === null ? "" : (str(change.requested_model) || str(change.target_model) || ""))
+      : "";
+    var pendingEffort = change && (change.status === "queued" || change.status === "applying") && typeof change.requested_effort === "string"
+      ? change.requested_effort.trim()
+      : "";
+    var pendingTargetLabel = "";
+    if (change && (change.status === "queued" || change.status === "applying")) {
+      if (change.requested_model === null) {
+        pendingTargetLabel = "Default";
+      } else if (pendingModelId) {
+        pendingTargetLabel = choiceDisplayLabel(model, pendingModelId);
+      }
+      if (pendingEffort) {
+        pendingTargetLabel = pendingTargetLabel ? (pendingTargetLabel + " · " + pendingEffort) : ("effort " + pendingEffort);
+      }
+      if (!pendingTargetLabel) pendingTargetLabel = "default";
+    } else if (admitted) {
+      pendingTargetLabel = admitted.targetLabel || "default";
+    }
+    var timingLabel = "";
+    if (change && change.status === "applying") {
+      timingLabel = "applying";
+    } else if (change && change.status === "queued") {
+      var catTiming = model.catalog && typeof model.catalog.timing === "string" ? model.catalog.timing : "";
+      timingLabel = catTiming === "when_idle" ? "when idle"
+        : modelTimingKindOf(model) === "next_start" ? "next start" : "next turn";
+    } else if (admitted) {
+      timingLabel = admitted.status === "applying" ? "applying" : (admitted.timingLabel || "next turn");
+    }
     var isUnsupported = model.supported === false;
     var isUnknown = !observedModel && !isPending;
     var effortPart = observedEffort
       ? " · " + observedEffort
       : (effortExplicit && observedModel ? " · unknown" : "");
+    var pendingSuffix = isPending
+      ? (" · → " + pendingTargetLabel + (timingLabel ? " (" + timingLabel + ")" : ""))
+      : isFailed
+        ? " · switch failed"
+        : "";
     var text = observedModel
-      ? observedModel + effortPart + (isPending ? " · pending" : "")
+      ? observedModel + effortPart + pendingSuffix
       : isPending
-        ? "Model pending"
-        : "Model unknown";
-    var pendingNote = isPending ? ", pending " + pendingTarget : "";
+        ? ("Model → " + pendingTargetLabel + (timingLabel ? " (" + timingLabel + ")" : ""))
+        : isFailed
+          ? "Model switch failed"
+          : "Model unknown";
+    var pendingNote = isPending
+      ? (", pending " + pendingTargetLabel + (timingLabel ? " (" + timingLabel + ")" : ""))
+      : isFailed
+        ? (", switch failed" + (change && change.error ? ": " + str(change.error) : ""))
+        : (change && change.status === "applied" ? ", applied" : "");
     var effortDetail = observedEffort ? " · effort " + observedEffort : " · effort unknown";
     var detailBase = observedModel
       ? "Model " + observedModel + effortDetail + " (observed)" + pendingNote
       : isPending
-        ? "Model unknown, pending " + pendingTarget
-        : "Model unknown";
+        ? "Model unknown, pending " + pendingTargetLabel + (timingLabel ? " (" + timingLabel + ")" : "")
+        : isFailed
+          ? "Model switch failed" + (change && change.error ? ": " + str(change.error) : "")
+          : "Model unknown";
     var actionHint = isUnsupported ? "inspect model details" : "choose model";
     return {
       text: text,
       ariaLabel: detailBase + who + " — " + actionHint,
       title: detailBase + (isUnsupported && model.unsupported_reason ? " · " + str(model.unsupported_reason) : ""),
       isPending: isPending,
+      isFailed: isFailed,
       isUnknown: isUnknown,
       isUnsupported: isUnsupported
     };
@@ -8618,18 +8695,74 @@
     return text;
   }
 
+  var MODEL_INLINE_PREVIEW_TIMEOUT_MS = 10000;
+  var MODEL_INLINE_APPLY_TIMEOUT_MS = 10000;
+  var MODEL_INLINE_RESULT_TIMEOUT_MS = 8000;
+
+  function isKnownAdmittedStatus(status) {
+    return status === "queued" || status === "applying" || status === "applied";
+  }
+
+  function isExactAdmittedReceipt(receipt, expectedConfirmation, expectedWorkerId) {
+    if (!receipt || !expectedConfirmation) return false;
+    var recId = str(receipt.id || receipt.request_id);
+    if (!recId || recId !== expectedConfirmation) return false;
+    if (expectedWorkerId && str(receipt.worker) && str(receipt.worker) !== expectedWorkerId) return false;
+    return isKnownAdmittedStatus(receipt.status);
+  }
+
+  function isExactTerminalFailureReceipt(receipt, expectedConfirmation, expectedWorkerId) {
+    if (!receipt || !expectedConfirmation) return false;
+    var recId = str(receipt.id || receipt.request_id);
+    if (!recId || recId !== expectedConfirmation) return false;
+    if (expectedWorkerId && str(receipt.worker) && str(receipt.worker) !== expectedWorkerId) return false;
+    return receipt.status === "failed" || receipt.status === "superseded";
+  }
+
+  function reconcileModelStateWithSnapshot(state, model, skipRender) {
+    if (!state || !model) return;
+    var active = state.pendingApply || state.unknownAdmission;
+    if (!active || !active.confirmation) return;
+    var ch = model.change || null;
+    if (!ch || str(ch.request_id) !== active.confirmation) return;
+    if (isKnownAdmittedStatus(ch.status)) {
+      if (typeof active.settleAdmitted === "function") {
+        active.settleAdmitted({ id: str(ch.request_id), worker: active.workerId, status: str(ch.status), error: "" }, skipRender);
+      }
+      return;
+    }
+    if (ch.status === "failed" || ch.status === "superseded") {
+      if (typeof active.settleFailed === "function") {
+        active.settleFailed(str(ch.error) || (ch.status === "superseded" ? "Model change was superseded." : "Could not apply model change."), skipRender);
+      }
+    }
+  }
+
   function submitModelPlanInline(state, target, edit, undoEdit) {
     if (!target || !target.workerId || !target.model || !target.model.fence) return;
-    if (state.pending) return;
+    if (state.pending || state.unknownAdmission) return;
     var blocked = catalogWriteBlockedReason(target.model);
     if (blocked) {
       state.error = blocked;
       render();
       return;
     }
+    var myToken = (state.submitToken || 0) + 1;
+    state.submitToken = myToken;
+    state.phase = "previewing";
     state.pending = true;
     state.error = "";
     state.note = "Previewing change…";
+    if (state.previewTimer !== null && state.previewTimer !== undefined) {
+      if (typeof root.clearTimeout === "function") root.clearTimeout(state.previewTimer);
+      state.previewTimer = null;
+    }
+    var startRoomId = ui.roomId;
+    var startKeeperAlias = ui.keeperAlias;
+    var baseRevision = typeof target.model.revision === "number" ? target.model.revision : null;
+    var chosenTargetLabel = edit.effort !== undefined && edit.model === undefined
+      ? ("effort " + (edit.effort === null ? "default" : str(edit.effort)))
+      : (edit.model === null ? "Default" : choiceDisplayLabel(target.model, str(edit.model)));
     render();
     var expected = {
       worker_id: target.workerId,
@@ -8639,8 +8772,144 @@
     if (target.inbox) expected.keeper_inbox = target.inbox;
     var scopedEdit = Object.assign({}, edit, { expected: expected });
     var scope = { worker: target.workerId };
-    Promise.resolve(Portal.act("models.preview", { scope: scope, edit: scopedEdit })).then(function (prev) {
+    // Request-local timer & AbortController handles: a stale completion can only clean up its own request.
+    var createAbort = function () {
+      return typeof root.AbortController === "function" ? new root.AbortController() : null;
+    };
+    var safeAbort = function (ctrl) {
+      if (ctrl && typeof ctrl.abort === "function") {
+        try { ctrl.abort(); } catch (_ignored) {}
+      }
+    };
+    var myPreviewAbort = createAbort();
+    state.previewAbort = myPreviewAbort;
+    var myPreviewTimer = null;
+    var clearMyPreviewTimer = function () {
+      if (myPreviewTimer !== null) {
+        if (typeof root.clearTimeout === "function") root.clearTimeout(myPreviewTimer);
+        if (state.previewTimer === myPreviewTimer) state.previewTimer = null;
+        myPreviewTimer = null;
+      }
+      if (state.previewAbort === myPreviewAbort) state.previewAbort = null;
+    };
+    if (typeof root.setTimeout === "function") {
+      myPreviewTimer = root.setTimeout(function () {
+        var expiredTimer = myPreviewTimer;
+        myPreviewTimer = null;
+        if (state.previewTimer === expiredTimer) state.previewTimer = null;
+        if (state.previewAbort === myPreviewAbort) state.previewAbort = null;
+        safeAbort(myPreviewAbort);
+        if (state.submitToken !== myToken || state.phase !== "previewing") return;
+        state.submitToken = myToken + 1;
+        state.phase = null;
+        state.pending = false;
+        state.note = "";
+        state.error = "Model preview timed out — try again.";
+        render();
+      }, MODEL_INLINE_PREVIEW_TIMEOUT_MS);
+      state.previewTimer = myPreviewTimer;
+    }
+
+    var finalizeAdmitted = function (receipt, row, appliedConfirmation, appliedGeneration, appliedSession, skipRender) {
+      state.pendingApply = null;
+      state.unknownAdmission = null;
+      state.phase = null;
+      state.pending = false;
+      state.error = "";
+      var timingLabel = row && row.timing === "when_idle" ? "when idle" : "next turn";
+      var isApplied = receipt.status === "applied";
+      state.note = isApplied ? "Applied." : ("Queued (" + timingLabel + ").");
+      var appliedId = str(receipt.id || appliedConfirmation);
+      state.noteChangeStatus = isApplied ? null : { requestId: appliedId, seen: false };
+      state.admittedReceipt = {
+        id: appliedId,
+        targetLabel: chosenTargetLabel,
+        timingLabel: timingLabel,
+        status: receipt.status,
+        baseRevision: baseRevision
+      };
+      var desc = edit.effort !== undefined && edit.model === undefined
+        ? target.label + " · effort " + (edit.effort === null ? "default" : str(edit.effort)) + (isApplied ? " (applied)" : " (queued · " + timingLabel + ")")
+        : target.label + " · " + (edit.model === null ? "Default" : choiceDisplayLabel(target.model, str(edit.model))) + (isApplied ? " (applied)" : " (queued · " + timingLabel + ")");
+      var canUndo = Boolean(undoEdit && (undoEdit.model !== undefined || undoEdit.effort !== undefined));
+      var origAgentId = target.agentId || null;
+      var origJoinedAt = str(target.joinedAt);
+      showPortalToast(desc, canUndo ? function () {
+        var latestTarget = null;
+        if (target.roomId) {
+          var r = roomById(target.roomId);
+          var a = r ? list(r.agents).find(function (entry) { return workerIdOfAgent(entry) === target.workerId; }) : null;
+          var mRole = r && r.roles && r.roles.members && a ? r.roles.members[a.id] : null;
+          var liveJoinedAt = mRole ? str(mRole.joined_at) : "";
+          if (r && a && a.model && a.model.fence &&
+              (!origAgentId || a.id === origAgentId) &&
+              (!origJoinedAt || liveJoinedAt === origJoinedAt)) {
+            latestTarget = {
+              workerId: target.workerId,
+              roomId: r.id,
+              agentId: a.id,
+              joinedAt: liveJoinedAt,
+              alias: null,
+              inbox: "",
+              label: target.label,
+              model: a.model
+            };
+          }
+        } else if (target.alias) {
+          var k = data.keepers.get(target.alias);
+          if (k && workerIdOfKeeper(k) === target.workerId && (!target.inbox || str(k.inbox) === target.inbox) && k.model && k.model.fence) {
+            latestTarget = { workerId: target.workerId, roomId: null, agentId: null, joinedAt: "", alias: target.alias, inbox: str(k.inbox), label: target.label, model: k.model };
+          }
+        }
+        if (!latestTarget) {
+          showPortalToast("Cannot undo — target session changed.");
+          return;
+        }
+        var liveChange = latestTarget.model && latestTarget.model.change ? latestTarget.model.change : null;
+        if (!liveChange || str(liveChange.request_id) !== appliedId) {
+          showPortalToast("Cannot undo — model change was superseded or replaced.");
+          return;
+        }
+        if (liveChange.plan) {
+          if (appliedGeneration !== null && typeof liveChange.plan.generation === "number" && liveChange.plan.generation !== appliedGeneration) {
+            showPortalToast("Cannot undo — worker incarnation changed.");
+            return;
+          }
+          if (appliedSession && liveChange.plan.session && str(liveChange.plan.session) !== appliedSession) {
+            showPortalToast("Cannot undo — worker session changed.");
+            return;
+          }
+        }
+        if (liveChange.status !== "applied") {
+          showPortalToast(liveChange.status === "queued" || liveChange.status === "applying"
+            ? "Cannot undo while the model change is still queued."
+            : "Cannot undo — model change did not complete.");
+          return;
+        }
+        var latestState = modelViewState("worker:" + latestTarget.workerId, latestTarget.model, latestTarget.workerId);
+        submitModelPlanInline(latestState, latestTarget, undoEdit, null);
+      } : null);
+      // Promptly free the interface once durable admission is confirmed.
+      var sameView = ui.roomId === startRoomId && ui.keeperAlias === startKeeperAlias;
+      if (sameView && ui.modelPopover && ui.modelPopover.workerId === target.workerId) {
+        closeModelPopover(true);
+      }
+      ui.lastFocusSig = "";
+      if (!skipRender) render();
+    };
+
+    var previewActOpts = myPreviewAbort ? { signal: myPreviewAbort.signal, dismissOnAbort: true } : undefined;
+    Promise.resolve(Portal.act("models.preview", { scope: scope, edit: scopedEdit }, previewActOpts)).then(function (prev) {
+      clearMyPreviewTimer();
+      if (state.submitToken !== myToken) return;
+      if (ui.roomId !== startRoomId || ui.keeperAlias !== startKeeperAlias) {
+        state.phase = null;
+        state.pending = false;
+        state.note = "";
+        return;
+      }
       if (!prev || !prev.ok) {
+        state.phase = null;
         state.pending = false;
         state.note = "";
         state.error = str(prev && prev.message) || "Could not preview model change.";
@@ -8650,105 +8919,207 @@
       var plan = prev.result || {};
       var row = list(plan.targets).find(function (t) { return t.worker === target.workerId; }) || null;
       if (!plan.confirmation) {
+        state.phase = null;
         state.pending = false;
         state.note = "";
         state.error = (row && row.reason) ? actionableModelPlanReason(row.reason) : "No eligible change to apply.";
         render();
         return;
       }
-      state.note = (row && row.timing === "when_idle") ? "Applying when idle…" : "Queueing for next turn…";
+      state.phase = "applying";
+      state.note = (row && row.timing === "when_idle") ? "Queueing for when idle…" : "Queueing for next turn…";
       render();
       var appliedConfirmation = str(plan.confirmation);
       var appliedGeneration = row && typeof row.generation === "number" ? row.generation : null;
       var appliedSession = row && row.session ? str(row.session) : null;
+      var applySettled = false;
+      var myApplyTimer = null;
+      var myApplyAbort = createAbort();
+      var activeLookupCleanups = [];
+      var clearMyApplyTimer = function () {
+        if (myApplyTimer !== null) {
+          if (typeof root.clearTimeout === "function") root.clearTimeout(myApplyTimer);
+          myApplyTimer = null;
+        }
+      };
+      var cleanupAllInFlight = function () {
+        clearMyApplyTimer();
+        safeAbort(myApplyAbort);
+        var listCopy = activeLookupCleanups.slice();
+        activeLookupCleanups.length = 0;
+        for (var c = 0; c < listCopy.length; c++) {
+          try { listCopy[c](); } catch (_ignored) {}
+        }
+      };
+      var settleAdmitted = function (receipt, skipRender) {
+        if (applySettled) return;
+        applySettled = true;
+        cleanupAllInFlight();
+        finalizeAdmitted(receipt, row, appliedConfirmation, appliedGeneration, appliedSession, skipRender);
+      };
+      var settleFailed = function (message, skipRender) {
+        if (applySettled) return;
+        applySettled = true;
+        cleanupAllInFlight();
+        state.pendingApply = null;
+        state.unknownAdmission = null;
+        state.phase = null;
+        state.pending = false;
+        state.note = "";
+        state.error = message || "Could not apply model change.";
+        if (!skipRender) render();
+      };
+      var enterUnknownAdmission = function (message) {
+        if (applySettled) return;
+        clearMyApplyTimer();
+        state.pendingApply = null;
+        state.phase = "unknown";
+        state.pending = false;
+        state.note = "";
+        state.error = message || "Submission status unknown — check status before making another change.";
+        state.unknownAdmission = {
+          confirmation: appliedConfirmation,
+          workerId: target.workerId,
+          settleAdmitted: settleAdmitted,
+          settleFailed: settleFailed,
+          checkStatus: function () {
+            if (applySettled || state.pending) return;
+            runBoundedResultLookup("Checking model status…");
+          }
+        };
+        render();
+      };
+      var runBoundedResultLookup = function (noteText) {
+        if (applySettled) return;
+        if (!appliedConfirmation || !actionAvailable("models.result")) {
+          enterUnknownAdmission("Submission status unknown — refresh or reopen to check status.");
+          return;
+        }
+        state.phase = "reconciling";
+        state.pending = true;
+        state.error = "";
+        state.note = noteText || "Checking submission status…";
+        state.pendingApply = {
+          token: myToken,
+          confirmation: appliedConfirmation,
+          workerId: target.workerId,
+          settleAdmitted: settleAdmitted,
+          settleFailed: settleFailed
+        };
+        render();
+        // Per-invocation timer & AbortController ownership: a late completion from lookup A can never clear lookup B's timer.
+        var lookupDone = false;
+        var myLookupTimer = null;
+        var myLookupAbort = createAbort();
+        var clearMyLookupTimer = function () {
+          if (myLookupTimer !== null) {
+            if (typeof root.clearTimeout === "function") root.clearTimeout(myLookupTimer);
+            myLookupTimer = null;
+          }
+        };
+        var cleanupThisLookup = function () {
+          lookupDone = true;
+          clearMyLookupTimer();
+          safeAbort(myLookupAbort);
+        };
+        activeLookupCleanups.push(cleanupThisLookup);
+        var removeCleanup = function () {
+          var idx = activeLookupCleanups.indexOf(cleanupThisLookup);
+          if (idx >= 0) activeLookupCleanups.splice(idx, 1);
+        };
+        if (typeof root.setTimeout === "function") {
+          myLookupTimer = root.setTimeout(function () {
+            myLookupTimer = null;
+            if (lookupDone || applySettled) return;
+            lookupDone = true;
+            removeCleanup();
+            safeAbort(myLookupAbort);
+            enterUnknownAdmission("Status check timed out — check status before making another change.");
+          }, MODEL_INLINE_RESULT_TIMEOUT_MS);
+        }
+        var resultActOpts = myLookupAbort ? { signal: myLookupAbort.signal, dismissOnAbort: true } : undefined;
+        Promise.resolve(Portal.act("models.result", { confirmation: appliedConfirmation }, resultActOpts)).then(function (reconciled) {
+          clearMyLookupTimer();
+          removeCleanup();
+          if (lookupDone || applySettled) return;
+          lookupDone = true;
+          var recReceipt = extractWorkerModelReceipt(reconciled, target.workerId);
+          if (isExactAdmittedReceipt(recReceipt, appliedConfirmation, target.workerId)) {
+            settleAdmitted(recReceipt);
+            return;
+          }
+          if (isExactTerminalFailureReceipt(recReceipt, appliedConfirmation, target.workerId)) {
+            settleFailed(recReceipt.error || (recReceipt.status === "superseded" ? "Model change was superseded." : "Could not apply model change."));
+            return;
+          }
+          enterUnknownAdmission("Submission status could not be confirmed — check status before making another change.");
+        }, function () {
+          clearMyLookupTimer();
+          removeCleanup();
+          if (lookupDone || applySettled) return;
+          lookupDone = true;
+          enterUnknownAdmission("Connection lost while checking status — check status before making another change.");
+        });
+      };
+
+      state.pendingApply = {
+        token: myToken,
+        confirmation: appliedConfirmation,
+        workerId: target.workerId,
+        settleAdmitted: settleAdmitted,
+        settleFailed: settleFailed
+      };
+      var applyResponseHandled = false;
+      if (typeof root.setTimeout === "function") {
+        myApplyTimer = root.setTimeout(function () {
+          myApplyTimer = null;
+          if (applyResponseHandled || applySettled) return;
+          applyResponseHandled = true;
+          safeAbort(myApplyAbort);
+          runBoundedResultLookup("Apply timed out — checking status…");
+        }, MODEL_INLINE_APPLY_TIMEOUT_MS);
+      }
+
+      var applyActOpts = myApplyAbort ? { signal: myApplyAbort.signal, dismissOnAbort: true } : undefined;
       return Promise.resolve(Portal.act("models.apply", {
         scope: scope,
         edit: scopedEdit,
         confirmation: appliedConfirmation
-      })).then(function (applied) {
-        state.pending = false;
+      }, applyActOpts)).then(function (applied) {
+        clearMyApplyTimer();
+        if (applyResponseHandled || applySettled) return;
+        applyResponseHandled = true;
+        var isUncertain = Boolean(applied && !applied.ok && (applied.code === "unreachable" || applied.code === "uncertain"));
+        if (!applied || isUncertain) {
+          runBoundedResultLookup("Connection lost — checking status…");
+          return;
+        }
         var receipt = extractWorkerModelReceipt(applied, target.workerId);
-        var receiptFailed = !applied || !applied.ok || !receipt ||
-          receipt.status === "failed" || receipt.status === "superseded";
-        if (!receiptFailed) {
-          state.error = "";
-          var timingLabel = row && row.timing === "when_idle" ? "when idle" : "next turn";
-          var isApplied = receipt.status === "applied";
-          state.note = isApplied ? "Applied." : ("Queued (" + timingLabel + ").");
-          // A queued note stays until this request shows up and then settles (see renderModelPopover).
-          state.noteChangeStatus = isApplied ? null : { requestId: receipt.id || appliedConfirmation, seen: false };
-          var desc = edit.effort !== undefined
-            ? target.label + " · effort " + (edit.effort === null ? "default" : str(edit.effort)) + (isApplied ? " (applied)" : " (queued · " + timingLabel + ")")
-            : target.label + " · " + (edit.model === null ? "default" : choiceDisplayLabel(target.model, str(edit.model))) + (isApplied ? " (applied)" : " (queued · " + timingLabel + ")");
-          var canUndo = Boolean(undoEdit && (undoEdit.model !== undefined || undoEdit.effort !== undefined));
-          var appliedId = receipt.id || appliedConfirmation;
-          var origAgentId = target.agentId || null;
-          var origJoinedAt = str(target.joinedAt);
-          showPortalToast(desc, canUndo ? function () {
-            var latestTarget = null;
-            if (target.roomId) {
-              var r = roomById(target.roomId);
-              var a = r ? list(r.agents).find(function (entry) { return workerIdOfAgent(entry) === target.workerId; }) : null;
-              var mRole = r && r.roles && r.roles.members && a ? r.roles.members[a.id] : null;
-              var liveJoinedAt = mRole ? str(mRole.joined_at) : "";
-              if (r && a && a.model && a.model.fence &&
-                  (!origAgentId || a.id === origAgentId) &&
-                  (!origJoinedAt || liveJoinedAt === origJoinedAt)) {
-                latestTarget = {
-                  workerId: target.workerId,
-                  roomId: r.id,
-                  agentId: a.id,
-                  joinedAt: liveJoinedAt,
-                  alias: null,
-                  inbox: "",
-                  label: target.label,
-                  model: a.model
-                };
-              }
-            } else if (target.alias) {
-              var k = data.keepers.get(target.alias);
-              if (k && workerIdOfKeeper(k) === target.workerId && (!target.inbox || str(k.inbox) === target.inbox) && k.model && k.model.fence) {
-                latestTarget = { workerId: target.workerId, roomId: null, agentId: null, joinedAt: "", alias: target.alias, inbox: str(k.inbox), label: target.label, model: k.model };
-              }
-            }
-            if (!latestTarget) {
-              showPortalToast("Cannot undo — target session changed.");
-              return;
-            }
-            var liveChange = latestTarget.model && latestTarget.model.change ? latestTarget.model.change : null;
-            if (!liveChange || str(liveChange.request_id) !== appliedId) {
-              showPortalToast("Cannot undo — model change was superseded or replaced.");
-              return;
-            }
-            if (liveChange.plan) {
-              if (appliedGeneration !== null && typeof liveChange.plan.generation === "number" && liveChange.plan.generation !== appliedGeneration) {
-                showPortalToast("Cannot undo — worker incarnation changed.");
-                return;
-              }
-              if (appliedSession && liveChange.plan.session && str(liveChange.plan.session) !== appliedSession) {
-                showPortalToast("Cannot undo — worker session changed.");
-                return;
-              }
-            }
-            if (liveChange.status !== "applied") {
-              showPortalToast(liveChange.status === "queued" || liveChange.status === "applying"
-                ? "Cannot undo while the model change is still queued."
-                : "Cannot undo — model change did not complete.");
-              return;
-            }
-            var latestState = modelViewState("worker:" + latestTarget.workerId, latestTarget.model, latestTarget.workerId);
-            submitModelPlanInline(latestState, latestTarget, undoEdit, null);
-          } : null);
-        } else {
-          state.note = "";
-          state.error = (receipt && receipt.error) ||
+        if (isExactAdmittedReceipt(receipt, appliedConfirmation, target.workerId)) {
+          settleAdmitted(receipt);
+          return;
+        }
+        if (!applied.ok || isExactTerminalFailureReceipt(receipt, appliedConfirmation, target.workerId)) {
+          settleFailed(
+            (receipt && receipt.error) ||
             (receipt && receipt.status === "superseded" ? "Model change was superseded." : "") ||
             str(applied && applied.message) ||
-            "Could not apply model change.";
+            "Could not apply model change."
+          );
+          return;
         }
-        render();
+        // Applied returned ok:true but with missing/mismatched receipt ID or unknown status -> do NOT assume admitted.
+        runBoundedResultLookup("Receipt unconfirmed — checking status…");
+      }, function () {
+        clearMyApplyTimer();
+        if (applyResponseHandled || applySettled) return;
+        applyResponseHandled = true;
+        runBoundedResultLookup("Connection lost — checking status…");
       });
     }, function (error) {
+      clearMyPreviewTimer();
+      if (state.submitToken !== myToken) return;
+      state.phase = null;
       state.pending = false;
       state.note = "";
       state.error = str(error && error.message) || "Could not update model.";
@@ -8840,6 +9211,7 @@
     modelPopoverState.noteEl = null;
     modelPopoverState.errorEl = null;
     modelPopoverState.feedbackSig = "";
+    modelPopoverState.checkStatusBtn = null;
     if (modelPopoverEl) modelPopoverEl.textContent = "";
   }
 
@@ -8966,12 +9338,11 @@
       var initKeeper = data.keepers.get(opts.alias) || null;
       initialInbox = initKeeper ? str(initKeeper.inbox) : "";
     }
-    // A note or error from an earlier visit is stale; an in-flight request keeps its own.
+    // An error or settled note from an earlier visit is stale; an in-flight or unsettled queued request keeps its own.
     var openState = ui.modelViews.get("worker:" + opts.workerId);
     if (openState && !openState.pending) {
-      openState.note = "";
       openState.error = "";
-      openState.noteChangeStatus = null;
+      if (!openState.noteChangeStatus) openState.note = "";
     }
     ui.modelPopover = {
       workerId: opts.workerId,
@@ -9064,9 +9435,10 @@
     var model = target.model;
     var workerId = target.workerId;
     var roomId = target.roomId;
-    var summary = compactModelSummary(model, target.label);
+    var summary = compactModelSummary(model, target.label, workerId);
     var stateKey = "worker:" + workerId;
     var state = modelViewState(stateKey, model, workerId);
+    if (!ui.modelPopover) return;
     setNodeAttrIfChanged(modelPopoverEl, "aria-label", "Model choices for " + target.label);
     modelPopoverEl.hidden = false;
 
@@ -9189,7 +9561,7 @@
               return;
             }
             var liveState = modelViewState("worker:" + live.workerId, liveModel, live.workerId);
-            if (liveState.pending) return;
+            if (liveState.pending || liveState.unknownAdmission) return;
             submitModelChange(liveState, "model-pop:" + live.workerId, live.workerId, live.roomId, str(liveModel.fence), null, "cancel_queued", false);
           });
           modelPopoverState.cancelQueuedEntry = cancelEntry;
@@ -9420,7 +9792,7 @@
             renderModelPopover();
             return;
           }
-          if (liveState.pending) return;
+          if (liveState.pending || liveState.unknownAdmission) return;
           var liveFence = str(liveModel.fence);
           var liveDigest = catalogDigestOf(liveModel);
           var liveDefault = liveModel.default_model ? str(liveModel.default_model) : null;
@@ -9525,7 +9897,7 @@
       var isPendingChoice = pendingChoiceValue !== null && opt.value === pendingChoiceValue;
       var cls = "model-pop-choice" + (opt.isCurrent ? " is-current" : "") + (isPendingChoice ? " is-pending" : "");
       if (entry.node.className !== cls) entry.node.className = cls;
-      entry.node.disabled = state.pending || Boolean(writeBlockedReason);
+      entry.node.disabled = state.pending || Boolean(state.unknownAdmission) || Boolean(writeBlockedReason);
       setNodeAttrIfChanged(entry.node, "aria-checked", opt.isCurrent ? "true" : "false");
       setNodeTextIfChanged(entry.labelEl, opt.label);
       setNodeTextIfChanged(entry.pendingEl, isPendingChoice ? pendingChoiceTag : "");
@@ -9577,7 +9949,7 @@
           range.max = String(Math.max(0, values.length - 1));
           range.step = "1";
           range.value = String(safeIdx);
-          range.disabled = state.pending || !writableEffort;
+          range.disabled = state.pending || Boolean(state.unknownAdmission) || !writableEffort;
           range.setAttribute("aria-label", str(setting.label || setting.id));
           range.setAttribute("aria-valuetext", currentIdx >= 0 ? str(values[currentIdx].label || values[currentIdx].id) : "unknown");
           var pct = values.length > 1 ? Math.round((safeIdx / (values.length - 1)) * 100) : 0;
@@ -9599,7 +9971,7 @@
               return;
             }
             var liveState = modelViewState("worker:" + live.workerId, liveModel, live.workerId);
-            if (liveState.pending) return;
+            if (liveState.pending || liveState.unknownAdmission) return;
             var prevEff = liveModel.configured_effort !== undefined ? liveModel.configured_effort : (observedEffortOf(liveModel) || null);
             submitModelPlanInline(liveState, live, { effort: str(valObj.id) }, prevEff ? { effort: str(prevEff) } : null);
           };
@@ -9627,7 +9999,7 @@
           values.forEach(function (valObj, vIdx) {
             var lvlBtn = el("button", "model-pop-level-btn" + (vIdx === currentIdx ? " is-chosen" : ""), str(valObj.label || valObj.id));
             lvlBtn.type = "button";
-            lvlBtn.disabled = state.pending || !writableEffort;
+            lvlBtn.disabled = state.pending || Boolean(state.unknownAdmission) || !writableEffort;
             if (valObj.description) lvlBtn.title = str(valObj.description);
             keep(lvlBtn, "model-pop:" + workerId + ":setting:" + setting.id + ":" + str(valObj.id));
             lvlBtn.addEventListener("pointerdown", function (event) {
@@ -9659,7 +10031,7 @@
             cBtn.type = "button";
             cBtn.setAttribute("role", "menuitemradio");
             cBtn.setAttribute("aria-checked", isCur ? "true" : "false");
-            cBtn.disabled = state.pending || !writableEffort;
+            cBtn.disabled = state.pending || Boolean(state.unknownAdmission) || !writableEffort;
             if (valObj.description) cBtn.title = str(valObj.description);
             cBtn.appendChild(el("span", "model-pop-choice-label", str(valObj.label || valObj.id)));
             if (isCur) cBtn.appendChild(el("span", "model-pop-choice-tag", "✓"));
@@ -9679,7 +10051,7 @@
                 return;
               }
               var liveState = modelViewState("worker:" + live.workerId, liveModel, live.workerId);
-              if (liveState.pending) return;
+              if (liveState.pending || liveState.unknownAdmission) return;
               var prevEff = liveModel.configured_effort !== undefined ? liveModel.configured_effort : (observedEffortOf(liveModel) || null);
               submitModelPlanInline(liveState, live, { effort: str(valObj.id) }, prevEff ? { effort: str(prevEff) } : null);
             });
@@ -9789,7 +10161,7 @@
       confirmEntry.ctx.renderedFence = currentFence;
       setNodeTextIfChanged(confirmEntry.warnEl, warnText);
       setNodeTextIfChanged(confirmEntry.confirmBtn, confirmLabel);
-      confirmEntry.confirmBtn.disabled = state.pending;
+      confirmEntry.confirmBtn.disabled = state.pending || Boolean(state.unknownAdmission);
       keep(confirmEntry.confirmBtn, "model-pop:" + workerId + ":confirm");
       keep(confirmEntry.cancelBtn, "model-pop:" + workerId + ":cancel-confirm");
       var confirmNode = confirmEntry.node;
@@ -9810,6 +10182,25 @@
       else setNodeTextIfChanged(modelPopoverState.noteEl, state.note);
       modelPopoverState.noteEl.setAttribute("role", "status");
       feedbackNodes.push(modelPopoverState.noteEl);
+    }
+    if (state.unknownAdmission && actionAvailable("models.result")) {
+      if (!modelPopoverState.checkStatusBtn) {
+        var csBtn = el("button", "pill-btn model-inline-btn", "Check status");
+        csBtn.type = "button";
+        csBtn.addEventListener("click", function (ev) {
+          if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+          var live = resolveModelPopoverTarget();
+          if (!live) return;
+          var liveState = modelViewState("worker:" + live.workerId, live.model, live.workerId);
+          if (liveState.unknownAdmission && typeof liveState.unknownAdmission.checkStatus === "function") {
+            liveState.unknownAdmission.checkStatus();
+          }
+        });
+        modelPopoverState.checkStatusBtn = csBtn;
+      }
+      modelPopoverState.checkStatusBtn.disabled = Boolean(state.pending);
+      keep(modelPopoverState.checkStatusBtn, "model-pop:" + workerId + ":check-status");
+      feedbackNodes.push(modelPopoverState.checkStatusBtn);
     }
     if (confirmNode) feedbackNodes.push(confirmNode);
     desiredChildren.splice.apply(desiredChildren, [feedbackAt, 0].concat(feedbackNodes));
@@ -11818,31 +12209,17 @@
 
       var seatWorkerId = workerIdOfAgent(agent);
       if (seatWorkerId) {
-        var modelInfo = compactModelSummary(agent.model || null, label);
+        var modelInfo = compactModelSummary(agent.model || null, label, seatWorkerId);
         var modelKey = "focus-model:worker:" + seatWorkerId;
-        var modelBtn = el("button", "member-model-btn" +
+        var modelStatus = el("span", "member-model-status" +
           (modelInfo.isPending ? " is-pending" : "") +
+          (modelInfo.isFailed ? " is-failed" : "") +
           (modelInfo.isUnknown ? " is-unknown" : "") +
           (modelInfo.isUnsupported ? " is-unsupported" : ""), modelInfo.text);
-        modelBtn.type = "button";
-        modelBtn.title = modelInfo.title;
-        modelBtn.setAttribute("aria-label", modelInfo.ariaLabel);
-        modelBtn.setAttribute("aria-haspopup", "dialog");
-        modelBtn.setAttribute("aria-expanded", Boolean(ui.modelPopover && ui.modelPopover.workerId === seatWorkerId && ui.modelPopover.openerKey === modelKey) ? "true" : "false");
-        keep(modelBtn, modelKey);
-        modelBtn.addEventListener("pointerdown", function (event) {
-          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
-        });
-        modelBtn.addEventListener("keydown", function (event) {
-          if (event && (event.key === "Enter" || event.key === " ") && typeof event.stopPropagation === "function") {
-            event.stopPropagation();
-          }
-        });
-        modelBtn.addEventListener("click", function (event) {
-          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
-          openModelPopover({ workerId: seatWorkerId, roomId: room.id, openerKey: modelKey });
-        });
-        seat.appendChild(modelBtn);
+        modelStatus.title = modelInfo.title;
+        modelStatus.setAttribute("aria-label", modelInfo.ariaLabel);
+        keep(modelStatus, modelKey);
+        seat.appendChild(modelStatus);
       }
       focusLayer.appendChild(seat);
     });
@@ -12306,6 +12683,7 @@
       };
       ui.modelViews.set(key, current);
     }
+    reconcileModelStateWithSnapshot(current, model, true);
     return current;
   }
 
@@ -12778,6 +13156,102 @@
     return wrap;
   }
 
+  function memberModelStatusBlock(model, workerId, roomId, keyPrefix) {
+    var wrap = el("div", "model-box is-readonly-status");
+    wrap.tabIndex = -1;
+    keep(wrap, keyPrefix + ":box");
+    if (!model) {
+      wrap.appendChild(el("p", "detail-line model-muted", "Model: unknown"));
+      return wrap;
+    }
+    var threadRow = el("p", "detail-line model-kv");
+    threadRow.appendChild(el("span", "model-k", "Thread model: "));
+    threadRow.appendChild(el("span", "model-v", model.thread ? str(model.thread) : "unknown"));
+    if (model.thread_source) {
+      threadRow.appendChild(el("span", "model-source", str(model.thread_source)));
+    }
+    wrap.appendChild(threadRow);
+
+    var observedEffort = observedEffortOf(model);
+    if (observedEffort) {
+      var effortRow = el("p", "detail-line model-kv");
+      effortRow.appendChild(el("span", "model-k", "Effort: "));
+      effortRow.appendChild(el("span", "model-v", observedEffort));
+      wrap.appendChild(effortRow);
+    }
+
+    var turnRow = el("p", "detail-line model-kv");
+    turnRow.appendChild(el("span", "model-k", "Last turn: "));
+    turnRow.appendChild(el("span", "model-v", model.last_turn ? str(model.last_turn) : "none observed yet"));
+    if (model.last_turn && model.last_turn_source) {
+      turnRow.appendChild(el("span", "model-source", str(model.last_turn_source)));
+    }
+    wrap.appendChild(turnRow);
+
+    var nextTurnTimingKind = modelTimingKindOf(model);
+    var catTiming = model.catalog && typeof model.catalog.timing === "string" ? model.catalog.timing : "";
+    var stateKey = modelTargetIdentityKey(model, workerId, keyPrefix);
+    var state = modelViewState(stateKey, model, workerId);
+    var change = model.change || null;
+    if (change) {
+      var statusCls = "model-status is-" + str(change.status);
+      var statusRow = el("div", statusCls);
+      var resolvedNote = change.expected_resolved_model || change.target_model || null;
+      var pinnedResetNote = Boolean(model.default_pinned && change.mode !== "restart_fresh");
+      var targetLabel = change.requested_model ? choiceDisplayLabel(model, str(change.requested_model))
+        : "default" + (resolvedNote ? " (" + str(resolvedNote) + (pinnedResetNote ? " · pinned" : "") + ")" : "");
+      var applyingLabel = change.mode === "restart_fresh" ? "new session"
+        : change.mode === "restart_same_session" ? "same session"
+        : change.applying_phase === "control" ? "applying now" : "current turn";
+      var appliedText = change.applied_evidence === "config_cleared"
+        ? "Configuration cleared; thread model unknown."
+        : "Applied: " + targetLabel;
+      var queuedTiming = catTiming === "when_idle" ? "when idle"
+        : nextTurnTimingKind === "now" ? "applying now"
+        : nextTurnTimingKind === "next_start" ? "next start" : "next turn";
+      var text = change.status === "queued" ? ("Pending: " + targetLabel + " (" + queuedTiming + ")")
+        : change.status === "applying" ? ("Applying: " + targetLabel + " (" + applyingLabel + ")")
+        : change.status === "applied" ? appliedText
+        : "Failed: " + (str(change.error) || "could not switch to " + targetLabel);
+      statusRow.appendChild(el("span", "model-status-text", text));
+      if (change.status === "queued" && change.mode === "next_turn" && model.supported && workerId && model.fence && actionAvailable("worker.set_model")) {
+        var cancelFence = model.fence;
+        var cancelWorker = workerId;
+        var cancelBtn = el("button", "pill-btn model-inline-btn", "Cancel");
+        cancelBtn.type = "button";
+        cancelBtn.disabled = state.pending;
+        keep(cancelBtn, keyPrefix + ":cancel-queued");
+        cancelBtn.addEventListener("click", function () {
+          submitModelChange(state, keyPrefix, cancelWorker, roomId, cancelFence, null, "cancel_queued", false);
+        });
+        statusRow.appendChild(cancelBtn);
+      }
+      if (change.status === "failed" && model.supported && workerId && model.fence && actionAvailable("worker.set_model")) {
+        var prevChoice = change.previous_model ? list(model.choices).find(function (c) { return c.id === change.previous_model; }) : null;
+        var expectedPrev = (prevChoice && prevChoice.resolved_model) || change.previous_model || model.default_model || null;
+        var needsRevert = (model.configured || null) !== (change.previous_model || null) ||
+          Boolean(expectedPrev && model.thread && model.thread !== expectedPrev);
+        if (expectedPrev && needsRevert) {
+          var revertFence = model.fence;
+          var revertWorker = workerId;
+          var revertBtn = el("button", "pill-btn model-inline-btn", "Revert to " + (change.previous_model || "default"));
+          revertBtn.type = "button";
+          revertBtn.disabled = state.pending;
+          keep(revertBtn, keyPrefix + ":revert");
+          revertBtn.addEventListener("click", function () {
+            submitModelChange(state, keyPrefix, revertWorker, roomId, revertFence, change.previous_model, "next_turn", false, nextTurnTimingKind);
+          });
+          statusRow.appendChild(revertBtn);
+        }
+      }
+      wrap.appendChild(statusRow);
+    }
+    if (!model.supported) {
+      wrap.appendChild(el("p", "detail-line model-muted", str(model.unsupported_reason) || "Model switching is not supported for this session."));
+    }
+    return wrap;
+  }
+
   function memberDetailBlock(room, agent) {
     var section = el("section", "detail");
     var head = el("div", "detail-head");
@@ -12819,7 +13293,7 @@
     });
     var queued = queuedOf(agent);
     if (queued) section.appendChild(el("p", "detail-line", queuedText(queued)));
-    section.appendChild(modelControlBlock(agent.model || null, (agent.model && agent.model.worker_id) || agent.worker_id || null, room.id, "member-model:" + agent.id));
+    section.appendChild(memberModelStatusBlock(agent.model || null, (agent.model && agent.model.worker_id) || agent.worker_id || null, room.id, "member-model:" + agent.id));
     return section;
   }
 
@@ -12950,10 +13424,11 @@
       }
       var rowWorkerId = workerIdOfAgent(agent);
       if (rowWorkerId) {
-        var rowModelInfo = compactModelSummary(agent.model || null, Portal.memberLabel(agent, room));
+        var rowModelInfo = compactModelSummary(agent.model || null, Portal.memberLabel(agent, room), rowWorkerId);
         var rowModelKey = "row-model:worker:" + rowWorkerId;
         var rowModelBtn = el("button", "pill-btn member-row-model-btn" +
           (rowModelInfo.isPending ? " is-pending" : "") +
+          (rowModelInfo.isFailed ? " is-failed" : "") +
           (rowModelInfo.isUnknown ? " is-unknown" : "") +
           (rowModelInfo.isUnsupported ? " is-unsupported" : ""), rowModelInfo.text);
         rowModelBtn.type = "button";
@@ -15868,29 +16343,73 @@
       if (!ui.dragging) clearPointerGuard();
     });
   }
+  var suppressNextOutsideClick = false;
+  var suppressOutsideClickTimer = null;
+  function armOutsideClickSuppression(event) {
+    if (event && typeof event.preventDefault === "function") event.preventDefault();
+    suppressNextOutsideClick = true;
+    if (suppressOutsideClickTimer !== null && typeof root.clearTimeout === "function") {
+      root.clearTimeout(suppressOutsideClickTimer);
+      suppressOutsideClickTimer = null;
+    }
+    if (typeof root.setTimeout === "function") {
+      suppressOutsideClickTimer = root.setTimeout(function () {
+        suppressOutsideClickTimer = null;
+        suppressNextOutsideClick = false;
+      }, 400);
+    }
+  }
+  // When an outside pointerdown dismisses the topmost overlay/menu, consume its paired click
+  // so underlying controls (such as .focus-backdrop's closeAll) never fire and leave the room.
+  doc.addEventListener("click", function (event) {
+    if (!suppressNextOutsideClick) return;
+    suppressNextOutsideClick = false;
+    if (suppressOutsideClickTimer !== null && typeof root.clearTimeout === "function") {
+      root.clearTimeout(suppressOutsideClickTimer);
+      suppressOutsideClickTimer = null;
+    }
+    if (event && typeof event.preventDefault === "function") event.preventDefault();
+    if (event && typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
+    else if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+  }, true);
+
   doc.addEventListener("pointerdown", function (event) {
     if (ui.settingsPopover) {
       var spOpener = ui.settingsPopover.openerKey ? keyed.get(ui.settingsPopover.openerKey) : null;
       if (!containsNode(settingsPopoverEl, event.target) && !containsNode(spOpener, event.target)) {
-        closeSettingsPopover(false);
+        closeSettingsPopover(true);
+        armOutsideClickSuppression(event);
       }
+      return;
     }
     if (ui.rolePopover) {
       var rpOpener = ui.rolePopover.openerKey ? keyed.get(ui.rolePopover.openerKey) : null;
       if (!containsNode(rolePopoverEl, event.target) && !containsNode(rpOpener, event.target)) {
         closeRolePopover(true);
+        armOutsideClickSuppression(event);
       }
+      return;
     }
     if (ui.modelPopover) {
       var popOpener = ui.modelPopover.openerKey ? keyed.get(ui.modelPopover.openerKey) : null;
       if (!containsNode(modelPopoverEl, event.target) && !containsNode(popOpener, event.target)) {
         closeModelPopover(true);
+        armOutsideClickSuppression(event);
       }
+      return;
     }
-    if (!ui.manage || managementBox.contains?.(event.target) || keyed.get(ui.manage.opener)?.contains?.(event.target)) return;
-    closeManagement();
-    managementBox.hidden = true;
-    renderManagementNotice();
+    if (ui.manage) {
+      var manageOpener = ui.manage.opener ? keyed.get(ui.manage.opener) : null;
+      if (!containsNode(managementBox, event.target) && !containsNode(manageOpener, event.target)) {
+        var manageReturnKey = ui.manage.focusKey || ui.manage.opener;
+        closeManagement();
+        managementBox.hidden = true;
+        renderManagementNotice();
+        if (manageReturnKey) focusKey(manageReturnKey);
+        armOutsideClickSuppression(event);
+      }
+      return;
+    }
   });
   // Use click rather than pointerdown: a redraw on pointerdown would
   // replace the room cap (or other control) before its own click can run.
