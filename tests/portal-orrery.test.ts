@@ -13019,3 +13019,134 @@ test("a restarting member shows one Restarting status in its row and orb; a stal
   // An old session that will not stop is still running, but the row names the stalled restart, not a plain Idle.
   expect(rowState("stopstall1")).toBe("Restart stalled while stopping the old session");
 });
+
+test("Orrery keeps unattached sessions and empty no-keeper rooms off maps while providing a strictly read-only collapsed dense Sessions/Empty tray with Escape and Find/Open preservation", async () => {
+  const base = fixtureSnapshot();
+  const keeperRoom = {
+    ...base.rooms[0]!,
+    id: "room-kept",
+    name: "kept-room",
+    keeper: "keeper-one"
+  };
+  const deliberateKeeperFree = {
+    ...base.rooms[1]!,
+    id: "room-free-active",
+    name: "deliberate-free",
+    keeper: null
+  };
+  const emptyDatedRooms = Array.from({ length: 25 }, (_, i) => ({
+    ...base.rooms[1]!,
+    id: `room-empty-dated-${i}`,
+    name: `2026-12-18-session-${String(i).padStart(2, "0")}`,
+    path: `/fixture/sessions/2026-12-18-session-${String(i).padStart(2, "0")}`,
+    keeper: null,
+    empty_unassigned: true,
+    stick_holder: null,
+    agents: [],
+    management_workers: [],
+    goals: [],
+    blockers: [],
+    last_message: null,
+    last_activity_at: null,
+    counts: { agents: 0, working: 0, held: 0, stale: 0, folder_missing: 0, lost: 0, open_goals: 0, open_blockers: 0 }
+  }));
+
+  const hosts = ["host-alpha", "host-beta", "host-gamma"];
+  const harnesses = ["codex", "claude", "grok", "antigravity"];
+  const denseSessions = Array.from({ length: 52 }, (_, i) => {
+    const harness = harnesses[i % harnesses.length]!;
+    const host = hosts[i % hosts.length]!;
+    return {
+      id: `worker:unattached-${i}`,
+      label: `unattached-${harness}-${i}`,
+      harness,
+      host,
+      state: i % 2 === 0 ? "Stopped" : "Waiting to join",
+      room_id: i === 0 ? "room-kept" : null,
+      worker_id: `unattached-${i}`,
+      // Even if a payload includes a speculative attach field, Orrery keeps the inventory strictly read-only.
+      ...(i === 0 ? { attach: { action: "worker.resume", args: { worker_id: "unattached-0" }, binds_exact_session: true } } : {}),
+      attach_reason: "Exact-session attach is unavailable in this portal — read-only inventory."
+    };
+  });
+
+  const snapshot = {
+    ...base,
+    rooms: [keeperRoom, deliberateKeeperFree, ...emptyDatedRooms],
+    available_sessions: denseSessions
+  };
+
+  const calls: { name: string; args: unknown; options: unknown }[] = [];
+  const t = await loadTheme({
+    snapshot: snapshot as never,
+    act: (...raw: unknown[]) => {
+      calls.push({ name: String(raw[0]), args: raw[1], options: raw[2] });
+      return Promise.resolve({ ok: true });
+    }
+  });
+
+  // 1. World map shows keeper room + deliberate keeper-free room ONLY; 0 empty dated caps, 0 unattached session markers.
+  const stage = t.dom.byId.get("stage")!;
+  expect(t.byKey("room:room-kept")).toBeTruthy();
+  expect(t.byKey("room:room-free-active")).toBeTruthy();
+  for (let i = 0; i < 25; i++) {
+    expect(t.byKey(`room:room-empty-dated-${i}`)).toBeUndefined();
+  }
+  expect(findAll([stage], hasClass("session-row"))).toHaveLength(0);
+
+  // 2. Find room still includes all 25 empty dated no-keeper rooms with an explicit empty cue.
+  const finder = t.dom.byId.get("room-find")!;
+  expect(finder.textContent).toContain("2026-12-18-session-00 · No keeper · empty");
+  expect(finder.textContent).toContain("deliberate-free · No keeper");
+
+  // 3. Collapsed by default with dense counts.
+  const sessionsBtn = t.byKey("sessions-btn")!;
+  const sessionsPanel = t.dom.byId.get("sessions-panel")!;
+  expect(sessionsBtn.hidden).toBe(false);
+  expect(sessionsBtn.attributes.get("aria-expanded")).toBe("false");
+  expect(sessionsBtn.textContent).toBe("Sessions (52) · Empty rooms (25)");
+  expect(sessionsPanel.hidden).toBe(true);
+
+  // 4. Opening a room renders ONLY confirmed explicit joins on the room map (no unattached sessions).
+  await t.click(t.byKey("room:room-kept")!);
+  const focusLayer = t.dom.byId.get("focus-layer")!;
+  const memberOrbs = findAll([focusLayer], hasClass("member-orb")).filter(n => !n.classList.contains("invite-orb"));
+  expect(memberOrbs).toHaveLength(keeperRoom.agents.length);
+  const composeBody = t.dom.byId.get("compose-body")!;
+  composeBody.value = "Draft preserved while using tray";
+  for (const fn of composeBody.listeners.input ?? []) fn({ target: composeBody });
+
+  // 5. Expand tray: dense host + harness labels, strictly read-only rows (zero Attach buttons, zero draggable rows, zero Portal.act).
+  await t.click(sessionsBtn);
+  expect(sessionsPanel.hidden).toBe(false);
+  expect(sessionsBtn.attributes.get("aria-expanded")).toBe("true");
+  expect(findAll([sessionsPanel], hasClass("session-row"))).toHaveLength(52 + 25);
+  expect(findAll([sessionsPanel], hasClass("session-readonly"))).toHaveLength(52);
+  expect(findAll([sessionsPanel], hasClass("session-attach-btn"))).toHaveLength(0);
+  expect(findAll([sessionsPanel], hasClass("sessions-confirm"))).toHaveLength(0);
+  expect(sessionsPanel.textContent).toContain("Read-only inventory");
+  expect(sessionsPanel.textContent).toContain("host: host-alpha");
+  expect(sessionsPanel.textContent).toContain("host: host-beta");
+  expect(sessionsPanel.textContent).toContain("host: host-gamma");
+
+  // 6. SSE available_sessions update stays strictly read-only and never advertises a confirmed join or calls Portal.act.
+  await t.pushFrame("available_sessions", denseSessions.slice(1));
+  expect(findAll([sessionsPanel], hasClass("session-readonly"))).toHaveLength(51);
+  expect(findAll([sessionsPanel], hasClass("session-attach-btn"))).toHaveLength(0);
+  expect(sessionsPanel.textContent).not.toContain("Confirmed join");
+  expect(calls).toHaveLength(0);
+
+  // 7. Escape closes tray while keeping current room and draft intact.
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  expect(sessionsPanel.hidden).toBe(true);
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
+  expect(composeBody.value).toBe("Draft preserved while using tray");
+  expect(calls).toHaveLength(0);
+
+  // 8. Opening an empty dated no-keeper room from the tray focuses it cleanly.
+  await t.click(sessionsBtn);
+  await t.click(t.byKey("empty-room-open:room-empty-dated-0")!);
+  expect(sessionsPanel.hidden).toBe(true);
+  expect(t.dom.byId.get("sheet-title")!.textContent).toBe("2026-12-18-session-00");
+  expect(calls).toHaveLength(0);
+});
