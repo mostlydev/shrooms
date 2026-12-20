@@ -2344,11 +2344,19 @@ test("the orbit plus and sheet open the same invite picker, with full access def
     act: (...args) => { requests.push(args); return { ok: true, result: {} }; } });
   await view.click(view.byKey("room:room-a")!);
   expect(findAll([view.byKey("invite-orbit")!], hasClass("icon-plus"))).toHaveLength(1);
-  expect(view.byKey("invite:mode")).toBeUndefined();
+  expect(view.byKey("invite:start")).toBeUndefined();
   await view.click(view.byKey("invite-orbit")!);
   expect(view.byKey("invite:harness:claude")?.disabled).toBe(true);
-  expect(view.byKey("invite:harness:claude")?._text).toContain("Seat occupied");
+  expect(view.byKey("invite:harness:claude")?.textContent).toBe("ClaudeOccupied");
+  expect(view.byKey("invite:harness:claude")?.title).toBe("Seat occupied");
+  // Choosing a harness only selects it; Start, beside the permission choice, sends the invite.
+  expect(view.byKey("invite:start")?.disabled).toBe(true);
   await view.click(view.byKey("invite:harness:antigravity")!);
+  expect(requests).toHaveLength(0);
+  expect(view.byKey("invite:harness:antigravity")?.attributes.get("aria-checked")).toBe("true");
+  expect(view.byKey("invite:access:full")?.attributes.get("aria-checked")).toBe("true");
+  expect(view.byKey("invite:start")?._text).toBe("Start agy");
+  await view.click(view.byKey("invite:start")!);
   expect(requests).toEqual([["room.invite", { room_id: "room-a", harness: "antigravity", restricted: false }, {}]]);
   expect(view.byKey("invite-sheet")).toBeUndefined();
   expect(view.byKey("row:agy:1111aaaa")).toBeUndefined();
@@ -2358,10 +2366,11 @@ test("the orbit plus and sheet open the same invite picker, with full access def
   await narrow.click(narrow.byKey("tab-members")!);
   expect(narrow.byKey("row:claude:7c7c7c7c")).toBeDefined();
   await narrow.click(narrow.byKey("invite-sheet")!);
-  const mode = narrow.byKey("invite:mode")!;
-  Object.assign(mode, { checked: true });
-  for (const fn of mode.listeners.change ?? []) fn({});
+  await narrow.click(narrow.byKey("invite:access:restricted")!);
+  expect(narrow.byKey("invite:access:restricted")?.attributes.get("aria-checked")).toBe("true");
   await narrow.click(narrow.byKey("invite:harness:antigravity")!);
+  expect(requests).toHaveLength(1);
+  await narrow.click(narrow.byKey("invite:start")!);
   expect(requests[1]).toEqual(["room.invite", { room_id: "room-b", harness: "antigravity", restricted: true }, {}]);
 });
 
@@ -2378,9 +2387,10 @@ test("an uncertain invite releases the retry fence when the streamed seat become
   await view.click(view.byKey("room:room-a")!);
   await view.click(view.byKey("invite-orbit")!);
   await view.click(view.byKey("invite:harness:antigravity")!);
-  expect(view.byKey("invite:harness:antigravity")?._text).toBe("Retry agy");
+  await view.click(view.byKey("invite:start")!);
+  expect(view.byKey("invite:start")?._text).toBe("Retry agy");
   expect(view.byKey("invite:harness:grok")?.disabled).toBe(true);
-  expect(view.byKey("invite:mode")?.disabled).toBe(true);
+  expect(view.byKey("invite:access:restricted")?.disabled).toBe(true);
 
   const choices = alpha.menu[0]!.choices;
   await view.pushFrame("room", { ...alpha, menu: [{ action: "room.invite", choices: [
@@ -2389,14 +2399,17 @@ test("an uncertain invite releases the retry fence when the streamed seat become
   expect(requests).toHaveLength(1);
   expect(view.byKey("invite:harness:antigravity")?.disabled).toBe(true);
   expect(view.byKey("invite:harness:grok")?.disabled).toBe(false);
-  expect(view.byKey("invite:mode")?.disabled).toBe(false);
+  expect(view.byKey("invite:access:restricted")?.disabled).toBe(false);
   expect(view.byKey("invite:dismiss")).toBeUndefined();
+  // The occupied harness is no longer selected, so Start waits for a new choice.
+  expect(view.byKey("invite:start")?.disabled).toBe(true);
 
   await view.click(view.byKey("invite:harness:grok")!);
+  await view.click(view.byKey("invite:start")!);
   expect(requests[1]).toEqual(["room.invite", { room_id: "room-a", harness: "grok", restricted: false }, {}]);
   await view.click(view.byKey("invite:dismiss")!);
-  expect(view.byKey("invite:mode")?.disabled).toBe(false);
-  expect(view.byKey("invite:harness:grok")?._text).toBe("Grok");
+  expect(view.byKey("invite:access:restricted")?.disabled).toBe(false);
+  expect(view.byKey("invite:start")?._text).toBe("Start Grok");
   expect(requests).toHaveLength(2);
 });
 
@@ -6842,19 +6855,17 @@ test("G47 slash parity verifies /help, /bottom, /invite, /restore, /kick, keeper
   expect(t.calls).toHaveLength(0);
 
   // ── 3. /invite (both forms open picker, no direct dispatch, Escape closes only picker) ──
-  // 3a. /invite (no args) opens picker with Restricted switch focused; Escape closes only picker.
+  // 3a. /invite (no args) opens picker focused on the first harness that can start; Escape closes only picker.
   t.type("/invite");
   await t.submit();
   expect(t.body.value).toBe("");
   expect(t.calls).toHaveLength(0);
-  expect(t.byKey("invite:mode")).toBeDefined();
-  expect(t.dom.document.activeElement).toBe(t.byKey("invite:mode"));
-  // Toggle Restricted on and verify it persists across re-opening via /invite codex.
-  const modeToggle = t.byKey("invite:mode")!;
-  (modeToggle as unknown as { checked: boolean }).checked = true;
-  t.fire(modeToggle, "change");
+  expect(t.byKey("invite:start")).toBeDefined();
+  expect(t.dom.document.activeElement).toBe(t.byKey("invite:harness:codex"));
+  // Choose Restricted and verify it persists across re-opening via /invite codex.
+  await t.click(t.byKey("invite:access:restricted")!);
   pressEsc();
-  expect(t.byKey("invite:mode")).toBeUndefined();
+  expect(t.byKey("invite:start")).toBeUndefined();
   expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
   expect(t.dom.document.activeElement).toBe(t.body);
 
@@ -6879,14 +6890,20 @@ test("G47 slash parity verifies /help, /bottom, /invite, /restore, /kick, keeper
   const codexInviteBtn = t.byKey("invite:harness:codex")!;
   expect(codexInviteBtn).toBeDefined();
   expect(codexInviteBtn.textContent).toContain("new session");
+  expect(codexInviteBtn.attributes.get("aria-checked")).toBe("true");
+  expect(t.byKey("invite:access:restricted")?.attributes.get("aria-checked")).toBe("true");
   expect(t.dom.document.activeElement).toBe(codexInviteBtn);
-  // Explicit click inside picker dispatches room.invite with restricted: true (never silent full access!).
   await t.click(codexInviteBtn);
+  expect(t.calls).toHaveLength(0);
+  // Explicit Start inside picker dispatches room.invite with restricted: true (never silent full access!).
+  await t.click(t.byKey("invite:start")!);
   expect(t.calls).toHaveLength(1);
   expect(t.calls[0]).toMatchObject({ name: "room.invite", args: { room_id: "room-a", harness: "codex", restricted: true } });
   await t.answer({ ok: true, result: { worker_id: "w-new-codex" } });
+  // A started invite clears the choice, so a second Start cannot repeat it.
+  expect(t.byKey("invite:start")?.disabled).toBe(true);
   pressEsc();
-  expect(t.byKey("invite:mode")).toBeUndefined();
+  expect(t.byKey("invite:start")).toBeUndefined();
   expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
 
   // 3d. Catalogue confirm: true or missing room.invite refuses /invite cleanly with zero dispatch.
@@ -13780,4 +13797,145 @@ test("G54 Settings per-target catalog recovery: preserves user draft across fail
   await t.pushFrame("room", makeSnap("fresh").rooms[0]);
   expect(statusForRoom("flux-ops")?.textContent).toBe("Next turn");
   expect(statusForRoom("flux-ops")?.classList.contains("is-error")).toBe(false);
+});
+
+test("the Add member popover chooses before it starts, skips occupied harnesses by keyboard, and Escape or × close only it", async () => {
+  const snapshot = fixtureSnapshot();
+  const menu = [{ action: "room.invite", choices: [
+    { label: "claude", args: { harness: "claude" }, enabled: false, reason: "Seat occupied" },
+    { label: "grok", args: { harness: "grok" }, enabled: true, reason: null, effect: "Reuses the stopped worker seat with a new session" },
+    { label: "codex", args: { harness: "codex" }, enabled: false, reason: "Seat occupied" },
+    { label: "agy", args: { harness: "antigravity" }, enabled: true, reason: null }
+  ] }];
+  for (const room of snapshot.rooms) Object.assign(room, { menu });
+  const requests: unknown[][] = [];
+  const t = await loadTheme({ snapshot, actions: () => [{ name: "room.invite", confirm: false }],
+    act: (...args) => { requests.push(args); return { ok: true, result: {} }; } });
+  await t.click(t.byKey("room:room-a")!);
+  await t.click(t.byKey("tab-members")!);
+  const draft = t.dom.byId.get("compose-body")!;
+  draft.value = "keep this draft";
+  for (const fn of draft.listeners.input ?? []) fn({});
+  await t.click(t.byKey("invite-sheet")!);
+  const popover = () => findAll(t.roots(), node => String(node.className).includes("is-popover"))[0];
+  const picker = popover()!;
+  expect(picker.className).toBe("invite-picker is-popover");
+  expect(picker.textContent).toContain("Start a new worker");
+  expect(t.byKey("invite-sheet")!.attributes.get("aria-expanded")).toBe("true");
+  // Each row is a glyph and a name; occupied rows say so quietly and cannot be chosen.
+  const grok = t.byKey("invite:harness:grok")!;
+  expect(findAll([grok], node => String(node.className).includes("harness-mark"))).toHaveLength(1);
+  expect(grok.textContent).toBe("groknew session");
+  expect(t.byKey("invite:harness:codex")!.textContent).toBe("codexOccupied");
+  expect(t.dom.document.activeElement).toBe(grok);
+  await t.click(t.byKey("invite:harness:codex")!);
+  expect(t.byKey("invite:start")!.disabled).toBe(true);
+  // Arrow keys move between the harnesses that can start and pass over occupied ones.
+  for (const fn of grok.listeners.keydown ?? []) fn({ key: "ArrowDown", preventDefault() {} });
+  expect(t.dom.document.activeElement).toBe(t.byKey("invite:harness:antigravity"));
+  for (const fn of t.byKey("invite:harness:antigravity")!.listeners.keydown ?? []) fn({ key: "ArrowDown", preventDefault() {} });
+  expect(t.dom.document.activeElement).toBe(t.byKey("invite:harness:grok"));
+  // Escape closes only the popover: the room, its members panel and the draft stay, and focus returns to + Add.
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  expect(popover()).toBeUndefined();
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
+  expect(t.byKey("tab-members")!.attributes.get("aria-expanded")).toBe("true");
+  expect(t.dom.document.activeElement).toBe(t.byKey("invite-sheet"));
+  expect(t.dom.byId.get("compose-body")!.value).toBe("keep this draft");
+  // × does the same.
+  await t.click(t.byKey("invite-sheet")!);
+  await t.click(t.byKey("invite:close")!);
+  expect(popover()).toBeUndefined();
+  expect(t.dom.document.activeElement).toBe(t.byKey("invite-sheet"));
+  expect(requests).toHaveLength(0);
+});
+
+test("the Add member popover is an inset card with focus rings, not a full-bleed strip", () => {
+  const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
+  expect(css).toMatch(/\.invite-picker\.is-popover \{[^}]*max-width: 340px;[^}]*margin: 2px 14px 10px;[^}]*border-radius: 12px;/);
+  expect(css).toMatch(/:is\(\.invite-harness, \.invite-access-btn, \.invite-start, \.invite-pop-close\):focus-visible \{ outline: 2px solid var\(--accent\);/);
+  expect(css).toMatch(/\.invite-harness\.is-occupied \{ color: var\(--text-3\); cursor: default; \}/);
+});
+
+test("a Start captured from an earlier drawing never sends, and Start or Retry sends exactly what it shows", async () => {
+  const snapshot = fixtureSnapshot();
+  const choices = [
+    { label: "grok", args: { harness: "grok" }, enabled: true, reason: null as string | null },
+    { label: "agy", args: { harness: "antigravity" }, enabled: true, reason: null as string | null }
+  ];
+  const alpha = { ...snapshot.rooms[0]!, menu: [{ action: "room.invite", choices }] };
+  snapshot.rooms[0] = alpha;
+  const requests: unknown[][] = [];
+  let answer: Record<string, unknown> = { ok: false, code: "uncertain", retry: true, request_id: "req-1" };
+  let offer = [{ name: "room.invite", confirm: false }];
+  const t = await loadTheme({ snapshot, actions: () => offer,
+    act: (...args) => { requests.push(args); return answer; } });
+  await t.click(t.byKey("room:room-a")!);
+  await t.click(t.byKey("invite-orbit")!);
+  const stale = async (node: MockNode) => { for (const fn of node.listeners.click ?? []) await fn({ preventDefault() {} }); };
+
+  // Start grok under Restricted, then change the harness and the permission: the old Start sends nothing.
+  await t.click(t.byKey("invite:access:restricted")!);
+  await t.click(t.byKey("invite:harness:grok")!);
+  const grokRestricted = t.byKey("invite:start")!;
+  expect(grokRestricted._text).toBe("Start grok");
+  await t.click(t.byKey("invite:harness:antigravity")!);
+  await t.click(t.byKey("invite:access:full")!);
+  await stale(grokRestricted);
+  expect(requests).toHaveLength(0);
+  // A permission change alone also retires the old Start.
+  const agyFull = t.byKey("invite:start")!;
+  await t.click(t.byKey("invite:access:restricted")!);
+  await stale(agyFull);
+  expect(requests).toHaveLength(0);
+
+  // Even when the choice is set back to what it was, a Start from an earlier drawing stays retired.
+  await t.click(t.byKey("invite:harness:grok")!);
+  await stale(grokRestricted);
+  expect(requests).toHaveLength(0);
+
+  // A seat taken while the pointer is held on Start (so the redraw is deferred) is refused at dispatch.
+  const heldStart = t.byKey("invite:start")!;
+  for (const fn of t.dom.documentListeners.pointerdown ?? []) fn({ pointerId: 11 });
+  await t.pushFrame("room", { ...alpha, menu: [{ action: "room.invite", choices: [{ ...choices[0]!, enabled: false, reason: "Seat occupied" }, choices[1]!] }] });
+  expect(t.byKey("invite:start")).toBe(heldStart);
+  await t.click(heldStart);
+  expect(requests).toHaveLength(0);
+  for (const fn of t.dom.documentListeners.pointerup ?? []) fn({ pointerId: 11 });
+  await t.pushFrame("room", alpha);
+  // The same holds if the action stops being offered without asking first.
+  await t.click(t.byKey("invite:harness:grok")!);
+  offer = [{ name: "room.invite", confirm: true }];
+  await t.click(t.byKey("invite:start")!);
+  expect(requests).toHaveLength(0);
+  offer = [{ name: "room.invite", confirm: false }];
+
+  // After the picker closes, its last Start sends nothing.
+  const beforeClose = t.byKey("invite:start")!;
+  await t.click(t.byKey("invite:close")!);
+  await stale(beforeClose);
+  expect(requests).toHaveLength(0);
+
+  // If the offered seat is taken after drawing, the Start that offered it sends nothing.
+  await t.click(t.byKey("invite-orbit")!);
+  await t.click(t.byKey("invite:harness:grok")!);
+  const grokBeforeTaken = t.byKey("invite:start")!;
+  await t.pushFrame("room", { ...alpha, menu: [{ action: "room.invite", choices: [{ ...choices[0]!, enabled: false, reason: "Seat occupied" }, choices[1]!] }] });
+  await stale(grokBeforeTaken);
+  expect(requests).toHaveLength(0);
+
+  // The current Start sends exactly the displayed harness and permission.
+  await t.pushFrame("room", alpha);
+  await t.click(t.byKey("invite:harness:antigravity")!);
+  expect(t.byKey("invite:access:restricted")!.attributes.get("aria-checked")).toBe("true");
+  await t.click(t.byKey("invite:start")!);
+  expect(requests).toEqual([["room.invite", { room_id: "room-a", harness: "antigravity", restricted: true }, {}]]);
+  // A retry repeats the same request id and payload; an earlier Retry control cannot.
+  const retry = t.byKey("invite:start")!;
+  expect(retry._text).toBe("Retry agy");
+  answer = { ok: true, result: {} };
+  await t.click(retry);
+  expect(requests[1]).toEqual(["room.invite", { room_id: "room-a", harness: "antigravity", restricted: true }, { requestId: "req-1" }]);
+  await stale(retry);
+  expect(requests).toHaveLength(2);
 });
