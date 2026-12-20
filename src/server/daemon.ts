@@ -354,7 +354,7 @@ export class Server {
     // Only the latest generation's own bootstrap counts: an accepted restart's
     // replacement, recorded or not yet (restart_requested_at still on the worker),
     // never inherits the old generation's unfinished one.
-    for (const row of this.store.db.prepare<[], { worker_id: string }>(`SELECT DISTINCT b.worker_id
+    for (const row of this.store.db.prepare<[], { worker_id: string; generation: number }>(`SELECT DISTINCT b.worker_id, g.generation
       FROM bootstrap_sessions b JOIN inputs i ON i.input_id = b.input_id
       JOIN generations g ON g.worker_id = b.worker_id AND g.session_id = b.session_id AND g.generation = i.generation
       JOIN workers w ON w.worker_id = b.worker_id
@@ -363,7 +363,7 @@ export class Server {
         AND g.generation = (SELECT MAX(generation) FROM generations WHERE worker_id = b.worker_id)`).all()) {
       // A keeper's registration line is safe to send twice, so its next start sends it again.
       if (this.keeperSpec(row.worker_id)) continue;
-      this.store.hold(row.worker_id, "bootstrap_failed", this.at());
+      this.holdBootstrapFailed(row.worker_id, row.generation, "startup_incomplete");
     }
     // Reclassify old pre-spawn failures without silently resuming a held worker.
     for (const worker of this.store.workers()) {
@@ -2159,21 +2159,51 @@ export class Server {
     }
   }
 
+  private holdBootstrapFailed(
+    workerId: string,
+    generation: number | null,
+    step: string,
+    detail: Record<string, unknown> = {},
+    at = this.at()
+  ): void {
+    this.store.hold(workerId, "bootstrap_failed", at);
+    this.store.audit(at, "server", "bootstrap_failed_detail", workerId, {
+      ...(generation !== null ? { generation } : {}),
+      step,
+      ...detail
+    });
+    process.emitWarning(`Bootstrap failed for ${workerId}${generation !== null ? ` gen ${generation}` : ""} [${step}].`);
+  }
+
+  private isCurrentBootstrapOwner(workerId: string, handle: WorkerHandle, expectedDesiredVersion: number): boolean {
+    if (!this.store.db.open || this.shuttingDown || this.stopping.has(workerId)) return false;
+    if (this.handles.get(workerId) !== handle) return false;
+    const current = this.store.worker(workerId);
+    return Boolean(current && current.desired === "running" && current.desired_version === expectedDesiredVersion && !current.restart_next);
+  }
+
   /**
    * Holds a worker whose bootstrap failed, but only for the live generation the operator still
    * wants. A late result from a generation that is stopping, or one an operator restart has
    * superseded, must not hold the restart that replaces it.
    */
-  private holdFailedBootstrap(workerId: string, handle: WorkerHandle, desiredVersion: number, at = this.at()): void {
+  private holdFailedBootstrap(
+    workerId: string,
+    handle: WorkerHandle,
+    desiredVersion: number,
+    step: string,
+    detail: Record<string, unknown> = {},
+    at = this.at()
+  ): void {
     if (!this.store.db.open) return;
     const worker = this.store.worker(workerId);
-    if (!worker || worker.restart_next || worker.desired_version !== desiredVersion ||
-        this.handles.get(workerId) !== handle || this.stopping.has(workerId)) {
+    if (!worker || this.shuttingDown || worker.desired !== "running" || worker.restart_next ||
+        worker.desired_version !== desiredVersion || this.handles.get(workerId) !== handle || this.stopping.has(workerId)) {
       this.store.audit(at, "server", "bootstrap_hold_skipped", workerId, { generation: handle.generation,
         reason: worker?.restart_next ? "restart_pending" : "superseded" });
       return;
     }
-    this.store.hold(workerId, "bootstrap_failed", at);
+    this.holdBootstrapFailed(workerId, handle.generation, step, detail, at);
   }
 
   private bootstrapWorker(handle: WorkerHandle, workerId: string): void {
@@ -2192,9 +2222,19 @@ export class Server {
       if (!this.store.claimBootstrap(workerId, session, inputId, handle.generation, this.at(), { replaceAny: true })) return;
       const keeperVersion = worker.desired_version;
       void this.dispatchInput(handle, workerId, inputId, keeperServerLine(keeper.alias), "start_turn").then((result) => {
-        if (result.outcome === "uncertain" || result.outcome === "rejected") this.holdFailedBootstrap(workerId, handle, keeperVersion);
+        if (result.outcome === "uncertain" && this.isCurrentBootstrapOwner(workerId, handle, keeperVersion) &&
+            this.completeEnrollment(workerId, handle) &&
+            this.store.completeEnrolledBootstrap(inputId, workerId, handle.generation, this.at())) {
+          this.store.audit(this.at(), "server", "bootstrap_enrolled_after_timeout", workerId, {
+            generation: handle.generation, input_id: inputId, outcome: result.outcome
+          });
+          return;
+        }
+        if (result.outcome === "uncertain" || result.outcome === "rejected") {
+          this.holdFailedBootstrap(workerId, handle, keeperVersion, `dispatch_${result.outcome}`, { input_id: inputId, outcome: result.outcome });
+        }
       }).catch(() => {
-        this.holdFailedBootstrap(workerId, handle, keeperVersion);
+        this.holdFailedBootstrap(workerId, handle, keeperVersion, "dispatch_error", { input_id: inputId, outcome: "error" });
       });
       return;
     }
@@ -2213,10 +2253,21 @@ export class Server {
       "Do not claim the stick or start work; wait for instructions from the operator in tt chat or from this room's designated keeper.";
     const bootstrapVersion = worker.desired_version;
     void this.dispatchInput(handle, workerId, inputId, text, "start_turn").then((result) => {
-      if (result.outcome === "uncertain" || result.outcome === "rejected") this.holdFailedBootstrap(workerId, handle, bootstrapVersion);
+      if (result.outcome === "uncertain" && this.isCurrentBootstrapOwner(workerId, handle, bootstrapVersion) &&
+          this.completeEnrollment(workerId, handle) &&
+          this.store.completeEnrolledBootstrap(inputId, workerId, handle.generation, this.at())) {
+        // The harness already joined the room on this exact live generation before the turn/start RPC timed out.
+        this.store.audit(this.at(), "server", "bootstrap_enrolled_after_timeout", workerId, {
+          generation: handle.generation, input_id: inputId, outcome: result.outcome
+        });
+        return;
+      }
+      if (result.outcome === "uncertain" || result.outcome === "rejected") {
+        this.holdFailedBootstrap(workerId, handle, bootstrapVersion, `dispatch_${result.outcome}`, { input_id: inputId, outcome: result.outcome });
+      }
     }).catch(() => {
       // Never turn a failed bootstrap into an unjournalled retry.
-      this.holdFailedBootstrap(workerId, handle, bootstrapVersion);
+      this.holdFailedBootstrap(workerId, handle, bootstrapVersion, "dispatch_error", { input_id: inputId, outcome: "error" });
     });
   }
 
@@ -2439,7 +2490,16 @@ export class Server {
             .get(workerId, generation, event.native_turn_id) &&
             (event.outcome !== "success" || !this.completeEnrollment(workerId, handle))) {
             const live = this.store.worker(workerId);
-            if (live) this.holdFailedBootstrap(workerId, handle, live.desired_version, at);
+            if (live) {
+              this.holdFailedBootstrap(
+                workerId,
+                handle,
+                live.desired_version,
+                event.outcome !== "success" ? `turn_outcome:${event.outcome}` : "not_enrolled",
+                { native_turn_id: event.native_turn_id },
+                at
+              );
+            }
           }
         };
         if (alreadyCompleted) {
@@ -2624,7 +2684,7 @@ export class Server {
     if (incompleteBootstrap && worker?.restart_next) {
       this.store.audit(this.at(), "server", "bootstrap_hold_skipped", workerId, { generation: handle.generation, reason: "restart_pending" });
     } else if (incompleteBootstrap) {
-      this.store.hold(workerId, "bootstrap_failed", this.at());
+      this.holdBootstrapFailed(workerId, handle.generation, "exited_before_completion", { exit_reason: exit.reason ?? null });
     }
     const requested = this.shuttingDown || exit.reason === "stopped" || this.stopping.has(workerId);
     if (worker?.desired === "running" && !requested) this.crashed(workerId, exit);
