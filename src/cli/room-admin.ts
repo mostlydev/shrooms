@@ -32,7 +32,7 @@ import { runningInsideHarness } from "../identity.js";
 import { keeperOpenLines, openKeeperSession, planKeeperOpen } from "../keeper-open.js";
 import { keeperRenameLines, keeperRenameNoticeLine, renameKeeper, tellRenamedKeeper } from "../keeper-rename.js";
 import { listServerKeepers, restartServerKeeper, serverKeeperLine, startServerKeeper, stopServerKeeper, type ServerKeeper } from "../keeper-server.js";
-import { readAllStdin } from "./handoff.js";
+import { readAllStdin, rejectTextWithStdin } from "./handoff.js";
 import { askRoom, readReplies } from "./visitor-commands.js";
 import { sanitizeChatText } from "./chat-format.js";
 import { keeperListLines } from "./keeper-picker.js";
@@ -120,6 +120,7 @@ export function handleRoomCommand(
 }
 
 async function readRoomText(parsed: ParsedCommand, parts: string[]): Promise<string> {
+  rejectTextWithStdin(parsed, parts);
   return parts.length ? parts.join(" ") : hasOption(parsed, "stdin") ? readAllStdin() : "";
 }
 

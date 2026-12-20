@@ -15,6 +15,7 @@ import { detectInstallSource, isPackageManager, resolveCurrentBinaryPath, STANDA
 import { runStartupUpdate } from "./cli/startup-update.js";
 import { profileNoticeAllowed } from "./profile-notices.js";
 import { runningInsideHarness } from "./identity.js";
+import { stdinConflictError } from "./cli/stdin-conflict.js";
 
 export { checkGuardianLiveness } from "./cli/guardian.js";
 export { parseHandoffJson } from "./cli/handoff.js";
@@ -78,6 +79,11 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
   if (!command) {
     throw new Error(`Unknown command: ${parsed.name}. Run ${invokedCommandName()} --help for the commands.`);
   }
+
+  // Before startup maintenance, the runtime or any room lookup: a refused body conflict
+  // must not read stdin or write anything.
+  const stdinConflict = stdinConflictError(command.name, parsed);
+  if (stdinConflict) throw stdinConflict;
 
   // GC owns its profile access. Startup maintenance can write even before a
   // command opens a runtime, including when this invocation is a dry run.
