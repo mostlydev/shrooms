@@ -1247,6 +1247,29 @@ button.core-keeper.is-clickable .orbit-mark::after { width: 4px; height: 4px; }
   color: var(--accent);
 }
 
+/* The choice a queued or applying change targets; the checkmark stays on the current one. */
+.model-pop-choice-pending {
+  flex: none;
+  margin-left: auto;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.model-pop-choice.is-pending {
+  border-color: var(--edge-soft);
+}
+
+/* Errors, receipts and confirmations sit above the choices and never shrink out of view. */
+.model-pop-feedback {
+  flex: none;
+  margin: 0;
+}
+
+.model-popover > .model-pop-confirm {
+  flex: none;
+}
+
 .model-pop-confirm {
   padding: 8px;
   border-radius: var(--r-control);
