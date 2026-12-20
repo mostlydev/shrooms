@@ -42,6 +42,8 @@ Use `rooms room archive <room>` (also `rooms archive <room>`) to close a room an
 rooms keeper inbox --json [--timeout 30]          # this registered session's unacknowledged deliveries
 rooms keeper list --json                         # every registered inbox: reachable, last ack, rooms and sets it keeps
 rooms keeper open <alias> [--harness claude|codex] [--print] # operator shell only (refused in agent sessions unless --print): open a desktop keeper session
+rooms keeper start <alias> --harness codex # operator, macOS only. Private read-only profile
+rooms keeper sign-in <alias> # operator terminal only. Then repeat the Codex start command
 rooms keeper start <alias> [--restricted|--full] [--no-remote] # operator shell only: start a Claude keeper on the rooms server; it registers itself
 rooms keeper stop <alias> | restart <alias>      # operator shell only: stop a server-run keeper and remove its inbox, or restart it in the same session
 rooms keeper rename <alias> <new-alias>          # operator shell only: rename a keeper; its rooms, sets and conversation carry over
@@ -66,6 +68,14 @@ For a legacy failed goal closure in `reviewable_notices`, inspect just that even
 Before registering, `rooms keeper list --json` shows whether your alias is taken and which inboxes are unreachable. Do not unregister another session's inbox; tell the operator which aliases are unreachable so they can run `rooms keeper unregister <alias>` or use `/keeper set` in chat.
 
 After a Codex Desktop process change, room commands can still work while keeper notifications fail. If inbox access is refused, check `rooms keeper list`. For an unreachable Codex registration, resume the same thread and run `rooms keeper register <alias>` with normal operator approval. Verify `rooms keeper inbox --json` for items, delivery gaps and overdue blockers. Unregister only to retire the inbox.
+
+A server-run Codex keeper (`server_codex`) uses a separate private profile.
+Only the daemon registers and resumes that exact thread. Use the portal keeper
+panel for questions. No terminal, tool networking, full access, Remote Control
+or automatic ACK is available. Check held deliveries and outstanding blockers
+before resending. For an unreachable inbox, check `rooms keeper list` and
+`rooms server status`, then use `rooms keeper restart <alias>` after resolving
+the hold. Never try to re-register this inbox from a desktop session.
 
 After a harness or machine restart, a resumed Claude session (`claude_inbox`) reattaches its existing inbox in place with `rooms keeper register <alias>` once the prior process is gone and the session record under its anchored profile matches (it fails closed on a conflicting `CLAUDE_CONFIG_DIR`—or any `CLAUDE_CONFIG_DIR` for an inbox registered before profiles were recorded—and on a `HOME` that conflicts with the OS account's home). A Claude Desktop keeper whose inbox was tied to the desktop app process moves onto its session's process on its next keeper call or `rooms keeper register <alias>` once the session record and process ancestry match. Reattaching or completing an approved same-session move (including Codex host PID changes on the exact same thread) preserves designations, refreshes exact keeper-bound request return processes, and flushes only actionable post-fix definitely-unsent notices and replies; pre-upgrade failed deliveries are never auto-resent and remain discoverable in `delivery_gaps` and durable room state. After any registration, reattach, or approved move, check `rooms keeper inbox --json` and reconcile open blockers and active idle waits via `rooms keeper list --json` and `rooms room brief <room> --json` if `delivery_gaps` is non-empty or a read failed. A different session or a transport without service-side session proof (such as Codex) requests one operator approval across every room and saved set using that alias; genuine transfers to a different keeper retire old unsent deliveries and never inherit them.
 

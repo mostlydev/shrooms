@@ -794,10 +794,12 @@ export type RoomBlockerEvent =
   | { blocker_id: string; goal_id: string | null; status: "withdrawn"; reason: string }
   | { blocker_id: string; goal_id: string | null; status: "confirmed" };
 
+export type KeeperTransport = VisitorReturnTransportName | "server_codex";
+
 export interface KeeperInboxSummary {
   alias: string;
   agent_id: AgentId;
-  transport: VisitorReturnTransportName;
+  transport: KeeperTransport;
   reachable: boolean;
   reattached?: boolean;
 }

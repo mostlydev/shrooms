@@ -3,7 +3,7 @@ import { managedEvents } from "./managed-work.js";
 import { MAX_MESSAGE_BODY_BYTES } from "./message-limits.js";
 import { RoomMoveStore, type RoomMove, type RoomMovePlan } from "./room-move.js";
 import { readHeldDeliveries, type HeldDelivery } from "./held-delivery.js";
-import { registeredByProcess } from "./keeper-link.js";
+import { registeredByProcess, type CodexKeeperOwner } from "./keeper-link.js";
 import { parseSetGoalId, RoomSetStore, validateRoomSetName, type RoomSet, type SaveRoomSetInput } from "./room-sets.js";
 import { isValidStopFence, memberStopProof, PORTAL_SHUTDOWN_ATTEMPT_PREFIX, RoomDownStore, type ParkReport, type RoomDownProgress, type StopFence, type StopStatus } from "./room-down.js";
 import { enableRoomHandoff, RoomHandoffStore, type RoomHandoffDeclarationChange, type RoomHandoffLogbook, type RoomHandoffPointer } from "./room-handoff.js";
@@ -15,6 +15,7 @@ import type {
   KeeperInboxDeliveryGaps,
   KeeperInboxRoomGap,
   KeeperInboxSummary,
+  KeeperTransport,
   KeeperBlockerWaitRecord,
   KeeperConversationMessage,
   KeeperOverdueBlockerSweepResult,
@@ -374,7 +375,7 @@ interface KeeperInboxRow {
   host_id: string;
   pid: number;
   process_started_at: string;
-  transport: VisitorReturnTransportName;
+  transport: KeeperTransport;
   address: string;
   secret: string | null;
   proof_root?: string | null;
@@ -528,7 +529,7 @@ interface KeeperDeliveryRow {
   agent_id: string;
   harness_session_id: string;
   host_id: string;
-  transport: VisitorReturnTransportName;
+  transport: KeeperTransport;
   status: string;
   delivery_mode?: string | null;
   error?: string | null;
@@ -979,6 +980,7 @@ export class TalkingStickService {
   private readonly wakeJobs = new Map<Promise<unknown>, { room: string; agent: string }>();
   private readonly now: () => Date;
   private readonly ownsDatabase: boolean;
+  private readonly previousKeeperProcess: ProcessLivenessChecker;
   private readonly processLivenessChecker: ProcessLivenessChecker;
   private readonly refreshesProcessSnapshot: boolean;
   private readonly receiverLivenessChecker: ProcessLivenessChecker;
@@ -1007,6 +1009,9 @@ export class TalkingStickService {
     this.hostId = options.hostId ?? os.hostname();
     this.dataDir = options.dataDir ? path.resolve(options.dataDir) : path.dirname(resolveDatabasePath(options));
     this.refreshesProcessSnapshot = !options.processLivenessChecker || !options.receiverLivenessChecker;
+    // Immediate restart can replace a process inside the normal polling cache interval.
+    this.previousKeeperProcess = options.processLivenessChecker ??
+      createExactProcessLivenessChecker(this.hostId, createSystemProcessInspector({ cacheTtlMs: 0 }));
     this.processLivenessChecker =
       options.processLivenessChecker ??
       createDefaultProcessLivenessChecker(this.hostId, undefined, () => !this.db.inTransaction);
@@ -6204,6 +6209,8 @@ export class TalkingStickService {
     const inbox = this.writeTransaction(() => {
       const keeper = this.keeperInbox(alias);
       if (!keeper) throw new ProtocolError("keeper_not_found", "No keeper inbox has that alias.");
+      if (keeper.transport === "server_codex" && !input.agent_id.startsWith("human:"))
+        throw new ProtocolError("operator_only", "Only an operator can message a server Codex keeper.");
       if (input.expected_inbox !== undefined && this.keeperConversationInbox(keeper) !== input.expected_inbox) {
         throw new ProtocolError("keeper_changed", "That keeper name now belongs to a different session. Check the keeper before sending.");
       }
@@ -6224,6 +6231,7 @@ export class TalkingStickService {
       return { request_id: requestId, delivery_status };
     };
     if (!isCurrent()) return finish("refused");
+    if (inbox.transport === "server_codex") return finish("queued");
     const envelope = [
       "[talking-stick] private keeper message",
       `  Operator via portal · reply: tt msg reply ${requestId} --stdin`,
@@ -6246,7 +6254,7 @@ export class TalkingStickService {
         `SELECT inbox_id, keeper_agent_id, keeper_session_id, keeper_host_id FROM keeper_conversation_messages
          WHERE request_id = ? AND direction = 'question'`).get(input.request_id);
       const inbox = question && this.keeperInboxById(question.inbox_id);
-      if (!question || !inbox || question.keeper_agent_id !== inbox.agent_id ||
+      if (!question || !inbox || inbox.transport === "server_codex" || question.keeper_agent_id !== inbox.agent_id ||
           question.keeper_session_id !== inbox.harness_session_id || question.keeper_host_id !== inbox.host_id || !this.isVerifiedKeeper(inbox, input)) {
         throw new ProtocolError("request_not_found", "No keeper question is available to this session.");
       }
@@ -6650,6 +6658,7 @@ export class TalkingStickService {
       "SELECT * FROM keeper_inboxes WHERE agent_id = ? AND host_id = ? AND harness_session_id = ?"
     ).all(caller.agent_id, hostId, sessionId);
     const matched = candidates.filter((inbox) => {
+      if (inbox.transport === "server_codex") return false;
       if (inbox.pid === pid && inbox.process_started_at.trim() === startedAt) {
         return this.keeperAlive(inbox);
       }
@@ -6707,7 +6716,7 @@ export class TalkingStickService {
 
   private isVerifiedKeeper(inbox: KeeperInboxRow, caller: { agent_id: string; process_metadata?: ProcessMetadata }): boolean {
     const metadata = caller.process_metadata;
-    if (!metadata || inbox.agent_id !== caller.agent_id ||
+    if (inbox.transport === "server_codex" || !metadata || inbox.agent_id !== caller.agent_id ||
         inbox.host_id !== (metadata.harness_host_id ?? metadata.host_id) ||
         inbox.harness_session_id !== metadata.harness_session_id) {
       return false;
@@ -6726,7 +6735,7 @@ export class TalkingStickService {
    * needs the old process gone) can never apply to them.
    */
   private isAncestorKeeperAnchor(existing: KeeperInboxRow, candidate: {
-    agent_id: string; harness_session_id: string; host_id: string; transport: VisitorReturnTransportName;
+    agent_id: string; harness_session_id: string; host_id: string; transport: KeeperTransport;
     pid: number; process_started_at: string; address: string;
   }): boolean {
     if (existing.transport !== "claude_inbox" || candidate.transport !== existing.transport ||
@@ -6873,7 +6882,7 @@ export class TalkingStickService {
   }
 
   private canReattachKeeper(existing: KeeperInboxRow, candidate: KeeperInboxRow, allowReattach: boolean): boolean {
-    if (!allowReattach) return false;
+    if (!allowReattach || candidate.transport === "server_codex" || existing.transport === "server_codex") return false;
     if (!this.isSameKeeperContinuity(existing, candidate)) {
       return false;
     }
@@ -7128,6 +7137,7 @@ export class TalkingStickService {
   }
 
   private captureKeeperProofRoot(inbox: KeeperInboxRow): string | null {
+    if (inbox.transport === "server_codex") return null;
     return this.keeperProofRootCapturer({
       transport: inbox.transport,
       harness_session_id: inbox.harness_session_id,
@@ -7162,7 +7172,7 @@ export class TalkingStickService {
       if (input.expected_inbox !== undefined && this.keeperConversationInbox(inbox) !== input.expected_inbox) {
         throw new ProtocolError("keeper_changed", "That keeper name now belongs to a different session. Check the keeper before removing it.");
       }
-      if (!input.agent_id.startsWith("human:") && (input.agent_id !== inbox.agent_id ||
+      if (!input.agent_id.startsWith("human:") && (inbox.transport === "server_codex" || input.agent_id !== inbox.agent_id ||
           input.host_id !== inbox.host_id || input.harness_session_id !== inbox.harness_session_id)) {
         throw new ProtocolError("operator_only", "Only the registered session or operator can unregister this inbox.");
       }
@@ -7206,12 +7216,115 @@ export class TalkingStickService {
    * session. A resumed session keeps its id, so the process is what tells one
    * start's registration from an earlier one's.
    */
+  // Internal bridge only. A server keeper has no visitor socket, queue, or
+  // native registration proof. Bind its inbox to the daemon's generation.
+  private codexKeeperRow(owner: CodexKeeperOwner): KeeperInboxRow {
+    if (!owner.current() || !owner.alias || !owner.session_id || !owner.inbox_id ||
+        !Number.isSafeInteger(owner.generation) || owner.generation < 1)
+      throw new ProtocolError("keeper_changed", "The server keeper is no longer current.");
+    return { inbox_id: owner.inbox_id, alias: owner.alias, agent_id: "codex:" + owner.session_id.slice(0, 8),
+      host_id: this.hostId, pid: owner.pid, process_started_at: owner.process_started_at,
+      harness_session_id: "harness:" + owner.session_id, transport: "server_codex",
+      address: JSON.stringify([owner.worker_id, owner.generation]), secret: null };
+  }
+
+  attachCodexKeeper(owner: CodexKeeperOwner): void {
+    this.writeTransaction(() => {
+      const candidate = this.codexKeeperRow(owner);
+      const current = this.keeperInbox(owner.alias);
+      const changed = () => new ProtocolError("keeper_changed", "Cannot verify the server keeper's prior registration.");
+      if (!this.keeperAlive(candidate)) throw changed();
+      if (!current) {
+        if (owner.previous.length || this.keeperInboxById(candidate.inbox_id)) throw changed();
+        this.insertKeeperInbox(candidate);
+        return;
+      }
+      if (current.transport !== "server_codex" || current.inbox_id !== candidate.inbox_id ||
+          current.host_id !== this.hostId || current.agent_id !== candidate.agent_id ||
+          current.harness_session_id !== candidate.harness_session_id) throw changed();
+      if (current.address === candidate.address && this.sameKeeperIncarnation(current, candidate)) return;
+      if (!owner.previous.some(p => p.generation < owner.generation && p.session_id === owner.session_id &&
+          p.pid === current.pid && p.process_started_at.trim() === current.process_started_at.trim() &&
+          current.address === JSON.stringify([owner.worker_id, p.generation])) || this.previousKeeperProcess({
+            pid: current.pid, process_started_at: current.process_started_at, host_id: this.hostId }) !== "gone") throw changed();
+      this.db.prepare("UPDATE keeper_inboxes SET pid=?, process_started_at=?, address=? WHERE inbox_id=?")
+        .run(candidate.pid, candidate.process_started_at, candidate.address, current.inbox_id);
+    });
+  }
+
+  private ownedCodexKeeper(owner: CodexKeeperOwner): KeeperInboxRow {
+    const candidate = this.codexKeeperRow(owner);
+    const inbox = this.keeperInbox(owner.alias);
+    if (!inbox || inbox.inbox_id !== owner.inbox_id || inbox.transport !== "server_codex" ||
+        inbox.address !== candidate.address || !this.sameKeeperIncarnation(candidate, inbox) || !this.keeperAlive(inbox))
+      throw new ProtocolError("keeper_changed", "The server keeper changed.");
+    return inbox;
+  }
+
+  // Only typed references. Never pass through raw events, native wake text,
+  // addresses, private reasons, or acknowledgement tokens.
+  private codexInboxView(inbox: KeeperInboxRow) {
+    const items = this.keeperCatchUpRows(inbox, 20).map(({ room_id, event_seq, request_id }) =>
+      ({ room_id, event_seq, kind: request_id ? "reply" : "notice" }));
+    const overdue = this.listOverdueBlockers({ inbox_id: inbox.inbox_id, include_active_waits: false })
+      .slice(0, 20).map(({ room_id, blocker_id }) => ({ room_id, blocker_id }));
+    return { items, overdue };
+  }
+
+  claimCodexQuestion(owner: CodexKeeperOwner) {
+    return this.writeTransaction(() => {
+      const inbox = this.ownedCodexKeeper(owner);
+      const row = this.db.prepare<[string, string, string, string], { seq: number; request_id: string; body: string }>(
+        `SELECT seq, request_id, body FROM keeper_conversation_messages
+         WHERE inbox_id=? AND keeper_agent_id=? AND keeper_session_id=? AND keeper_host_id=?
+           AND direction='question' AND delivery='queued' ORDER BY seq LIMIT 1`)
+        .get(inbox.inbox_id, inbox.agent_id, inbox.harness_session_id, inbox.host_id);
+      if (!row) return null;
+      // Do not replay on crash or ambiguous submit. The operator can still see the held question.
+      this.db.prepare("UPDATE keeper_conversation_messages SET delivery='held' WHERE seq=?").run(row.seq);
+      const view = this.codexInboxView(inbox);
+      const rooms = new Set([...view.items, ...view.overdue].map(item => item.room_id));
+      return {
+        request_id: row.request_id,
+        body: rooms.size ? row.body + "\n\nRead-only inbox references (up to 20 each): " + JSON.stringify(view) : row.body,
+        // Revalidate scope immediately before sending. Once sent, bind only
+        // to the held question and owner, regardless of later inbox traffic.
+        canSend: () => this.checkCodexQuestion(owner, row.request_id, rooms),
+        check: (reply?: string) => this.checkCodexQuestion(owner, row.request_id, undefined, reply)
+      };
+    });
+  }
+
+  private checkCodexQuestion(owner: CodexKeeperOwner, requestId: string, rooms?: Set<string>, reply?: string): boolean {
+    return this.writeTransaction(() => {
+      const inbox = this.ownedCodexKeeper(owner);
+      const row = this.db.prepare<unknown[], { seq: number }>(
+        `SELECT seq FROM keeper_conversation_messages q WHERE inbox_id=? AND keeper_agent_id=? AND keeper_session_id=?
+          AND keeper_host_id=? AND direction='question' AND delivery='held' AND request_id=?
+          AND NOT EXISTS (SELECT 1 FROM keeper_conversation_messages r WHERE r.request_id=q.request_id AND r.direction='reply')`)
+        .get(inbox.inbox_id, inbox.agent_id, inbox.harness_session_id, inbox.host_id, requestId);
+      if (!row) return false;
+      if (rooms) {
+        for (const room of rooms) if (this.designatedKeeper(room)?.inbox_id !== inbox.inbox_id) return false;
+      }
+      if (reply === undefined) return true;
+      if (!reply.trim()) return false;
+      this.assertVisitorBody(reply);
+      this.db.prepare(`INSERT INTO keeper_conversation_messages
+        (inbox_id, keeper_agent_id, keeper_session_id, keeper_host_id, request_id, direction, from_agent_id, body, created_at)
+        VALUES (?, ?, ?, ?, ?, 'reply', ?, ?, ?)`).run(inbox.inbox_id, inbox.agent_id, inbox.harness_session_id,
+        inbox.host_id, requestId, inbox.agent_id, reply, this.now().toISOString());
+      this.db.prepare("UPDATE keeper_conversation_messages SET delivery='delivered' WHERE seq=?").run(row.seq);
+      return true;
+    });
+  }
+
   keeperRegisteredTo(input: { alias: string; session_id: string; pid: number; process_started_at: string }): boolean {
     const inbox = this.keeperInbox(input.alias.trim().toLowerCase());
     return Boolean(inbox && this.serverKeeperProcess(inbox, [input]) && this.keeperAlive(inbox));
   }
 
-  /** Whether one of these local Claude processes, each paired with its own session, made this registration. */
+  /** Whether one of these local keeper processes, each paired with its own session, made this registration. */
   private serverKeeperProcess(inbox: KeeperInboxRow,
     processes: ReadonlyArray<{ session_id: string; pid: number; process_started_at: string }>): boolean {
     return registeredByProcess(inbox, this.hostId, processes);
@@ -7220,7 +7333,7 @@ export class TalkingStickService {
   /** The alias on the inbox one of these server processes registered, or null when none of them has registered. */
   serverKeeperAlias(processes: ReadonlyArray<{ session_id: string; pid: number; process_started_at: string }>): string | null {
     if (!processes.length) return null;
-    return this.db.prepare<[], KeeperInboxRow>("SELECT * FROM keeper_inboxes WHERE transport = 'claude_inbox'").all()
+    return this.db.prepare<[], KeeperInboxRow>("SELECT * FROM keeper_inboxes WHERE transport IN ('claude_inbox','server_codex')").all()
       .find(inbox => this.serverKeeperProcess(inbox, processes))?.alias ?? null;
   }
 
@@ -7921,7 +8034,7 @@ export class TalkingStickService {
     const inbox = this.designatedKeeper(roomId);
     if (!inbox) return null;
     const counts = this.db.prepare<
-      [string, string, string, string, string, VisitorReturnTransportName],
+      [string, string, string, string, string, KeeperTransport],
       { pending: number; unconfirmed: number; failed: number }
     >(`
       SELECT COUNT(*) FILTER (WHERE status = 'pending' AND acknowledged_at IS NULL) AS pending,
@@ -7938,7 +8051,7 @@ export class TalkingStickService {
       ? "d.recovery_provenance"
       : "'legacy' AS recovery_provenance";
     const candidateRows = this.db.prepare<
-      [string, string, string, string, string, VisitorReturnTransportName],
+      [string, string, string, string, string, KeeperTransport],
       Pick<KeeperDeliveryRow, "event_seq" | "room_id" | "status" | "delivery_mode" | "error" | "error_detail" | "auto_rearm_eligible" | "recovery_provenance" | "digest_body">
     >(`
       SELECT d.event_seq, d.room_id, d.status, d.delivery_mode, d.error, d.error_detail, ${eligibleExpr}, ${provenanceExpr}, d.digest_body
@@ -8984,7 +9097,7 @@ export class TalkingStickService {
       ? "d.recovery_provenance"
       : "'legacy' AS recovery_provenance";
     const noticeRows = this.db.prepare<
-      [string, string, string, string, VisitorReturnTransportName],
+      [string, string, string, string, KeeperTransport],
       Pick<KeeperDeliveryRow, "event_seq" | "room_id" | "status" | "delivery_mode" | "error" | "error_detail" | "auto_rearm_eligible" | "recovery_provenance" | "digest_body"> & { canonical_path: string }
     >(`
       SELECT d.event_seq, d.room_id, d.status, d.delivery_mode, d.error, d.error_detail, ${noticeEligibleExpr}, ${noticeProvenanceExpr}, d.digest_body, p.canonical_path
@@ -9014,7 +9127,7 @@ export class TalkingStickService {
       : "'legacy' AS recovery_provenance";
     const replyRows = hasReplyKeeperInbox
       ? this.db.prepare<
-          [string, string, string, string, string, VisitorReturnTransportName],
+          [string, string, string, string, string, KeeperTransport],
           Pick<VisitorReplyDeliveryRow, "request_id" | "event_seq" | "room_id" | "requester_agent_id" | "status" | "delivery_mode" | "error" | "error_detail" | "auto_rearm_eligible" | "recovery_provenance"> & { canonical_path: string }
         >(`
           SELECT v.request_id, v.event_seq, v.room_id, v.requester_agent_id, v.status, v.delivery_mode, v.error, v.error_detail, ${replyEligibleExpr}, ${replyProvenanceExpr}, p.canonical_path
@@ -9589,7 +9702,7 @@ export class TalkingStickService {
         `).get(row.room_id, blockerId);
         if (addedEvent) {
           origDelivery = this.db.prepare<
-            [number, string, string, string, string, string, VisitorReturnTransportName],
+            [number, string, string, string, string, string, KeeperTransport],
             { status: string; delivery_mode: string | null; acknowledged_at: string | null }
           >(`
             SELECT status, delivery_mode, acknowledged_at
@@ -9612,7 +9725,7 @@ export class TalkingStickService {
       let latestCheck: LatestCheckRow | undefined;
       if (schema.hasChecksTable && inbox && designationEpoch) {
         latestCheck = this.db.prepare<
-          [string, number, string, string, string, string, string, VisitorReturnTransportName],
+          [string, number, string, string, string, string, string, KeeperTransport],
           LatestCheckRow
         >(`
           SELECT check_kind, status, delivery_mode, error, due_at, claimed_at, acknowledged_at
@@ -10164,7 +10277,9 @@ export class TalkingStickService {
 
     let wakeResult: NativeWakeResult;
     try {
-      if (!this.nativeWakeTransport) {
+      if (batch.inbox.transport === "server_codex") {
+        wakeResult = revalidateAndGate(false) ? { outcome: "queued" } : { outcome: "failed", error: "keeper_changed" };
+      } else if (!this.nativeWakeTransport) {
         wakeResult = { outcome: "failed", error: "native_wake_unavailable" };
       } else {
         // Never steer a busy turn, never interrupt, and never start/resume stopped sessions.
@@ -10321,6 +10436,11 @@ export class TalkingStickService {
       });
       if (!claimed) return;
       const { transport, address, secret } = claimed.inbox;
+      if (transport === "server_codex") {
+        // The durable row is the inbox. It remains unread until explicit ACK.
+        finish({ outcome: "queued" });
+        return;
+      }
       let settledInCanSend = false;
       const muteIfArchived = (): boolean => {
         if (this.activeDeliveryClaims.get(claimKey) !== claimToken) return false;

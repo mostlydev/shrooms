@@ -52,6 +52,8 @@ tt archive <room> [--confirm TOKEN]          # close the room and retain its his
 tt restore <room>                             # restore the exact archived room
 tt room list --archived                       # list archived rooms
 tt keeper open <alias> [--harness claude|codex] [--print] # operator shell: open a desktop session ready to register as that keeper
+tt keeper start <alias> --harness codex # macOS operator only, private read-only session
+tt keeper sign-in <alias>              # operator terminal only, private Codex device login
 tt keeper start <alias> [--restricted|--full] [--no-remote] # operator shell: start a Claude keeper on the server; it registers itself
 tt keeper stop <alias> | restart <alias>                  # operator shell: stop a server-run keeper and remove its inbox, or restart it in the same session
 tt keeper set <alias> [--in ROOM] | show [--in ROOM] | clear [--in ROOM]
@@ -637,8 +639,46 @@ whenever it handles a notice or a message.
   room designations, and removes the server's record. The Remote Control entry
   stays in Claude's session list until you archive it there.
 
-These commands run from an operator shell, not from an agent session. Only
-Claude Code can be started this way; use `tt keeper open` for Codex.
+These commands require an operator shell. Claude is the default.
+
+#### Private server-run Codex keeper (macOS)
+
+With the rooms server running, use **New keeper → Start Codex** or
+`/keeper start night --harness codex` in operator chat. The equivalent terminal sequence is:
+
+```sh
+tt keeper start night --harness codex
+tt keeper sign-in night
+tt keeper start night --harness codex
+tt keeper list
+```
+
+The first start creates a private profile and waits for sign-in. Only the
+operator can complete the device login, in a terminal. No desktop paste,
+personal configuration, copied login or Remote Control is used. The server
+stores this keeper's separate home, Codex state and thread marker under
+its private worker state. Protect that state like a login. Stopping removes
+the record and inbox, but does not wipe the private profile. A new start
+after removal uses a different profile.
+
+Open the keeper panel to ask a question or use `/keeper message night <text>`
+and `/keeper messages night`. The daemon passes the operator's question
+and up to 20 unread notice or reply references and 20 overdue blocker
+references. This is read-only context. No command execution, tool network,
+room changes, automatic acknowledgement, `--full` or remote bridge is
+available. Delivery gaps and outstanding work still need operator review.
+If a reply is held, check history before sending again. Unconfirmed
+questions are never replayed on restart.
+
+`tt keeper restart night` and a rooms server restart resume the same
+verified thread and inbox without another approval. A missing thread,
+ambiguous owner or unsupported isolation holds the keeper. Check
+`tt keeper list` and `tt server status`, restore the original state and
+resume through the server. Never register this inbox from a desktop.
+The launcher requires macOS sandbox-exec and a native Codex app-server
+that proves the requested read-only policy and disabled features. Other
+platforms refuse setup. There is no less restrictive fallback.
+Use `tt keeper stop night` to retire it.
 
 The operator can also open a desktop session from a shell on macOS:
 
