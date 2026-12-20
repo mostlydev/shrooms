@@ -348,7 +348,17 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
   let launchTimer: NodeJS.Timeout | null = null;
   let updateInitialTimer: NodeJS.Timeout | null = null;
   let updateIntervalTimer: NodeJS.Timeout | null = null;
+  let deferredSyncTimer: NodeJS.Timeout | null = null;
   let closed = false;
+  const scheduleDeferredSync = (): void => {
+    if (closed || deferredSyncTimer !== null || stream.subscriberCount === 0) return;
+    deferredSyncTimer = setTimeout(() => {
+      deferredSyncTimer = null;
+      if (closed || stream.subscriberCount === 0) return;
+      try { stream.syncNow(); } catch { /* stream closed */ }
+    }, 50);
+    deferredSyncTimer.unref();
+  };
 
   const updateCheckIntervalMs = options.updateCheckIntervalMs
     ?? (options.updater === undefined ? DEFAULT_UPDATE_CHECK_INTERVAL_MS : 0);
@@ -592,7 +602,20 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
           return;
         }
         const actionReply = await actions.run(actionName, parsed, allowedActionsFor(currentTheme));
-        if (actionReply.status === 200) stream.syncNow();
+        if (actionReply.status === 200) {
+          if (actionName === "models.batch_apply") {
+            // Return the durable admission receipt immediately; push SSE snapshot diff after response finishes.
+            if (stream.subscriberCount > 0) {
+              res.once("finish", scheduleDeferredSync);
+            }
+            respond(actionReply, currentTheme);
+            return;
+          }
+          if (actionName !== "models.preview" && actionName !== "models.batch_preview" &&
+              actionName !== "models.result" && actionName !== "models.batch_status") {
+            stream.syncNow();
+          }
+        }
         respond(actionReply, currentTheme);
         return;
       }
@@ -1082,6 +1105,10 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
       if (updateIntervalTimer !== null) {
         clearInterval(updateIntervalTimer);
         updateIntervalTimer = null;
+      }
+      if (deferredSyncTimer !== null) {
+        clearTimeout(deferredSyncTimer);
+        deferredSyncTimer = null;
       }
       expireLaunch();
       closeOpenStreams();

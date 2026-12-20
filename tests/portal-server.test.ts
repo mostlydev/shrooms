@@ -2578,3 +2578,113 @@ test("G47-C: keeper.assign and keeper.unassign validate move_fence transactional
   expect((await post("keeper.assign", { room_id: roomId, alias: "first" })).status).toBe(200);
   expect(service.getRoomKeeper(roomId)?.alias).toBe("first");
 });
+
+test("models.batch_preview and models.batch_status skip synchronous syncNow and models.batch_apply responds before deferred SSE sync", async () => {
+  const { dataDir, root } = makeFixture();
+  const roomDir = path.join(root, "room-batch");
+  fs.mkdirSync(roomDir);
+  const service = new TalkingStickService({ dataDir, hostId: HOST, processLivenessChecker: () => "alive" });
+  cleanups.push(() => service.close());
+  const room = service.openRoom({ context_path: roomDir });
+  const srvRoot = prepareServerRoot(dataDir);
+  const store = new ServerStore(path.join(srvRoot.dir, "server.sqlite"));
+  cleanups.push(() => store.close());
+  const paths = serverPaths(srvRoot.dir);
+  const startedAt = getCurrentProcessStartedAt() ?? "live";
+  const releaseLock = acquireOwnerLock(paths.lock, {
+    pid: process.pid,
+    process_started_at: startedAt,
+    socket_path: paths.legacySocket,
+    capabilities: [...SERVER_CONTROL_CAPABILITIES, "worker_model", "worker_model_claude", "model_plans", "model_catalog_v1"]
+  }, () => "alive");
+  cleanups.push(releaseLock);
+
+  store.addWorker({
+    worker_id: "w-batch-1", harness: "claude", cwd: roomDir,
+    permissions: { harness: "claude", mode: "default" }, env: []
+  }, "human:operator", AT);
+  store.recordGeneration({
+    worker_id: "w-batch-1", generation: 1, pid: process.pid, pgid: process.pid,
+    process_started_at: startedAt, session_id: "sess-batch-1", state: "idle", started_at: AT
+  });
+  store.updateGeneration("w-batch-1", 1, { thread_model: "m1", thread_model_source: "observed" });
+  store.updateWorkerModelCatalog("w-batch-1", {
+    models: [
+      { id: "m1", label: "M1", applies_live: true },
+      { id: "m2", label: "M2", applies_live: true }
+    ],
+    default_model: "m1",
+    capabilities: { timing: "when_idle", refresh_mode: "live", effort: "unsupported", reset: "native" },
+    fetched_at: AT
+  });
+  service.joinPath({
+    agent_id: "claude:w-batch-1",
+    context_path: roomDir,
+    process_metadata: {
+      host_id: HOST, pid: process.pid, process_started_at: startedAt,
+      harness_host_id: HOST, harness_pid: process.pid, harness_process_started_at: startedAt,
+      session_kind: "harness_cli", display_name: "w-batch-1", harness_name: "claude",
+      harness_session_id: "harness:sess-batch-1"
+    }
+  });
+
+  const portal = await startServer(dataDir, {
+    theme: resolveBuiltinThemeByName("orrery"),
+    streamOptions: { eventPollMs: 60_000, modelPollMs: 60_000 }
+  });
+  const headers = { Host: portal.host, "X-Portal-Token": portal.token, "X-Portal-Theme": "orrery" };
+  const snapRes = await rawRequest(portal.port, { path: "/api/v1/snapshot", headers });
+  const snap = JSON.parse(snapRes.body) as { rev: number; launch: string; workers: Array<{ id: string; model?: { fence?: string } }> };
+  const fence = snap.workers.find(w => w.id === "w-batch-1")!.model!.fence!;
+
+  const sse = await connectSse(portal.port, portal.token, `?after=${snap.rev}&launch=${snap.launch}`);
+  cleanups.push(() => sse.close());
+
+  const order: string[] = [];
+  const origSyncNow = portal.stream.syncNow.bind(portal.stream);
+  const syncSpy = vi.spyOn(portal.stream, "syncNow").mockImplementation(() => {
+    order.push("syncNow");
+    origSyncNow();
+  });
+
+  const post = (action: string, request_id: string, args: unknown) => rawRequest(portal.port, {
+    method: "POST",
+    path: `/api/v1/actions/${action}`,
+    headers: { ...headers, "Content-Type": "application/json", Origin: portal.url },
+    body: JSON.stringify({ request_id, args })
+  });
+
+  // 1. Read-only models.batch_preview never invokes syncNow.
+  const prevRes = await post("models.batch_preview", "bp-1", {
+    items: [{ worker_id: "w-batch-1", edit: { model: "m2", expected: { worker_id: "w-batch-1", fence, room_id: room.room_id } } }]
+  });
+  expect(prevRes.status).toBe(200);
+  const prevBody = JSON.parse(prevRes.body) as { ok: boolean; result: { items: Array<{ confirmation: string; status: string }> } };
+  expect(prevBody.result.items[0]).toMatchObject({ status: "ready" });
+  expect(syncSpy).not.toHaveBeenCalled();
+
+  // 2. models.batch_apply returns HTTP 200 BEFORE deferred syncNow runs, then pushes settings_batches SSE right after.
+  const applyRes = await post("models.batch_apply", "ba-1", {
+    items: [{
+      worker_id: "w-batch-1",
+      confirmation: prevBody.result.items[0]!.confirmation,
+      edit: { model: "m2", expected: { worker_id: "w-batch-1", fence, room_id: room.room_id } }
+    }],
+    confirmed_restart_workers: []
+  });
+  order.push("http_reply");
+  expect(applyRes.status).toBe(200);
+  expect(order[0]).toBe("http_reply");
+
+  const sseEvents = await sse.waitFor(seen => seen.some(e => e.kind === "settings_batches"));
+  expect(order).toEqual(["http_reply", "syncNow"]);
+  expect(sseEvents.find(e => e.kind === "settings_batches")!.payload).toEqual(
+    expect.arrayContaining([expect.objectContaining({ operation_id: "ba-1" })])
+  );
+
+  // 3. models.batch_status does not invoke syncNow.
+  syncSpy.mockClear();
+  const statusRes = await post("models.batch_status", "bs-1", { operation_id: "ba-1" });
+  expect(statusRes.status).toBe(200);
+  expect(syncSpy).not.toHaveBeenCalled();
+});

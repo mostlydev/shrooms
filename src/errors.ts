@@ -17,6 +17,8 @@ export type ProtocolErrorCode =
   | "blocker_resolved"
   | "room_blocked"
   | "request_not_found"
+  | "operation_not_found"
+  | "request_id_conflict"
   | "request_key_conflict"
   | "no_recipients"
   | "not_liaison"

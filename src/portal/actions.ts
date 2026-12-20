@@ -6,12 +6,17 @@ import { changeRoomArchive, reopenDownRoom } from "../room-archive.js";
 import { closePortalRoom, detachPortalForeignMember, retirePortalRoom } from "./room-management.js";
 import { applyPortalRoomRoles, type PortalRoomRolesBatchItem } from "./room-roles.js";
 import {
+  applyPortalModelBatch,
   applyPortalModels,
   portalModelResults,
+  portalSettingsBatchStatus,
+  previewPortalModelBatch,
   previewPortalModels,
   refreshPortalModelCatalog,
-  type PortalModelEdit
+  type PortalModelEdit,
+  type PortalSettingsBatchInput
 } from "./model-plans.js";
+import { MAX_BATCH_ITEMS, type BatchPreviewInput } from "../server/settings-batch.js";
 import type { ModelScope } from "../server/model-plan.js";
 import type { Harness } from "../server/adapter.js";
 import type { RoleSubject } from "../roles.js";
@@ -59,6 +64,9 @@ const actionInfo = {
   "models.apply": false,
   "models.result": false,
   "models.refresh": false,
+  "models.batch_preview": false,
+  "models.batch_apply": false,
+  "models.batch_status": false,
   "keeper.message": false,
   "keeper.assign": false,
   "keeper.open": false,
@@ -139,6 +147,9 @@ type ActionInput =
   | { name: "models.apply"; args: { scope: ModelScope; edit: PortalModelEdit; confirmation: string } }
   | { name: "models.result"; args: { confirmation: string } }
   | { name: "models.refresh"; args: { worker_id: string; fence: string } }
+  | { name: "models.batch_preview"; args: { items: BatchPreviewInput[] } }
+  | { name: "models.batch_apply"; args: PortalSettingsBatchInput }
+  | { name: "models.batch_status"; args: { operation_id: string } }
   | { name: "keeper.message"; args: { alias: string; body: string; inbox?: string } }
   | { name: "keeper.assign"; args: { room_id: string; alias: string | null; if_unassigned?: true; inbox?: string; move_fence?: RoomKeeperMoveFence } }
   | { name: "keeper.open"; args: { alias: string; harness: string } }
@@ -217,6 +228,123 @@ function commit(args: Args, key: string): string {
   const value = string(args, key, 64);
   if (!/^[0-9a-f]{40,64}$/.test(value)) throw new ProtocolError("invalid_input", `${key} must be a full commit id.`);
   return value;
+}
+
+function roomIdList(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length > 64) {
+    throw new ProtocolError("invalid_input", "contributing_rooms must be an array of at most 64 room ids.");
+  }
+  return value.map((room) => {
+    if (typeof room !== "string" || !room || room.length > 128 || room.includes("\0")) {
+      throw new ProtocolError("invalid_input", "Invalid contributing room id.");
+    }
+    return room;
+  });
+}
+
+function parseRoleRooms(rawRooms: unknown[]): PortalRoomRolesBatchItem[] {
+  return rawRooms.map((entry) => {
+    const roomObj = object(entry, ["room_id", "expected_version", "changes"]);
+    const room_id = string(roomObj, "room_id", 128);
+    if (typeof roomObj.expected_version !== "number" || !Number.isSafeInteger(roomObj.expected_version) || roomObj.expected_version < 0) {
+      throw new ProtocolError("invalid_input", "expected_version must be a non-negative integer.");
+    }
+    if (!Array.isArray(roomObj.changes) || roomObj.changes.length === 0 || roomObj.changes.length > 64) {
+      throw new ProtocolError("invalid_input", "changes must be a non-empty array of at most 64 role edits.");
+    }
+    const changes = roomObj.changes.map((rawChange) => {
+      const ch = object(rawChange, ["subject", "roles", "expected_joined_at"]);
+      const subject = string(ch, "subject", 256);
+      if (!/^(agent|harness):\S+$/.test(subject)) {
+        throw new ProtocolError("invalid_input", `Invalid role subject ${subject}.`);
+      }
+      let roles: string[] | null;
+      if (ch.roles === null) {
+        roles = null;
+      } else if (Array.isArray(ch.roles) && ch.roles.length <= 24) {
+        roles = ch.roles.map((r) => {
+          if (typeof r !== "string" || !r.length || r.length > 64 || r.includes("\0")) {
+            throw new ProtocolError("invalid_input", "Each role name must be a non-empty string.");
+          }
+          return r;
+        });
+      } else {
+        throw new ProtocolError("invalid_input", "roles must be null or an array of up to 24 strings.");
+      }
+      const expected_joined_at = ch.expected_joined_at === undefined ? undefined : string(ch, "expected_joined_at", 64);
+      if (subject.startsWith("agent:") && !expected_joined_at) {
+        throw new ProtocolError("invalid_input", `expected_joined_at is required for ${subject}.`);
+      }
+      return { subject: subject as RoleSubject, roles, ...(expected_joined_at ? { expected_joined_at } : {}) };
+    });
+    return { room_id, expected_version: roomObj.expected_version, changes };
+  });
+}
+
+function parseModelEditArg(rawEdit: unknown, keys = ["model", "effort", "except", "retry", "expected"]): PortalModelEdit {
+  const e = object(rawEdit, keys);
+  const out: PortalModelEdit = {};
+  for (const key of ["model", "effort"] as const) {
+    if (e[key] === null) out[key] = null;
+    else if (e[key] !== undefined) {
+      const val = string(e, key, 256);
+      if (val.trim() !== val || /[\x00-\x1f\x7f]/.test(val)) {
+        throw new ProtocolError("invalid_input", `Invalid ${key}.`);
+      }
+      out[key] = val;
+    }
+  }
+  if (e.except !== undefined) {
+    if (!Array.isArray(e.except) || e.except.length > 128) {
+      throw new ProtocolError("invalid_input", "except must be an array of at most 128 worker ids.");
+    }
+    out.except = e.except.map((id) => {
+      if (typeof id !== "string" || !id || id.length > 64 || !/^[a-z0-9][a-z0-9._-]*$/.test(id)) {
+        throw new ProtocolError("invalid_input", "Invalid except worker id.");
+      }
+      return id;
+    });
+  }
+  if (e.retry !== undefined) {
+    const retry = string(e, "retry", 128);
+    if (!/^[0-9a-f]{16,128}$/.test(retry)) throw new ProtocolError("invalid_input", "Invalid retry id.");
+    out.retry = retry;
+  }
+  if (e.expected !== undefined) {
+    const exp = object(e.expected, ["worker_id", "fence", "room_id", "keeper_inbox", "contributing_rooms"]);
+    const worker_id = string(exp, "worker_id", 64);
+    if (!/^[a-z0-9][a-z0-9._-]*$/.test(worker_id)) throw new ProtocolError("invalid_input", "Invalid expected.worker_id.");
+    const fence = string(exp, "fence", 64);
+    if (!/^[0-9a-f]{16,64}$/.test(fence)) throw new ProtocolError("invalid_input", "Invalid expected.fence.");
+    out.expected = {
+      worker_id,
+      fence,
+      ...(exp.room_id === undefined ? {} : { room_id: string(exp, "room_id", 128) }),
+      ...(exp.keeper_inbox === undefined ? {} : { keeper_inbox: string(exp, "keeper_inbox", 128) }),
+      ...(exp.contributing_rooms === undefined ? {} : { contributing_rooms: roomIdList(exp.contributing_rooms) })
+    };
+  }
+  return out;
+}
+
+function batchModelRows(raw: unknown, withConfirmation: boolean): Array<BatchPreviewInput & { confirmation?: string }> {
+  if (!Array.isArray(raw) || raw.length > MAX_BATCH_ITEMS) {
+    throw new ProtocolError("invalid_input", `items must be an array of at most ${MAX_BATCH_ITEMS} rows.`);
+  }
+  return raw.map((entry) => {
+    const row = object(entry, withConfirmation ? ["worker_id", "confirmation", "edit"] : ["worker_id", "edit"]);
+    const worker_id = string(row, "worker_id", 64);
+    if (!/^[a-z0-9][a-z0-9._-]*$/.test(worker_id)) throw new ProtocolError("invalid_input", "Invalid worker id.");
+    const edit = parseModelEditArg(row.edit, ["model", "effort", "expected"]);
+    if (!edit.expected || edit.expected.worker_id !== worker_id) {
+      throw new ProtocolError("invalid_input", "Each row must carry the worker and fence it displayed.");
+    }
+    const parsed = { worker_id, edit: edit as BatchPreviewInput["edit"] };
+    if (!withConfirmation) return parsed;
+    const confirmation = string(row, "confirmation", 128);
+    if (!/^[0-9a-f]{16,128}$/.test(confirmation)) throw new ProtocolError("invalid_input", "Invalid confirmation token.");
+    return { ...parsed, confirmation };
+  });
 }
 
 function parseRequest(name: ActionName, value: unknown): Request {
@@ -586,42 +714,7 @@ function parseRequest(name: ActionName, value: unknown): Request {
       if (!Array.isArray(args.rooms) || args.rooms.length === 0 || args.rooms.length > 64) {
         throw new ProtocolError("invalid_input", "rooms must be a non-empty array of at most 64 rooms.");
       }
-      const rooms: PortalRoomRolesBatchItem[] = args.rooms.map((entry) => {
-        const roomObj = object(entry, ["room_id", "expected_version", "changes"]);
-        const room_id = string(roomObj, "room_id", 128);
-        if (typeof roomObj.expected_version !== "number" || !Number.isSafeInteger(roomObj.expected_version) || roomObj.expected_version < 0) {
-          throw new ProtocolError("invalid_input", "expected_version must be a non-negative integer.");
-        }
-        if (!Array.isArray(roomObj.changes) || roomObj.changes.length === 0 || roomObj.changes.length > 64) {
-          throw new ProtocolError("invalid_input", "changes must be a non-empty array of at most 64 role edits.");
-        }
-        const changes = roomObj.changes.map((rawChange) => {
-          const ch = object(rawChange, ["subject", "roles", "expected_joined_at"]);
-          const subject = string(ch, "subject", 256);
-          if (!/^(agent|harness):\S+$/.test(subject)) {
-            throw new ProtocolError("invalid_input", `Invalid role subject ${subject}.`);
-          }
-          let roles: string[] | null;
-          if (ch.roles === null) {
-            roles = null;
-          } else if (Array.isArray(ch.roles) && ch.roles.length <= 24) {
-            roles = ch.roles.map((r) => {
-              if (typeof r !== "string" || !r.length || r.length > 64 || r.includes("\0")) {
-                throw new ProtocolError("invalid_input", "Each role name must be a non-empty string.");
-              }
-              return r;
-            });
-          } else {
-            throw new ProtocolError("invalid_input", "roles must be null or an array of up to 24 strings.");
-          }
-          const expected_joined_at = ch.expected_joined_at === undefined ? undefined : string(ch, "expected_joined_at", 64);
-          if (subject.startsWith("agent:") && !expected_joined_at) {
-            throw new ProtocolError("invalid_input", `expected_joined_at is required for ${subject}.`);
-          }
-          return { subject: subject as RoleSubject, roles, ...(expected_joined_at ? { expected_joined_at } : {}) };
-        });
-        return { room_id, expected_version: roomObj.expected_version, changes };
-      });
+      const rooms = parseRoleRooms(args.rooms);
       input = { name, args: { rooms } };
       break;
     }
@@ -643,50 +736,7 @@ function parseRequest(name: ActionName, value: unknown): Request {
         }
         return { harness: harness as Harness };
       };
-      const parseModelEdit = (rawEdit: unknown): PortalModelEdit => {
-        const e = object(rawEdit, ["model", "effort", "except", "retry", "expected"]);
-        const out: PortalModelEdit = {};
-        for (const key of ["model", "effort"] as const) {
-          if (e[key] === null) out[key] = null;
-          else if (e[key] !== undefined) {
-            const val = string(e, key, 256);
-            if (val.trim() !== val || /[\x00-\x1f\x7f]/.test(val)) {
-              throw new ProtocolError("invalid_input", `Invalid ${key}.`);
-            }
-            out[key] = val;
-          }
-        }
-        if (e.except !== undefined) {
-          if (!Array.isArray(e.except) || e.except.length > 128) {
-            throw new ProtocolError("invalid_input", "except must be an array of at most 128 worker ids.");
-          }
-          out.except = e.except.map((id) => {
-            if (typeof id !== "string" || !id || id.length > 64 || !/^[a-z0-9][a-z0-9._-]*$/.test(id)) {
-              throw new ProtocolError("invalid_input", "Invalid except worker id.");
-            }
-            return id;
-          });
-        }
-        if (e.retry !== undefined) {
-          const retry = string(e, "retry", 128);
-          if (!/^[0-9a-f]{16,128}$/.test(retry)) throw new ProtocolError("invalid_input", "Invalid retry id.");
-          out.retry = retry;
-        }
-        if (e.expected !== undefined) {
-          const exp = object(e.expected, ["worker_id", "fence", "room_id", "keeper_inbox"]);
-          const worker_id = string(exp, "worker_id", 64);
-          if (!/^[a-z0-9][a-z0-9._-]*$/.test(worker_id)) throw new ProtocolError("invalid_input", "Invalid expected.worker_id.");
-          const fence = string(exp, "fence", 64);
-          if (!/^[0-9a-f]{16,64}$/.test(fence)) throw new ProtocolError("invalid_input", "Invalid expected.fence.");
-          out.expected = {
-            worker_id,
-            fence,
-            ...(exp.room_id === undefined ? {} : { room_id: string(exp, "room_id", 128) }),
-            ...(exp.keeper_inbox === undefined ? {} : { keeper_inbox: string(exp, "keeper_inbox", 128) })
-          };
-        }
-        return out;
-      };
+      const parseModelEdit = (rawEdit: unknown): PortalModelEdit => parseModelEditArg(rawEdit);
       if (name === "models.preview") {
         const args = object(root.args, ["scope", "edit"]);
         const scopeVal = parseModelScope(args.scope);
@@ -700,6 +750,47 @@ function parseRequest(name: ActionName, value: unknown): Request {
         if (!/^[0-9a-f]{16,128}$/.test(confirmation)) throw new ProtocolError("invalid_input", "Invalid confirmation token.");
         input = { name, args: { scope: scopeVal, edit: editVal, confirmation } };
       }
+      break;
+    }
+    case "models.batch_preview": {
+      const args = object(root.args, ["items"]);
+      const items = batchModelRows(args.items, false);
+      if (!items.length) throw new ProtocolError("invalid_input", "Preview at least one row.");
+      input = { name, args: { items } };
+      break;
+    }
+    case "models.batch_apply": {
+      const args = object(root.args, ["items", "role_batches", "confirmed_restart_workers"]);
+      const items = batchModelRows(args.items ?? [], true) as PortalSettingsBatchInput["items"];
+      let role_batches: PortalRoomRolesBatchItem[] | undefined;
+      if (args.role_batches !== undefined) {
+        if (!Array.isArray(args.role_batches) || args.role_batches.length > 64) {
+          throw new ProtocolError("invalid_input", "role_batches must be an array of at most 64 rooms.");
+        }
+        role_batches = parseRoleRooms(args.role_batches);
+      }
+      let confirmed_restart_workers: string[] | undefined;
+      if (args.confirmed_restart_workers !== undefined) {
+        if (!Array.isArray(args.confirmed_restart_workers) || args.confirmed_restart_workers.length > MAX_BATCH_ITEMS) {
+          throw new ProtocolError("invalid_input", "confirmed_restart_workers must be an array of worker ids.");
+        }
+        confirmed_restart_workers = args.confirmed_restart_workers.map((id) => {
+          if (typeof id !== "string" || !/^[a-z0-9][a-z0-9._-]*$/.test(id) || id.length > 64) {
+            throw new ProtocolError("invalid_input", "Invalid restart worker id.");
+          }
+          return id;
+        });
+      }
+      if (!items.length && !role_batches?.length) throw new ProtocolError("invalid_input", "Nothing to apply.");
+      input = { name, args: { items, ...(role_batches ? { role_batches } : {}),
+        ...(confirmed_restart_workers ? { confirmed_restart_workers } : {}) } };
+      break;
+    }
+    case "models.batch_status": {
+      const args = object(root.args, ["operation_id"]);
+      const operation_id = string(args, "operation_id", 128);
+      if (!/^[A-Za-z0-9._-]+$/.test(operation_id)) throw new ProtocolError("invalid_input", "Invalid operation_id.");
+      input = { name, args: { operation_id } };
       break;
     }
     case "models.result": {
@@ -801,7 +892,10 @@ export class PortalActions {
 
     const now = this.now();
     for (const [key, entry] of this.requests) if (entry.expires <= now) this.requests.delete(key);
-    const fingerprint = createHash("sha256").update(JSON.stringify(request.input)).digest("hex");
+    const isDurableBatch = request.input.name === "models.batch_apply";
+    const fingerprint = createHash("sha256").update(JSON.stringify(
+      isDurableBatch ? { input: request.input, confirmed: request.confirmed } : request.input
+    )).digest("hex");
     const previous = this.requests.get(request.requestId);
     if (previous) {
       return previous.fingerprint === fingerprint ? previous.result
@@ -812,10 +906,17 @@ export class PortalActions {
     }
     // Reserve before invoking any command, including across asynchronous wakes.
     // Keep failures too: a send may commit before a transport reports an error.
+    // Durable batch_apply reconciles by SQLite operation_id once settled so replays return current live status.
     const result = Promise.resolve().then(() => this.execute(request.input, request.confirmed, request.requestId)).then(
       (value): PortalActionReply => ({ status: 200, body: { ok: true, result: value } }),
       errorReply
-    ).finally(() => { entry.expires = this.now() + REQUEST_TTL_MS; });
+    ).finally(() => {
+      if (isDurableBatch) {
+        if (this.requests.get(request.requestId) === entry) this.requests.delete(request.requestId);
+      } else {
+        entry.expires = this.now() + REQUEST_TTL_MS;
+      }
+    });
     const entry = { fingerprint, result, expires: Infinity };
     this.requests.set(request.requestId, entry);
     return result;
@@ -1011,6 +1112,17 @@ export class PortalActions {
     }
     if (input.name === "models.result") {
       return portalModelResults(this.dataDir, input.args.confirmation);
+    }
+    if (input.name === "models.batch_preview") {
+      return previewPortalModelBatch(this.roomCommands(), this.dataDir, input.args.items);
+    }
+    if (input.name === "models.batch_apply") {
+      // The envelope's request id is the durable operation id: a resend after a lost reply finds the same batch.
+      return applyPortalModelBatch(this.roomCommands(), this.dataDir, this.operator, input.args, requestId,
+        () => new Date(this.now()), confirmed);
+    }
+    if (input.name === "models.batch_status") {
+      return portalSettingsBatchStatus(this.dataDir, input.args.operation_id, new Date(this.now()).toISOString());
     }
     if (input.name === "models.refresh") {
       return refreshPortalModelCatalog(this.dataDir, this.operator, input.args.worker_id, input.args.fence);

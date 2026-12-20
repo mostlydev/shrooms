@@ -1593,6 +1593,12 @@
     settingsOpen: false,
     settingsState: null,
     settingsPopover: null,
+    settingsBatches: new Map(),
+    settingsBatchExpanded: false,
+    settingsBatchDismissed: new Set(),
+    settingsBatchUncertain: null,
+    settingsActiveSubmission: null,
+    settingsOpSeq: 0,
     keeperOpen: false,
     keeperPanelEl: null,
     keeperOpenView: {},
@@ -10607,6 +10613,24 @@
         var group = ensureGroup(hk);
         var wid = workerIdOfAgent(agent);
         var model = agent.model || null;
+        var isForeignShared = false;
+        var hostedByRoomName = "";
+        var hostedWorker = null;
+        // Settings-only attribution: when portal-model proves a foreign-hosted seat belongs to a
+        // specific live worker (exact host/PID/start/session/delivery-token proof), show it as a
+        // shared membership of that worker inside Settings while keeping room ownership/menus intact.
+        if (!wid && agent.pairing === "foreign" && agent.hosted_by && typeof agent.hosted_by.worker_id === "string") {
+          var hostedWid = agent.hosted_by.worker_id.trim();
+          var candidateWorker = hostedWid && data.workers instanceof Map ? data.workers.get(hostedWid) : null;
+          if (candidateWorker && candidateWorker.model && candidateWorker.model.supported &&
+              candidateWorker.model.fence && canonicalHarnessKey(candidateWorker.harness) === hk) {
+            wid = hostedWid;
+            model = candidateWorker.model;
+            hostedWorker = candidateWorker;
+            isForeignShared = true;
+            hostedByRoomName = str(agent.hosted_by.room_name);
+          }
+        }
         var mRole = room.roles && room.roles.members ? room.roles.members[agent.id] : null;
         var roomDef = room.roles && room.roles.room_defaults && Object.prototype.hasOwnProperty.call(room.roles.room_defaults, hk)
           ? room.roles.room_defaults[hk]
@@ -10624,10 +10648,12 @@
           agentId: agent.id,
           agentLabel: Portal.memberLabel(agent, room),
           workerId: wid || null,
+          isForeignShared: isForeignShared,
+          hostedByRoomName: hostedByRoomName,
           keeperAlias: null,
           keeperInbox: "",
           isExternal: isExternal,
-          stateText: isExternal ? "External" : agentState(agent),
+          stateText: isExternal ? "External" : (isForeignShared && hostedWorker && hostedWorker.state ? str(hostedWorker.state) : agentState(agent)),
           modelSnapshot: model,
           catalogDigest: catalogDigestOf(model),
           workerFence: model && model.fence ? str(model.fence) : "",
@@ -10695,40 +10721,271 @@
     if (hdr) hdr.inert = Boolean(inert);
   }
 
+  var SETTINGS_PREVIEW_CONCURRENCY = 6;
+  var SETTINGS_BATCH_PREVIEW_CHUNK = 50;
+  var SETTINGS_APPLY_CONCURRENCY = 6;
+  var SETTINGS_PREVIEW_TIMEOUT_MS = 12000;
+  var SETTINGS_BATCH_APPLY_TIMEOUT_MS = 15000;
+  var SETTINGS_RESULT_TIMEOUT_MS = 8000;
+  var KNOWN_SETTINGS_RECEIPT_STATUSES = { applied: true, queued: true, applying: true, failed: true, superseded: true };
+  var SETTINGS_ADMITTED_BATCH_STATUSES = { queued: true, waiting_busy: true, applying: true, applied: true, already_applied: true };
+
+  function settingsBatchItemRank(status) {
+    if (status === "applied" || status === "already_applied" || status === "failed" ||
+        status === "superseded" || status === "blocked" || status === "drifted" || status === "conflict") return 3;
+    if (status === "applying" || status === "uncertain") return 2;
+    if (status === "queued" || status === "waiting_busy") return 1;
+    return 0;
+  }
+
+  function recomputeSettingsBatchSummary(batch) {
+    var items = list(batch && batch.items);
+    var counts = {
+      total: items.length,
+      queued: 0,
+      waiting_busy: 0,
+      applying: 0,
+      applied: 0,
+      failed: 0,
+      drifted: 0,
+      blocked: 0,
+      conflict: 0,
+      superseded: 0,
+      uncertain: 0
+    };
+    items.forEach(function (it) {
+      var st = str(it && it.status);
+      if (st === "waiting_busy") {
+        counts.waiting_busy += 1;
+      } else if (st === "queued") {
+        if (str(it.worker_state) === "busy") counts.waiting_busy += 1;
+        else counts.queued += 1;
+      } else if (st === "applying") counts.applying += 1;
+      else if (st === "applied" || st === "already_applied") counts.applied += 1;
+      else if (st === "failed") counts.failed += 1;
+      else if (st === "drifted") counts.drifted += 1;
+      else if (st === "blocked") counts.blocked += 1;
+      else if (st === "conflict") counts.conflict += 1;
+      else if (st === "superseded") counts.superseded += 1;
+      else if (st === "uncertain") counts.uncertain += 1;
+    });
+    var active = counts.queued + counts.waiting_busy + counts.applying;
+    var status = active > 0 ? "active" : "complete";
+    return Object.assign({}, batch, { status: status, counts: counts, items: items });
+  }
+
+  function reconcileSettingsBatchWithLiveWorkers(batch) {
+    if (!batch || !batch.operation_id) return null;
+    var workersMap = data && data.workers instanceof Map ? data.workers : new Map();
+    var nextItems = list(batch.items).map(function (it) {
+      if (!it || it.kind !== "model" || !it.worker_id) return it;
+      var w = workersMap.get(it.worker_id);
+      if (!w) return it;
+      var liveState = str(w.state || w.generation_state || "");
+      var next = Object.assign({}, it, { worker_state: liveState || it.worker_state || null });
+      if ((it.status === "queued" || it.status === "waiting_busy" || it.status === "applying") && it.confirmation) {
+        var mc = w.model_change || (w.model && (w.model.change || w.model.model_change));
+        if (mc && str(mc.request_id) === str(it.confirmation)) {
+          var liveMcStatus = str(mc.status);
+          if (liveMcStatus === "queued") {
+            next.status = liveState === "busy" ? "waiting_busy" : "queued";
+          } else if (KNOWN_SETTINGS_RECEIPT_STATUSES[liveMcStatus] && settingsBatchItemRank(liveMcStatus) >= settingsBatchItemRank(it.status)) {
+            next.status = liveMcStatus;
+            next.error = mc.error ? str(mc.error) : next.error;
+            if (mc.updated_at) next.updated_at = str(mc.updated_at);
+          }
+        }
+      }
+      return next;
+    });
+    return recomputeSettingsBatchSummary(Object.assign({}, batch, { items: nextItems }));
+  }
+
+  function allSettingsBatches() {
+    var byId = new Map();
+    ui.settingsBatches.forEach(function (b, id) {
+      if (b && id) byId.set(id, b);
+    });
+    list(data && data.settings_batches).forEach(function (sb) {
+      if (!sb || !sb.operation_id) return;
+      var prev = byId.get(sb.operation_id);
+      if (!prev || str(sb.updated_at) >= str(prev.updated_at)) {
+        byId.set(sb.operation_id, sb);
+        ui.settingsBatches.set(sb.operation_id, sb);
+      }
+    });
+    var result = [];
+    byId.forEach(function (b) {
+      var rec = reconcileSettingsBatchWithLiveWorkers(b);
+      if (!rec) return;
+      var active = rec.status === "active" || rec.status === "queued" || rec.status === "running";
+      if (!active && ui.settingsBatchDismissed.has(rec.operation_id)) return;
+      result.push(rec);
+    });
+    result.sort(function (a, b) {
+      return str(b.created_at).localeCompare(str(a.created_at)) || str(b.operation_id).localeCompare(str(a.operation_id));
+    });
+    return result;
+  }
+
+  function ownBatchConfirmationsByWorker() {
+    var map = new Map();
+    allSettingsBatches().forEach(function (b) {
+      list(b.items).forEach(function (it) {
+        if (it && it.kind === "model" && it.worker_id && it.confirmation) {
+          if (!map.has(it.worker_id)) map.set(it.worker_id, new Set());
+          map.get(it.worker_id).add(str(it.confirmation));
+        }
+      });
+    });
+    return map;
+  }
+
+  function formatSettingsBatchSummary(batch) {
+    if (!batch || !batch.counts) return "";
+    var c = batch.counts;
+    var parts = [];
+    var queuedTotal = c.queued + c.waiting_busy;
+    var active = queuedTotal + c.applying;
+    if (c.applied > 0) parts.push(c.applied + " applied");
+    if (c.applying > 0) parts.push(c.applying + " applying");
+    if (queuedTotal > 0) {
+      parts.push(queuedTotal + " queued" + (c.waiting_busy > 0 ? " (" + c.waiting_busy + " waiting busy)" : ""));
+    }
+    var uncertainCount = c.uncertain || 0;
+    if (uncertainCount > 0) parts.push(uncertainCount + " uncertain (check before retrying)");
+    var issueCount = c.failed + c.drifted + c.blocked + c.conflict + c.superseded;
+    if (issueCount > 0) parts.push(issueCount + " need attention");
+    var totalIssues = issueCount + uncertainCount;
+    var prefix = active > 0
+      ? "Applying in background"
+      : (totalIssues > 0 ? "Batch finished with issues" : "Batch complete");
+    return prefix + " (" + c.total + "): " + (parts.length ? parts.join(" · ") : batch.status);
+  }
+
+  function validWorkerModelReceipt(rec, expectedId, workerId) {
+    return Boolean(
+      rec &&
+      expectedId &&
+      rec.id === expectedId &&
+      rec.worker === workerId &&
+      KNOWN_SETTINGS_RECEIPT_STATUSES[rec.status]
+    );
+  }
+
+  function makeSettingsDraftRow(r) {
+    return {
+      baseWorkerId: r.workerId || null,
+      baseKeeperInbox: str(r.keeperInbox),
+      baseCatalogDigest: r.catalogDigest,
+      baseWorkerFence: r.workerFence,
+      baseRolesVersion: r.rolesVersion,
+      baseJoinedAt: r.joinedAt,
+      baseAssignedRoles: r.assignedRoles === null ? null : r.assignedRoles.slice(),
+      baseRoomDefaultRoles: r.roomDefaultRoles === null ? null : r.roomDefaultRoles.slice(),
+      model: undefined, // undefined = untouched, null = default, string = model id
+      effort: undefined, // undefined = untouched, null = default, string = effort id
+      roles: r.assignedRoles === null ? null : r.assignedRoles.slice(),
+      rolesTouched: false,
+      roomDefault: r.roomDefaultRoles === null ? null : r.roomDefaultRoles.slice(),
+      roomDefaultTouched: false,
+      modelDrifted: false,
+      modelDriftReason: "",
+      replaced: false,
+      roleDrifted: false,
+      roleDriftReason: "",
+      preview: null, // mirrored from worker preview entry for row impact display
+      applyError: ""
+    };
+  }
+
   function initSettingsDraft(groups) {
     var drafts = new Map();
     groups.forEach(function (g) {
       g.rows.forEach(function (r) {
-        drafts.set(r.rowId, {
-          baseCatalogDigest: r.catalogDigest,
-          baseWorkerFence: r.workerFence,
-          baseRolesVersion: r.rolesVersion,
-          baseJoinedAt: r.joinedAt,
-          baseAssignedRoles: r.assignedRoles === null ? null : r.assignedRoles.slice(),
-          baseRoomDefaultRoles: r.roomDefaultRoles === null ? null : r.roomDefaultRoles.slice(),
-          model: undefined, // undefined = untouched, null = default, string = model id
-          effort: undefined, // undefined = untouched, null = default, string = effort id
-          roles: r.assignedRoles === null ? null : r.assignedRoles.slice(),
-          rolesTouched: false,
-          roomDefault: r.roomDefaultRoles === null ? null : r.roomDefaultRoles.slice(),
-          roomDefaultTouched: false,
-          preview: null, // { confirmation, timing, reason, requiresRestart, error }
-          applyError: ""
-        });
+        drafts.set(r.rowId, makeSettingsDraftRow(r));
       });
     });
     return {
       folded: new Set(),
       drafts: drafts,
+      workerPreviews: new Map(), // workerId -> { workerId, key, token, status, preview, error, abortCtrl, timerId, uncertainWrite }
+      previewQueue: [],
+      previewInFlight: 0,
+      previewTokenSeq: 0,
+      applyProgress: { done: 0, total: 0 },
+      inFlightBatchWorkers: null,
+      activeBatchSubmission: null,
+      batchPreviewControllers: new Set(),
       confirmExit: false,
-      confirmRestart: false,
+      confirmRestart: null, // null or exact canonical signature string of displayed restart subset
       driftDetected: false,
       driftReason: "",
       previewPending: false,
       applying: false,
       applyError: "",
+      lastApplySummary: "",
+      issuesExpanded: false,
       previewSeq: 0
     };
+  }
+
+  function settingsSetTimeout(fn, ms) {
+    if (typeof root.setTimeout === "function") return root.setTimeout(fn, ms);
+    if (typeof setTimeout === "function") return setTimeout(fn, ms);
+    return null;
+  }
+
+  function settingsClearTimeout(id) {
+    if (id === null || id === undefined) return;
+    if (typeof root.clearTimeout === "function") { root.clearTimeout(id); return; }
+    if (typeof clearTimeout === "function") clearTimeout(id);
+  }
+
+  function settingsNewAbortController() {
+    var AC = typeof root.AbortController === "function" ? root.AbortController
+      : (typeof AbortController === "function" ? AbortController : null);
+    return AC ? new AC() : null;
+  }
+
+  function cancelWorkerPreviewEntry(entry) {
+    if (!entry) return;
+    entry.token += 1;
+    if (entry.timerId !== null && entry.timerId !== undefined) {
+      settingsClearTimeout(entry.timerId);
+      entry.timerId = null;
+    }
+    if (entry.batchRec) {
+      var rec = entry.batchRec;
+      entry.batchRec = null;
+      rec.activeCount = Math.max(0, (rec.activeCount || 0) - 1);
+      if (rec.activeCount <= 0 && rec.abortCtrl && typeof rec.abortCtrl.abort === "function") {
+        try { rec.abortCtrl.abort(); } catch (_e) { /* ignore */ }
+      }
+    }
+    if (entry.abortCtrl && typeof entry.abortCtrl.abort === "function") {
+      try { entry.abortCtrl.abort(); } catch (_e) { /* ignore */ }
+      entry.abortCtrl = null;
+    }
+  }
+
+  function abortAllSettingsPreviews(st) {
+    if (!st) return;
+    st.previewQueue = [];
+    if (st.batchPreviewControllers) {
+      st.batchPreviewControllers.forEach(function (rec) {
+        if (rec.timerId !== null && rec.timerId !== undefined) settingsClearTimeout(rec.timerId);
+        if (rec.abortCtrl && typeof rec.abortCtrl.abort === "function") {
+          try { rec.abortCtrl.abort(); } catch (_e) { /* ignore */ }
+        }
+      });
+      st.batchPreviewControllers.clear();
+    }
+    if (st.workerPreviews) {
+      st.workerPreviews.forEach(function (entry) { cancelWorkerPreviewEntry(entry); });
+    }
+    st.previewInFlight = 0;
+    st.previewPending = false;
   }
 
   function rowHasRoleEdit(d) {
@@ -10773,6 +11030,7 @@
 
   function closeSettingsGrid() {
     closeSettingsPopover(false);
+    abortAllSettingsPreviews(ui.settingsState);
     ui.settingsOpen = false;
     ui.settingsState = null;
     if (settingsShadeEl) settingsShadeEl.hidden = true;
@@ -10796,45 +11054,82 @@
 
   function syncSettingsDrift(groups, st) {
     if (!st) return;
+    var ownConfirmations = ownBatchConfirmationsByWorker();
+    var inFlightWorkers = st.inFlightBatchWorkers instanceof Set ? st.inFlightBatchWorkers : null;
     var seenIds = new Set();
+    var anyDrift = false;
+    var driftReasons = [];
+    var noteDrift = function (msg) {
+      anyDrift = true;
+      if (msg && driftReasons.indexOf(msg) < 0) driftReasons.push(msg);
+    };
     groups.forEach(function (g) {
       g.rows.forEach(function (r) {
         seenIds.add(r.rowId);
         var d = st.drafts.get(r.rowId);
         if (!d) {
-          st.drafts.set(r.rowId, {
-            baseCatalogDigest: r.catalogDigest,
-            baseWorkerFence: r.workerFence,
-            baseRolesVersion: r.rolesVersion,
-            baseJoinedAt: r.joinedAt,
-            baseAssignedRoles: r.assignedRoles === null ? null : r.assignedRoles.slice(),
-            baseRoomDefaultRoles: r.roomDefaultRoles === null ? null : r.roomDefaultRoles.slice(),
-            model: undefined,
-            effort: undefined,
-            roles: r.assignedRoles === null ? null : r.assignedRoles.slice(),
-            rolesTouched: false,
-            roomDefault: r.roomDefaultRoles === null ? null : r.roomDefaultRoles.slice(),
-            roomDefaultTouched: false,
-            preview: null,
-            applyError: ""
-          });
+          st.drafts.set(r.rowId, makeSettingsDraftRow(r));
           return;
         }
         if (rowHasModelEdit(d)) {
-          if (d.baseCatalogDigest !== r.catalogDigest || d.baseWorkerFence !== r.workerFence) {
-            st.driftDetected = true;
-            st.driftReason = "Live model catalog or worker state changed — refresh preview before applying.";
+          var workerReplaced = Boolean(
+            (d.baseWorkerId && r.workerId && d.baseWorkerId !== r.workerId) ||
+            (d.baseWorkerId && !r.workerId) ||
+            (d.baseKeeperInbox && d.baseKeeperInbox !== str(r.keeperInbox))
+          );
+          var liveMc = r.modelSnapshot && (r.modelSnapshot.change || r.modelSnapshot.model_change);
+          var liveMcReq = liveMc ? str(liveMc.request_id) : "";
+          var isOwnWrite = Boolean(
+            !workerReplaced &&
+            r.workerId &&
+            d.baseCatalogDigest === r.catalogDigest &&
+            ((inFlightWorkers && inFlightWorkers.has(r.workerId)) ||
+              (liveMcReq && ownConfirmations.get(r.workerId)?.has(liveMcReq)))
+          );
+          if (workerReplaced) {
+            d.replaced = true;
+            d.modelDrifted = true;
+            d.modelDriftReason = "Target worker was replaced — discard or re-select on the new session.";
             d.preview = null;
-            st.confirmRestart = false;
+            st.confirmRestart = null;
+            noteDrift(d.modelDriftReason);
+          } else if (isOwnWrite) {
+            // Own write reflected over SSE counts as progress, never false global drift.
+            d.baseWorkerFence = r.workerFence;
+          } else if (d.baseCatalogDigest !== r.catalogDigest || d.baseWorkerFence !== r.workerFence) {
+            d.modelDrifted = true;
+            d.modelDriftReason = "Live model catalog or worker state changed — refresh preview before applying.";
+            d.preview = null;
+            st.confirmRestart = null;
+            noteDrift(d.modelDriftReason);
+          } else if (d.modelDrifted) {
+            noteDrift(d.modelDriftReason || "Live model catalog or worker state changed — refresh preview before applying.");
+          }
+          if (d.modelDrifted && r.workerId) {
+            var wp = st.workerPreviews.get(r.workerId);
+            if (wp && (wp.status === "ready" || wp.status === "checking" || wp.status === "queued")) {
+              cancelWorkerPreviewEntry(wp);
+              wp.status = "drifted";
+              wp.preview = null;
+              wp.error = d.modelDriftReason || "Target changed — refresh preview.";
+            }
           }
         } else {
+          d.baseWorkerId = r.workerId || null;
+          d.baseKeeperInbox = str(r.keeperInbox);
           d.baseCatalogDigest = r.catalogDigest;
           d.baseWorkerFence = r.workerFence;
+          d.modelDrifted = false;
+          d.modelDriftReason = "";
+          d.replaced = false;
         }
         if (rowHasRoleEdit(d)) {
           if (d.baseRolesVersion !== r.rolesVersion || d.baseJoinedAt !== r.joinedAt) {
-            st.driftDetected = true;
-            st.driftReason = "Room roles or membership changed — refresh preview before applying.";
+            d.roleDrifted = true;
+            d.roleDriftReason = "Room roles or membership changed — refresh preview before applying.";
+            noteDrift(d.roleDriftReason);
+          } else if (d.roleDrifted) {
+            noteDrift(d.roleDriftReason || "Room roles or membership changed — refresh preview before applying.");
           }
         } else {
           d.baseRolesVersion = r.rolesVersion;
@@ -10843,125 +11138,796 @@
           d.roles = r.assignedRoles === null ? null : r.assignedRoles.slice();
           d.baseRoomDefaultRoles = r.roomDefaultRoles === null ? null : r.roomDefaultRoles.slice();
           d.roomDefault = r.roomDefaultRoles === null ? null : r.roomDefaultRoles.slice();
+          d.roleDrifted = false;
+          d.roleDriftReason = "";
         }
       });
     });
     st.drafts.forEach(function (d, rowId) {
       if (!seenIds.has(rowId) && rowIsDirty(d)) {
-        st.driftDetected = true;
-        st.driftReason = "A staged target session left — refresh preview before applying.";
+        d.modelDrifted = rowHasModelEdit(d) ? true : d.modelDrifted;
+        d.roleDrifted = rowHasRoleEdit(d) ? true : d.roleDrifted;
+        d.modelDriftReason = "A staged target session left — refresh preview before applying.";
         d.preview = null;
+        st.confirmRestart = null;
+        if (d.baseWorkerId) {
+          var wp = st.workerPreviews.get(d.baseWorkerId);
+          if (wp && (wp.status === "ready" || wp.status === "checking" || wp.status === "queued")) {
+            cancelWorkerPreviewEntry(wp);
+            wp.status = "drifted";
+            wp.preview = null;
+            wp.error = d.modelDriftReason;
+          }
+        }
+        noteDrift(d.modelDriftReason);
       }
+    });
+    if (anyDrift) {
+      st.driftDetected = true;
+      st.driftReason = driftReasons[0] || "Live options changed — refresh preview before applying.";
+    } else if (!st.applyError) {
+      st.driftDetected = false;
+      st.driftReason = "";
+    }
+  }
+
+  function settingsContributingSnapshot(allRows, drafts) {
+    return allRows
+      .slice()
+      .sort(function (a, b) { return a.rowId.localeCompare(b.rowId); })
+      .map(function (r) {
+        var d = drafts.get(r.rowId);
+        return {
+          rowId: r.rowId,
+          workerId: r.workerId,
+          roomId: r.roomId || null,
+          keeperAlias: r.keeperAlias || null,
+          keeperInbox: str(r.keeperInbox),
+          workerFence: str(r.workerFence),
+          catalogDigest: str(r.catalogDigest),
+          model: d ? d.model : undefined,
+          effort: d ? d.effort : undefined
+        };
+      });
+  }
+
+  function settingsWorkerPreviewKey(wid, edit, expected, contributing) {
+    return JSON.stringify([
+      wid,
+      edit.model === undefined ? "__omit__" : edit.model,
+      edit.effort === undefined ? "__omit__" : edit.effort,
+      expected,
+      contributing
+    ]);
+  }
+
+  /**
+   * Builds deduplicated unique worker plans + room-local role plans from live groups and drafts.
+   * Shared worker memberships coalesce identical intent and isolate conflicting edits to that worker only.
+   */
+  function analyzeSettingsTargets(groups, st) {
+    var workerRowsAll = new Map(); // workerId -> Row[] (every live non-external row for that worker)
+    var liveRowById = new Map();
+    groups.forEach(function (g) {
+      g.rows.forEach(function (r) {
+        liveRowById.set(r.rowId, r);
+        if (!r.isExternal && r.workerId) {
+          var bucket = workerRowsAll.get(r.workerId);
+          if (!bucket) { bucket = []; workerRowsAll.set(r.workerId, bucket); }
+          bucket.push(r);
+        }
+      });
+    });
+
+    var dirtyWorkers = new Map(); // workerId -> Row[] (live rows with model/effort edit)
+    var leftDirtyModelRows = [];
+    var readyRoleRooms = new Map();
+    var skippedRoleRows = [];
+    var dirtyRowCount = 0;
+
+    groups.forEach(function (g) {
+      g.rows.forEach(function (r) {
+        var d = st.drafts.get(r.rowId);
+        if (!d) return;
+        if (rowIsDirty(d)) dirtyRowCount += 1;
+        if (rowHasRoleEdit(d) && r.roomId) {
+          if (d.roleDrifted) {
+            skippedRoleRows.push({ row: r, draft: d, reason: d.roleDriftReason || "Room roles changed — refresh preview." });
+          } else {
+            var entry = readyRoleRooms.get(r.roomId) || { room_id: r.roomId, expected_version: r.rolesVersion, changes: [], rows: [] };
+            if (d.rolesTouched && !sameRoleSelection(d.roles, d.baseAssignedRoles)) {
+              entry.changes.push({
+                subject: "agent:" + r.agentId,
+                roles: d.roles === null ? null : d.roles.slice(),
+                expected_joined_at: r.joinedAt
+              });
+              entry.rows.push({ row: r, draft: d, kind: "agent" });
+            }
+            if (d.roomDefaultTouched && !sameRoleSelection(d.roomDefault, d.baseRoomDefaultRoles)) {
+              var subj = "harness:" + r.harness;
+              if (!entry.changes.some(function (c) { return c.subject === subj; })) {
+                entry.changes.push({
+                  subject: subj,
+                  roles: d.roomDefault === null ? null : d.roomDefault.slice()
+                });
+              }
+              entry.rows.push({ row: r, draft: d, kind: "default" });
+            }
+            if (entry.changes.length) readyRoleRooms.set(r.roomId, entry);
+          }
+        }
+        if (rowHasModelEdit(d) && !r.isExternal && r.workerId) {
+          var arr = dirtyWorkers.get(r.workerId);
+          if (!arr) { arr = []; dirtyWorkers.set(r.workerId, arr); }
+          arr.push(r);
+        }
+      });
+    });
+
+    st.drafts.forEach(function (d, rowId) {
+      if (!liveRowById.has(rowId) && rowIsDirty(d)) {
+        dirtyRowCount += 1;
+        leftDirtyModelRows.push({ rowId: rowId, draft: d });
+      }
+    });
+
+    var workerPlans = []; // one per unique dirty workerId
+    var workerPlanById = new Map();
+    dirtyWorkers.forEach(function (dirtyRows, wid) {
+      var allRows = (workerRowsAll.get(wid) || dirtyRows).slice().sort(function (a, b) { return a.rowId.localeCompare(b.rowId); });
+      var primaryRow = allRows.find(function (r) { return !r.isForeignShared; }) || allRows[0];
+      var sharedCount = allRows.length;
+      var label = sharedCount > 1
+        ? (primaryRow.roomName + " (+" + (sharedCount - 1) + " shared)")
+        : primaryRow.roomName;
+
+      // Check for conflicting model or effort edits across shared memberships of this exact worker.
+      var chosenModel = undefined;
+      var chosenEffort = undefined;
+      var conflictMsg = "";
+      for (var i = 0; i < dirtyRows.length; i += 1) {
+        var dr = dirtyRows[i];
+        var dd = st.drafts.get(dr.rowId);
+        if (!dd) continue;
+        if (dd.model !== undefined) {
+          if (chosenModel === undefined) chosenModel = dd.model;
+          else if (chosenModel !== dd.model) {
+            conflictMsg = "Conflicting model edits across shared rooms (" + allRows.map(function (x) { return x.roomName; }).join(", ") + ")";
+            break;
+          }
+        }
+        if (dd.effort !== undefined) {
+          if (chosenEffort === undefined) chosenEffort = dd.effort;
+          else if (chosenEffort !== dd.effort) {
+            conflictMsg = "Conflicting effort edits across shared rooms (" + allRows.map(function (x) { return x.roomName; }).join(", ") + ")";
+            break;
+          }
+        }
+      }
+
+      var edit = {};
+      if (chosenModel !== undefined) edit.model = chosenModel;
+      if (chosenEffort !== undefined) edit.effort = chosenEffort;
+      var contributingRooms = Array.from(new Set(allRows.map(function (r) { return r.roomId; }).filter(Boolean))).sort();
+      var expected = { worker_id: wid, fence: primaryRow.workerFence };
+      if (primaryRow.roomId) expected.room_id = primaryRow.roomId;
+      if (primaryRow.keeperInbox) expected.keeper_inbox = primaryRow.keeperInbox;
+      if (contributingRooms.length > 1) expected.contributing_rooms = contributingRooms;
+      var batchExpected = Object.assign({}, expected);
+      if (contributingRooms.length > 0) batchExpected.contributing_rooms = contributingRooms;
+      var contributing = settingsContributingSnapshot(allRows, st.drafts);
+      var key = settingsWorkerPreviewKey(wid, edit, batchExpected, contributing);
+
+      var anyReplaced = dirtyRows.some(function (r) { return Boolean(st.drafts.get(r.rowId)?.replaced); });
+      var anyDrifted = dirtyRows.some(function (r) { return Boolean(st.drafts.get(r.rowId)?.modelDrifted); }) ||
+        leftDirtyModelRows.some(function (x) { return x.draft.baseWorkerId === wid; });
+      var driftRow = dirtyRows.find(function (r) { return Boolean(st.drafts.get(r.rowId)?.modelDrifted); });
+      var blockedReason = null;
+      for (var bIdx = 0; bIdx < allRows.length; bIdx += 1) {
+        var br = catalogWriteBlockedReason(allRows[bIdx].modelSnapshot);
+        if (br) { blockedReason = br; break; }
+      }
+
+      var entry = st.workerPreviews.get(wid) || null;
+      var status = "needs_preview";
+      var reason = "";
+      var preview = null;
+      var uncertainWrite = entry && entry.uncertainWrite && entry.uncertainWrite.key === key ? entry.uncertainWrite : null;
+
+      if (conflictMsg) {
+        status = "conflict";
+        reason = conflictMsg;
+      } else if (anyReplaced) {
+        status = "replaced";
+        reason = "Target worker was replaced — discard or re-select on the new session.";
+      } else if (anyDrifted) {
+        status = "drifted";
+        reason = (driftRow && st.drafts.get(driftRow.rowId)?.modelDriftReason) || "Target changed — refresh preview.";
+      } else if (blockedReason) {
+        status = "blocked";
+        reason = blockedReason;
+      } else if (uncertainWrite) {
+        status = "uncertain";
+        reason = uncertainWrite.message || "Write status uncertain — reconcile before retrying.";
+      } else if (entry && entry.key === key) {
+        if (entry.status === "ready" && entry.preview) {
+          if (entry.preview.confirmation || (entry.preview.requiresRestart && entry.preview.restartTarget)) {
+            status = "ready";
+            preview = entry.preview;
+          } else {
+            status = "blocked";
+            preview = entry.preview;
+            reason = entry.preview.reason || "No live change available.";
+          }
+        } else if (entry.status === "queued" || entry.status === "checking") {
+          status = "checking";
+          reason = "Checking preview…";
+        } else if (entry.status === "error") {
+          status = "error";
+          reason = entry.error || "Preview failed — retry.";
+        } else if (entry.status === "blocked") {
+          status = "blocked";
+          preview = entry.preview;
+          reason = entry.error || (entry.preview && entry.preview.reason) || "Blocked.";
+        }
+      }
+
+      // Mirror status/preview back onto contributing dirty drafts for compact row rendering.
+      dirtyRows.forEach(function (r) {
+        var d = st.drafts.get(r.rowId);
+        if (!d) return;
+        if (status === "ready" && preview) {
+          d.preview = preview;
+        } else if (status === "blocked" && preview) {
+          d.preview = preview;
+        } else if (status === "conflict") {
+          d.preview = { confirmation: null, timing: null, reason: conflictMsg, requiresRestart: false, error: conflictMsg };
+        } else if (status === "error" || status === "uncertain") {
+          d.preview = { confirmation: null, timing: null, reason: reason, requiresRestart: false, error: reason };
+        } else if (status === "checking" || status === "needs_preview" || status === "drifted" || status === "replaced") {
+          d.preview = null;
+        }
+      });
+
+      var planObj = {
+        workerId: wid,
+        harness: primaryRow.harness,
+        label: label,
+        primaryRow: primaryRow,
+        allRows: allRows,
+        dirtyRows: dirtyRows,
+        sharedCount: sharedCount,
+        edit: edit,
+        expected: expected,
+        batchExpected: batchExpected,
+        contributing: contributing,
+        key: key,
+        status: status,
+        reason: reason,
+        preview: preview,
+        uncertainWrite: uncertainWrite,
+        isQueueable: Boolean(status === "ready" && preview && preview.timing === "when_idle"),
+        requiresRestart: Boolean(status === "ready" && preview && preview.requiresRestart)
+      };
+      workerPlans.push(planObj);
+      workerPlanById.set(wid, planObj);
+    });
+
+    var readyWorkerPlans = workerPlans.filter(function (p) { return p.status === "ready"; });
+    var readyLiveWorkerPlans = readyWorkerPlans.filter(function (p) { return !p.requiresRestart; });
+    var readyRestartPlans = readyWorkerPlans.filter(function (p) { return p.requiresRestart; });
+    var checkingWorkerPlans = workerPlans.filter(function (p) { return p.status === "checking" || p.status === "needs_preview"; });
+    var failedWorkerPlans = workerPlans.filter(function (p) { return p.status === "error"; });
+    var conflictedWorkerPlans = workerPlans.filter(function (p) { return p.status === "conflict"; });
+    var driftedWorkerPlans = workerPlans.filter(function (p) { return p.status === "drifted" || p.status === "replaced"; });
+    var blockedWorkerPlans = workerPlans.filter(function (p) { return p.status === "blocked"; });
+    var uncertainWorkerPlans = workerPlans.filter(function (p) { return p.status === "uncertain"; });
+    var queueableCount = readyLiveWorkerPlans.filter(function (p) { return p.isQueueable; }).length;
+
+    var readyRoleChangesCount = 0;
+    readyRoleRooms.forEach(function (b) { readyRoleChangesCount += b.rows.length; });
+    var readyLiveTargetCount = readyLiveWorkerPlans.length + readyRoleChangesCount;
+    var useLiveBatchOnly = readyLiveTargetCount > 0 && actionAvailable("models.batch_apply");
+    var applyMode = readyLiveTargetCount > 0 ? "live" : (readyRestartPlans.length > 0 ? "restart" : "none");
+    // Under durable batch mode, same-session restarts are excluded from the batch eligible count and require separate consent.
+    var readyTargetCount = useLiveBatchOnly
+      ? readyLiveTargetCount
+      : (readyLiveTargetCount > 0 ? (readyWorkerPlans.length + readyRoleChangesCount) : readyRestartPlans.length);
+    var totalUniqueTargets = workerPlans.length + readyRoleChangesCount + skippedRoleRows.length;
+    var retryableWorkers = failedWorkerPlans.concat(
+      driftedWorkerPlans.filter(function (p) { return p.status === "drifted"; })
+    );
+    var issues = []
+      .concat(conflictedWorkerPlans)
+      .concat(uncertainWorkerPlans)
+      .concat(failedWorkerPlans)
+      .concat(driftedWorkerPlans)
+      .concat(blockedWorkerPlans)
+      .concat(skippedRoleRows.map(function (item) {
+        return {
+          workerId: null,
+          harness: item.row.harness,
+          label: item.row.roomName,
+          status: "drifted",
+          reason: item.reason
+        };
+      }));
+
+    return {
+      workerRowsAll: workerRowsAll,
+      workerPlans: workerPlans,
+      workerPlanById: workerPlanById,
+      readyWorkerPlans: readyWorkerPlans,
+      readyLiveWorkerPlans: readyLiveWorkerPlans,
+      checkingWorkerPlans: checkingWorkerPlans,
+      failedWorkerPlans: failedWorkerPlans,
+      conflictedWorkerPlans: conflictedWorkerPlans,
+      driftedWorkerPlans: driftedWorkerPlans,
+      blockedWorkerPlans: blockedWorkerPlans,
+      uncertainWorkerPlans: uncertainWorkerPlans,
+      retryableWorkers: retryableWorkers,
+      issues: issues,
+      readyRoleRooms: readyRoleRooms,
+      skippedRoleRows: skippedRoleRows,
+      readyRoleChangesCount: readyRoleChangesCount,
+      readyLiveTargetCount: readyLiveTargetCount,
+      applyMode: applyMode,
+      useLiveBatchOnly: useLiveBatchOnly,
+      readyTargetCount: readyTargetCount,
+      totalUniqueTargets: totalUniqueTargets,
+      dirtyRowCount: dirtyRowCount,
+      queueableCount: queueableCount,
+      readyRestartPlans: readyRestartPlans,
+      leftDirtyModelRows: leftDirtyModelRows
+    };
+  }
+
+  function settingsConfirmSignature(analysis) {
+    var restarts = analysis.readyRestartPlans
+      .map(function (p) {
+        var rt = p.preview.restartTarget;
+        return [p.workerId, rt.model, rt.fence, "restart_same_session", rt.room_id || "", rt.keeper_inbox || "", p.primaryRow.catalogDigest, p.key];
+      })
+      .sort(function (a, b) { return a[0].localeCompare(b[0]); });
+    if (analysis.useLiveBatchOnly || analysis.applyMode === "restart") {
+      return JSON.stringify({ restarts: restarts });
+    }
+    var live = analysis.readyLiveWorkerPlans
+      .map(function (p) { return [p.workerId, p.preview.confirmation || "", p.key]; })
+      .sort(function (a, b) { return a[0].localeCompare(b[0]); });
+    return JSON.stringify({ restarts: restarts, live: live, roles: analysis.readyRoleChangesCount });
+  }
+
+  function buildFrozenPreviewFromTarget(task, confirmation, targetReason, targetTiming) {
+    var r = task.primaryRow;
+    var nonLiveReason = "Requires a provider change outside the live session";
+    var isNonLiveProviderChange = Boolean(
+      !confirmation &&
+      targetReason === nonLiveReason &&
+      task.edit.model !== undefined &&
+      task.edit.model !== null &&
+      r.modelSnapshot &&
+      !modelChoiceAppliesLive(r.modelSnapshot, str(task.edit.model)) &&
+      eligibleRestartSameSessionMode(r.modelSnapshot)
+    );
+    var requiresRestart = Boolean(isNonLiveProviderChange && task.edit.effort === undefined);
+    var effectiveReason = targetReason;
+    if (isNonLiveProviderChange && task.edit.effort !== undefined) {
+      effectiveReason = "Restart model separately before changing effort";
+    }
+    return {
+      confirmation: confirmation ? str(confirmation) : null,
+      timing: targetTiming ? str(targetTiming) : null,
+      reason: effectiveReason,
+      requiresRestart: requiresRestart,
+      restartTarget: requiresRestart ? {
+        worker_id: task.workerId,
+        model: str(task.edit.model),
+        fence: r.workerFence,
+        room_id: r.roomId || null,
+        keeper_alias: r.keeperAlias || null,
+        keeper_inbox: r.keeperInbox || null
+      } : null,
+      expected: task.expected,
+      batchExpected: task.batchExpected || task.expected,
+      contributing: task.contributing,
+      key: task.key,
+      error: ""
+    };
+  }
+
+  function runBatchSettingsPreview(st, chunk) {
+    var abortCtrl = settingsNewAbortController();
+    var settled = false;
+    var batchRec = { abortCtrl: abortCtrl, timerId: null, activeCount: chunk.length };
+    if (st.batchPreviewControllers) st.batchPreviewControllers.add(batchRec);
+
+    var finishAll = function (applyPerTask) {
+      if (settled) return;
+      settled = true;
+      if (batchRec.timerId !== null) {
+        settingsClearTimeout(batchRec.timerId);
+        batchRec.timerId = null;
+      }
+      if (st.batchPreviewControllers) st.batchPreviewControllers.delete(batchRec);
+      st.previewInFlight = Math.max(0, st.previewInFlight - 1);
+      chunk.forEach(function (item) {
+        var entry = st.workerPreviews.get(item.task.workerId);
+        if (!entry) return;
+        if (entry.batchRec === batchRec) entry.batchRec = null;
+        if (ui.settingsOpen && ui.settingsState === st && entry.token === item.task.token && entry.key === item.task.key) {
+          applyPerTask(item, entry);
+        }
+      });
+      if (ui.settingsOpen && ui.settingsState === st) {
+        pumpSettingsPreviewPool(st);
+        renderSettingsGrid();
+      }
+    };
+
+    chunk.forEach(function (item) {
+      item.entry.batchRec = batchRec;
+    });
+
+    batchRec.timerId = settingsSetTimeout(function () {
+      if (settled) return;
+      if (abortCtrl) {
+        try { abortCtrl.abort(); } catch (_e) { /* ignore */ }
+      }
+      finishAll(function (_item, entry) {
+        entry.status = "error";
+        entry.preview = null;
+        entry.error = "Preview timed out — retry.";
+      });
+    }, SETTINGS_PREVIEW_TIMEOUT_MS);
+
+    var payloadItems = chunk.map(function (item) {
+      return {
+        worker_id: item.task.workerId,
+        edit: Object.assign({}, item.task.edit, { expected: item.task.batchExpected || item.task.expected })
+      };
+    });
+    var actOpts = abortCtrl ? { signal: abortCtrl.signal } : undefined;
+    Promise.resolve(Portal.act("models.batch_preview", { items: payloadItems }, actOpts)).then(function (ans) {
+      if (settled) return;
+      if (!ans || !ans.ok) {
+        if (ans && ans.code === "aborted") {
+          finishAll(function (_item, entry) {
+            entry.status = "idle";
+            entry.preview = null;
+            entry.error = "";
+          });
+          return;
+        }
+        var err = str(ans && ans.message) || "Preview failed";
+        finishAll(function (_item, entry) {
+          entry.status = "error";
+          entry.preview = null;
+          entry.error = err;
+        });
+        return;
+      }
+      var resByWorker = new Map();
+      list(ans.result && ans.result.items).forEach(function (row) {
+        if (row && row.worker_id) resByWorker.set(str(row.worker_id), row);
+      });
+      finishAll(function (item, entry) {
+        var row = resByWorker.get(item.task.workerId);
+        if (!row) {
+          entry.status = "error";
+          entry.preview = null;
+          entry.error = "Missing preview result — retry.";
+          return;
+        }
+        var stName = str(row.status);
+        var reason = row.reason ? str(row.reason) : null;
+        var confirmation = row.confirmation ? str(row.confirmation) : null;
+        var timing = row.timing ? str(row.timing) : null;
+        var frozen = buildFrozenPreviewFromTarget(item.task, stName === "ready" ? confirmation : null, reason, timing);
+        if (stName === "conflict") {
+          entry.status = "conflict";
+          entry.preview = frozen;
+          entry.error = reason || "Conflicting edits for this worker.";
+        } else if (stName === "drifted") {
+          entry.status = "drifted";
+          entry.preview = null;
+          entry.error = reason || "Target changed — refresh preview.";
+        } else if (frozen.confirmation || frozen.requiresRestart) {
+          entry.status = "ready";
+          entry.preview = frozen;
+          entry.error = "";
+        } else {
+          entry.status = "blocked";
+          entry.preview = frozen;
+          entry.error = reason || "No live change available.";
+        }
+      });
+    }, function (error) {
+      if (settled) return;
+      var msg = str(error && error.message) || "Preview failed";
+      finishAll(function (_item, entry) {
+        entry.status = "error";
+        entry.preview = null;
+        entry.error = msg;
+      });
     });
   }
 
-  function refreshSettingsPreviews(resetDrift) {
+  function pumpSettingsPreviewPool(st) {
+    if (!ui.settingsOpen || ui.settingsState !== st) return;
+    if (actionAvailable("models.batch_preview")) {
+      while (st.previewInFlight < SETTINGS_PREVIEW_CONCURRENCY && st.previewQueue.length > 0) {
+        var chunk = [];
+        while (chunk.length < SETTINGS_BATCH_PREVIEW_CHUNK && st.previewQueue.length > 0) {
+          var bTask = st.previewQueue.shift();
+          var bEntry = st.workerPreviews.get(bTask.workerId);
+          if (!bEntry || bEntry.token !== bTask.token || bEntry.key !== bTask.key) continue;
+          var bBlocked = catalogWriteBlockedReason(bTask.primaryRow.modelSnapshot);
+          if (bBlocked) {
+            bEntry.status = "blocked";
+            bEntry.preview = { confirmation: null, timing: null, reason: bBlocked, requiresRestart: false, error: bBlocked };
+            bEntry.error = bBlocked;
+            continue;
+          }
+          bEntry.status = "checking";
+          bEntry.error = "";
+          chunk.push({ task: bTask, entry: bEntry });
+        }
+        if (!chunk.length) break;
+        st.previewInFlight += 1;
+        st.previewPending = true;
+        runBatchSettingsPreview(st, chunk);
+      }
+      var bStillPending = st.previewInFlight > 0 || st.previewQueue.length > 0;
+      if (st.previewPending !== bStillPending) st.previewPending = bStillPending;
+      return;
+    }
+    while (st.previewInFlight < SETTINGS_PREVIEW_CONCURRENCY && st.previewQueue.length > 0) {
+      var task = st.previewQueue.shift();
+      var entry = st.workerPreviews.get(task.workerId);
+      if (!entry || entry.token !== task.token || entry.key !== task.key) continue;
+      entry.status = "checking";
+      entry.error = "";
+      st.previewInFlight += 1;
+      st.previewPending = true;
+      runOneSettingsPreview(st, entry, task);
+    }
+    var stillPending = st.previewInFlight > 0 || st.previewQueue.length > 0;
+    if (st.previewPending !== stillPending) {
+      st.previewPending = stillPending;
+    }
+  }
+
+  function runOneSettingsPreview(st, entry, task) {
+    var settled = false;
+    var finish = function (nextStatus, nextPreview, nextError) {
+      if (settled) return;
+      settled = true;
+      if (entry.timerId !== null && entry.timerId !== undefined) {
+        settingsClearTimeout(entry.timerId);
+        entry.timerId = null;
+      }
+      entry.abortCtrl = null;
+      st.previewInFlight = Math.max(0, st.previewInFlight - 1);
+      if (ui.settingsOpen && ui.settingsState === st && entry.token === task.token && entry.key === task.key) {
+        entry.status = nextStatus;
+        entry.preview = nextPreview;
+        entry.error = nextError || "";
+      }
+      if (ui.settingsOpen && ui.settingsState === st) {
+        pumpSettingsPreviewPool(st);
+        renderSettingsGrid();
+      }
+    };
+
+    var r = task.primaryRow;
+    var blocked = catalogWriteBlockedReason(r.modelSnapshot);
+    if (blocked) {
+      finish("blocked", { confirmation: null, timing: null, reason: blocked, requiresRestart: false, error: blocked }, blocked);
+      return;
+    }
+    if (!actionAvailable("models.preview")) {
+      finish("error", null, "Model preview unavailable");
+      return;
+    }
+
+    var abortCtrl = settingsNewAbortController();
+    entry.abortCtrl = abortCtrl;
+    entry.timerId = settingsSetTimeout(function () {
+      if (settled) return;
+      if (abortCtrl) {
+        try { abortCtrl.abort(); } catch (_e) { /* ignore */ }
+      }
+      finish("error", null, "Preview timed out — retry.");
+    }, SETTINGS_PREVIEW_TIMEOUT_MS);
+
+    var editPayload = Object.assign({}, task.edit, { expected: task.expected });
+    var actOpts = abortCtrl ? { signal: abortCtrl.signal } : undefined;
+    Promise.resolve(Portal.act("models.preview", { scope: { worker: task.workerId }, edit: editPayload }, actOpts)).then(function (ans) {
+      if (settled || !ui.settingsOpen || ui.settingsState !== st || entry.token !== task.token || entry.key !== task.key) {
+        if (!settled) finish("idle", null, "");
+        return;
+      }
+      if (!ans || !ans.ok) {
+        if (ans && ans.code === "aborted") {
+          finish("idle", null, "");
+          return;
+        }
+        var err = str(ans && ans.message) || "Preview failed";
+        finish("error", null, err);
+        return;
+      }
+      var plan = ans.result || {};
+      var target = list(plan.targets).find(function (t) { return t && t.worker === task.workerId; }) || null;
+      var nonLiveReason = "Requires a provider change outside the live session";
+      var targetReason = target && target.reason ? str(target.reason) : null;
+      var isNonLiveProviderChange = Boolean(
+        !plan.confirmation &&
+        target &&
+        targetReason === nonLiveReason &&
+        task.edit.model !== undefined &&
+        task.edit.model !== null &&
+        r.modelSnapshot &&
+        !modelChoiceAppliesLive(r.modelSnapshot, str(task.edit.model)) &&
+        eligibleRestartSameSessionMode(r.modelSnapshot)
+      );
+      var requiresRestart = Boolean(isNonLiveProviderChange && task.edit.effort === undefined);
+      var effectiveReason = targetReason;
+      if (isNonLiveProviderChange && task.edit.effort !== undefined) {
+        effectiveReason = "Restart model separately before changing effort";
+      }
+      var frozenPreview = {
+        confirmation: plan.confirmation ? str(plan.confirmation) : null,
+        timing: target && target.timing ? str(target.timing) : null,
+        reason: effectiveReason,
+        requiresRestart: requiresRestart,
+        restartTarget: requiresRestart ? {
+          worker_id: task.workerId,
+          model: str(task.edit.model),
+          fence: r.workerFence,
+          room_id: r.roomId || null,
+          keeper_alias: r.keeperAlias || null,
+          keeper_inbox: r.keeperInbox || null
+        } : null,
+        expected: task.expected,
+        contributing: task.contributing,
+        key: task.key,
+        error: ""
+      };
+      if (frozenPreview.confirmation || requiresRestart) {
+        finish("ready", frozenPreview, "");
+      } else {
+        finish("blocked", frozenPreview, effectiveReason || "No live change available.");
+      }
+    }, function (error) {
+      if (settled || !ui.settingsOpen || ui.settingsState !== st || entry.token !== task.token || entry.key !== task.key) {
+        if (!settled) finish("idle", null, "");
+        return;
+      }
+      var msg = str(error && error.message) || "Preview failed";
+      finish("error", null, msg);
+    });
+  }
+
+  function refreshSettingsPreviews(resetDrift, onlyWorkerIds) {
     var st = ui.settingsState;
     if (!ui.settingsOpen || !st) return;
     var groups = buildLiveSettingsSnapshot();
+    var targetSet = onlyWorkerIds ? new Set(onlyWorkerIds) : null;
+
     if (resetDrift) {
-      st.driftDetected = false;
-      st.driftReason = "";
-      st.confirmRestart = false;
+      st.confirmRestart = null;
+      st.applyError = "";
       groups.forEach(function (g) {
         g.rows.forEach(function (r) {
           var d = st.drafts.get(r.rowId);
           if (!d) return;
-          d.baseCatalogDigest = r.catalogDigest;
-          d.baseWorkerFence = r.workerFence;
-          d.baseRolesVersion = r.rolesVersion;
-          d.baseJoinedAt = r.joinedAt;
-          d.preview = null;
-          d.applyError = "";
+          if (targetSet && (!r.workerId || !targetSet.has(r.workerId))) return;
+          // Never rebind a replacement worker on refresh.
+          var isReplacement = Boolean(
+            d.replaced ||
+            (d.baseWorkerId && r.workerId && d.baseWorkerId !== r.workerId) ||
+            (d.baseWorkerId && !r.workerId) ||
+            (d.baseKeeperInbox && d.baseKeeperInbox !== str(r.keeperInbox))
+          );
+          if (!isReplacement) {
+            d.baseCatalogDigest = r.catalogDigest;
+            d.baseWorkerFence = r.workerFence;
+            d.modelDrifted = false;
+            d.modelDriftReason = "";
+            d.applyError = "";
+            if (!targetSet) {
+              d.baseRolesVersion = r.rolesVersion;
+              d.baseJoinedAt = r.joinedAt;
+              d.roleDrifted = false;
+              d.roleDriftReason = "";
+            }
+            if (r.workerId) {
+              var wp = st.workerPreviews.get(r.workerId);
+              if (wp && (wp.status === "drifted" || wp.status === "error" || !wp.preview)) {
+                cancelWorkerPreviewEntry(wp);
+                wp.status = "idle";
+                wp.preview = null;
+                wp.error = "";
+              }
+            }
+          }
         });
       });
     }
-    var toPreview = [];
-    groups.forEach(function (g) {
-      g.rows.forEach(function (r) {
-        var d = st.drafts.get(r.rowId);
-        if (!d || !rowHasModelEdit(d) || r.isExternal || !r.workerId) return;
-        toPreview.push({ row: r, draft: d });
-      });
+
+    syncSettingsDrift(groups, st);
+    var analysis = analyzeSettingsTargets(groups, st);
+
+    // Abort and clean up previews for workers that are no longer dirty or became conflicted/drifted/blocked/replaced.
+    st.workerPreviews.forEach(function (entry, wid) {
+      var plan = analysis.workerPlanById.get(wid);
+      if (!plan) {
+        cancelWorkerPreviewEntry(entry);
+        st.workerPreviews.delete(wid);
+        return;
+      }
+      if (plan.status === "conflict" || plan.status === "drifted" || plan.status === "replaced" || plan.status === "blocked") {
+        if (entry.status === "queued" || entry.status === "checking") {
+          cancelWorkerPreviewEntry(entry);
+          entry.status = plan.status;
+          entry.preview = null;
+          entry.error = plan.reason;
+        }
+      }
     });
-    if (!toPreview.length) {
-      st.previewPending = false;
-      renderSettingsGrid();
-      return;
-    }
-    var seq = ++st.previewSeq;
-    st.previewPending = true;
-    renderSettingsGrid();
-    Promise.all(toPreview.map(function (item) {
-      var r = item.row;
-      var d = item.draft;
-      var blocked = catalogWriteBlockedReason(r.modelSnapshot);
-      if (blocked) {
-        d.preview = { confirmation: null, timing: null, reason: blocked, requiresRestart: false, error: blocked };
-        return Promise.resolve();
+
+    // Enqueue ONLY unique workers whose preview is missing, key-mismatched, or explicitly retried.
+    analysis.workerPlans.forEach(function (plan) {
+      if (targetSet && !targetSet.has(plan.workerId)) return;
+      if (plan.status === "conflict" || plan.status === "drifted" || plan.status === "replaced" ||
+          plan.status === "blocked" || plan.status === "uncertain") {
+        return;
       }
-      var edit = {};
-      if (d.model !== undefined) edit.model = d.model;
-      if (d.effort !== undefined) edit.effort = d.effort;
-      var expected = { worker_id: r.workerId, fence: r.workerFence };
-      if (r.roomId) expected.room_id = r.roomId;
-      if (r.keeperInbox) expected.keeper_inbox = r.keeperInbox;
-      edit.expected = expected;
-      if (!actionAvailable("models.preview")) {
-        d.preview = { confirmation: null, timing: null, reason: "Model preview unavailable", requiresRestart: false, error: "Model preview unavailable" };
-        return Promise.resolve();
+      var entry = st.workerPreviews.get(plan.workerId);
+      if (entry && entry.key === plan.key && (entry.status === "ready" || entry.status === "checking" || entry.status === "queued")) {
+        // Already validated or already in flight for this exact key — do NOT duplicate!
+        return;
       }
-      return Promise.resolve(Portal.act("models.preview", { scope: { worker: r.workerId }, edit: edit })).then(function (ans) {
-        if (st.previewSeq !== seq) return;
-        if (!ans || !ans.ok) {
-          var err = str(ans && ans.message) || "Preview failed";
-          d.preview = { confirmation: null, timing: null, reason: err, requiresRestart: false, error: err };
-          return;
-        }
-        var plan = ans.result || {};
-        var target = list(plan.targets).find(function (t) { return t.worker === r.workerId; }) || null;
-        var nonLiveReason = "Requires a provider change outside the live session";
-        var targetReason = target && target.reason ? str(target.reason) : null;
-        var isNonLiveProviderChange = Boolean(
-          !plan.confirmation &&
-          target &&
-          targetReason === nonLiveReason &&
-          d.model !== undefined &&
-          d.model !== null &&
-          r.modelSnapshot &&
-          !modelChoiceAppliesLive(r.modelSnapshot, str(d.model)) &&
-          eligibleRestartSameSessionMode(r.modelSnapshot)
-        );
-        var requiresRestart = Boolean(isNonLiveProviderChange && d.effort === undefined);
-        var effectiveReason = targetReason;
-        if (isNonLiveProviderChange && d.effort !== undefined) {
-          effectiveReason = "Restart model separately before changing effort";
-        }
-        d.preview = {
-          confirmation: plan.confirmation ? str(plan.confirmation) : null,
-          timing: target && target.timing ? str(target.timing) : null,
-          reason: effectiveReason,
-          requiresRestart: requiresRestart,
-          restartTarget: requiresRestart ? {
-            worker_id: r.workerId,
-            model: str(d.model),
-            fence: r.workerFence,
-            room_id: r.roomId || null,
-            keeper_alias: r.keeperAlias || null,
-            keeper_inbox: r.keeperInbox || null
-          } : null,
-          error: ""
+      if (entry && entry.key === plan.key && entry.status === "error" && !resetDrift && !targetSet) {
+        // Preserve error state until user explicitly retries or edits this worker.
+        return;
+      }
+      if (!entry) {
+        entry = {
+          workerId: plan.workerId,
+          key: plan.key,
+          token: 0,
+          status: "queued",
+          preview: null,
+          error: "",
+          abortCtrl: null,
+          timerId: null,
+          uncertainWrite: null
         };
-      }, function (error) {
-        if (st.previewSeq !== seq) return;
-        var msg = str(error && error.message) || "Preview failed";
-        d.preview = { confirmation: null, timing: null, reason: msg, requiresRestart: false, error: msg };
+        st.workerPreviews.set(plan.workerId, entry);
+      } else {
+        cancelWorkerPreviewEntry(entry);
+        entry.key = plan.key;
+        entry.status = "queued";
+        entry.preview = null;
+        entry.error = "";
+      }
+      entry.token = ++st.previewTokenSeq;
+      st.previewQueue.push({
+        workerId: plan.workerId,
+        token: entry.token,
+        key: plan.key,
+        primaryRow: plan.primaryRow,
+        edit: plan.edit,
+        expected: plan.expected,
+        batchExpected: plan.batchExpected,
+        contributing: plan.contributing
       });
-    })).then(function () {
-      if (ui.settingsState !== st || st.previewSeq !== seq) return;
-      st.previewPending = false;
-      renderSettingsGrid();
     });
+
+    pumpSettingsPreviewPool(st);
+    renderSettingsGrid();
   }
 
   function settingsGroupChoices(group) {
@@ -11069,12 +12035,25 @@
     return "Pending: " + target + " (" + timing + ")";
   }
 
-  function settingsRowImpact(row, draft) {
+  function settingsRowImpact(row, draft, workerPlan, sharedCount) {
     if (!draft) return "";
     var parts = [];
     if (rowHasModelEdit(draft)) {
       if (draft.applyError) parts.push("Error: " + draft.applyError);
-      else if (draft.preview) {
+      else if (workerPlan) {
+        if (workerPlan.status === "conflict") parts.push("Conflict: " + workerPlan.reason);
+        else if (workerPlan.status === "replaced") parts.push("Replaced — restage or discard");
+        else if (workerPlan.status === "drifted") parts.push("Changed — refresh preview");
+        else if (workerPlan.status === "uncertain") parts.push("Uncertain — reconcile");
+        else if (workerPlan.status === "error") parts.push("Preview error: " + workerPlan.reason);
+        else if (workerPlan.status === "checking" || workerPlan.status === "needs_preview") parts.push("Checking preview…");
+        else if (workerPlan.preview) {
+          if (workerPlan.preview.requiresRestart) parts.push("Restart · same chat");
+          else if (workerPlan.preview.reason) parts.push(workerPlan.preview.reason);
+          else if (workerPlan.preview.timing === "when_idle") parts.push("When idle");
+          else parts.push("Next turn");
+        }
+      } else if (draft.preview) {
         if (draft.preview.requiresRestart) parts.push("Restart · same chat");
         else if (draft.preview.reason) {
           if (draft.preview.reason === "Pending model change") {
@@ -11087,11 +12066,12 @@
         else if (draft.preview.timing === "when_idle") parts.push("When idle");
         else parts.push("Next turn");
       } else {
-        parts.push("Previewing…");
+        parts.push("Checking preview…");
       }
+      if (sharedCount && sharedCount > 1) parts.push("Shared (" + sharedCount + " rooms)");
     }
-    if (draft.rolesTouched && !sameRoleSelection(draft.roles, draft.baseAssignedRoles)) parts.push("Roles");
-    if (draft.roomDefaultTouched && !sameRoleSelection(draft.roomDefault, draft.baseRoomDefaultRoles)) parts.push("Room default");
+    if (draft.rolesTouched && !sameRoleSelection(draft.roles, draft.baseAssignedRoles)) parts.push(draft.roleDrifted ? "Roles (changed)" : "Roles");
+    if (draft.roomDefaultTouched && !sameRoleSelection(draft.roomDefault, draft.baseRoomDefaultRoles)) parts.push(draft.roleDrifted ? "Room default (changed)" : "Room default");
     return parts.join(" + ");
   }
 
@@ -11373,13 +12353,22 @@
             live.targetRows.forEach(function (tr) {
               var d = st.drafts.get(tr.rowId);
               if (!d) return;
+              if (d.replaced || d.modelDrifted) {
+                d.baseWorkerId = tr.workerId || null;
+                d.baseKeeperInbox = str(tr.keeperInbox);
+                d.baseCatalogDigest = tr.catalogDigest;
+                d.baseWorkerFence = tr.workerFence;
+                d.replaced = false;
+                d.modelDrifted = false;
+                d.modelDriftReason = "";
+              }
               d.model = c.id;
               d.preview = null;
               d.applyError = "";
             });
-            st.folded.delete(live.group.harness);
             st.confirmExit = false;
-            st.confirmRestart = false;
+            st.confirmRestart = null;
+            st.lastApplySummary = "";
             closeSettingsPopover(true);
             refreshSettingsPreviews(false);
           });
@@ -11435,13 +12424,22 @@
           live.targetRows.forEach(function (tr) {
             var d = st.drafts.get(tr.rowId);
             if (!d) return;
+            if (d.replaced || d.modelDrifted) {
+              d.baseWorkerId = tr.workerId || null;
+              d.baseKeeperInbox = str(tr.keeperInbox);
+              d.baseCatalogDigest = tr.catalogDigest;
+              d.baseWorkerFence = tr.workerFence;
+              d.replaced = false;
+              d.modelDrifted = false;
+              d.modelDriftReason = "";
+            }
             d.effort = str(valObj.id);
             d.preview = null;
             d.applyError = "";
           });
-          st.folded.delete(live.group.harness);
           st.confirmExit = false;
-          st.confirmRestart = false;
+          st.confirmRestart = null;
+          st.lastApplySummary = "";
           closeSettingsPopover(true);
           refreshSettingsPreviews(false);
         };
@@ -11478,13 +12476,22 @@
             live.targetRows.forEach(function (tr) {
               var d = st.drafts.get(tr.rowId);
               if (!d) return;
+              if (d.replaced || d.modelDrifted) {
+                d.baseWorkerId = tr.workerId || null;
+                d.baseKeeperInbox = str(tr.keeperInbox);
+                d.baseCatalogDigest = tr.catalogDigest;
+                d.baseWorkerFence = tr.workerFence;
+                d.replaced = false;
+                d.modelDrifted = false;
+                d.modelDriftReason = "";
+              }
               d.effort = str(v.id);
               d.preview = null;
               d.applyError = "";
             });
-            st.folded.delete(live.group.harness);
             st.confirmExit = false;
-            st.confirmRestart = false;
+            st.confirmRestart = null;
+            st.lastApplySummary = "";
             closeSettingsPopover(true);
             refreshSettingsPreviews(false);
           });
@@ -11495,72 +12502,791 @@
     positionAnchoredPopover(settingsPopoverEl, pop.openerKey, 260);
   }
 
-  function applySettingsGrid() {
-    var st = ui.settingsState;
-    if (!ui.settingsOpen || !st || st.applying || st.previewPending) return;
-    var groups = buildLiveSettingsSnapshot();
-    syncSettingsDrift(groups, st);
-    if (st.driftDetected) {
-      renderSettingsGrid();
-      return;
-    }
-    var roleByRoom = new Map();
-    var modelRows = [];
-    var restartCount = 0;
-    groups.forEach(function (g) {
-      g.rows.forEach(function (r) {
-        var d = st.drafts.get(r.rowId);
-        if (!d) return;
-        if (rowHasRoleEdit(d) && r.roomId) {
-          var entry = roleByRoom.get(r.roomId) || { room_id: r.roomId, expected_version: r.rolesVersion, changes: [], rows: [] };
-          if (d.rolesTouched && !sameRoleSelection(d.roles, d.baseAssignedRoles)) {
-            entry.changes.push({
-              subject: "agent:" + r.agentId,
-              roles: d.roles === null ? null : d.roles.slice(),
-              expected_joined_at: r.joinedAt
-            });
-            entry.rows.push({ row: r, draft: d, kind: "agent" });
-          }
-          if (d.roomDefaultTouched && !sameRoleSelection(d.roomDefault, d.baseRoomDefaultRoles)) {
-            var subj = "harness:" + r.harness;
-            if (!entry.changes.some(function (c) { return c.subject === subj; })) {
-              entry.changes.push({
-                subject: subj,
-                roles: d.roomDefault === null ? null : d.roomDefault.slice()
-              });
-            }
-            entry.rows.push({ row: r, draft: d, kind: "default" });
-          }
-          if (entry.changes.length) roleByRoom.set(r.roomId, entry);
+  function boundedModelResultCheck(confirmation, workerId) {
+    if (!confirmation || !actionAvailable("models.result")) return Promise.resolve(null);
+    return new Promise(function (resolve) {
+      var settled = false;
+      var abortCtrl = settingsNewAbortController();
+      var finish = function (val) {
+        if (settled) return;
+        settled = true;
+        settingsClearTimeout(timer);
+        resolve(val);
+      };
+      var timer = settingsSetTimeout(function () {
+        if (abortCtrl) {
+          try { abortCtrl.abort(); } catch (_e) { /* ignore */ }
         }
-        if (rowHasModelEdit(d) && !r.isExternal && r.workerId) {
-          if (d.preview && d.preview.requiresRestart) restartCount += 1;
-          modelRows.push({ row: r, draft: d });
-        }
+        finish(null);
+      }, SETTINGS_RESULT_TIMEOUT_MS);
+      var opts = abortCtrl ? { signal: abortCtrl.signal } : undefined;
+      Promise.resolve(Portal.act("models.result", { confirmation: confirmation }, opts)).then(function (resAns) {
+        var tracked = extractWorkerModelReceipt(resAns, workerId);
+        finish(validWorkerModelReceipt(tracked, confirmation, workerId) ? tracked : null);
+      }, function () {
+        finish(null);
       });
     });
-    if (restartCount > 0 && !st.confirmRestart) {
-      st.confirmRestart = true;
-      renderSettingsGrid();
-      focusKey("settings:apply");
-      return;
+  }
+
+  function settingsWorkerStillMatchesContributing(freshGroups, freshDrafts, plan) {
+    var liveById = new Map();
+    var allLiveForWorker = [];
+    freshGroups.forEach(function (g) {
+      g.rows.forEach(function (r) {
+        liveById.set(r.rowId, r);
+        if (!r.isExternal && r.workerId === plan.workerId) allLiveForWorker.push(r);
+      });
+    });
+    if (allLiveForWorker.length !== plan.contributing.length) return false;
+    for (var i = 0; i < plan.contributing.length; i += 1) {
+      var snap = plan.contributing[i];
+      var liveRow = liveById.get(snap.rowId);
+      var d = freshDrafts.get(snap.rowId);
+      if (!liveRow || !d) return false;
+      if (liveRow.isExternal || catalogWriteBlockedReason(liveRow.modelSnapshot)) return false;
+      if (liveRow.workerId !== snap.workerId ||
+          (liveRow.roomId || null) !== snap.roomId ||
+          str(liveRow.keeperInbox) !== snap.keeperInbox ||
+          str(liveRow.workerFence) !== snap.workerFence ||
+          str(liveRow.catalogDigest) !== snap.catalogDigest) {
+        return false;
+      }
+      if (d.model !== snap.model || d.effort !== snap.effort || d.modelDrifted || d.replaced) return false;
     }
+    return true;
+  }
+
+  function clearWorkerModelDrafts(st, workerId, rowIds) {
+    rowIds.forEach(function (rowId) {
+      var d = st.drafts.get(rowId);
+      if (!d) return;
+      d.model = undefined;
+      d.effort = undefined;
+      d.preview = null;
+      d.applyError = "";
+      d.modelDrifted = false;
+      d.modelDriftReason = "";
+    });
+    var entry = st.workerPreviews.get(workerId);
+    if (entry) {
+      cancelWorkerPreviewEntry(entry);
+      st.workerPreviews.delete(workerId);
+    }
+  }
+
+  function reconcileUncertainSettingsWorkers(workerIds) {
+    var st = ui.settingsState;
+    if (!ui.settingsOpen || !st || st.applying) return;
+    var targets = workerIds.filter(function (wid) {
+      var e = st.workerPreviews.get(wid);
+      return Boolean(e && e.uncertainWrite);
+    });
+    if (!targets.length) return;
     st.applying = true;
+    st.applyProgress = { done: 0, total: targets.length };
     st.applyError = "";
     renderSettingsGrid();
+
+    var cursor = 0;
+    var active = 0;
+    var resolvedCount = 0;
+    var stillUncertain = 0;
+    var toRePreview = [];
+
+    var runNext = function () {
+      if (ui.settingsState !== st) return;
+      if (cursor >= targets.length && active === 0) {
+        st.applying = false;
+        st.applyProgress = { done: 0, total: 0 };
+        if (toRePreview.length) refreshSettingsPreviews(true, toRePreview);
+        if (stillUncertain > 0) {
+          st.applyError = stillUncertain + " write" + (stillUncertain === 1 ? "" : "s") +
+            " still uncertain — check worker status before retrying.";
+        } else if (resolvedCount > 0) {
+          st.lastApplySummary = plural(resolvedCount, "uncertain write reconciled", "uncertain writes reconciled") + ".";
+        }
+        renderSettingsGrid();
+        return;
+      }
+      while (active < SETTINGS_APPLY_CONCURRENCY && cursor < targets.length) {
+        var wid = targets[cursor++];
+        active += 1;
+        (function (workerId) {
+          var entry = st.workerPreviews.get(workerId);
+          var uw = entry && entry.uncertainWrite;
+          if (!uw) {
+            active -= 1;
+            st.applyProgress.done += 1;
+            runNext();
+            return;
+          }
+          var finishOne = function () {
+            active -= 1;
+            st.applyProgress.done += 1;
+            if (ui.settingsState === st) renderSettingsGrid();
+            runNext();
+          };
+          // First try read-only models.result reconciliation when we have a confirmation ID.
+          var checkPromise = uw.confirmation
+            ? boundedModelResultCheck(uw.confirmation, workerId)
+            : Promise.resolve(null);
+          checkPromise.then(function (rec) {
+            if (ui.settingsState !== st) return;
+            if (rec) {
+              if (rec.status === "applied" || rec.status === "queued" || rec.status === "applying") {
+                clearWorkerModelDrafts(st, workerId, uw.rowIds);
+                resolvedCount += 1;
+                finishOne();
+                return;
+              }
+              if (rec.status === "failed" || rec.status === "superseded") {
+                entry.uncertainWrite = null;
+                entry.status = "error";
+                entry.error = rec.error || "Previous write did not apply — preview refreshed.";
+                uw.rowIds.forEach(function (rid) {
+                  var d = st.drafts.get(rid);
+                  if (d) d.applyError = entry.error;
+                });
+                toRePreview.push(workerId);
+                finishOne();
+                return;
+              }
+            }
+            // If read-only result did not confirm and we hold the exact prior requestId, replay idempotently with that SAME requestId (never a fresh ID).
+            if (uw.requestId && uw.actionName && uw.actionArgs) {
+              var retryOpts = { requestId: uw.requestId };
+              if (uw.confirmed) retryOpts.confirmed = true;
+              Promise.resolve(Portal.act(uw.actionName, uw.actionArgs, retryOpts)).then(function (ans) {
+                if (ui.settingsState !== st) return;
+                if (ans && ans.ok) {
+                  if (uw.actionName === "worker.set_model") {
+                    clearWorkerModelDrafts(st, workerId, uw.rowIds);
+                    resolvedCount += 1;
+                    finishOne();
+                    return;
+                  }
+                  var rec2 = extractWorkerModelReceipt(ans, workerId);
+                  if (validWorkerModelReceipt(rec2, uw.confirmation, workerId)) {
+                    if (rec2.status === "applied" || rec2.status === "queued" || rec2.status === "applying") {
+                      clearWorkerModelDrafts(st, workerId, uw.rowIds);
+                      resolvedCount += 1;
+                    } else {
+                      entry.uncertainWrite = null;
+                      entry.status = "error";
+                      entry.error = rec2.error || "Model change failed.";
+                      toRePreview.push(workerId);
+                    }
+                    finishOne();
+                    return;
+                  }
+                } else if (ans && !ans.retry && ans.code !== "unreachable" && ans.code !== "retry_expired") {
+                  entry.uncertainWrite = null;
+                  entry.status = "error";
+                  entry.error = str(ans.message) || "Apply failed";
+                  uw.rowIds.forEach(function (rid) {
+                    var d = st.drafts.get(rid);
+                    if (d) d.applyError = entry.error;
+                  });
+                  toRePreview.push(workerId);
+                  finishOne();
+                  return;
+                }
+                stillUncertain += 1;
+                if (ans && ans.code === "retry_expired") {
+                  uw.requestId = null;
+                  uw.message = str(ans.message) || "Retry expired — check worker status before staging again.";
+                }
+                finishOne();
+              }, function () {
+                stillUncertain += 1;
+                finishOne();
+              });
+              return;
+            }
+            stillUncertain += 1;
+            finishOne();
+          });
+        })(wid);
+      }
+    };
+    runNext();
+  }
+
+  function applyDurableBatchReceipt(st, receipt, modelPlans, roleBatch) {
+    if (!receipt || !receipt.operation_id) return;
+    var activeSub = ui.settingsActiveSubmission;
+    if (activeSub && activeSub.operationId === receipt.operation_id) {
+      settingsClearTimeout(activeSub.timerId);
+      var activeCtrl = activeSub.abortCtrl;
+      ui.settingsActiveSubmission = null;
+      if (st && st.activeBatchSubmission === activeSub) st.activeBatchSubmission = null;
+      // Abort the still-pending HTTP waiter when SSE proves admission first so Portal.act releases session.inFlight.
+      if (activeCtrl && typeof activeCtrl.abort === "function") {
+        try { activeCtrl.abort(); } catch (_e) { /* ignore */ }
+      }
+    } else if (st && st.activeBatchSubmission && st.activeBatchSubmission.operationId === receipt.operation_id) {
+      settingsClearTimeout(st.activeBatchSubmission.timerId);
+      var stCtrl = st.activeBatchSubmission.abortCtrl;
+      st.activeBatchSubmission = null;
+      if (stCtrl && typeof stCtrl.abort === "function") {
+        try { stCtrl.abort(); } catch (_e) { /* ignore */ }
+      }
+    }
+    if (typeof Portal.dismissRetry === "function") Portal.dismissRetry(receipt.operation_id);
+    ui.settingsBatches.set(receipt.operation_id, receipt);
+    ui.settingsBatchDismissed.delete(receipt.operation_id);
+    if (ui.settingsBatchUncertain && ui.settingsBatchUncertain.operationId === receipt.operation_id) {
+      ui.settingsBatchUncertain = null;
+    }
+
+    var planByWorker = new Map();
+    list(modelPlans).forEach(function (p) { planByWorker.set(p.workerId, p); });
+    var roleByRoom = new Map();
+    list(roleBatch).forEach(function (b) { roleByRoom.set(b.room_id, b); });
+
+    var admittedModels = 0;
+    var admittedRoles = 0;
+    var isolatedIssues = 0;
+
+    list(receipt.items).forEach(function (it) {
+      if (!it) return;
+      if (it.kind === "model" && it.worker_id) {
+        var p = planByWorker.get(it.worker_id);
+        if (!p) return;
+        var frozenRows = Array.isArray(p.frozenRowIntents)
+          ? p.frozenRowIntents
+          : list(p.dirtyRows).map(function (r) {
+            return {
+              rowId: r.rowId,
+              model: p.edit ? p.edit.model : undefined,
+              effort: p.edit ? p.edit.effort : undefined,
+              baseWorkerId: p.workerId,
+              baseKeeperInbox: str(r.keeperInbox)
+            };
+          });
+        var matchingRowIds = [];
+        var allRowsStillMatch = true;
+        if (st && st.drafts) {
+          frozenRows.forEach(function (fr) {
+            var d = st.drafts.get(fr.rowId);
+            if (!d) { allRowsStillMatch = false; return; }
+            var sameIntent = d.model === fr.model &&
+              d.effort === fr.effort &&
+              d.baseWorkerId === fr.baseWorkerId &&
+              d.baseKeeperInbox === fr.baseKeeperInbox;
+            if (sameIntent) matchingRowIds.push(fr.rowId);
+            else allRowsStillMatch = false;
+          });
+        }
+        if (SETTINGS_ADMITTED_BATCH_STATUSES[str(it.status)]) {
+          admittedModels += 1;
+          if (st && st.drafts) {
+            // Clear ONLY rows whose current draft still matches the frozen submitted intent; preserve newer drafts!
+            matchingRowIds.forEach(function (rid) {
+              var d = st.drafts.get(rid);
+              if (!d) return;
+              d.model = undefined;
+              d.effort = undefined;
+              d.preview = null;
+              d.applyError = "";
+              d.modelDrifted = false;
+              d.modelDriftReason = "";
+            });
+            var prevEntry = st.workerPreviews.get(it.worker_id);
+            if (allRowsStillMatch && prevEntry && prevEntry.key === p.key) {
+              cancelWorkerPreviewEntry(prevEntry);
+              st.workerPreviews.delete(it.worker_id);
+            }
+          }
+        } else {
+          isolatedIssues += 1;
+          var errMsg = str(it.error) || ("Target " + str(it.status || "failed") + " — review and retry.");
+          if (st && st.drafts) {
+            matchingRowIds.forEach(function (rid) {
+              var d = st.drafts.get(rid);
+              if (!d) return;
+              d.preview = null;
+              d.applyError = errMsg;
+              if (it.status === "drifted") {
+                d.modelDrifted = true;
+                d.modelDriftReason = errMsg;
+              }
+            });
+            var entry = st.workerPreviews.get(it.worker_id);
+            if (allRowsStillMatch && entry && entry.key === p.key) {
+              entry.status = it.status === "conflict" ? "conflict"
+                : it.status === "drifted" ? "drifted"
+                : it.status === "blocked" ? "blocked"
+                : "error";
+              entry.preview = null;
+              entry.error = errMsg;
+            }
+          }
+        }
+      } else if (it.kind === "role" && it.room_id) {
+        var rb = roleByRoom.get(it.room_id);
+        if (!rb) return;
+        var frozenRoles = Array.isArray(rb.frozenRoleItems)
+          ? rb.frozenRoleItems
+          : list(rb.rows).map(function (item) {
+            return {
+              rowId: item.row.rowId,
+              kind: item.kind,
+              roles: item.draft.roles === null ? null : item.draft.roles.slice(),
+              roomDefault: item.draft.roomDefault === null ? null : item.draft.roomDefault.slice()
+            };
+          });
+        if (it.status === "applied" || it.status === "already_applied") {
+          admittedRoles += frozenRoles.length;
+          if (st && st.drafts) {
+            frozenRoles.forEach(function (fr) {
+              var d = st.drafts.get(fr.rowId);
+              if (!d) return;
+              if (fr.kind === "agent") {
+                d.baseAssignedRoles = fr.roles === null ? null : fr.roles.slice();
+                if (sameRoleSelection(d.roles, fr.roles)) {
+                  d.rolesTouched = false;
+                  d.roleDrifted = false;
+                  d.roleDriftReason = "";
+                  d.applyError = "";
+                }
+              } else {
+                d.baseRoomDefaultRoles = fr.roomDefault === null ? null : fr.roomDefault.slice();
+                if (sameRoleSelection(d.roomDefault, fr.roomDefault)) {
+                  d.roomDefaultTouched = false;
+                  d.roleDrifted = false;
+                  d.roleDriftReason = "";
+                  d.applyError = "";
+                }
+              }
+            });
+          }
+        } else {
+          isolatedIssues += 1;
+          var rMsg = str(it.error) || "Role update failed.";
+          if (st && st.drafts) {
+            frozenRoles.forEach(function (fr) {
+              var d = st.drafts.get(fr.rowId);
+              if (!d) return;
+              var stillSame = fr.kind === "agent"
+                ? sameRoleSelection(d.roles, fr.roles)
+                : sameRoleSelection(d.roomDefault, fr.roomDefault);
+              if (!stillSame) return;
+              d.applyError = rMsg;
+              if (it.status === "drifted") {
+                d.roleDrifted = true;
+                d.roleDriftReason = rMsg;
+              }
+            });
+          }
+        }
+      }
+    });
+
+    var totalAdmitted = admittedModels + admittedRoles;
+    if (st && ui.settingsState === st) {
+      st.applying = false;
+      st.inFlightBatchWorkers = null;
+      st.applyProgress = { done: 0, total: 0 };
+      st.confirmRestart = null;
+      if (isolatedIssues > 0) {
+        st.applyError = isolatedIssues + " target" + (isolatedIssues === 1 ? "" : "s") +
+          " needed attention" + (totalAdmitted > 0 ? " (" + totalAdmitted + " queued)" : "") + ".";
+      } else {
+        st.applyError = "";
+        st.lastApplySummary = totalAdmitted > 0
+          ? plural(totalAdmitted, "change queued", "changes queued") + " in background."
+          : "Batch recorded.";
+      }
+      renderSettingsGrid();
+    } else if (ui.settingsOpen) {
+      renderSettingsGrid();
+    }
+    if (totalAdmitted > 0) {
+      showPortalToast(plural(totalAdmitted, "change queued", "changes queued"));
+    }
+  }
+
+  function boundedBatchStatusCheck(operationId) {
+    if (!operationId || !actionAvailable("models.batch_status")) return Promise.resolve(null);
+    return new Promise(function (resolve) {
+      var settled = false;
+      var abortCtrl = settingsNewAbortController();
+      var finish = function (ans) {
+        if (settled) return;
+        settled = true;
+        settingsClearTimeout(timer);
+        resolve(ans);
+      };
+      var timer = settingsSetTimeout(function () {
+        if (abortCtrl) {
+          try { abortCtrl.abort(); } catch (_e) { /* ignore */ }
+        }
+        finish({ ok: false, code: "aborted", message: "Batch status check timed out.", retry: true });
+      }, SETTINGS_RESULT_TIMEOUT_MS);
+      var opts = abortCtrl ? { signal: abortCtrl.signal } : undefined;
+      Promise.resolve(Portal.act("models.batch_status", { operation_id: operationId }, opts)).then(finish, function (err) {
+        finish({ ok: false, code: "unreachable", message: str(err && err.message) || "Status check failed.", retry: true });
+      });
+    });
+  }
+
+  function refreshSettingsBatchStatus(operationId) {
+    if (!operationId || !actionAvailable("models.batch_status")) return;
+    boundedBatchStatusCheck(operationId).then(function (ans) {
+      if (ans && ans.ok && ans.result && ans.result.operation_id === operationId) {
+        ui.settingsBatches.set(operationId, ans.result);
+        if (ui.settingsOpen) renderSettingsGrid();
+      }
+    });
+  }
+
+  function reconcileUncertainBatchFromStream(st) {
+    var streamBatches = list(data && data.settings_batches);
+    if (!streamBatches.length) return false;
+    var ub = ui.settingsBatchUncertain;
+    if (ub) {
+      var matched = streamBatches.find(function (b) { return b && b.operation_id === ub.operationId; });
+      if (matched) {
+        applyDurableBatchReceipt(st, matched, ub.modelPlans, ub.roleBatch);
+        return true;
+      }
+    }
+    var sub = ui.settingsActiveSubmission || (st && st.activeBatchSubmission);
+    if (sub) {
+      var activeMatch = streamBatches.find(function (b) { return b && b.operation_id === sub.operationId; });
+      if (activeMatch) {
+        applyDurableBatchReceipt(st, activeMatch, sub.modelPlans, sub.roleBatch);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function sendDurableBatchApply(st, operationId, payload, modelPlans, roleBatch) {
+    var abortCtrl = settingsNewAbortController();
+    var settled = false;
+    var sub = {
+      operationId: operationId,
+      modelPlans: modelPlans,
+      roleBatch: roleBatch,
+      total: modelPlans.length + roleBatch.length,
+      abortCtrl: abortCtrl,
+      timerId: null
+    };
+    ui.settingsActiveSubmission = sub;
+    if (st && ui.settingsState === st) {
+      st.applying = true;
+      st.inFlightBatchWorkers = new Set(modelPlans.map(function (p) { return p.workerId; }));
+      st.activeBatchSubmission = sub;
+      st.applyError = "";
+      renderSettingsGrid();
+    }
+
+    var markBatchUncertain = function (msg) {
+      if (ui.settingsActiveSubmission === sub) ui.settingsActiveSubmission = null;
+      if (ui.settingsBatches.has(operationId)) return;
+      ui.settingsBatchUncertain = {
+        operationId: operationId,
+        payload: payload,
+        modelPlans: modelPlans,
+        roleBatch: roleBatch,
+        error: msg
+      };
+      if (st && ui.settingsState === st) {
+        if (st.activeBatchSubmission === sub) st.activeBatchSubmission = null;
+        st.applying = false;
+        st.inFlightBatchWorkers = null;
+        st.applyProgress = { done: 0, total: 0 };
+        st.applyError = msg;
+        renderSettingsGrid();
+      } else if (ui.settingsOpen) {
+        renderSettingsGrid();
+      }
+    };
+
+    sub.timerId = settingsSetTimeout(function () {
+      if (settled) return;
+      settled = true;
+      sub.timerId = null;
+      if (abortCtrl) {
+        try { abortCtrl.abort(); } catch (_e) { /* ignore */ }
+      }
+      if (reconcileUncertainBatchFromStream(st)) return;
+      markBatchUncertain("Batch submission timed out — reconcile without duplicating.");
+    }, SETTINGS_BATCH_APPLY_TIMEOUT_MS);
+
+    var actOpts = { requestId: operationId, durable: true };
+    if (abortCtrl) actOpts.signal = abortCtrl.signal;
+
+    Promise.resolve(Portal.act("models.batch_apply", payload, actOpts)).then(function (ans) {
+      var wasTimedOut = settled;
+      settled = true;
+      if (sub.timerId !== null) {
+        settingsClearTimeout(sub.timerId);
+        sub.timerId = null;
+      }
+      if (ui.settingsActiveSubmission === sub) ui.settingsActiveSubmission = null;
+      if (st && st.activeBatchSubmission === sub) st.activeBatchSubmission = null;
+
+      // Late reply after SSE or batch_status already reconciled this operationId: merge only if fresher.
+      if (ui.settingsBatches.has(operationId)) {
+        if (ans && ans.ok && ans.result && ans.result.operation_id === operationId) {
+          var prev = ui.settingsBatches.get(operationId);
+          if (!prev || str(ans.result.updated_at) >= str(prev.updated_at)) {
+            ui.settingsBatches.set(operationId, ans.result);
+            if (ui.settingsOpen) renderSettingsGrid();
+          }
+        }
+        return;
+      }
+      if (ans && ans.ok && ans.result && ans.result.operation_id === operationId) {
+        applyDurableBatchReceipt(st, ans.result, modelPlans, roleBatch);
+        return;
+      }
+      // Late abort caused by our own deadline timer must keep the uncertain record intact.
+      if (wasTimedOut && ans && ans.code === "aborted") {
+        return;
+      }
+      if (ans && !ans.retry && ans.code !== "unreachable" && ans.code !== "uncertain" &&
+          ans.code !== "aborted" && ans.code !== "retry_expired") {
+        if (typeof Portal.dismissRetry === "function") Portal.dismissRetry(operationId);
+        if (ui.settingsBatchUncertain && ui.settingsBatchUncertain.operationId === operationId) {
+          ui.settingsBatchUncertain = null;
+        }
+        if (st && ui.settingsState === st) {
+          st.applying = false;
+          st.inFlightBatchWorkers = null;
+          st.applyProgress = { done: 0, total: 0 };
+          st.applyError = str(ans.message) || "Batch apply rejected.";
+          renderSettingsGrid();
+        }
+        return;
+      }
+      markBatchUncertain(str(ans && ans.message) || "Batch submission uncertain — reconcile without duplicating.");
+    }, function (err) {
+      var wasTimedOut = settled;
+      settled = true;
+      if (sub.timerId !== null) {
+        settingsClearTimeout(sub.timerId);
+        sub.timerId = null;
+      }
+      if (ui.settingsActiveSubmission === sub) ui.settingsActiveSubmission = null;
+      if (st && st.activeBatchSubmission === sub) st.activeBatchSubmission = null;
+      if (ui.settingsBatches.has(operationId)) return;
+      if (wasTimedOut && ui.settingsBatchUncertain && ui.settingsBatchUncertain.operationId === operationId) return;
+      markBatchUncertain(str(err && err.message) || "Batch submission uncertain — reconcile without duplicating.");
+    });
+  }
+
+  function reconcileUncertainSettingsBatch() {
+    var st = ui.settingsState;
+    var ub = ui.settingsBatchUncertain;
+    if (!ub || (st && st.applying)) return;
+    // 1. Check live server snapshot first — zero writes if SSE already proved admission!
+    if (reconcileUncertainBatchFromStream(st)) return;
+    if (st) {
+      st.applying = true;
+      st.applyError = "";
+      renderSettingsGrid();
+    }
+    var finishErr = function (msg) {
+      if (ui.settingsBatchUncertain === ub) ub.error = msg;
+      if (st && ui.settingsState === st) {
+        st.applying = false;
+        st.inFlightBatchWorkers = null;
+        st.applyError = msg;
+        renderSettingsGrid();
+      }
+    };
+    // 2. Bounded durable batch_status check before any replay.
+    boundedBatchStatusCheck(ub.operationId).then(function (statusAns) {
+      if (reconcileUncertainBatchFromStream(st)) return;
+      if (statusAns && statusAns.ok && statusAns.result && statusAns.result.operation_id === ub.operationId) {
+        applyDurableBatchReceipt(st, statusAns.result, ub.modelPlans, ub.roleBatch);
+        return;
+      }
+      // 3. Replay with the EXACT SAME operationId + payload ONLY when server confirmed unknown (or transport retry).
+      if (statusAns && statusAns.code !== "operation_not_found" && statusAns.code !== "invalid_input" &&
+          statusAns.code !== "not_found" && statusAns.code !== "unreachable" && !statusAns.retry) {
+        finishErr(str(statusAns.message) || "Batch status still uncertain — check again.");
+        return;
+      }
+      if (statusAns && (statusAns.code === "aborted" || statusAns.code === "unreachable" || statusAns.retry) &&
+          statusAns.code !== "operation_not_found") {
+        finishErr(str(statusAns.message) || "Could not verify batch status — reconcile again before retrying.");
+        return;
+      }
+      sendDurableBatchApply(st, ub.operationId, ub.payload, ub.modelPlans, ub.roleBatch);
+    }, function (err) {
+      finishErr(str(err && err.message) || "Batch status still uncertain — reconcile again.");
+    });
+  }
+
+  function applySettingsGrid(forceRestartsOnly) {
+    var st = ui.settingsState;
+    if (!ui.settingsOpen || !st || st.applying) return;
+    // Fence overlapping fresh Apply whenever a batch submission is in flight or awaits reconciliation.
+    if (ui.settingsActiveSubmission) {
+      if (!reconcileUncertainBatchFromStream(st)) {
+        st.applyError = "A settings batch submission is already in flight.";
+        renderSettingsGrid();
+      }
+      return;
+    }
+    if (ui.settingsBatchUncertain) {
+      if (!reconcileUncertainBatchFromStream(st)) {
+        st.applyError = "Reconcile the uncertain batch before applying again.";
+        renderSettingsGrid();
+      }
+      return;
+    }
+    var groups = buildLiveSettingsSnapshot();
+    syncSettingsDrift(groups, st);
+    var analysis = analyzeSettingsTargets(groups, st);
+    var restartsOnly = Boolean(forceRestartsOnly || (analysis.applyMode === "restart" && analysis.readyRestartPlans.length > 0));
+    if (!restartsOnly && analysis.readyTargetCount === 0) {
+      renderSettingsGrid();
+      return;
+    }
+    if (restartsOnly && analysis.readyRestartPlans.length === 0) {
+      renderSettingsGrid();
+      return;
+    }
+
+    // Durable one-click batch admission path for live model + role changes (never includes restarts).
+    if (!restartsOnly && analysis.useLiveBatchOnly && actionAvailable("models.batch_apply")) {
+      st.confirmRestart = null;
+      var frozenLivePlans = analysis.readyLiveWorkerPlans.map(function (plan) {
+        return Object.assign({}, plan, {
+          frozenRowIntents: plan.dirtyRows.map(function (r) {
+            var d = st.drafts.get(r.rowId);
+            return {
+              rowId: r.rowId,
+              model: d ? d.model : undefined,
+              effort: d ? d.effort : undefined,
+              baseWorkerId: d ? d.baseWorkerId : null,
+              baseKeeperInbox: d ? d.baseKeeperInbox : ""
+            };
+          })
+        });
+      });
+      var frozenBatchRoles = analysis.readyRoleRooms.size > 0
+        ? Array.from(analysis.readyRoleRooms.values()).map(function (b) {
+          return Object.assign({}, b, {
+            frozenRoleItems: b.rows.map(function (item) {
+              return {
+                rowId: item.row.rowId,
+                kind: item.kind,
+                roles: item.draft.roles === null ? null : item.draft.roles.slice(),
+                roomDefault: item.draft.roomDefault === null ? null : item.draft.roomDefault.slice()
+              };
+            })
+          });
+        })
+        : [];
+      var liveGroupsNow = buildLiveSettingsSnapshot();
+      var validLivePlans = [];
+      var preDriftCount = 0;
+      frozenLivePlans.forEach(function (plan) {
+        if (!settingsWorkerStillMatchesContributing(liveGroupsNow, st.drafts, plan)) {
+          preDriftCount += 1;
+          var msg = "Target or shared membership changed — refresh preview.";
+          plan.dirtyRows.forEach(function (r) {
+            var d = st.drafts.get(r.rowId);
+            if (d) { d.preview = null; d.modelDrifted = true; d.modelDriftReason = msg; d.applyError = msg; }
+          });
+          var entry = st.workerPreviews.get(plan.workerId);
+          if (entry) { entry.status = "drifted"; entry.preview = null; entry.error = msg; }
+          return;
+        }
+        validLivePlans.push(plan);
+      });
+      if (!validLivePlans.length && !frozenBatchRoles.length) {
+        if (preDriftCount > 0) {
+          st.driftDetected = true;
+          st.driftReason = "Target or shared membership changed — refresh preview.";
+        }
+        renderSettingsGrid();
+        return;
+      }
+
+      var payload = {
+        items: validLivePlans.map(function (p) {
+          return {
+            worker_id: p.workerId,
+            confirmation: p.preview.confirmation,
+            edit: Object.assign({}, p.edit, { expected: p.batchExpected || p.expected })
+          };
+        }),
+        role_batches: frozenBatchRoles.map(function (b) {
+          return { room_id: b.room_id, expected_version: b.expected_version, changes: b.changes };
+        }),
+        confirmed_restart_workers: []
+      };
+
+      var operationId = typeof Portal.reserveAction === "function"
+        ? Portal.reserveAction("models.batch_apply", payload, { durable: true })
+        : ("sb-" + Date.now() + "-" + (++ui.settingsOpSeq));
+      if (!operationId) {
+        st.applyError = "Portal is not ready to submit settings — check connection and try again.";
+        renderSettingsGrid();
+        return;
+      }
+
+      st.applyProgress = { done: 0, total: validLivePlans.length + analysis.readyRoleChangesCount };
+      st.lastApplySummary = "";
+      sendDurableBatchApply(st, operationId, payload, validLivePlans, frozenBatchRoles);
+      return;
+    }
+
+    // Bind restart confirmation strictly to the exact displayed restart subset (or legacy mixed set).
+    if (restartsOnly || analysis.readyRestartPlans.length > 0) {
+      var sig = settingsConfirmSignature(analysis);
+      if (st.confirmRestart !== sig) {
+        st.confirmRestart = sig;
+        renderSettingsGrid();
+        focusKey(restartsOnly && analysis.useLiveBatchOnly ? "settings:apply-restarts" : "settings:apply");
+        return;
+      }
+    }
+    st.confirmRestart = null;
+
+    // Freeze the exact ready subset at click time: no later automatic additions while Apply runs.
+    var frozenRoleBatch = !restartsOnly && analysis.readyRoleRooms.size > 0 && actionAvailable("room.set_roles")
+      ? Array.from(analysis.readyRoleRooms.values())
+      : [];
+    var frozenWorkerPlans = restartsOnly
+      ? analysis.readyRestartPlans.slice()
+      : analysis.readyWorkerPlans.slice();
+    var totalOps = frozenWorkerPlans.length + (frozenRoleBatch.length > 0 ? 1 : 0);
+    if (totalOps === 0) {
+      renderSettingsGrid();
+      return;
+    }
+
+    st.applying = true;
+    st.applyProgress = { done: 0, total: frozenWorkerPlans.length + (restartsOnly ? 0 : analysis.readyRoleChangesCount) };
+    st.applyError = "";
+    st.lastApplySummary = "";
+    renderSettingsGrid();
+
     var failures = 0;
+    var uncertainFailures = 0;
     var appliedCount = 0;
     var queuedCount = 0;
-    var tasks = [];
-    if (roleByRoom.size > 0 && actionAvailable("room.set_roles")) {
-      var roleBatch = Array.from(roleByRoom.values());
-      tasks.push(Promise.resolve(Portal.act("room.set_roles", {
-        rooms: roleBatch.map(function (b) {
+
+    var runRoleStep = function () {
+      if (!frozenRoleBatch.length) return Promise.resolve();
+      return Promise.resolve(Portal.act("room.set_roles", {
+        rooms: frozenRoleBatch.map(function (b) {
           return { room_id: b.room_id, expected_version: b.expected_version, changes: b.changes };
         })
       })).then(function (ans) {
+        if (ui.settingsState !== st) return;
         if (ans && ans.ok) {
-          roleBatch.forEach(function (b) {
+          frozenRoleBatch.forEach(function (b) {
             b.rows.forEach(function (item) {
               if (item.kind === "agent") {
                 item.draft.baseAssignedRoles = item.draft.roles === null ? null : item.draft.roles.slice();
@@ -11569,28 +13295,109 @@
                 item.draft.baseRoomDefaultRoles = item.draft.roomDefault === null ? null : item.draft.roomDefault.slice();
                 item.draft.roomDefaultTouched = false;
               }
+              item.draft.roleDrifted = false;
+              item.draft.roleDriftReason = "";
               item.draft.applyError = "";
               appliedCount += 1;
+              st.applyProgress.done += 1;
             });
           });
         } else {
-          failures += roleBatch.length;
+          failures += frozenRoleBatch.length;
           var msg = str(ans && ans.message) || "Role update failed";
-          roleBatch.forEach(function (b) {
-            b.rows.forEach(function (item) { item.draft.applyError = msg; });
+          frozenRoleBatch.forEach(function (b) {
+            b.rows.forEach(function (item) {
+              item.draft.applyError = msg;
+              st.applyProgress.done += 1;
+            });
           });
         }
-      }));
-    }
-    modelRows.forEach(function (item) {
-      var r = item.row;
-      var d = item.draft;
-      var rt = d.preview && d.preview.requiresRestart ? d.preview.restartTarget : null;
-      if (d.preview && d.preview.requiresRestart && rt && actionAvailable("worker.set_model") && d.model !== undefined) {
+        renderSettingsGrid();
+      }, function (err) {
+        if (ui.settingsState !== st) return;
+        failures += frozenRoleBatch.length;
+        var msg = str(err && err.message) || "Role update failed";
+        frozenRoleBatch.forEach(function (b) {
+          b.rows.forEach(function (item) {
+            item.draft.applyError = msg;
+            st.applyProgress.done += 1;
+          });
+        });
+        renderSettingsGrid();
+      });
+    };
+
+    var runOneWorkerApply = function (plan) {
+      var wid = plan.workerId;
+      var rowIds = plan.dirtyRows.map(function (r) { return r.rowId; });
+      var entry = st.workerPreviews.get(wid);
+      var setWorkerErr = function (msg, nextStatus) {
+        failures += 1;
+        rowIds.forEach(function (rid) {
+          var d = st.drafts.get(rid);
+          if (d) {
+            d.preview = null;
+            d.applyError = msg;
+          }
+        });
+        if (entry) {
+          entry.status = nextStatus || "error";
+          entry.preview = null;
+          entry.error = msg;
+        }
+      };
+      var markUncertain = function (actionName, actionArgs, confirmed, confirmation, requestId, msg) {
+        failures += 1;
+        uncertainFailures += 1;
+        if (!entry) {
+          entry = {
+            workerId: wid, key: plan.key, token: ++st.previewTokenSeq,
+            status: "uncertain", preview: null, error: msg, abortCtrl: null, timerId: null, uncertainWrite: null
+          };
+          st.workerPreviews.set(wid, entry);
+        }
+        entry.status = "uncertain";
+        entry.preview = null;
+        entry.error = msg;
+        entry.uncertainWrite = {
+          requestId: requestId || null,
+          confirmation: confirmation || null,
+          actionName: actionName,
+          actionArgs: actionArgs,
+          confirmed: Boolean(confirmed),
+          workerId: wid,
+          rowIds: rowIds,
+          key: plan.key,
+          message: msg
+        };
+        rowIds.forEach(function (rid) {
+          var d = st.drafts.get(rid);
+          if (d) {
+            d.preview = null;
+            d.applyError = msg;
+          }
+        });
+      };
+
+      // Revalidate EVERY contributing membership, fence, catalog, and draft immediately before dispatch.
+      var liveGroups = buildLiveSettingsSnapshot();
+      if (!settingsWorkerStillMatchesContributing(liveGroups, st.drafts, plan)) {
+        setWorkerErr("Target or shared membership changed — refresh preview.", "drifted");
+        rowIds.forEach(function (rid) {
+          var d = st.drafts.get(rid);
+          if (d) { d.modelDrifted = true; d.modelDriftReason = "Target or shared membership changed — refresh preview."; }
+        });
+        return Promise.resolve();
+      }
+
+      var frozenPrev = plan.preview;
+      var rt = frozenPrev && frozenPrev.requiresRestart ? frozenPrev.restartTarget : null;
+      if (frozenPrev && frozenPrev.requiresRestart && rt && actionAvailable("worker.set_model") && plan.edit.model !== undefined) {
+        var r = plan.primaryRow;
         var restartStillValid = Boolean(
-          d.effort === undefined &&
-          rt.worker_id === r.workerId &&
-          rt.model === str(d.model) &&
+          plan.edit.effort === undefined &&
+          rt.worker_id === wid &&
+          rt.model === str(plan.edit.model) &&
           rt.fence === r.workerFence &&
           rt.room_id === (r.roomId || null) &&
           rt.keeper_inbox === (r.keeperInbox || null) &&
@@ -11598,108 +13405,166 @@
           eligibleRestartSameSessionMode(r.modelSnapshot)
         );
         if (!restartStillValid) {
-          failures += 1;
-          d.preview = null;
-          d.applyError = "Restart target or eligibility changed — refresh preview.";
-          return;
+          setWorkerErr("Restart target or eligibility changed — refresh preview.", "drifted");
+          return Promise.resolve();
         }
-        var args = { worker_id: rt.worker_id, model: rt.model, mode: "restart_same_session", fence: rt.fence };
-        if (rt.room_id) args.room_id = rt.room_id;
-        tasks.push(Promise.resolve(Portal.act("worker.set_model", args, { confirmed: true })).then(function (ans) {
+        var restartArgs = { worker_id: rt.worker_id, model: rt.model, mode: "restart_same_session", fence: rt.fence };
+        if (rt.room_id) restartArgs.room_id = rt.room_id;
+        return Promise.resolve(Portal.act("worker.set_model", restartArgs, { confirmed: true })).then(function (ans) {
+          if (ui.settingsState !== st) return;
           if (ans && ans.ok) {
-            d.model = undefined;
-            d.preview = null;
-            d.applyError = "";
+            clearWorkerModelDrafts(st, wid, rowIds);
             queuedCount += 1;
+          } else if (!ans || ans.retry || ans.code === "unreachable") {
+            markUncertain("worker.set_model", restartArgs, true, null, ans && ans.request_id,
+              str(ans && ans.message) || "Restart request status uncertain — reconcile before retrying.");
           } else {
-            failures += 1;
-            d.applyError = str(ans && ans.message) || "Restart failed";
+            setWorkerErr(str(ans.message) || "Restart failed", "error");
           }
-        }));
-        return;
+        }, function (err) {
+          if (ui.settingsState !== st) return;
+          markUncertain("worker.set_model", restartArgs, true, null, null,
+            str(err && err.message) || "Restart request status uncertain — reconcile before retrying.");
+        });
       }
-      if (!d.preview || !d.preview.confirmation || !actionAvailable("models.apply")) {
-        failures += 1;
-        d.applyError = (d.preview && d.preview.reason) || "No valid confirmation — refresh preview.";
-        return;
+
+      if (!frozenPrev || !frozenPrev.confirmation || !actionAvailable("models.apply")) {
+        setWorkerErr((frozenPrev && frozenPrev.reason) || "No valid confirmation — refresh preview.", "error");
+        return Promise.resolve();
       }
-      var edit = {};
-      if (d.model !== undefined) edit.model = d.model;
-      if (d.effort !== undefined) edit.effort = d.effort;
-      var expected = { worker_id: r.workerId, fence: r.workerFence };
-      if (r.roomId) expected.room_id = r.roomId;
-      if (r.keeperInbox) expected.keeper_inbox = r.keeperInbox;
-      edit.expected = expected;
-      tasks.push(Promise.resolve(Portal.act("models.apply", {
-        scope: { worker: r.workerId },
-        edit: edit,
-        confirmation: d.preview.confirmation
-      })).then(function (ans) {
+      var confirmation = frozenPrev.confirmation;
+      var applyArgs = {
+        scope: { worker: wid },
+        edit: Object.assign({}, plan.edit, { expected: frozenPrev.expected }),
+        confirmation: confirmation
+      };
+      return Promise.resolve(Portal.act("models.apply", applyArgs)).then(function (ans) {
+        if (ui.settingsState !== st) return;
         if (!ans || !ans.ok) {
-          failures += 1;
-          d.preview = null;
-          d.applyError = str(ans && ans.message) || "Apply failed";
-          return;
-        }
-        var receipt = extractWorkerModelReceipt(ans, r.workerId);
-        var finalizeReceipt = function (rec) {
-          if (!rec || rec.status === "failed" || rec.status === "superseded") {
-            failures += 1;
-            d.preview = null;
-            d.applyError = (rec && rec.error) ||
-              (rec && rec.status === "superseded" ? "Model change was superseded." : "Model change failed.");
+          if (!ans || ans.retry || ans.code === "unreachable") {
+            markUncertain("models.apply", applyArgs, false, confirmation, ans && ans.request_id,
+              str(ans && ans.message) || "Apply status uncertain — reconcile before retrying.");
             return;
           }
-          d.model = undefined;
-          d.effort = undefined;
-          d.preview = null;
-          d.applyError = "";
-          if (rec.status === "applied") {
-            appliedCount += 1;
-          } else {
-            queuedCount += 1;
+          setWorkerErr(str(ans.message) || "Apply failed", "error");
+          return;
+        }
+        var receipt = extractWorkerModelReceipt(ans, wid);
+        if (!validWorkerModelReceipt(receipt, confirmation, wid)) {
+          markUncertain("models.apply", applyArgs, false, confirmation, ans.request_id,
+            "Unverified receipt — reconcile before retrying.");
+          return;
+        }
+        var finalizeReceipt = function (rec) {
+          if (!validWorkerModelReceipt(rec, confirmation, wid)) {
+            markUncertain("models.apply", applyArgs, false, confirmation, ans.request_id,
+              "Unverified receipt — reconcile before retrying.");
+            return;
           }
+          if (rec.status === "failed" || rec.status === "superseded") {
+            setWorkerErr(rec.error || (rec.status === "superseded" ? "Model change was superseded." : "Model change failed."), "error");
+            return;
+          }
+          clearWorkerModelDrafts(st, wid, rowIds);
+          if (rec.status === "applied") appliedCount += 1;
+          else queuedCount += 1;
         };
-        if (receipt && (receipt.status === "queued" || receipt.status === "applying") &&
-            receipt.id && actionAvailable("models.result")) {
-          return Promise.resolve(Portal.act("models.result", { confirmation: receipt.id })).then(function (resAns) {
-            var tracked = extractWorkerModelReceipt(resAns, r.workerId);
+        if ((receipt.status === "queued" || receipt.status === "applying") && actionAvailable("models.result")) {
+          return boundedModelResultCheck(confirmation, wid).then(function (tracked) {
+            if (ui.settingsState !== st) return;
             finalizeReceipt(tracked || receipt);
-          }, function () {
-            finalizeReceipt(receipt);
           });
         }
         finalizeReceipt(receipt);
-      }));
-    });
-    Promise.all(tasks).then(function () {
+      }, function (err) {
+        if (ui.settingsState !== st) return;
+        markUncertain("models.apply", applyArgs, false, confirmation, null,
+          str(err && err.message) || "Apply status uncertain — reconcile before retrying.");
+      });
+    };
+
+    var runWorkerPool = function () {
+      if (!frozenWorkerPlans.length) return Promise.resolve();
+      return new Promise(function (resolve) {
+        var idx = 0;
+        var active = 0;
+        var step = function () {
+          if (ui.settingsState !== st) { resolve(); return; }
+          if (idx >= frozenWorkerPlans.length && active === 0) { resolve(); return; }
+          while (active < SETTINGS_APPLY_CONCURRENCY && idx < frozenWorkerPlans.length) {
+            var plan = frozenWorkerPlans[idx++];
+            active += 1;
+            runOneWorkerApply(plan).then(function () {
+              active -= 1;
+              if (ui.settingsState === st) {
+                st.applyProgress.done += 1;
+                renderSettingsGrid();
+              }
+              step();
+            });
+          }
+        };
+        step();
+      });
+    };
+
+    Promise.all([runRoleStep(), runWorkerPool()]).then(function () {
       if (ui.settingsState !== st) return;
       st.applying = false;
-      st.confirmRestart = false;
-      if (failures === 0) {
+      st.applyProgress = { done: 0, total: 0 };
+      st.confirmRestart = null;
+
+      var postGroups = buildLiveSettingsSnapshot();
+      syncSettingsDrift(postGroups, st);
+      var postAnalysis = analyzeSettingsTargets(postGroups, st);
+
+      if (failures === 0 && postAnalysis.dirtyRowCount === 0) {
         closeSettingsGrid();
         var summaryParts = [];
         if (appliedCount > 0) summaryParts.push(plural(appliedCount, "change applied", "changes applied"));
         if (queuedCount > 0) summaryParts.push(plural(queuedCount, "change queued", "changes queued"));
         showPortalToast(summaryParts.length ? summaryParts.join(", ") : "No changes applied");
         render();
-      } else {
-        var extraParts = [];
-        if (appliedCount > 0) extraParts.push(appliedCount + " applied");
-        if (queuedCount > 0) extraParts.push(queuedCount + " queued");
+        return;
+      }
+
+      var doneParts = [];
+      if (appliedCount > 0) doneParts.push(appliedCount + " applied");
+      if (queuedCount > 0) doneParts.push(queuedCount + " queued");
+      if (failures > 0) {
         var needsRePreview = false;
         st.drafts.forEach(function (d) {
           if (rowHasModelEdit(d) && !d.preview) needsRePreview = true;
         });
-        if (needsRePreview) {
+        if (needsRePreview && uncertainFailures < failures) {
           st.driftDetected = true;
           st.driftReason = "Refresh preview before retrying outstanding model changes.";
         }
-        st.applyError = failures + " failed" + (extraParts.length ? " (" + extraParts.join(", ") + ")" : "") +
-          " — only outstanding targets remain staged for retry.";
-        renderSettingsGrid();
+        st.applyError = failures + " failed" + (doneParts.length ? " (" + doneParts.join(", ") + ")" : "") +
+          (uncertainFailures > 0 ? " (" + uncertainFailures + " uncertain — reconcile)" : "") +
+          " — only outstanding targets remain staged.";
+      } else {
+        // Partial apply succeeded cleanly while checking/skipped/conflicted rows remain staged!
+        var waitingParts = [];
+        if (postAnalysis.checkingWorkerPlans.length) waitingParts.push(postAnalysis.checkingWorkerPlans.length + " checking");
+        if (postAnalysis.issues.length) waitingParts.push(postAnalysis.issues.length + " skipped/needs attention");
+        st.lastApplySummary = (doneParts.length ? doneParts.join(", ") : "Changes submitted") +
+          (waitingParts.length ? " · " + waitingParts.join(", ") + " preserved." : ".");
       }
+      renderSettingsGrid();
     });
+  }
+
+  function settingsActiveFocusKey() {
+    var active = doc && doc.activeElement;
+    if (!active || !settingsGridEl) return null;
+    // Walk keyed entries to see if activeElement is one of the Settings Grid buttons.
+    var found = null;
+    keyed.forEach(function (node, k) {
+      if (found) return;
+      if (node === active && k.indexOf("settings:") === 0) found = k;
+    });
+    return found;
   }
 
   function renderSettingsGrid() {
@@ -11709,8 +13574,17 @@
       settingsShadeEl.hidden = true;
       return;
     }
+    if (reconcileUncertainBatchFromStream(st)) return;
+    var restoreKey = !ui.settingsPopover ? settingsActiveFocusKey() : null;
     var groups = buildLiveSettingsSnapshot();
     syncSettingsDrift(groups, st);
+    var analysis = analyzeSettingsTargets(groups, st);
+    if (st.confirmRestart && analysis.readyRestartPlans.length > 0 && st.confirmRestart !== settingsConfirmSignature(analysis)) {
+      st.confirmRestart = null;
+    } else if (st.confirmRestart && analysis.readyRestartPlans.length === 0) {
+      st.confirmRestart = null;
+    }
+
     settingsShadeEl.hidden = false;
     settingsGridEl.textContent = "";
 
@@ -11721,24 +13595,116 @@
     bar.appendChild(el("div", "grow"));
     var closeBtn = el("button", "icon-btn", "✕");
     closeBtn.type = "button";
+    closeBtn.disabled = Boolean(st.applying);
     closeBtn.setAttribute("aria-label", "Close settings");
     keep(closeBtn, "settings:close");
     closeBtn.addEventListener("click", requestCloseSettingsGrid);
     bar.appendChild(closeBtn);
     settingsGridEl.appendChild(bar);
 
+    var showDriftBanner = Boolean(
+      st.driftDetected ||
+      analysis.driftedWorkerPlans.length > 0 ||
+      analysis.skippedRoleRows.length > 0 ||
+      (!actionAvailable("models.batch_apply") && analysis.failedWorkerPlans.length > 0)
+    );
     var driftEl = el("div", "settings-drift");
     driftEl.id = "settings-drift";
-    driftEl.hidden = !st.driftDetected;
-    if (st.driftDetected) {
-      driftEl.appendChild(el("span", null, st.driftReason || "Live options changed — refresh preview before applying."));
+    driftEl.hidden = !showDriftBanner;
+    if (showDriftBanner) {
+      var driftCount = analysis.driftedWorkerPlans.length + analysis.skippedRoleRows.length;
+      var driftMsg = driftCount > 0 && analysis.readyTargetCount > 0
+        ? plural(driftCount, "target changed", "targets changed") + " — refresh changed previews, or apply " + analysis.readyTargetCount + " ready now."
+        : (st.driftReason || "Live options changed — refresh preview before applying.");
+      driftEl.appendChild(el("span", null, driftMsg));
       var refBtn = el("button", "pill-btn", "Refresh preview");
       refBtn.type = "button";
+      refBtn.disabled = st.applying;
       keep(refBtn, "settings:refresh-preview");
       refBtn.addEventListener("click", function () { refreshSettingsPreviews(true); });
       driftEl.appendChild(refBtn);
     }
     settingsGridEl.appendChild(driftEl);
+
+    // Persistent durable batch progress bar (survives closing/reopening Settings and full reload).
+    var batches = allSettingsBatches();
+    var uncertainBatch = ui.settingsBatchUncertain;
+    var activeSub = ui.settingsActiveSubmission;
+    var showActiveSub = Boolean(activeSub && !batches.some(function (b) { return b.operation_id === activeSub.operationId; }));
+    var showBatchBar = Boolean(uncertainBatch || showActiveSub || batches.length > 0);
+    var batchEl = el("div", "settings-batch-bar" + (uncertainBatch ? " is-warn" : ""));
+    batchEl.id = "settings-batch-bar";
+    batchEl.hidden = !showBatchBar;
+    keep(batchEl, "settings:batch-bar");
+    if (showBatchBar) {
+      if (showActiveSub) {
+        var sHead = el("div", "settings-batch-head");
+        sHead.appendChild(el("span", "grow", "Submitting settings batch (" + activeSub.total + ")…"));
+        batchEl.appendChild(sHead);
+      }
+      if (uncertainBatch) {
+        var uHead = el("div", "settings-batch-head");
+        uHead.appendChild(el("span", "grow", "Submission uncertain (" + uncertainBatch.operationId + "): " + (uncertainBatch.error || "check status before retrying.")));
+        var recBatchBtn = el("button", "pill-btn", "Reconcile batch");
+        recBatchBtn.type = "button";
+        recBatchBtn.disabled = st.applying;
+        keep(recBatchBtn, "settings:reconcile-batch");
+        recBatchBtn.addEventListener("click", reconcileUncertainSettingsBatch);
+        uHead.appendChild(recBatchBtn);
+        batchEl.appendChild(uHead);
+      }
+      if (batches.length > 0) {
+        var latest = batches[0];
+        var bHead = el("div", "settings-batch-head");
+        bHead.appendChild(el("span", "grow", formatSettingsBatchSummary(latest)));
+        if (actionAvailable("models.batch_status")) {
+          var checkBtn = el("button", "pill-btn", "Check status");
+          checkBtn.type = "button";
+          checkBtn.disabled = st.applying;
+          keep(checkBtn, "settings:batch-check");
+          var latestOpId = latest.operation_id;
+          checkBtn.addEventListener("click", function () { refreshSettingsBatchStatus(latestOpId); });
+          bHead.appendChild(checkBtn);
+        }
+        var bDetBtn = el("button", "pill-btn", ui.settingsBatchExpanded ? "Hide batch" : "Details");
+        bDetBtn.type = "button";
+        bDetBtn.setAttribute("aria-expanded", ui.settingsBatchExpanded ? "true" : "false");
+        keep(bDetBtn, "settings:batch-details");
+        bDetBtn.addEventListener("click", function () {
+          ui.settingsBatchExpanded = !ui.settingsBatchExpanded;
+          renderSettingsGrid();
+          focusKey("settings:batch-details");
+        });
+        bHead.appendChild(bDetBtn);
+        if (latest.status !== "active" && latest.status !== "queued" && latest.status !== "running") {
+          var dismissBtn = el("button", "pill-btn", "Dismiss");
+          dismissBtn.type = "button";
+          keep(dismissBtn, "settings:batch-dismiss");
+          var dismissOpId = latest.operation_id;
+          dismissBtn.addEventListener("click", function () {
+            ui.settingsBatchDismissed.add(dismissOpId);
+            renderSettingsGrid();
+          });
+          bHead.appendChild(dismissBtn);
+        }
+        batchEl.appendChild(bHead);
+        if (ui.settingsBatchExpanded) {
+          var bList = el("ul", "settings-batch-list");
+          list(latest.items).forEach(function (it) {
+            var label = it.kind === "role" ? ("Room " + str(it.room_id)) : str(it.worker_id || it.item_key);
+            var stLabel = (str(it.status) === "waiting_busy" || (str(it.status) === "queued" && str(it.worker_state) === "busy"))
+              ? "waiting (busy)"
+              : str(it.status) === "uncertain"
+                ? "uncertain (check before retrying)"
+                : str(it.status);
+            var line = label + " — " + stLabel + (it.target_model ? " (" + it.target_model + ")" : "") + (it.error ? ": " + it.error : "");
+            bList.appendChild(el("li", null, line));
+          });
+          batchEl.appendChild(bList);
+        }
+      }
+    }
+    settingsGridEl.appendChild(batchEl);
 
     var scrollWrap = el("div", "settings-scroll");
     var table = el("table", "settings-table");
@@ -11752,20 +13718,27 @@
 
     var tbody = el("tbody");
     tbody.id = "settings-rows";
-    var changedCount = 0;
-    var restartCount = 0;
     groups.forEach(function (group) {
-      var groupDirtyCount = 0;
+      var groupDirtyRows = 0;
       var managedCount = 0;
       var externalCount = 0;
+      var groupWorkerSet = new Set();
+      var groupReadyWorkers = 0;
+      var groupCheckingWorkers = 0;
+      var groupIssueWorkers = 0;
       group.rows.forEach(function (r) {
         if (r.isExternal) externalCount += 1;
         else managedCount += 1;
         var d = st.drafts.get(r.rowId);
-        if (rowIsDirty(d)) {
-          groupDirtyCount += 1;
-          changedCount += 1;
-          if (d && d.preview && d.preview.requiresRestart) restartCount += 1;
+        if (rowIsDirty(d)) groupDirtyRows += 1;
+        if (!r.isExternal && r.workerId && !groupWorkerSet.has(r.workerId)) {
+          var wp = analysis.workerPlanById.get(r.workerId);
+          if (wp) {
+            groupWorkerSet.add(r.workerId);
+            if (wp.status === "ready") groupReadyWorkers += 1;
+            else if (wp.status === "checking" || wp.status === "needs_preview") groupCheckingWorkers += 1;
+            else groupIssueWorkers += 1;
+          }
         }
       });
       var isFolded = st.folded.has(group.harness);
@@ -11852,17 +13825,44 @@
       }
       gTr.appendChild(tdGEffort);
 
-      var gStatusText = groupDirtyCount
-        ? groupDirtyCount + " edited"
-        : [managedCount ? managedCount + " managed" : "", externalCount ? externalCount + " external" : ""].filter(Boolean).join(" · ");
-      gTr.appendChild(el("td", "settings-status" + (groupDirtyCount ? " is-changed" : ""), gStatusText));
+      var gStatusText;
+      if (groupDirtyRows > 0) {
+        var gParts = [];
+        if (groupWorkerSet.size > 0 && groupWorkerSet.size !== groupDirtyRows) {
+          gParts.push(groupDirtyRows + " rows (" + groupWorkerSet.size + " workers)");
+        } else {
+          gParts.push(groupDirtyRows + " edited");
+        }
+        if (groupReadyWorkers > 0) gParts.push(groupReadyWorkers + " ready");
+        if (groupCheckingWorkers > 0) gParts.push(groupCheckingWorkers + " checking");
+        if (groupIssueWorkers > 0) gParts.push(groupIssueWorkers + " skipped");
+        gStatusText = gParts.join(" · ");
+      } else {
+        gStatusText = [managedCount ? managedCount + " managed" : "", externalCount ? externalCount + " external" : ""].filter(Boolean).join(" · ");
+      }
+      gTr.appendChild(el("td", "settings-status" + (groupIssueWorkers ? " is-error" : groupDirtyRows ? " is-changed" : ""), gStatusText));
       tbody.appendChild(gTr);
 
       if (!isFolded) {
         group.rows.forEach(function (r) {
           var d = st.drafts.get(r.rowId);
+          var wp = !r.isExternal && r.workerId ? analysis.workerPlanById.get(r.workerId) || null : null;
+          var sharedCount = !r.isExternal && r.workerId ? (analysis.workerRowsAll.get(r.workerId)?.length || 1) : 1;
           var tr = el("tr");
-          tr.appendChild(el("td", null, r.roomName));
+          var tdRoom = el("td");
+          tdRoom.appendChild(el("span", null, r.roomName));
+          if (sharedCount > 1) {
+            var sTag = el("span", "settings-shared-tag", "Shared · " + sharedCount);
+            sTag.title = r.isForeignShared && r.hostedByRoomName
+              ? ("Hosted in " + r.hostedByRoomName + " — shared session across " + sharedCount + " rooms (model edits apply once to the session; roles stay room-local).")
+              : ("Shared session across " + sharedCount + " rooms (model edits apply once to the session; roles stay room-local).");
+            tdRoom.appendChild(sTag);
+          } else if (r.isForeignShared && r.hostedByRoomName) {
+            var hTag = el("span", "settings-shared-tag", "Hosted in " + r.hostedByRoomName);
+            hTag.title = "Worker hosted in " + r.hostedByRoomName + " (model edits apply to the shared session; roles stay room-local).";
+            tdRoom.appendChild(hTag);
+          }
+          tr.appendChild(tdRoom);
 
           var tdRole = el("td");
           if (r.kind === "room_member") {
@@ -11942,9 +13942,13 @@
           }
           tr.appendChild(tdEff);
 
-          var info = settingsRowImpact(r, d);
+          var info = settingsRowImpact(r, d, wp, sharedCount);
           var hasModelDraft = Boolean(d && rowHasModelEdit(d));
-          var hasErr = Boolean((d && d.applyError) || rCatalogBlocked);
+          var hasErr = Boolean(
+            (d && d.applyError) ||
+            rCatalogBlocked ||
+            (wp && (wp.status === "error" || wp.status === "conflict" || wp.status === "drifted" || wp.status === "replaced" || wp.status === "uncertain"))
+          );
           var rFailDetail = rCatalogBlocked ? catalogFailureDetail(r.modelSnapshot) : "";
           var catalogBlockedText = rCatalogBlocked
             ? (rCatalogMeta && rCatalogMeta.refresh_status === "failed"
@@ -12001,20 +14005,124 @@
     scrollWrap.appendChild(table);
     settingsGridEl.appendChild(scrollWrap);
 
+    // Compact skipped/failed/checking strip (visible even when all harness groups are collapsed).
+    var issueItems = analysis.issues;
+    var checkingItems = analysis.checkingWorkerPlans;
+    var showIssuesStrip = issueItems.length > 0 || checkingItems.length > 0;
+    var issuesEl = el("div", "settings-issues");
+    issuesEl.id = "settings-issues";
+    issuesEl.hidden = !showIssuesStrip;
+    if (showIssuesStrip) {
+      var iHead = el("div", "settings-issues-head");
+      var headParts = [];
+      if (checkingItems.length > 0) headParts.push(checkingItems.length + " checking");
+      if (analysis.failedWorkerPlans.length > 0) headParts.push(analysis.failedWorkerPlans.length + " failed");
+      if (analysis.conflictedWorkerPlans.length > 0) headParts.push(analysis.conflictedWorkerPlans.length + " conflict");
+      if (analysis.uncertainWorkerPlans.length > 0) headParts.push(analysis.uncertainWorkerPlans.length + " uncertain");
+      if (analysis.driftedWorkerPlans.length > 0) headParts.push(analysis.driftedWorkerPlans.length + " changed");
+      if (analysis.blockedWorkerPlans.length > 0) headParts.push(analysis.blockedWorkerPlans.length + " blocked");
+      var inlineNamed = issueItems.slice(0, 2).map(function (it) { return it.label + " (" + it.reason + ")"; });
+      var headText = "Not in ready set: " + headParts.join(" · ") + (inlineNamed.length ? " — " + inlineNamed.join("; ") : "");
+      if (issueItems.length > 2) headText += " (+" + (issueItems.length - 2) + " more)";
+      iHead.appendChild(el("span", "grow", headText));
+      if (analysis.retryableWorkers.length > 0) {
+        var retryBtn = el("button", "pill-btn", "Retry " + analysis.retryableWorkers.length);
+        retryBtn.type = "button";
+        retryBtn.disabled = st.applying;
+        keep(retryBtn, "settings:retry-issues");
+        retryBtn.addEventListener("click", function () {
+          refreshSettingsPreviews(true, analysis.retryableWorkers.map(function (p) { return p.workerId; }));
+        });
+        iHead.appendChild(retryBtn);
+      }
+      if (analysis.uncertainWorkerPlans.length > 0) {
+        var recBtn = el("button", "pill-btn", "Reconcile " + analysis.uncertainWorkerPlans.length);
+        recBtn.type = "button";
+        recBtn.disabled = st.applying;
+        keep(recBtn, "settings:reconcile");
+        recBtn.addEventListener("click", function () {
+          reconcileUncertainSettingsWorkers(analysis.uncertainWorkerPlans.map(function (p) { return p.workerId; }));
+        });
+        iHead.appendChild(recBtn);
+      }
+      if (issueItems.length + checkingItems.length > 2) {
+        var detBtn = el("button", "pill-btn", st.issuesExpanded ? "Hide list" : "Details");
+        detBtn.type = "button";
+        detBtn.setAttribute("aria-expanded", st.issuesExpanded ? "true" : "false");
+        keep(detBtn, "settings:issues-toggle");
+        detBtn.addEventListener("click", function () {
+          st.issuesExpanded = !st.issuesExpanded;
+          renderSettingsGrid();
+          focusKey("settings:issues-toggle");
+        });
+        iHead.appendChild(detBtn);
+      }
+      issuesEl.appendChild(iHead);
+      if (st.issuesExpanded) {
+        var iList = el("ul", "settings-issues-list");
+        issueItems.forEach(function (it) {
+          iList.appendChild(el("li", null, it.label + " — " + it.reason));
+        });
+        checkingItems.forEach(function (it) {
+          iList.appendChild(el("li", null, it.label + " — Checking preview…"));
+        });
+        issuesEl.appendChild(iList);
+      }
+    }
+    settingsGridEl.appendChild(issuesEl);
+
+    var changedCount = analysis.dirtyRowCount;
+    var readyCount = analysis.readyTargetCount;
+    var restartCount = analysis.readyRestartPlans.length;
+    var checkingCount = analysis.checkingWorkerPlans.length;
+    var failedCount = analysis.failedWorkerPlans.length;
+    var otherSkippedCount = analysis.issues.length - failedCount;
+    var totalUnique = analysis.totalUniqueTargets;
+
     var bottom = el("footer", "settings-bottom");
     bottom.id = "settings-bottom";
-    var summaryMsg = st.confirmExit
-      ? "Close again to discard pending changes."
-      : st.applyError
-        ? st.applyError
-        : st.driftDetected
-          ? "Live options changed — refresh preview before applying."
-          : st.confirmRestart
-            ? "Confirm restarting " + plural(restartCount, "session", "sessions") + " (same chat) to apply changes."
-            : changedCount
-              ? changedCount + " changed · " + plural(restartCount, "restart", "restarts") + " · Same chats"
-              : "Group edits affect existing sessions only.";
+    keep(bottom, "settings:bottom");
+    var summaryMsg;
+    if (st.confirmExit) {
+      summaryMsg = "Close again to discard pending changes.";
+    } else if (st.applying) {
+      summaryMsg = "Applying " + st.applyProgress.done + "/" + st.applyProgress.total + "…";
+    } else if (st.applyError) {
+      summaryMsg = st.applyError;
+    } else if (st.confirmRestart) {
+      summaryMsg = "Confirm restarting " + plural(restartCount, "session", "sessions") + " (same chat)" +
+        (analysis.useLiveBatchOnly ? " separately." : " to apply " + readyCount + " ready.");
+    } else if (changedCount > 0) {
+      var parts = [];
+      if (totalUnique !== changedCount && totalUnique > 0) {
+        parts.push(plural(changedCount, "row", "rows") + " (" + plural(totalUnique, "target", "targets") + ")");
+      }
+      if (readyCount > 0) {
+        parts.push(readyCount + " ready" + (analysis.queueableCount > 0 ? " (" + analysis.queueableCount + " on idle)" : ""));
+      } else {
+        parts.push("0 ready");
+      }
+      if (checkingCount > 0) parts.push(checkingCount + " checking");
+      if (failedCount > 0) parts.push(failedCount + " failed");
+      if (otherSkippedCount > 0) parts.push(otherSkippedCount + " skipped");
+      parts.push(restartCount > 0 && analysis.useLiveBatchOnly
+        ? plural(restartCount, "restart (separate consent)", "restarts (separate consent)")
+        : plural(restartCount, "restart", "restarts"));
+      parts.push("Same chats");
+      if (readyCount === 0) {
+        if (checkingCount > 0) parts.push("Waiting for previews");
+        else if (analysis.driftedWorkerPlans.length || analysis.skippedRoleRows.length) parts.push("Refresh preview before applying");
+        else if (analysis.uncertainWorkerPlans.length) parts.push("Reconcile uncertain writes before retrying");
+        else if (failedCount > 0) parts.push("Retry failed previews before applying");
+        else parts.push("Resolve conflicts or blocked targets");
+      }
+      summaryMsg = parts.join(" · ");
+      if (st.lastApplySummary) summaryMsg = st.lastApplySummary + " " + summaryMsg;
+    } else {
+      summaryMsg = st.lastApplySummary || "Group edits affect existing sessions only.";
+    }
     bottom.appendChild(el("small", null, summaryMsg));
+
     var discardBtn = el("button", "pill-btn", changedCount ? "Discard" : "Close");
     discardBtn.type = "button";
     discardBtn.disabled = st.applying;
@@ -12024,21 +14132,60 @@
         closeSettingsGrid();
         return;
       }
+      abortAllSettingsPreviews(st);
       ui.settingsState = initSettingsDraft(buildLiveSettingsSnapshot());
       closeSettingsPopover(false);
       renderSettingsGrid();
     });
-    var applyLabel = st.applying ? "Applying…"
-      : st.confirmRestart ? "Confirm restart & apply"
-      : changedCount ? "Apply to " + changedCount : "Apply";
+
+    var partial = readyCount > 0 && (checkingCount > 0 || analysis.issues.length > 0 || (analysis.useLiveBatchOnly && restartCount > 0));
+    var applyLabel;
+    if (st.applying) {
+      applyLabel = "Applying " + st.applyProgress.done + "/" + st.applyProgress.total + "…";
+    } else if (st.confirmRestart && !analysis.useLiveBatchOnly) {
+      applyLabel = "Confirm restart & apply";
+    } else if (readyCount > 0) {
+      applyLabel = partial ? ("Apply to " + readyCount + " ready") : ("Apply to " + readyCount);
+    } else if (checkingCount > 0) {
+      var checkedDone = Math.max(0, totalUnique - checkingCount);
+      applyLabel = "Checking " + checkedDone + "/" + totalUnique + "…";
+    } else if (totalUnique > 0) {
+      applyLabel = "Apply to " + totalUnique;
+    } else {
+      applyLabel = "Apply";
+    }
+    var batchUncertainActive = Boolean(ui.settingsBatchUncertain);
+    var batchSubmittingActive = Boolean(ui.settingsActiveSubmission);
     var applyBtn = el("button", "pill-btn settings-apply-btn", applyLabel);
     applyBtn.type = "button";
-    applyBtn.disabled = st.applying || st.previewPending || st.driftDetected || changedCount === 0;
+    applyBtn.disabled = st.applying || readyCount === 0 || batchUncertainActive || batchSubmittingActive;
+    if (applyBtn.disabled && (changedCount > 0 || batchUncertainActive || batchSubmittingActive)) {
+      applyBtn.title = batchUncertainActive
+        ? "Reconcile the uncertain batch before applying again."
+        : (batchSubmittingActive ? "A settings batch submission is already in flight." : summaryMsg);
+    }
     keep(applyBtn, "settings:apply");
-    applyBtn.addEventListener("click", applySettingsGrid);
+    applyBtn.addEventListener("click", function () { applySettingsGrid(false); });
     bottom.appendChild(discardBtn);
+    if (analysis.useLiveBatchOnly && restartCount > 0) {
+      var restBtn = el("button", "pill-btn", st.confirmRestart
+        ? ("Confirm restart (" + restartCount + ")")
+        : ("Restart " + restartCount + " separately"));
+      restBtn.type = "button";
+      restBtn.disabled = st.applying || batchUncertainActive || batchSubmittingActive;
+      keep(restBtn, "settings:apply-restarts");
+      restBtn.addEventListener("click", function () { applySettingsGrid(true); });
+      bottom.appendChild(restBtn);
+    }
     bottom.appendChild(applyBtn);
     settingsGridEl.appendChild(bottom);
+
+    if (restoreKey) {
+      var targetNode = keyed.get(restoreKey);
+      if (targetNode && !targetNode.disabled && typeof targetNode.focus === "function") {
+        targetNode.focus({ preventScroll: true });
+      }
+    }
   }
 
   function memberLine(agent) {
@@ -17809,6 +19956,7 @@
     onChange: function (next) {
       data = next;
       ui.loaded = true;
+      reconcileUncertainBatchFromStream(ui.settingsState);
       scheduleRender();
     },
     onStatus: function (status) {

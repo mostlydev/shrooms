@@ -57,7 +57,8 @@ test("orrery manifest validates and declares only what it reads", () => {
   expect(theme.manifest.optional.actions).toEqual([
     "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "keeper.open",
     "keeper.start", "keeper.restart", "keeper.stop", "keeper.remove", "keeper.rename", "map.place_patch", "goal.confirm", "goal.close",
-    "worker.resume", "worker.restart", "worker.set_model", "models.preview", "models.apply", "models.result", "models.refresh", "room.set_roles", "worker.ack_reminder", "room.up", "room.reopen", "room.invite", "room.start", "worker.pause", "worker.stop", "worker.remove", "worker.stop_remove",
+    "worker.resume", "worker.restart", "worker.set_model", "models.preview", "models.apply", "models.result", "models.refresh",
+    "models.batch_preview", "models.batch_apply", "models.batch_status", "room.set_roles", "worker.ack_reminder", "room.up", "room.reopen", "room.invite", "room.start", "worker.pause", "worker.stop", "worker.remove", "worker.stop_remove",
     "room.delete", "room.close", "room.archive", "room.restore", "member.remove", "member.detach", "keeper.unassign", "portal.restart",
     "portal.update.check", "portal.update.build", "portal.update.install", "portal.update.discard"
   ]);
@@ -474,6 +475,9 @@ async function loadTheme(options: {
   folders?: (query: string) => unknown;
   // An older shared client: connect() returns no keeper-thread functions.
   withoutKeeperThreads?: boolean;
+  // Optional real /api/v1/meta action catalogue + /api/v1/actions/* POST handler to exercise real Portal.act + Portal.reserveAction.
+  metaActions?: Array<{ name: string; confirm: boolean }>;
+  onActionPost?: (name: string, body: { request_id: string; args: Record<string, unknown>; confirmed?: boolean }, init: { signal?: AbortSignal }) => Promise<unknown>;
   // Extra or replaced globals of the page, such as its timers.
   globals?: Record<string, unknown>;
 } = {}) {
@@ -492,7 +496,12 @@ async function loadTheme(options: {
     if (reader) reader(chunk); else frames.push(chunk);
     await sleep(20);
   };
-  const fetch = (url: string) => {
+  const fetch = (url: string, init?: { method?: string; body?: string; signal?: AbortSignal }) => {
+    if (url.startsWith("/api/v1/actions/") && init?.method === "POST" && options.onActionPost) {
+      const actionName = decodeURIComponent(url.slice("/api/v1/actions/".length));
+      const parsedBody = JSON.parse(init.body ?? "{}") as { request_id: string; args: Record<string, unknown>; confirmed?: boolean };
+      return options.onActionPost(actionName, parsedBody, { signal: init.signal });
+    }
     if (url === "/api/v1/snapshot") return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(snapshot) });
     if (url.startsWith("/api/v1/events")) {
       return Promise.resolve({ ok: true, status: 200, body: { getReader: () => ({
@@ -511,14 +520,15 @@ async function loadTheme(options: {
       return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ api: 1, messages: [] }) });
     }
     if (url === "/api/v1/meta") {
-      // A catalogue with no actions: tests that act replace act() and actions() themselves.
+      // A catalogue with no actions unless metaActions is supplied (for real Portal.act tests).
+      const offered = options.metaActions ?? [];
       return Promise.resolve({
         ok: true,
         status: 200,
         json: () => Promise.resolve({
           api: 1,
-          catalogue: { actions: [] },
-          theme: { name: "orrery" },
+          catalogue: { actions: offered },
+          theme: { name: "orrery", uses: { data: ["workers", "rooms"], actions: offered.map(a => a.name) } },
           themes: options.metaThemes ?? []
         })
       });
@@ -593,7 +603,10 @@ async function loadTheme(options: {
   const context = vm.createContext(sandbox);
   vm.runInContext(fs.readFileSync(path.resolve("themes/portal.js"), "utf8"), context);
   const portal = (context as unknown as { RoomsPortal: Record<string, unknown> }).RoomsPortal;
-  if (options.act) portal.act = options.act;
+  if (options.act) {
+    portal.act = options.act;
+    delete portal.reserveAction;
+  }
   if (options.actions) portal.actions = options.actions;
   const connect = portal.connect as (handlers: unknown) => Record<string, unknown>;
   portal.connect = (handlers: unknown) => {
@@ -13938,4 +13951,1411 @@ test("a Start captured from an earlier drawing never sends, and Start or Retry s
   expect(requests[1]).toEqual(["room.invite", { room_id: "room-a", harness: "antigravity", restricted: true }, { requestId: "req-1" }]);
   await stale(retry);
   expect(requests).toHaveLength(2);
+});
+
+test("G54 bulk Settings 56-row / 52-edit / 50-worker repro & fix: bounded deduped pool, rapid edits, delayed/hung previews, shared memberships, conflict isolation, room-local roles, partial ready+queueable apply, and keyboard focus", async () => {
+  const base = fixtureSnapshot();
+  const makeBulkModel = (wid: string, harness: string, thread: string, fence: string, digest: string, timing: "next_turn" | "when_idle" = "next_turn") => ({
+    worker_id: wid,
+    configured: thread,
+    configured_effort: null,
+    thread,
+    thread_source: "observed",
+    thread_effort: null,
+    last_turn: null,
+    last_turn_source: null,
+    default_model: `${harness}-m1`,
+    catalog: {
+      version: 1,
+      digest,
+      fetched_at: "2026-12-15T18:00:00.000Z",
+      refresh_status: "fresh",
+      refresh_error: null,
+      refresh_mode: "live",
+      timing,
+      reset_model: true,
+      reset_effort: true,
+      settings: []
+    },
+    choices: [
+      { id: `${harness}-m1`, label: `${harness.toUpperCase()} M1`, resolved_model: `${harness}-m1`, applies_live: true },
+      { id: `${harness}-m2`, label: `${harness.toUpperCase()} M2`, resolved_model: `${harness}-m2`, applies_live: true },
+      { id: `${harness}-m3`, label: `${harness.toUpperCase()} M3`, resolved_model: `${harness}-m3`, applies_live: true }
+    ],
+    catalog_fetched_at: "2026-12-15T18:00:00.000Z",
+    supported: true,
+    unsupported_reason: null,
+    modes: [
+      { mode: "next_turn", applies: "next_turn", label: "Next turn", timing: "Next turn", continuity: "same session", enabled: true, reason: null, requires_confirmation: false, warning: null }
+    ],
+    change: null,
+    fence,
+    revision: 1
+  });
+
+  // Build synthetic 56-row fleet with shared memberships and external sessions:
+  // - 15 Antigravity rows backed by 13 distinct workers (w-agy-1 and w-agy-2 each shared across 2 rooms)
+  // - 19 Claude rows backed by 19 distinct workers (5 busy / when_idle)
+  // - 21 Codex rows: 18 managed workers (6 busy / when_idle) + 3 external rows (untouched)
+  // - 1 Grok row (untouched)
+  const rooms: Array<Record<string, unknown>> = [];
+  const workers: Array<Record<string, unknown>> = [];
+  const palette = [
+    { id: "architect", label: "architect", description: "arch" },
+    { id: "implementer", label: "implementer", description: "impl" }
+  ];
+  const makeRoom = (id: string, name: string, agents: Array<Record<string, unknown>>) => {
+    const members: Record<string, unknown> = {};
+    for (const a of agents) {
+      members[String(a.id)] = {
+        assigned: null,
+        effective: ["architect"],
+        source: "user",
+        inherited: ["architect"],
+        inherited_source: "user",
+        joined_at: "2026-12-15T17:00:00.000Z"
+      };
+    }
+    return {
+      ...base.rooms[0]!,
+      id,
+      name,
+      state: "open",
+      roles: { version: 1, palette, room_defaults: {}, user_defaults: {}, bundled_defaults: {}, members },
+      agents,
+      counts: { agents: agents.length, working: agents.filter(a => a.state === "working").length, held: 0, stale: 0, folder_missing: 0, lost: 0, open_goals: 0, open_blockers: 0 }
+    };
+  };
+
+  // 15 Antigravity rows (13 unique workers; w-agy-1 in agy-room-1 & agy-room-14, w-agy-2 in agy-room-2 & agy-room-15)
+  for (let i = 1; i <= 15; i += 1) {
+    const wid = i === 14 ? "w-agy-1" : i === 15 ? "w-agy-2" : `w-agy-${i}`;
+    const timing = i <= 4 ? "when_idle" : "next_turn";
+    const model = makeBulkModel(wid, "antigravity", "antigravity-m1", `fence-${wid}`, `dig-${wid}`, timing);
+    rooms.push(makeRoom(`room-agy-${i}`, `agy-${i}`, [{
+      id: `antigravity:a${i}`, harness: "antigravity", display_name: `agy-${i}`,
+      state: timing === "when_idle" ? "working" : "idle", hold: null, worker_id: wid, doing: null, since: null, model
+    }]));
+    if (i <= 13) workers.push({ id: wid, harness: "antigravity", room_id: `room-agy-${i}`, agent_id: `antigravity:a${i}`, desired: "running", hold_reason: null, hold: null, remedy: null, generation_state: timing === "when_idle" ? "busy" : "idle", queued_inputs: 0, model });
+  }
+  // 19 Claude rows (19 unique workers)
+  for (let i = 1; i <= 19; i += 1) {
+    const wid = `w-claude-${i}`;
+    const timing = i <= 5 ? "when_idle" : "next_turn";
+    const model = makeBulkModel(wid, "claude", "claude-m1", `fence-${wid}`, `dig-${wid}`, timing);
+    rooms.push(makeRoom(`room-claude-${i}`, `claude-${i}`, [{
+      id: `claude:c${i}`, harness: "claude", display_name: `claude-${i}`,
+      state: timing === "when_idle" ? "working" : "idle", hold: null, worker_id: wid, doing: null, since: null, model
+    }]));
+    workers.push({ id: wid, harness: "claude", room_id: `room-claude-${i}`, agent_id: `claude:c${i}`, desired: "running", hold_reason: null, hold: null, remedy: null, generation_state: timing === "when_idle" ? "busy" : "idle", queued_inputs: 0, model });
+  }
+  // 21 Codex rows (18 managed + 3 external)
+  for (let i = 1; i <= 21; i += 1) {
+    const isExt = i > 18;
+    const wid = isExt ? null : `w-codex-${i}`;
+    const timing = !isExt && i <= 6 ? "when_idle" : "next_turn";
+    const model = isExt ? { supported: false, unsupported_reason: "External" } : makeBulkModel(wid!, "codex", "codex-m1", `fence-${wid}`, `dig-${wid}`, timing);
+    rooms.push(makeRoom(`room-codex-${i}`, `codex-${i}`, [{
+      id: `codex:x${i}`, harness: "codex", display_name: `codex-${i}`,
+      state: timing === "when_idle" ? "working" : "idle", hold: null, worker_id: wid, doing: null, since: null, model
+    }]));
+    if (!isExt) workers.push({ id: wid, harness: "codex", room_id: `room-codex-${i}`, agent_id: `codex:x${i}`, desired: "running", hold_reason: null, hold: null, remedy: null, generation_state: timing === "when_idle" ? "busy" : "idle", queued_inputs: 0, model });
+  }
+  // 1 Grok row (untouched)
+  const grokModel = makeBulkModel("w-grok-1", "grok", "grok-m1", "fence-w-grok-1", "dig-w-grok-1", "next_turn");
+  rooms.push(makeRoom("room-grok-1", "grok-1", [{
+    id: "grok:g1", harness: "grok", display_name: "grok-1", state: "idle", hold: null, worker_id: "w-grok-1", doing: null, since: null, model: grokModel
+  }]));
+  workers.push({ id: "w-grok-1", harness: "grok", room_id: "room-grok-1", agent_id: "grok:g1", desired: "running", hold_reason: null, hold: null, remedy: null, generation_state: "idle", queued_inputs: 0, model: grokModel });
+
+  let inFlightPreviews = 0;
+  let maxConcurrentPreviews = 0;
+  let inFlightApplies = 0;
+  let maxConcurrentApplies = 0;
+  let abortedSignals = 0;
+  const previewCalls: Array<{ worker: string; model: unknown }> = [];
+  const applyCalls: Array<{ worker: string; confirmation: string; requestId?: string }> = [];
+  const roleCalls: Array<Record<string, unknown>> = [];
+  let releaseHungPreview!: () => void;
+  let failCodex18 = true;
+
+  const t = await loadTheme({
+    width: 1280,
+    snapshot: { ...base, needs: [], rooms, workers, keepers: [] } as unknown as ReturnType<typeof fixtureSnapshot>,
+    actions: () => [
+      { name: "models.preview", confirm: false },
+      { name: "models.apply", confirm: false },
+      { name: "models.result", confirm: false },
+      { name: "room.set_roles", confirm: false }
+    ],
+    act: async (name, rawArgs, opts) => {
+      const args = (rawArgs ?? {}) as Record<string, unknown>;
+      const o = (opts || {}) as { signal?: AbortSignal; requestId?: string };
+      if (o.signal) {
+        o.signal.addEventListener("abort", () => { abortedSignals += 1; });
+      }
+      if (name === "models.preview") {
+        const wid = String((args.scope as { worker: string }).worker);
+        const edit = args.edit as { model?: string; expected?: { worker_id: string } };
+        previewCalls.push({ worker: wid, model: edit.model });
+        inFlightPreviews += 1;
+        maxConcurrentPreviews = Math.max(maxConcurrentPreviews, inFlightPreviews);
+        try {
+          if (wid === "w-claude-19") {
+            // Never resolves on its own until released or aborted!
+            await new Promise<void>((resolve) => {
+              releaseHungPreview = resolve;
+              if (o.signal) o.signal.addEventListener("abort", () => resolve());
+            });
+            if (o.signal?.aborted) return { ok: false, code: "aborted", message: "Request cancelled." };
+          } else {
+            await sleep(4);
+          }
+          if (wid === "w-codex-18" && failCodex18) {
+            return { ok: false, code: "preview_failed", message: "Temporary preview error" };
+          }
+          const busy = wid.endsWith("-1") || wid.endsWith("-2") || wid.endsWith("-3");
+          return {
+            ok: true,
+            result: {
+              confirmation: `conf-${wid}-${String(edit.model)}`,
+              targets: [{ worker: wid, timing: busy ? "when_idle" : "next_turn", reason: null }]
+            }
+          };
+        } finally {
+          inFlightPreviews -= 1;
+        }
+      }
+      if (name === "models.apply") {
+        const wid = String((args.scope as { worker: string }).worker);
+        const confirmation = String(args.confirmation);
+        applyCalls.push({ worker: wid, confirmation, requestId: o.requestId });
+        inFlightApplies += 1;
+        maxConcurrentApplies = Math.max(maxConcurrentApplies, inFlightApplies);
+        try {
+          await sleep(2);
+          return {
+            ok: true,
+            result: {
+              id: confirmation,
+              results: [{ worker: wid, id: confirmation, status: wid.endsWith("-1") ? "queued" : "applied" }]
+            }
+          };
+        } finally {
+          inFlightApplies -= 1;
+        }
+      }
+      if (name === "models.result") {
+        const confirmation = String(args.confirmation);
+        const wid = confirmation.replace(/^conf-/, "").replace(/-[^-]+$/, "");
+        return { ok: true, result: { id: confirmation, results: [{ worker: wid, id: confirmation, status: "queued" }] } };
+      }
+      if (name === "room.set_roles") {
+        roleCalls.push(args);
+        return { ok: true, result: { updated: true } };
+      }
+      return { ok: true, result: {} };
+    }
+  });
+
+  // Open Settings and fold all 4 groups just like the screenshot.
+  await t.click(t.byKey("settings-gear")!);
+  for (const h of ["antigravity", "claude", "codex", "grok"]) {
+    await t.click(t.byKey(`settings:fold:${h}`)!);
+  }
+
+  // Rapidly stage Antigravity (15 rows -> 13 unique workers), Claude (19), Codex (18 managed of 21).
+  await t.click(t.byKey("settings:cell:antigravity:group:model")!);
+  await t.click(t.byKey("settings-pop:model:antigravity-m2")!);
+  await t.click(t.byKey("settings:cell:claude:group:model")!);
+  await t.click(t.byKey("settings-pop:model:claude-m2")!);
+  await t.click(t.byKey("settings:cell:codex:group:model")!);
+  await t.click(t.byKey("settings-pop:model:codex-m2")!);
+
+  const waitUntil = async (predicate: () => boolean, label: string, timeoutMs = 5000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${label}`);
+      await sleep(15);
+    }
+  };
+
+  // Wait for fast previews to settle while w-claude-19 stays hung and w-codex-18 errored.
+  await waitUntil(
+    () => previewCalls.length === 50 && (t.byKey("settings:bottom")?.textContent ?? "").includes("48 ready"),
+    "48 ready previews"
+  );
+  await sleep(25);
+
+  // 1. Concurrency strictly bounded (<= 6) and deduplicated to 50 unique workers (NOT 101 calls, NOT 52 duplicate calls!).
+  expect(maxConcurrentPreviews).toBeLessThanOrEqual(6);
+  expect(previewCalls).toHaveLength(50);
+  expect(previewCalls.filter(c => c.worker === "w-agy-1")).toHaveLength(1);
+  expect(previewCalls.filter(c => c.worker === "w-agy-2")).toHaveLength(1);
+
+  // 2. Footer & collapsed groups show progress/counts (48 ready, 1 checking, 1 failed) and Apply to 48 ready IS ENABLED!
+  const bottomText = t.byKey("settings:bottom")!.textContent;
+  expect(bottomText).toContain("48 ready");
+  expect(bottomText).toContain("1 checking");
+  expect(bottomText).toContain("1 failed");
+  const applyBtn = t.byKey("settings:apply")!;
+  expect(applyBtn.disabled).toBe(false);
+  expect(applyBtn.textContent).toContain("48");
+
+  // 3. Also test conflicting edits on shared worker w-agy-1 (room agy-14 changed to m3 while agy-1 has m2):
+  //    ONLY w-agy-1 becomes conflicted; remaining 47 stay ready! Also stage independent room-local role on agy-1.
+  await t.click(t.byKey("settings:fold:antigravity")!); // expand
+  await t.click(t.byKey("settings:cell:room:room-agy-14:agent:antigravity:a14:model")!);
+  await t.click(t.byKey("settings-pop:model:antigravity-m3")!);
+  await t.click(t.byKey("settings:cell:room:room-agy-1:agent:antigravity:a1:roles")!);
+  await t.click(t.byKey("settings-pop:role:implementer")!);
+  await t.click(t.byKey("settings-pop:done")!);
+  await sleep(30);
+  expect(t.byKey("settings:apply")!.disabled).toBe(false);
+  expect(t.byKey("settings:bottom")!.textContent).toContain("48");
+
+  // 4. One-click Apply applies ONLY the 47 ready model workers (deduped, bounded <= 6) + 1 room-local role,
+  //    preserving drafts for w-claude-19 (checking), w-codex-18 (failed), and w-agy-1 (conflicted)!
+  await t.click(t.byKey("settings:apply")!);
+  await waitUntil(
+    () => !(t.byKey("settings:apply")?.textContent ?? "").startsWith("Applying") && applyCalls.length >= 47 && roleCalls.length >= 1,
+    "47 ready model applies + 1 role apply"
+  );
+  await sleep(25);
+  expect(maxConcurrentApplies).toBeLessThanOrEqual(6);
+  expect(applyCalls).toHaveLength(47);
+  expect(new Set(applyCalls.map(c => c.worker)).size).toBe(47);
+  expect(applyCalls.some(c => c.worker === "w-agy-1")).toBe(false);
+  expect(applyCalls.some(c => c.worker === "w-claude-19")).toBe(false);
+  expect(applyCalls.some(c => c.worker === "w-codex-18")).toBe(false);
+  expect(applyCalls.filter(c => c.worker === "w-agy-2")).toHaveLength(1);
+  expect(roleCalls).toHaveLength(1);
+  // Settings stays open because 3 workers still need attention/waiting!
+  const shade = findAll(t.roots(), hasClass("settings-shade"))[0]!;
+  expect(shade.hidden).toBe(false);
+
+  // 5. Fix w-codex-18 error & retry ONLY failed (does not re-preview anything already applied), release hung w-claude-19,
+  //    resolve w-agy-1 conflict -> Apply remaining 3 cleanly!
+  failCodex18 = false;
+  await t.click(t.byKey("settings:retry-issues")!);
+  releaseHungPreview();
+  await t.click(t.byKey("settings:cell:room:room-agy-14:agent:antigravity:a14:model")!);
+  await t.click(t.byKey("settings-pop:model:antigravity-m2")!);
+  await waitUntil(
+    () => t.byKey("settings:apply")?.disabled === false && (t.byKey("settings:apply")?.textContent ?? "").includes("3"),
+    "remaining 3 previews ready"
+  );
+  expect(t.byKey("settings:apply")!.disabled).toBe(false);
+  expect(t.byKey("settings:apply")!.textContent).toContain("3");
+  await t.click(t.byKey("settings:apply")!);
+  await waitUntil(
+    () => shade.hidden === true && applyCalls.length >= 50,
+    "final 3 applies and modal close"
+  );
+  await sleep(25);
+  expect(applyCalls).toHaveLength(50);
+  expect(new Set(applyCalls.map(c => c.worker)).size).toBe(50);
+  expect(shade.hidden).toBe(true);
+});
+
+test("G54 durable Settings batch: 56->52->50 batch_preview + rapid role/model edits mid-preview + separate restart consent + one-click batch_apply + own-SSE progress (no false drift) + reopen & full reload recovery", async () => {
+  const base = fixtureSnapshot();
+  const mkCatalog = (workerId: string, harness: string, prefix: string, withNonLive = false) => ({
+    worker_id: workerId,
+    fence: `fence-${prefix}`,
+    supported: true,
+    configured: `${harness}-m1`,
+    thread: `${harness}-m1`,
+    thread_source: "observed" as const,
+    default_model: `${harness}-m1`,
+    choices: [
+      { id: `${harness}-m1`, label: `${harness.toUpperCase()} M1`, applies_live: true },
+      { id: `${harness}-m2`, label: `${harness.toUpperCase()} M2`, applies_live: true },
+      { id: `${harness}-m3`, label: `${harness.toUpperCase()} M3`, applies_live: true },
+      ...(withNonLive ? [{ id: `${harness}-restart`, label: `${harness.toUpperCase()} Restart`, applies_live: false }] : [])
+    ],
+    ...(withNonLive ? { modes: [{ mode: "restart_same_session", enabled: true }] } : {}),
+    catalog: {
+      digest: `dig-${prefix}`,
+      timing: "when_idle" as const,
+      refresh_status: "fresh" as const,
+      refresh_mode: "live" as const
+    }
+  });
+
+  const rooms: Record<string, unknown>[] = [];
+  const workers: Record<string, unknown>[] = [];
+  const modelsByWorker = new Map<string, ReturnType<typeof mkCatalog>>();
+
+  for (let i = 1; i <= 15; i += 1) {
+    const wid = i <= 13 ? `w-agy-${i}` : (i === 14 ? "w-agy-1" : "w-agy-2");
+    if (i <= 13) {
+      const m = mkCatalog(wid, "antigravity", wid);
+      modelsByWorker.set(wid, m);
+      workers.push({
+        id: wid, harness: "antigravity", state: i <= 5 ? "busy" : "idle",
+        cwd: `/tmp/agy-${i}`, model_revision: 1, model: m
+      });
+    }
+    rooms.push({
+      id: `room-agy-${i}`, name: `agy-room-${i}`, path: `/tmp/agy-${i}`, state: "idle",
+      agents: [{ id: `antigravity:a${i}`, harness: "antigravity", state: i <= 5 ? "working" : "idle", worker_id: wid, model: modelsByWorker.get(wid) }],
+      roles: {
+        version: 1,
+        palette: [{ id: "implementer", label: "Implementer", description: "" }, { id: "reviewer", label: "Reviewer", description: "" }],
+        room_defaults: {}, user_defaults: {}, bundled_defaults: {},
+        members: { [`antigravity:a${i}`]: { assigned: null, effective: [], source: "none", inherited: [], inherited_source: "none", joined_at: "2026-12-15T10:00:00Z" } }
+      }
+    });
+  }
+  for (let i = 1; i <= 19; i += 1) {
+    const wid = `w-claude-${i}`;
+    const m = mkCatalog(wid, "claude", wid, i === 19);
+    modelsByWorker.set(wid, m);
+    workers.push({
+      id: wid, harness: "claude", state: i <= 6 ? "busy" : "idle",
+      cwd: `/tmp/claude-${i}`, model_revision: 1, model: m
+    });
+    rooms.push({
+      id: `room-claude-${i}`, name: `claude-room-${i}`, path: `/tmp/claude-${i}`, state: "idle",
+      agents: [{ id: `claude:c${i}`, harness: "claude", state: i <= 6 ? "working" : "idle", worker_id: wid, model: m }],
+      roles: {
+        version: 1, palette: [], room_defaults: {}, user_defaults: {}, bundled_defaults: {},
+        members: { [`claude:c${i}`]: { assigned: null, effective: [], source: "none", inherited: [], inherited_source: "none", joined_at: "2026-12-15T10:00:00Z" } }
+      }
+    });
+  }
+  for (let i = 1; i <= 21; i += 1) {
+    const isExt = i > 18;
+    const wid = isExt ? undefined : `w-codex-${i}`;
+    const m = wid ? mkCatalog(wid, "codex", wid) : { supported: false, unsupported_reason: "External" };
+    if (wid) {
+      workers.push({
+        id: wid, harness: "codex", state: i <= 4 ? "busy" : "idle",
+        cwd: `/tmp/codex-${i}`, model_revision: 1, model: m
+      });
+    }
+    rooms.push({
+      id: `room-codex-${i}`, name: `codex-room-${i}`, path: `/tmp/codex-${i}`, state: "idle",
+      agents: [{ id: `codex:x${i}`, harness: "codex", state: "idle", ...(wid ? { worker_id: wid } : {}), model: m }],
+      roles: {
+        version: 1, palette: [], room_defaults: {}, user_defaults: {}, bundled_defaults: {},
+        members: { [`codex:x${i}`]: { assigned: null, effective: [], source: "none", inherited: [], inherited_source: "none", joined_at: "2026-12-15T10:00:00Z" } }
+      }
+    });
+  }
+  const grokM = mkCatalog("w-grok-1", "grok", "w-grok-1");
+  workers.push({ id: "w-grok-1", harness: "grok", state: "idle", cwd: "/tmp/grok-1", model_revision: 1, model: grokM });
+  rooms.push({
+    id: "room-grok-1", name: "grok-room-1", path: "/tmp/grok-1", state: "idle",
+    agents: [{ id: "grok:g1", harness: "grok", state: "idle", worker_id: "w-grok-1", model: grokM }],
+    roles: {
+      version: 1, palette: [], room_defaults: {}, user_defaults: {}, bundled_defaults: {},
+      members: { "grok:g1": { assigned: null, effective: [], source: "none", inherited: [], inherited_source: "none", joined_at: "2026-12-15T10:00:00Z" } }
+    }
+  });
+
+  const batchPreviewCalls: Array<{ items: Array<{ worker_id: string; edit: Record<string, unknown> }>; signal?: AbortSignal }> = [];
+  const batchApplyCalls: Array<{ args: Record<string, unknown>; requestId?: string }> = [];
+  const batchStatusCalls: string[] = [];
+  const restartCalls: Array<Record<string, unknown>> = [];
+  let releaseFirstPreview!: () => void;
+  let holdFirstPreview = true;
+  let storedBatch: Record<string, unknown> | null = null;
+  const batchActions = () => [
+    { name: "models.batch_preview", confirm: false },
+    { name: "models.batch_apply", confirm: false },
+    { name: "models.batch_status", confirm: false },
+    { name: "worker.set_model", confirm: false },
+    { name: "room.set_roles", confirm: false }
+  ];
+
+  const t = await loadTheme({
+    snapshot: { ...base, rev: 1, needs: [], rooms, keepers: [], workers, sets: [], shared_goals: [], settings_batches: [] } as unknown as ReturnType<typeof fixtureSnapshot>,
+    globals: { AbortController },
+    actions: batchActions,
+    act: async (name, rawArgs, opts) => {
+      const args = (rawArgs ?? {}) as Record<string, unknown>;
+      if (name === "models.batch_preview") {
+        const items = (args.items as Array<{ worker_id: string; edit: Record<string, unknown> }>);
+        const sig = (opts as { signal?: AbortSignal } | undefined)?.signal;
+        batchPreviewCalls.push({ items, signal: sig });
+        if (holdFirstPreview && batchPreviewCalls.length === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirstPreview = resolve;
+            sig?.addEventListener("abort", () => resolve());
+          });
+          if (sig?.aborted) return { ok: false, code: "aborted", message: "Request cancelled." };
+        }
+        return {
+          ok: true,
+          result: {
+            items: items.map((it) => {
+              const targetModel = String(it.edit.model ?? "");
+              if (targetModel.endsWith("-restart")) {
+                return {
+                  worker_id: it.worker_id, status: "blocked", state: "idle", timing: null,
+                  confirmation: null, reason: "Requires a provider change outside the live session",
+                  restart_required: false
+                };
+              }
+              return {
+                worker_id: it.worker_id, status: "ready", state: it.worker_id.endsWith("-1") ? "busy" : "idle",
+                timing: "when_idle", confirmation: `conf-${it.worker_id}-${targetModel}`,
+                reason: null, target_model: targetModel, restart_required: false
+              };
+            })
+          }
+        };
+      }
+      if (name === "models.batch_apply") {
+        const requestId = (opts as { requestId?: string } | undefined)?.requestId;
+        batchApplyCalls.push({ args, requestId });
+        const modelItems = (args.items as Array<{ worker_id: string; confirmation: string; edit: { model?: string } }>).map((it) => ({
+          item_key: `model:${it.worker_id}`, kind: "model", worker_id: it.worker_id, room_id: null,
+          confirmation: it.confirmation, status: "queued",
+          worker_state: it.worker_id.endsWith("-1") ? "busy" : "idle",
+          timing: "when_idle", target_model: it.edit.model ?? null, target_effort: null, error: null,
+          updated_at: "2026-12-15T18:45:00Z"
+        }));
+        const roleItems = ((args.role_batches as Array<{ room_id: string }>) ?? []).map((rb) => ({
+          item_key: `role:${rb.room_id}`, kind: "role", worker_id: null, room_id: rb.room_id,
+          confirmation: null, status: "applied", worker_state: null, timing: null,
+          target_model: null, target_effort: null, error: null, updated_at: "2026-12-15T18:45:00Z"
+        }));
+        const allItems = [...modelItems, ...roleItems];
+        storedBatch = {
+          operation_id: requestId, status: "queued", created_at: "2026-12-15T18:45:00Z", updated_at: "2026-12-15T18:45:00Z",
+          counts: { total: allItems.length, queued: modelItems.length, waiting_busy: 3, applying: 0, applied: roleItems.length, failed: 0, drifted: 0, blocked: 0, conflict: 0, superseded: 0 },
+          items: allItems
+        };
+        return { ok: true, result: storedBatch };
+      }
+      if (name === "models.batch_status") {
+        batchStatusCalls.push(String(args.operation_id));
+        return { ok: true, result: storedBatch };
+      }
+      if (name === "worker.set_model") {
+        restartCalls.push({ args, opts });
+        return { ok: true, result: { status: "queued" } };
+      }
+      return { ok: true, result: {} };
+    }
+  });
+
+  await t.click(t.byKey("settings-gear")!);
+
+  // 1. Trigger first slow batch preview on Antigravity (15 rows = 13 unique workers), then RAPIDLY edit model AND role while preview is in flight!
+  await t.click(t.byKey("settings:cell:antigravity:group:model")!);
+  await t.click(t.byKey("settings-pop:model:antigravity-m2")!);
+  expect(batchPreviewCalls).toHaveLength(1);
+  expect(batchPreviewCalls[0]!.items).toHaveLength(13);
+  const sharedItem = batchPreviewCalls[0]!.items.find((x) => x.worker_id === "w-agy-1");
+  expect((sharedItem?.edit.expected as { contributing_rooms?: string[] })?.contributing_rooms).toEqual(["room-agy-1", "room-agy-14"]);
+
+  // Rapid role edit + superseding group model edit while first preview is still in flight:
+  await t.click(t.byKey("settings:cell:room:room-agy-1:agent:antigravity:a1:roles")!);
+  await t.click(t.byKey("settings-pop:role:implementer")!);
+  await t.click(t.byKey("settings-pop:done")!);
+  holdFirstPreview = false;
+  await t.click(t.byKey("settings:cell:antigravity:group:model")!);
+  await t.click(t.byKey("settings-pop:model:antigravity-m3")!);
+  // Superseded batch preview signal MUST have been aborted!
+  expect(batchPreviewCalls[0]!.signal?.aborted).toBe(true);
+  releaseFirstPreview();
+
+  // Edit Claude group (19) and Codex group (18 managed), plus set w-claude-19 to a non-live restart model!
+  await t.click(t.byKey("settings:cell:claude:group:model")!);
+  await t.click(t.byKey("settings-pop:model:claude-m2")!);
+  await t.click(t.byKey("settings:cell:room:room-claude-19:agent:claude:c19:model")!);
+  await t.click(t.byKey("settings-pop:model:claude-restart")!);
+  await t.click(t.byKey("settings:cell:codex:group:model")!);
+  await t.click(t.byKey("settings-pop:model:codex-m2")!);
+  await sleep(60);
+
+  // 2. Restart target w-claude-19 MUST be excluded from live batch eligible count (49 live models + 1 role = 50) and offered separately!
+  expect(t.byKey("settings:apply")!.textContent).toContain("Apply to 50");
+  expect(t.byKey("settings:apply-restarts")!.textContent).toContain("Restart 1 separately");
+
+  // 3. One-click Apply submits ONE models.batch_apply (49 live workers + 1 role, ZERO restart workers, confirmed_restart_workers: [])
+  //    and returns control immediately! Rapid duplicate click while in flight produces ZERO second call.
+  const p1 = t.click(t.byKey("settings:apply")!);
+  const p2 = t.click(t.byKey("settings:apply")!);
+  await Promise.all([p1, p2]);
+  await sleep(40);
+  expect(batchApplyCalls).toHaveLength(1);
+  const sentArgs = batchApplyCalls[0]!.args;
+  const sentModelItems = sentArgs.items as Array<{ worker_id: string; confirmation: string }>;
+  expect(sentModelItems).toHaveLength(49);
+  expect(sentModelItems.some((x) => x.worker_id === "w-claude-19")).toBe(false);
+  expect(sentArgs.confirmed_restart_workers).toEqual([]);
+  expect((sentArgs.role_batches as Array<{ room_id: string }>).map((r) => r.room_id)).toEqual(["room-agy-1"]);
+  expect(restartCalls).toHaveLength(0);
+  // Staged restart draft on w-claude-19 stays preserved while all 49 live models + 1 role cleared!
+  expect(t.byKey("settings:batch-bar")!.hidden).toBe(false);
+  expect(t.byKey("settings:batch-bar")!.textContent).toContain("49 queued");
+
+  // 4. Own-write SSE transition (worker fence + model_revision bumped with matching model.change.request_id, busy -> idle -> applied)
+  //    projects as live progress and NEVER triggers false Refresh preview drift!
+  const updatedAgy1Worker = {
+    ...(workers[0] as Record<string, unknown>),
+    state: "idle",
+    model_revision: 2,
+    model: {
+      ...(workers[0]!.model as Record<string, unknown>),
+      fence: "fence-w-agy-1-rev2",
+      change: { request_id: "conf-w-agy-1-antigravity-m3", status: "applied", updated_at: "2026-12-15T18:45:05Z" }
+    }
+  };
+  const updatedWorkers = workers.map((w) => w.id === "w-agy-1" ? updatedAgy1Worker : w);
+  await t.pushFrame("worker", updatedAgy1Worker);
+  await t.pushFrame("room", {
+    ...(rooms[0] as Record<string, unknown>),
+    agents: [{ id: "antigravity:a1", harness: "antigravity", state: "idle", worker_id: "w-agy-1", model: updatedAgy1Worker.model }]
+  });
+  await sleep(20);
+  const driftEl = findAll(t.roots(), hasClass("settings-drift"))[0]!;
+  expect(driftEl.hidden).toBe(true);
+  expect(t.byKey("settings:batch-bar")!.textContent).toContain("2 applied"); // 1 role + 1 model applied!
+
+  // 5. Close Settings mid-apply (discarding only remaining restart draft) and REOPEN -> persistent batch progress bar still shown!
+  await t.click(t.byKey("settings:discard")!); // discards w-claude-19 restart draft
+  await t.click(t.byKey("settings:close")!);
+  await t.click(t.byKey("settings-gear")!);
+  expect(t.byKey("settings:batch-bar")!.hidden).toBe(false);
+  await t.click(t.byKey("settings:batch-details")!);
+  await t.click(t.byKey("settings:batch-check")!);
+  await sleep(20);
+  expect(batchStatusCalls).toEqual([batchApplyCalls[0]!.requestId]);
+
+  // 6. Full page reload (fresh loadTheme instance with server snapshot.settings_batches) restores persistent progress!
+  const reloaded = await loadTheme({
+    snapshot: { ...base, rev: 3, needs: [], rooms, keepers: [], workers: updatedWorkers, sets: [], shared_goals: [], settings_batches: [storedBatch] } as unknown as ReturnType<typeof fixtureSnapshot>,
+    globals: { AbortController },
+    actions: batchActions,
+    act: async () => ({ ok: true, result: storedBatch })
+  });
+  await reloaded.click(reloaded.byKey("settings-gear")!);
+  expect(reloaded.byKey("settings:batch-bar")!.hidden).toBe(false);
+  expect(reloaded.byKey("settings:batch-bar")!.textContent).toContain("Applying in background");
+});
+
+test("G54 durable batch adversarial guards: network drop exact-ID reconcile (zero fresh-ID replay), replacement non-rebind, shared-membership dispatch guard, and restart-consent drift invalidation", async () => {
+  const base = fixtureSnapshot();
+  const mkCat = (workerId: string, fence: string, withRestart = false) => ({
+    worker_id: workerId,
+    fence, supported: true, configured: "m1", thread: "m1", thread_source: "observed" as const, default_model: "m1",
+    choices: [
+      { id: "m1", label: "M1", applies_live: true },
+      { id: "m2", label: "M2", applies_live: true },
+      ...(withRestart ? [{ id: "m-rst", label: "M Restart", applies_live: false }] : [])
+    ],
+    ...(withRestart ? { modes: [{ mode: "restart_same_session", enabled: true }] } : {}),
+    catalog: { digest: `dig-${fence}`, timing: "when_idle" as const, refresh_status: "fresh" as const, refresh_mode: "live" as const }
+  });
+  let mA = mkCat("w-a", "f-a");
+  let mB = mkCat("w-b", "f-b");
+  let mR = mkCat("w-r", "f-r", true);
+  let workers = [
+    { id: "w-a", harness: "codex", state: "idle", cwd: "/tmp/a", model: mA },
+    { id: "w-b", harness: "codex", state: "busy", cwd: "/tmp/b", model: mB },
+    { id: "w-r", harness: "codex", state: "idle", cwd: "/tmp/r", model: mR }
+  ];
+  let rooms = [
+    { id: "room-a", name: "Room A", path: "/tmp/a", state: "idle", agents: [{ id: "codex:a", harness: "codex", state: "idle", worker_id: "w-a", model: mA }], roles: { version: 1, palette: [], room_defaults: {}, user_defaults: {}, bundled_defaults: {}, members: {} } },
+    { id: "room-b1", name: "Room B1", path: "/tmp/b", state: "idle", agents: [{ id: "codex:b1", harness: "codex", state: "working", worker_id: "w-b", model: mB }], roles: { version: 1, palette: [], room_defaults: {}, user_defaults: {}, bundled_defaults: {}, members: {} } },
+    { id: "room-b2", name: "Room B2", path: "/tmp/b2", state: "idle", agents: [{ id: "codex:b2", harness: "codex", state: "working", worker_id: "w-b", model: mB }], roles: { version: 1, palette: [], room_defaults: {}, user_defaults: {}, bundled_defaults: {}, members: {} } },
+    { id: "room-r", name: "Room R", path: "/tmp/r", state: "idle", agents: [{ id: "codex:r", harness: "codex", state: "idle", worker_id: "w-r", model: mR }], roles: { version: 1, palette: [], room_defaults: {}, user_defaults: {}, bundled_defaults: {}, members: {} } }
+  ];
+
+  let applyMode: "drop" | "ok" = "drop";
+  let statusMode: "already_saved" | "unknown" = "already_saved";
+  const applyReqs: Array<{ requestId?: string; args: Record<string, unknown> }> = [];
+  const statusReqs: string[] = [];
+  const restartReqs: unknown[] = [];
+
+  const t = await loadTheme({
+    snapshot: { ...base, rev: 1, needs: [], rooms, keepers: [], workers, sets: [], shared_goals: [], settings_batches: [] } as unknown as ReturnType<typeof fixtureSnapshot>,
+    globals: { AbortController },
+    actions: () => [
+      { name: "models.batch_preview", confirm: false },
+      { name: "models.batch_apply", confirm: false },
+      { name: "models.batch_status", confirm: false },
+      { name: "worker.set_model", confirm: false }
+    ],
+    act: async (name, rawArgs, opts) => {
+      const args = (rawArgs ?? {}) as Record<string, unknown>;
+      if (name === "models.batch_preview") {
+        const items = args.items as Array<{ worker_id: string; edit: { model?: string } }>;
+        return {
+          ok: true,
+          result: {
+            items: items.map((it) => it.edit.model === "m-rst"
+              ? { worker_id: it.worker_id, status: "blocked", state: "idle", timing: null, confirmation: null, reason: "Requires a provider change outside the live session", restart_required: false }
+              : { worker_id: it.worker_id, status: "ready", state: "idle", timing: "when_idle", confirmation: `c-${it.worker_id}`, reason: null, restart_required: false })
+          }
+        };
+      }
+      if (name === "models.batch_apply") {
+        const requestId = (opts as { requestId?: string } | undefined)?.requestId;
+        applyReqs.push({ requestId, args });
+        if (applyMode === "drop") {
+          return { ok: false, code: "unreachable", retry: true, request_id: requestId, message: "Network dropped" };
+        }
+        return {
+          ok: true,
+          result: {
+            operation_id: requestId, status: "queued", created_at: "2026-12-15T18:50:00Z", updated_at: "2026-12-15T18:50:00Z",
+            counts: { total: 1, queued: 1, waiting_busy: 0, applying: 0, applied: 0, failed: 0, drifted: 0, blocked: 0, conflict: 0, superseded: 0 },
+            items: (args.items as Array<{ worker_id: string; confirmation: string }>).map((it) => ({
+              item_key: `model:${it.worker_id}`, kind: "model", worker_id: it.worker_id, room_id: null,
+              confirmation: it.confirmation, status: "queued", worker_state: "idle", timing: "when_idle",
+              target_model: "m2", target_effort: null, error: null, updated_at: "2026-12-15T18:50:00Z"
+            }))
+          }
+        };
+      }
+      if (name === "models.batch_status") {
+        const opId = String(args.operation_id);
+        statusReqs.push(opId);
+        if (statusMode === "unknown") {
+          return { ok: false, code: "invalid_input", message: "Unknown operation" };
+        }
+        return {
+          ok: true,
+          result: {
+            operation_id: opId, status: "completed", created_at: "2026-12-15T18:50:00Z", updated_at: "2026-12-15T18:50:02Z",
+            counts: { total: 1, queued: 0, waiting_busy: 0, applying: 0, applied: 1, failed: 0, drifted: 0, blocked: 0, conflict: 0, superseded: 0 },
+            items: [{ item_key: "model:w-a", kind: "model", worker_id: "w-a", room_id: null, confirmation: "c-w-a", status: "applied", worker_state: "idle", timing: "when_idle", target_model: "m2", target_effort: null, error: null, updated_at: "2026-12-15T18:50:02Z" }]
+          }
+        };
+      }
+      if (name === "worker.set_model") {
+        restartReqs.push(args);
+        return { ok: true, result: { status: "queued" } };
+      }
+      return { ok: true, result: {} };
+    }
+  });
+  await t.click(t.byKey("settings-gear")!);
+
+  // 1. Network drop on batch_apply + Reconcile when server ALREADY persisted -> ZERO duplicate batch_apply call!
+  await t.click(t.byKey("settings:cell:room:room-a:agent:codex:a:model")!);
+  await t.click(t.byKey("settings-pop:model:m2")!);
+  await sleep(30);
+  await t.click(t.byKey("settings:apply")!);
+  await sleep(30);
+  expect(applyReqs).toHaveLength(1);
+  const firstOpId = applyReqs[0]!.requestId;
+  expect(firstOpId).toBeTruthy();
+  expect(t.byKey("settings:reconcile-batch")).toBeDefined();
+  await t.click(t.byKey("settings:reconcile-batch")!);
+  await sleep(30);
+  expect(statusReqs).toEqual([firstOpId]);
+  expect(applyReqs).toHaveLength(1); // ZERO duplicate write!
+  expect(t.byKey("settings:reconcile-batch")).toBeUndefined();
+
+  // 2. Network drop + server did NOT persist (status = unknown) -> Reconcile replays with EXACT SAME requestId (never a fresh ID)!
+  await t.click(t.byKey("settings:cell:room:room-a:agent:codex:a:model")!);
+  await t.click(t.byKey("settings-pop:model:m2")!);
+  await sleep(30);
+  applyMode = "drop";
+  statusMode = "unknown";
+  await t.click(t.byKey("settings:apply")!);
+  await sleep(30);
+  expect(applyReqs).toHaveLength(2);
+  const secondOpId = applyReqs[1]!.requestId;
+  applyMode = "ok";
+  await t.click(t.byKey("settings:reconcile-batch")!);
+  await sleep(30);
+  expect(applyReqs).toHaveLength(3);
+  expect(applyReqs[2]!.requestId).toBe(secondOpId); // EXACT SAME operation_id!
+
+  // 3. Replacement worker MUST NEVER rebind on Refresh preview!
+  await t.click(t.byKey("settings:cell:room:room-a:agent:codex:a:model")!);
+  await t.click(t.byKey("settings-pop:model:m2")!);
+  await sleep(30);
+  mA = mkCat("w-a-replaced", "f-a-new");
+  const replacedRoomA = { ...rooms[0]!, agents: [{ id: "codex:a", harness: "codex", state: "idle", worker_id: "w-a-replaced", model: mA }] };
+  await t.pushFrame("worker", { id: "w-a-replaced", harness: "codex", state: "idle", cwd: "/tmp/a", model: mA });
+  await t.pushFrame("room", replacedRoomA);
+  await sleep(20);
+  await t.click(t.byKey("settings:refresh-preview")!);
+  await sleep(30);
+  expect(t.byKey("settings:apply")!.disabled).toBe(true);
+  await t.click(t.byKey("settings:discard")!);
+
+  // 4. Separate restart consent MUST invalidate on fence drift before click 2 -> ZERO worker.set_model!
+  await t.click(t.byKey("settings:cell:room:room-r:agent:codex:r:model")!);
+  await t.click(t.byKey("settings-pop:model:m-rst")!);
+  await sleep(30);
+  await t.click(t.byKey("settings:apply")!); // click 1 arms Confirm restart
+  expect(t.byKey("settings:apply")!.textContent).toContain("Confirm restart");
+  mR = mkCat("w-r", "f-r-drifted", true);
+  const driftedRoomR = { ...rooms[3]!, agents: [{ id: "codex:r", harness: "codex", state: "idle", worker_id: "w-r", model: mR }] };
+  await t.pushFrame("worker", { id: "w-r", harness: "codex", state: "idle", cwd: "/tmp/r", model: mR });
+  await t.pushFrame("room", driftedRoomR);
+  await sleep(20);
+  expect(t.byKey("settings:apply")!.disabled).toBe(true);
+  await t.click(t.byKey("settings:apply")!);
+  await sleep(20);
+  expect(restartReqs).toHaveLength(0);
+});
+
+test("G54 Settings bulk adversarial guards: preview timeout abort + late drop, no auto-add to in-flight Apply, crossed receipt uncertain reconcile, shared-membership dispatch drift, and keyboard focus preservation", async () => {
+  const base = fixtureSnapshot();
+  const mkCat = (workerId: string, fence: string) => ({
+    worker_id: workerId, fence, supported: true, configured: "m1", thread: "m1", thread_source: "observed" as const, default_model: "m1",
+    choices: [{ id: "m1", label: "M1", applies_live: true }, { id: "m2", label: "M2", applies_live: true }],
+    catalog: { digest: `dig-${fence}`, timing: "when_idle" as const, refresh_status: "fresh" as const, refresh_mode: "live" as const }
+  });
+  const m1 = mkCat("w-1", "f-1");
+  const m2 = mkCat("w-2", "f-2");
+  const mS = mkCat("w-s", "f-s");
+  const rooms = [
+    { id: "r1", name: "Room 1", path: "/tmp/r1", state: "idle", agents: [{ id: "codex:c1", harness: "codex", state: "idle", worker_id: "w-1", model: m1 }], roles: { version: 1, palette: [], room_defaults: {}, user_defaults: {}, bundled_defaults: {}, members: {} } },
+    { id: "r2", name: "Room 2", path: "/tmp/r2", state: "idle", agents: [{ id: "codex:c2", harness: "codex", state: "idle", worker_id: "w-2", model: m2 }], roles: { version: 1, palette: [], room_defaults: {}, user_defaults: {}, bundled_defaults: {}, members: {} } },
+    { id: "rs1", name: "Room S1", path: "/tmp/rs1", state: "idle", agents: [{ id: "codex:s1", harness: "codex", state: "idle", worker_id: "w-s", model: mS }], roles: { version: 1, palette: [], room_defaults: {}, user_defaults: {}, bundled_defaults: {}, members: {} } },
+    { id: "rs2", name: "Room S2", path: "/tmp/rs2", state: "idle", agents: [{ id: "codex:s2", harness: "codex", state: "idle", worker_id: "w-s", model: mS }], roles: { version: 1, palette: [], room_defaults: {}, user_defaults: {}, bundled_defaults: {}, members: {} } }
+  ];
+  const workers = [
+    { id: "w-1", harness: "codex", state: "idle", cwd: "/tmp/r1", model: m1 },
+    { id: "w-2", harness: "codex", state: "idle", cwd: "/tmp/r2", model: m2 },
+    { id: "w-s", harness: "codex", state: "idle", cwd: "/tmp/rs1", model: mS }
+  ];
+
+  // 1. Preview timeout (12s) aborts AbortSignal, marks error, drops late response, and preserves keyboard focus across renders.
+  const timers = new Map<number, { fn: () => void; ms: number }>();
+  let nextTimerId = 0;
+  let preview1Signal: AbortSignal | undefined;
+  let resolveHungW1!: () => void;
+  let resolveHungW2!: () => void;
+  let holdW1 = true;
+  let holdW2 = true;
+  let resolveApplyW1!: () => void;
+  let applyW1Crossed = false;
+  const appliedWorkers: string[] = [];
+  const resultChecks: string[] = [];
+
+  const t = await loadTheme({
+    snapshot: { ...base, rev: 1, needs: [], rooms, keepers: [], workers, sets: [], shared_goals: [] } as unknown as ReturnType<typeof fixtureSnapshot>,
+    globals: {
+      AbortController,
+      setTimeout: (fn: () => void, ms: number) => {
+        const id = ++nextTimerId;
+        timers.set(id, { fn, ms });
+        return id;
+      },
+      clearTimeout: (id: number) => { timers.delete(id); }
+    },
+    actions: () => [
+      { name: "models.preview", confirm: false },
+      { name: "models.apply", confirm: false },
+      { name: "models.result", confirm: false }
+    ],
+    act: async (name, rawArgs, opts) => {
+      const args = (rawArgs ?? {}) as Record<string, unknown>;
+      const o = (opts || {}) as { signal?: AbortSignal; requestId?: string };
+      if (name === "models.preview") {
+        const wid = String((args.scope as { worker: string }).worker);
+        if (wid === "w-1" && holdW1) {
+          preview1Signal = o.signal;
+          await new Promise<void>((resolve) => { resolveHungW1 = resolve; });
+          return { ok: true, result: { confirmation: "late-conf-w1", targets: [{ worker: "w-1", reason: null, timing: "when_idle" }] } };
+        }
+        if (wid === "w-2" && holdW2) {
+          await new Promise<void>((resolve) => { resolveHungW2 = resolve; });
+        }
+        return { ok: true, result: { confirmation: `conf-${wid}`, targets: [{ worker: wid, reason: null, timing: "when_idle" }] } };
+      }
+      if (name === "models.apply") {
+        const wid = String((args.scope as { worker: string }).worker);
+        appliedWorkers.push(wid);
+        if (applyW1Crossed) {
+          // Crossed receipt ID must NOT clear draft; must mark uncertain!
+          return { ok: true, result: { id: "wrong-id", results: [{ worker: wid, id: "wrong-id", status: "applied" }] } };
+        }
+        await new Promise<void>((resolve) => { resolveApplyW1 = resolve; });
+        return { ok: true, result: { id: args.confirmation, results: [{ worker: wid, id: args.confirmation, status: "applied" }] } };
+      }
+      if (name === "models.result") {
+        resultChecks.push(String(args.confirmation));
+        return { ok: true, result: { id: args.confirmation, results: [{ worker: "w-1", id: args.confirmation, status: "applied" }] } };
+      }
+      return { ok: true, result: {} };
+    }
+  });
+
+  await t.click(t.byKey("settings-gear")!);
+  await t.click(t.byKey("settings:cell:room:r1:agent:codex:c1:model")!);
+  await t.click(t.byKey("settings-pop:model:m2")!);
+  // Focus fold button before firing preview timeout -> keyboard focus must be preserved across rerender!
+  const foldBtn = t.byKey("settings:fold:codex")!;
+  foldBtn.focus();
+  expect(t.dom.document.activeElement).toBe(foldBtn);
+
+  // Fire the 12000ms preview timeout timer.
+  const previewTimers = [...timers.entries()].filter(([, entry]) => entry.ms === 12000);
+  expect(previewTimers.length).toBeGreaterThanOrEqual(1);
+  for (const [id, entry] of previewTimers) {
+    timers.delete(id);
+    entry.fn();
+  }
+  await sleep(20);
+  expect(preview1Signal?.aborted).toBe(true);
+  expect(t.byKey("settings:bottom")!.textContent).toContain("1 failed");
+  expect(t.dom.document.activeElement).toBe(t.byKey("settings:fold:codex"));
+  // Late reply from timed-out preview MUST be dropped!
+  resolveHungW1();
+  await sleep(20);
+  expect(t.byKey("settings:apply")!.disabled).toBe(true);
+
+  // 2. No automatic addition to in-flight Apply: retry w-1 (fast), stage w-2 (still checking), click Apply ->
+  //    resolve w-2 while w-1 Apply is in flight -> w-2 is NOT applied automatically!
+  holdW1 = false;
+  await t.click(t.byKey("settings:retry-issues")!);
+  await sleep(20);
+  await t.click(t.byKey("settings:cell:room:r2:agent:codex:c2:model")!);
+  await t.click(t.byKey("settings-pop:model:m2")!);
+  await sleep(20);
+  const applyPromise = t.click(t.byKey("settings:apply")!);
+  await sleep(15);
+  // Release w-2 preview while w-1's Apply is still running!
+  resolveHungW2();
+  await sleep(15);
+  resolveApplyW1();
+  await applyPromise;
+  await sleep(30);
+  expect(appliedWorkers).toEqual(["w-1"]); // w-2 was NOT added to the in-flight batch!
+  expect(t.byKey("settings:apply")!.textContent).toContain("Apply to 1"); // w-2 remains staged and ready!
+  await t.click(t.byKey("settings:discard")!);
+
+  // 3. Crossed receipt ID marks w-1 uncertain without clearing draft; Reconcile checks models.result first with ZERO duplicate apply!
+  applyW1Crossed = true;
+  appliedWorkers.length = 0;
+  await t.click(t.byKey("settings:cell:room:r1:agent:codex:c1:model")!);
+  await t.click(t.byKey("settings-pop:model:m2")!);
+  await sleep(20);
+  await t.click(t.byKey("settings:apply")!);
+  await sleep(30);
+  expect(appliedWorkers).toEqual(["w-1"]);
+  expect(t.byKey("settings:reconcile")).toBeDefined();
+  await t.click(t.byKey("settings:reconcile")!);
+  await sleep(30);
+  expect(resultChecks).toEqual(["conf-w-1"]);
+  expect(appliedWorkers).toEqual(["w-1"]); // ZERO fresh-ID replay!
+
+  // 4. Shared-membership dispatch drift: stage shared worker w-s (rs1 + rs2) and w-1; remove rs2's agent via SSE ->
+  //    w-s is isolated as drifted with ZERO models.apply while unaffected w-1 applies cleanly!
+  applyW1Crossed = false;
+  appliedWorkers.length = 0;
+  await t.click(t.byKey("settings:cell:room:rs1:agent:codex:s1:model")!);
+  await t.click(t.byKey("settings-pop:model:m2")!);
+  await t.click(t.byKey("settings:cell:room:r1:agent:codex:c1:model")!);
+  await t.click(t.byKey("settings-pop:model:m2")!);
+  await sleep(30);
+  // Drop rs2's shared membership for w-s (leaving rs1 untouched with same fence!).
+  await t.pushFrame("room", { ...rooms[3]!, agents: [] });
+  await sleep(20);
+  const sharedApplyP = t.click(t.byKey("settings:apply")!);
+  await sleep(15);
+  resolveApplyW1();
+  await sharedApplyP;
+  await sleep(30);
+  expect(appliedWorkers).toEqual(["w-1"]); // w-s skipped because its contributing rs2 membership changed!
+});
+
+test("G54 real unstubbed Portal.act + reserveAction: first Settings Apply reaches server, uncertainty fences second click, never-settling Apply times out & ignores late reply, and SSE proves admission", async () => {
+  const base = fixtureSnapshot();
+  const mkCat = (workerId: string, fence: string) => ({
+    worker_id: workerId, fence, supported: true, configured: "m1", thread: "m1", thread_source: "observed" as const, default_model: "m1",
+    choices: [
+      { id: "m1", label: "M1", applies_live: true },
+      { id: "m2", label: "M2", applies_live: true },
+      { id: "m3", label: "M3", applies_live: true }
+    ],
+    catalog: { digest: `dig-${fence}`, timing: "when_idle" as const, refresh_status: "fresh" as const, refresh_mode: "live" as const }
+  });
+  const m1 = mkCat("w-1", "f-1");
+  const rooms = [
+    {
+      id: "r1", name: "Room 1", path: "/tmp/r1", state: "idle",
+      agents: [{ id: "codex:c1", harness: "codex", state: "idle", worker_id: "w-1", model: m1 }],
+      roles: {
+        version: 1,
+        palette: [{ id: "implementer", label: "Implementer", description: "" }, { id: "reviewer", label: "Reviewer", description: "" }],
+        room_defaults: {}, user_defaults: {}, bundled_defaults: {},
+        members: { "codex:c1": { assigned: null, effective: [], source: "none", inherited: [], inherited_source: "none", joined_at: "2026-12-15T10:00:00Z" } }
+      }
+    }
+  ];
+  const workers = [{ id: "w-1", harness: "codex", state: "idle", cwd: "/tmp/r1", model: m1 }];
+
+  const timers = new Map<number, { fn: () => void; ms: number }>();
+  let nextTimerId = 0;
+  let randByte = 1;
+  const applyPosts: Array<{ request_id: string; args: Record<string, unknown>; signal?: AbortSignal }> = [];
+  const statusPosts: Array<{ operation_id: string }> = [];
+  let applyPostMode: "drop" | "hang" | "ok" = "drop";
+  let statusPostMode: "unknown" | "saved" = "unknown";
+  let resolveHungApply!: (res: unknown) => void;
+
+  const t = await loadTheme({
+    snapshot: { ...base, rev: 1, needs: [], rooms, keepers: [], workers, sets: [], shared_goals: [], settings_batches: [] } as unknown as ReturnType<typeof fixtureSnapshot>,
+    globals: {
+      AbortController,
+      crypto: {
+        getRandomValues: (bytes: Uint8Array) => {
+          for (let i = 0; i < bytes.length; i += 1) bytes[i] = (randByte++ * 17 + i) & 0xff;
+          return bytes;
+        }
+      },
+      setTimeout: (fn: () => void, ms: number) => {
+        const id = ++nextTimerId;
+        timers.set(id, { fn, ms });
+        return id;
+      },
+      clearTimeout: (id: number) => { timers.delete(id); }
+    },
+    metaActions: [
+      { name: "models.batch_preview", confirm: false },
+      { name: "models.batch_apply", confirm: false },
+      { name: "models.batch_status", confirm: false }
+    ],
+    onActionPost: async (name, body, init) => {
+      if (name === "models.batch_preview") {
+        const items = body.args.items as Array<{ worker_id: string }>;
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            ok: true,
+            result: {
+              items: items.map((it) => ({
+                worker_id: it.worker_id, rows: 1, rooms: ["r1"], status: "ready", state: "idle",
+                timing: "when_idle", confirmation: `conf-${it.worker_id}`, reason: null, restart_required: false
+              }))
+            }
+          })
+        };
+      }
+      if (name === "models.batch_apply") {
+        applyPosts.push({ request_id: body.request_id, args: body.args, signal: init.signal });
+        if (applyPostMode === "drop") throw new Error("socket reset");
+        if (applyPostMode === "hang") {
+          return await new Promise((resolve, reject) => {
+            resolveHungApply = resolve;
+            init.signal?.addEventListener("abort", () => {
+              const err = new Error("Aborted");
+              err.name = "AbortError";
+              reject(err);
+            });
+          });
+        }
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            ok: true,
+            result: {
+              operation_id: body.request_id, status: "active", created_at: "2026-12-15T19:00:00Z", updated_at: "2026-12-15T19:00:00Z",
+              counts: { total: 1, queued: 1, waiting_busy: 0, applying: 0, applied: 0, failed: 0, drifted: 0, blocked: 0, conflict: 0, superseded: 0 },
+              items: [{ item_key: "model:w-1", kind: "model", worker_id: "w-1", room_id: null, confirmation: "conf-w-1", status: "queued", worker_state: "idle", timing: "when_idle", target_model: "m2", target_effort: null, error: null, updated_at: "2026-12-15T19:00:00Z" }]
+            }
+          })
+        };
+      }
+      if (name === "models.batch_status") {
+        const opId = String(body.args.operation_id);
+        statusPosts.push({ operation_id: opId });
+        if (statusPostMode === "unknown") {
+          return { ok: false, status: 404, json: async () => ({ ok: false, code: "operation_not_found", message: "Not found" }) };
+        }
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            ok: true,
+            result: {
+              operation_id: opId, status: "complete", created_at: "2026-12-15T19:00:00Z", updated_at: "2026-12-15T19:00:02Z",
+              counts: { total: 1, queued: 0, waiting_busy: 0, applying: 0, applied: 1, failed: 0, drifted: 0, blocked: 0, conflict: 0, superseded: 0 },
+              items: [{ item_key: "model:w-1", kind: "model", worker_id: "w-1", room_id: null, confirmation: "conf-w-1", status: "applied", worker_state: "idle", timing: "when_idle", target_model: "m2", target_effort: null, error: null, updated_at: "2026-12-15T19:00:02Z" }]
+            }
+          })
+        };
+      }
+      throw new Error(`Unexpected action ${name}`);
+    }
+  });
+
+  await t.click(t.byKey("settings-gear")!);
+  await t.click(t.byKey("settings:cell:room:r1:agent:codex:c1:model")!);
+  await t.click(t.byKey("settings-pop:model:m2")!);
+  await sleep(30);
+
+  // 1. First real Settings Apply MUST reach /api/v1/actions/models.batch_apply with a 32-hex reserved ID (NOT retry_expired!).
+  await t.click(t.byKey("settings:apply")!);
+  await sleep(30);
+  expect(applyPosts).toHaveLength(1);
+  const firstOpId = applyPosts[0]!.request_id;
+  expect(firstOpId).toMatch(/^[0-9a-f]{32}$/);
+
+  // 2. While uncertain, Apply MUST be disabled AND clicking it programmatically MUST NOT clear uncertainty or mint a fresh ID!
+  expect(t.byKey("settings:apply")!.disabled).toBe(true);
+  expect(t.byKey("settings:reconcile-batch")).toBeDefined();
+  await t.click(t.byKey("settings:apply")!);
+  await sleep(20);
+  expect(applyPosts).toHaveLength(1);
+  expect(t.byKey("settings:reconcile-batch")).toBeDefined();
+
+  // 3. Reconcile checks batch_status (operation_not_found) and replays the EXACT SAME reserved operation_id via real Portal.act!
+  applyPostMode = "ok";
+  await t.click(t.byKey("settings:reconcile-batch")!);
+  await sleep(30);
+  expect(statusPosts).toEqual([{ operation_id: firstOpId }]);
+  expect(applyPosts).toHaveLength(2);
+  expect(applyPosts[1]!.request_id).toBe(firstOpId);
+  expect(t.byKey("settings:reconcile-batch")).toBeUndefined();
+
+  // 4. Never-settling Apply hits 15s deadline -> while uncertain, user edits model to M3 + role to Reviewer ->
+  //    original M2+Implementer SSE receipt MUST NOT revert newer M3/Reviewer drafts!
+  applyPostMode = "hang";
+  await t.click(t.byKey("settings:cell:room:r1:agent:codex:c1:model")!);
+  await t.click(t.byKey("settings-pop:model:m2")!);
+  await t.click(t.byKey("settings:cell:room:r1:agent:codex:c1:roles")!);
+  await t.click(t.byKey("settings-pop:role:implementer")!);
+  await t.click(t.byKey("settings-pop:done")!);
+  await sleep(30);
+  await t.click(t.byKey("settings:apply")!);
+  await sleep(20);
+  expect(applyPosts).toHaveLength(3);
+  const hungOpId = applyPosts[2]!.request_id;
+  expect(hungOpId).not.toBe(firstOpId);
+  expect(hungOpId).toMatch(/^[0-9a-f]{32}$/);
+  expect(t.byKey("settings:apply")!.textContent).toContain("Applying");
+
+  // Fire the 15000ms Apply deadline timer!
+  const applyTimers = [...timers.entries()].filter(([, entry]) => entry.ms === 15000);
+  expect(applyTimers.length).toBeGreaterThanOrEqual(1);
+  for (const [id, entry] of applyTimers) {
+    timers.delete(id);
+    entry.fn();
+  }
+  await sleep(20);
+  expect(applyPosts[2]!.signal?.aborted).toBe(true);
+  expect(t.byKey("settings:apply")!.disabled).toBe(true);
+  expect(t.byKey("settings:reconcile-batch")).toBeDefined();
+
+  // Stage newer M3 model + newer Reviewer role while original M2+Implementer batch is uncertain!
+  await t.click(t.byKey("settings:cell:room:r1:agent:codex:c1:model")!);
+  await t.click(t.byKey("settings-pop:model:m3")!);
+  await t.click(t.byKey("settings:cell:room:r1:agent:codex:c1:roles")!);
+  await t.click(t.byKey("settings-pop:role:implementer")!); // uncheck implementer
+  await t.click(t.byKey("settings-pop:role:reviewer")!); // check reviewer
+  await t.click(t.byKey("settings-pop:done")!);
+  await sleep(30);
+  expect(t.byKey("settings:cell:room:r1:agent:codex:c1:model")!.textContent).toContain("M3");
+  expect(t.byKey("settings:cell:room:r1:agent:codex:c1:roles")!.textContent).toContain("Reviewer");
+
+  // Original M2+Implementer SSE receipt proves admission -> clears uncertainty, MUST preserve newer M3 & Reviewer drafts!
+  const sseBatch = {
+    operation_id: hungOpId, status: "active", created_at: "2026-12-15T19:01:00Z", updated_at: "2026-12-15T19:01:01Z",
+    counts: { total: 2, queued: 1, waiting_busy: 0, applying: 0, applied: 1, failed: 0, drifted: 0, blocked: 0, conflict: 0, superseded: 0, uncertain: 0 },
+    items: [
+      { item_key: "model:w-1", kind: "model", worker_id: "w-1", room_id: null, confirmation: "conf-w-1", status: "queued", worker_state: "idle", timing: "when_idle", target_model: "m2", target_effort: null, error: null, updated_at: "2026-12-15T19:01:01Z" },
+      { item_key: "role:r1", kind: "role", worker_id: null, room_id: "r1", confirmation: null, status: "applied", worker_state: null, timing: null, target_model: null, target_effort: null, error: null, updated_at: "2026-12-15T19:01:01Z" }
+    ]
+  };
+  await t.pushFrame("settings_batches", [sseBatch]);
+  await sleep(20);
+  expect(t.byKey("settings:reconcile-batch")).toBeUndefined();
+  expect(t.byKey("settings:cell:room:r1:agent:codex:c1:model")!.textContent).toContain("M3");
+  expect(t.byKey("settings:cell:room:r1:agent:codex:c1:roles")!.textContent).toContain("Reviewer");
+  expect(applyPosts).toHaveLength(3);
+
+  // Late hung HTTP response arrives AFTER SSE reconciliation -> ignored cleanly with zero regression!
+  resolveHungApply({ ok: false, status: 500, json: async () => { throw new Error("truncated"); } });
+  await sleep(20);
+  expect(t.byKey("settings:reconcile-batch")).toBeUndefined();
+  expect(t.byKey("settings:cell:room:r1:agent:codex:c1:model")!.textContent).toContain("M3");
+
+  // 5. SSE-first proof BEFORE the 15s deadline aborts the still-pending HTTP waiter immediately and clears Portal.busyReason()!
+  applyPostMode = "hang";
+  timers.clear();
+  await t.click(t.byKey("settings:apply")!); // submits M3 + Reviewer
+  await sleep(20);
+  expect(applyPosts).toHaveLength(4);
+  const sseFirstOpId = applyPosts[3]!.request_id;
+  expect(applyPosts[3]!.signal?.aborted).toBe(false);
+  expect((t.portal.busyReason as () => string)()).toContain("Wait for the current action");
+  const sseFirstBatch = {
+    operation_id: sseFirstOpId, status: "active", created_at: "2026-12-15T19:01:30Z", updated_at: "2026-12-15T19:01:31Z",
+    counts: { total: 2, queued: 1, waiting_busy: 0, applying: 0, applied: 1, failed: 0, drifted: 0, blocked: 0, conflict: 0, superseded: 0, uncertain: 0 },
+    items: [
+      { item_key: "model:w-1", kind: "model", worker_id: "w-1", room_id: null, confirmation: "conf-w-1", status: "queued", worker_state: "idle", timing: "when_idle", target_model: "m3", target_effort: null, error: null, updated_at: "2026-12-15T19:01:31Z" },
+      { item_key: "role:r1", kind: "role", worker_id: null, room_id: "r1", confirmation: null, status: "applied", worker_state: null, timing: null, target_model: null, target_effort: null, error: null, updated_at: "2026-12-15T19:01:31Z" }
+    ]
+  };
+  // Push SSE receipt BEFORE firing the 15s timer!
+  await t.pushFrame("settings_batches", [sseFirstBatch]);
+  await sleep(25);
+  expect(applyPosts[3]!.signal?.aborted).toBe(true);
+  expect((t.portal.busyReason as () => string)()).toBe("");
+  expect(t.byKey("settings:reconcile-batch")).toBeUndefined();
+
+  // 6. Distinct server-reported uncertain role outcome is surfaced clearly in #settings-batch-bar and NEVER auto-replayed!
+  const uncertainRoleBatch = {
+    operation_id: "op-role-uncertain", status: "complete", created_at: "2026-12-15T19:02:00Z", updated_at: "2026-12-15T19:04:01Z",
+    counts: { total: 1, queued: 0, waiting_busy: 0, applying: 0, applied: 0, failed: 0, drifted: 0, blocked: 0, conflict: 0, superseded: 0, uncertain: 1 },
+    items: [{ item_key: "role:r1", kind: "role", worker_id: null, room_id: "r1", confirmation: null, status: "uncertain", worker_state: null, timing: null, target_model: null, target_effort: null, error: "The outcome of this role change is unknown. Check the room's roles before changing them again.", updated_at: "2026-12-15T19:04:01Z" }]
+  };
+  await t.pushFrame("settings_batches", [uncertainRoleBatch]);
+  await sleep(20);
+  expect(t.byKey("settings:batch-bar")!.textContent).toContain("1 uncertain (check before retrying)");
+  expect(applyPosts).toHaveLength(4); // ZERO automatic replay!
+});
+
+test("G54 Settings attributes proven foreign-hosted shared seats inside Settings only while preserving room ownership safety", async () => {
+  const base = fixtureSnapshot();
+  const agyModel = {
+    worker_id: "w-agy-0",
+    supported: true,
+    fence: "a".repeat(24),
+    thread: "m1",
+    thread_source: "observed",
+    configured: "m1",
+    default_model: "m1",
+    choices: [
+      { id: "m1", label: "M1", applies_live: true },
+      { id: "m2", label: "M2", applies_live: true }
+    ],
+    catalog: {
+      version: 1, digest: "cat-agy-0", fetched_at: "2026-12-15T10:00:00Z",
+      refresh_status: "fresh", refresh_error: null, timing: "when_idle"
+    }
+  };
+  const externalModel = { supported: false, unsupported_reason: "External session — manage in its terminal" };
+  const rooms = [
+    {
+      id: "r-owner", name: "owner-room", path: "/tmp/owner", state: "idle",
+      agents: [{ id: "agy:w-agy-0", harness: "antigravity", state: "working", worker_id: "w-agy-0", pairing: "paired", model: agyModel }],
+      roles: {
+        version: 1, palette: [{ id: "implementer", label: "Implementer" }, { id: "reviewer", label: "Reviewer" }],
+        room_defaults: {}, user_defaults: {}, bundled_defaults: {},
+        members: { "agy:w-agy-0": { assigned: null, effective: [], source: "none", inherited: [], inherited_source: "none", joined_at: "2026-12-15T10:00:00Z" } }
+      }
+    },
+    {
+      id: "r-foreign", name: "foreign-room", path: "/tmp/foreign", state: "idle",
+      agents: [{
+        id: "agy:w-agy-0", harness: "antigravity", state: "idle", worker_id: null, pairing: "foreign",
+        hosted_by: { room_id: "r-owner", room_name: "owner-room", worker_id: "w-agy-0" },
+        model: externalModel
+      }],
+      roles: {
+        version: 1, palette: [{ id: "implementer", label: "Implementer" }, { id: "reviewer", label: "Reviewer" }],
+        room_defaults: {}, user_defaults: {}, bundled_defaults: {},
+        members: { "agy:w-agy-0": { assigned: null, effective: [], source: "none", inherited: [], inherited_source: "none", joined_at: "2026-12-15T10:00:00Z" } }
+      }
+    },
+    {
+      id: "r-ext", name: "ext-room", path: "/tmp/ext", state: "idle",
+      agents: [{ id: "agy:ext-1", harness: "antigravity", state: "idle", worker_id: null, pairing: "external", model: externalModel }],
+      roles: {
+        version: 1, palette: [{ id: "implementer", label: "Implementer" }],
+        room_defaults: {}, user_defaults: {}, bundled_defaults: {},
+        members: { "agy:ext-1": { assigned: null, effective: [], source: "none", inherited: [], inherited_source: "none", joined_at: "2026-12-15T10:00:00Z" } }
+      }
+    }
+  ];
+  const workers = [
+    { id: "w-agy-0", harness: "antigravity", state: "busy", cwd: "/tmp/owner", model_revision: 1, model: agyModel }
+  ];
+  const previewPayloads: Array<Array<{ worker_id: string; edit: Record<string, unknown> }>> = [];
+  const t = await loadTheme({
+    snapshot: { ...base, rev: 1, needs: [], rooms, keepers: [], workers, sets: [], shared_goals: [], settings_batches: [] } as unknown as ReturnType<typeof fixtureSnapshot>,
+    globals: { AbortController },
+    actions: () => [
+      { name: "models.batch_preview", confirm: false },
+      { name: "models.batch_apply", confirm: false },
+      { name: "models.batch_status", confirm: false },
+      { name: "room.set_roles", confirm: false }
+    ],
+    act: async (name, rawArgs) => {
+      const args = (rawArgs ?? {}) as Record<string, unknown>;
+      if (name === "models.batch_preview") {
+        const items = args.items as Array<{ worker_id: string; edit: Record<string, unknown> }>;
+        previewPayloads.push(items);
+        return {
+          ok: true,
+          result: {
+            items: items.map((it) => ({
+              worker_id: it.worker_id, status: "ready", state: "busy", timing: "when_idle",
+              confirmation: "conf-shared-0", reason: null, restart_required: false
+            }))
+          }
+        };
+      }
+      return { ok: true, result: {} };
+    }
+  });
+
+  // Outside Settings: foreign-room still shows pairing="foreign" ("Hosted in owner-room") with no direct model button.
+  await t.click(t.byKey("room:r-foreign")!);
+  await sleep(10);
+  expect(t.byKey("focus-model:worker:w-agy-0")).toBeUndefined();
+
+  // Open Settings: proven foreign-hosted row attributes to w-agy-0 ("Shared · 2"); unproven external stays External!
+  await t.click(t.byKey("settings-gear")!);
+  const gridText = t.dom.document.body.textContent ?? "";
+  expect(gridText).toContain("2 managed · 1 external");
+  expect(gridText.match(/Shared · 2/g)?.length).toBe(2);
+  expect(t.byKey("settings:cell:room:r-owner:agent:agy:w-agy-0:model")).toBeTruthy();
+  expect(t.byKey("settings:cell:room:r-foreign:agent:agy:w-agy-0:model")).toBeTruthy();
+  expect(t.byKey("settings:cell:room:r-ext:agent:agy:ext-1:model")).toBeUndefined();
+
+  // Group edit stages both rows -> collapses to 1 unique worker target with owner room_id + both contributing_rooms!
+  await t.click(t.byKey("settings:cell:antigravity:group:model")!);
+  await t.click(t.byKey("settings-pop:model:m2")!);
+  await sleep(25);
+  expect(previewPayloads).toHaveLength(1);
+  expect(previewPayloads[0]).toHaveLength(1);
+  expect(previewPayloads[0]![0]).toMatchObject({
+    worker_id: "w-agy-0",
+    edit: {
+      model: "m2",
+      expected: {
+        worker_id: "w-agy-0",
+        room_id: "r-owner",
+        contributing_rooms: ["r-foreign", "r-owner"]
+      }
+    }
+  });
+  expect(t.byKey("settings:bottom")!.textContent).toContain("2 rows (1 target)");
+  expect(t.byKey("settings:apply")!.textContent).toBe("Apply to 1");
+
+  // Roles remain room-local: editing role on foreign-room does not alter owner-room.
+  await t.click(t.byKey("settings:cell:room:r-foreign:agent:agy:w-agy-0:roles")!);
+  await t.click(t.byKey("settings-pop:role:implementer")!);
+  await t.click(t.byKey("settings-pop:done")!);
+  await sleep(15);
+  expect(t.byKey("settings:cell:room:r-foreign:agent:agy:w-agy-0:roles")!.textContent).toContain("Implementer");
+  expect(t.byKey("settings:cell:room:r-owner:agent:agy:w-agy-0:roles")!.textContent).not.toContain("Implementer");
+});
+
+test("G54 Settings tracks active durable submission across reopen and reconciles SSE while Settings is closed", async () => {
+  const base = fixtureSnapshot();
+  const workerModel = {
+    worker_id: "w-sub-1",
+    supported: true,
+    fence: "b".repeat(24),
+    thread: "m1",
+    thread_source: "observed",
+    configured: "m1",
+    default_model: "m1",
+    choices: [
+      { id: "m1", label: "M1", applies_live: true },
+      { id: "m2", label: "M2", applies_live: true }
+    ],
+    catalog: {
+      version: 1, digest: "cat-sub-1", fetched_at: "2026-12-15T10:00:00Z",
+      refresh_status: "fresh", refresh_error: null, timing: "when_idle"
+    }
+  };
+  const snapshot = {
+    ...base,
+    rev: 1,
+    needs: [],
+    rooms: [{
+      id: "r1", name: "room-one", path: "/tmp/r1", state: "idle",
+      agents: [{ id: "codex:c1", harness: "codex", state: "idle", worker_id: "w-sub-1", model: workerModel }],
+      roles: {
+        version: 1, palette: [], room_defaults: {}, user_defaults: {}, bundled_defaults: {},
+        members: { "codex:c1": { assigned: null, effective: [], source: "none", inherited: [], inherited_source: "none", joined_at: "2026-12-15T10:00:00Z" } }
+      }
+    }],
+    keepers: [],
+    workers: [{ id: "w-sub-1", harness: "codex", state: "idle", cwd: "/tmp/r1", model_revision: 1, model: workerModel }],
+    sets: [],
+    shared_goals: [],
+    settings_batches: []
+  };
+
+  let applySignal: AbortSignal | undefined;
+  let applyOpId = "";
+  let randByte = 5;
+  const t = await loadTheme({
+    snapshot: snapshot as unknown as ReturnType<typeof fixtureSnapshot>,
+    globals: {
+      AbortController,
+      crypto: {
+        getRandomValues: (bytes: Uint8Array) => {
+          for (let i = 0; i < bytes.length; i += 1) bytes[i] = (randByte++ * 19 + i) & 0xff;
+          return bytes;
+        }
+      }
+    },
+    metaActions: [
+      { name: "models.batch_preview", confirm: false },
+      { name: "models.batch_apply", confirm: false },
+      { name: "models.batch_status", confirm: false }
+    ],
+    onActionPost: async (name, body, init) => {
+      if (name === "models.batch_preview") {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            ok: true,
+            result: {
+              items: [{ worker_id: "w-sub-1", status: "ready", state: "idle", timing: "when_idle", confirmation: "conf-sub-1", reason: null, restart_required: false }]
+            }
+          })
+        };
+      }
+      if (name === "models.batch_apply") {
+        applyOpId = body.request_id;
+        applySignal = init.signal;
+        return await new Promise((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => {
+            const err = new Error("Aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        });
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, result: {} }) };
+    }
+  });
+
+  await t.click(t.byKey("settings-gear")!);
+  await t.click(t.byKey("settings:cell:room:r1:agent:codex:c1:model")!);
+  await t.click(t.byKey("settings-pop:model:m2")!);
+  await sleep(25);
+  await t.click(t.byKey("settings:apply")!);
+  await sleep(20);
+  expect(applyOpId).toBeTruthy();
+  expect(t.byKey("settings:close")!.disabled).toBe(true);
+
+  // Re-invoking Settings gear while submission is still in flight preserves the active batch indicator and Apply fence.
+  await t.click(t.byKey("settings-gear")!);
+  await sleep(15);
+  expect(t.byKey("settings:batch-bar")!.hidden).toBe(false);
+  expect(t.byKey("settings:batch-bar")!.textContent).toContain("Submitting settings batch (1)");
+  expect(t.byKey("settings:apply")!.disabled).toBe(true);
+
+  // Close the reopened dialog (now not st.applying) and push SSE while Settings is CLOSED -> aborts HTTP waiter & caches receipt!
+  await t.click(t.byKey("settings:close")!);
+  await sleep(15);
+  expect(t.byKey("settings-gear")!.getAttribute("aria-expanded")).toBe("false");
+  await t.pushFrame("settings_batches", [{
+    operation_id: applyOpId, status: "active", created_at: "2026-12-15T20:00:00Z", updated_at: "2026-12-15T20:00:01Z",
+    counts: { total: 1, queued: 1, waiting_busy: 0, applying: 0, applied: 0, failed: 0, drifted: 0, blocked: 0, conflict: 0, superseded: 0, uncertain: 0 },
+    items: [{ item_key: "model:w-sub-1", kind: "model", worker_id: "w-sub-1", room_id: null, confirmation: "conf-sub-1", status: "queued", worker_state: "idle", timing: "when_idle", target_model: "m2", target_effort: null, error: null, updated_at: "2026-12-15T20:00:01Z" }]
+  }]);
+  await sleep(25);
+  expect(applySignal?.aborted).toBe(true);
+  expect((t.portal.busyReason as () => string)()).toBe("");
+
+  // Reopening Settings immediately shows the admitted background progress bar!
+  await t.click(t.byKey("settings-gear")!);
+  await sleep(15);
+  expect(t.byKey("settings:batch-bar")!.hidden).toBe(false);
+  expect(t.byKey("settings:batch-bar")!.textContent).toContain("Applying in background (1): 1 queued");
 });

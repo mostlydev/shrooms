@@ -258,7 +258,9 @@ interface ActionClient {
     state: unknown;
   };
   actions(): Array<{ name: string; confirm: boolean }>;
-  act(name: string, args: unknown, options?: { confirmed?: boolean; requestId?: string }): Promise<ActAnswer>;
+  act(name: string, args: unknown, options?: { confirmed?: boolean; requestId?: string; signal?: AbortSignal; durable?: boolean }): Promise<ActAnswer>;
+  reserveAction(name: string, args: unknown, options?: { confirmed?: boolean; durable?: boolean }): string | null;
+  dismissRetry(requestId: string): void;
   readOffer(meta: unknown): Array<{ name: string; confirm: boolean }>;
   emptyState(): { rev: number; launch: string | null; keeper_messages: Map<string, Array<{ seq: number }>> };
   applySnapshot(state: unknown, snapshot: unknown): void;
@@ -277,7 +279,7 @@ interface ConnectedOptions {
   confirm?: (message: string) => boolean;
   token?: string | null;
   meta?: unknown;
-  onPost?: (url: string, init: { headers: Record<string, string>; body: string }) => unknown;
+  onPost?: (url: string, init: { headers: Record<string, string>; body: string; signal?: AbortSignal }) => unknown;
   /** Answers each snapshot read; the default has no rooms or keepers. */
   snapshot?: () => unknown;
   /** Answers each read of a keeper's history, at once or later. */
@@ -308,10 +310,10 @@ function connected(options: ConnectedOptions = {}) {
     crypto: { getRandomValues: (bytes: Uint8Array) => { for (let i = 0; i < bytes.length; i++) bytes[i] = (posts.length * 16 + i) % 256; return bytes; } },
     setTimeout: () => 0, URLSearchParams, TextDecoder, encodeURIComponent,
     Date: { now: () => clock.now },
-    fetch: async (url: string, init: { method?: string; headers: Record<string, string>; body?: string }) => {
+    fetch: async (url: string, init: { method?: string; headers: Record<string, string>; body?: string; signal?: AbortSignal }) => {
       if (init.method === "POST") {
         posts.push({ url, headers: init.headers, body: JSON.parse(init.body!) });
-        const answer = options.onPost?.(url, { headers: init.headers, body: init.body! });
+        const answer = options.onPost?.(url, { headers: init.headers, body: init.body!, signal: init.signal });
         if (answer instanceof Error) throw answer;
         return answer ?? json(200, { ok: true, result: { delivery_status: "queued" } });
       }
@@ -339,7 +341,7 @@ function connected(options: ConnectedOptions = {}) {
     if (reader) reader({ done: false, value: frame });
     else frames.push(frame);
   };
-  return { client: portalClient, portal, posts, gets, json, clock, feed, settle: () => new Promise(resolve => setImmediate(resolve)) };
+  return { client: portalClient, portal, posts, gets, json, clock, feed, changes, settle: () => new Promise(resolve => setImmediate(resolve)) };
 }
 
 test("offers only actions that the portal lists and the theme declared, with their confirm flag", async () => {
@@ -1522,4 +1524,106 @@ test.each(["room.start", "room.invite"])("first full-access %s asks once and con
     }
     f.portal.stop();
   }
+});
+
+test("G54 Portal.act supports AbortSignal and passes through snapshot/SSE settings_batches", async () => {
+  let seenSignal: AbortSignal | undefined;
+  let rejectFetch: ((err: Error) => void) | null = null;
+  const batch1 = { operation_id: "op-1", status: "queued", items: [] };
+  const batch2 = { operation_id: "op-1", status: "completed", items: [] };
+  const f = connected({
+    snapshot: () => ({ api: 1, launch: "launch-1", rev: 3, rooms: [], keepers: [], needs: [], workers: [], settings_batches: [batch1] }),
+    meta: {
+      ...META,
+      theme: { name: "fixture", uses: { data: ["workers"], actions: ["models.batch_preview"] } },
+      catalogue: { data: ["workers"], actions: [{ name: "models.batch_preview", confirm: false }] }
+    },
+    onPost: (_url, init) => {
+      seenSignal = (init as { signal?: AbortSignal }).signal;
+      return new Promise((_resolve, reject) => {
+        rejectFetch = reject;
+        seenSignal?.addEventListener("abort", () => {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      });
+    }
+  });
+  await f.settle();
+
+  // Pre-aborted signal returns aborted immediately without posting.
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const resPre = await f.client.act("models.batch_preview", { items: [] }, { signal: preAborted.signal });
+  expect(resPre).toMatchObject({ ok: false, code: "aborted" });
+  expect(resPre.retry).toBeUndefined();
+  expect(f.posts).toHaveLength(0);
+
+  // Mid-flight abort forwards AbortSignal to fetch and returns aborted (retry: false).
+  const ctrl = new AbortController();
+  const pending = f.client.act("models.batch_preview", { items: [] }, { signal: ctrl.signal });
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(seenSignal).toBe(ctrl.signal);
+  expect(rejectFetch).not.toBeNull();
+  ctrl.abort();
+  const resMid = await pending;
+  expect(resMid).toMatchObject({ ok: false, code: "aborted" });
+  expect(resMid.retry).toBeUndefined();
+
+  // Snapshot and incremental SSE "settings_batches" events update state.settings_batches.
+  expect((f.changes[f.changes.length - 1] as { settings_batches?: unknown[] }).settings_batches).toEqual([batch1]);
+  f.feed({ api: 1, launch: "launch-1", rev: 4, kind: "settings_batches", payload: [batch2] });
+  await f.settle();
+  expect((f.changes[f.changes.length - 1] as { settings_batches?: unknown[] }).settings_batches).toEqual([batch2]);
+  f.portal.stop();
+});
+
+test("G54 Portal.reserveAction enables first-send durable batch_apply through lost reply and exact-ID reconcile", async () => {
+  let mode: "drop" | "ok" = "drop";
+  const f = connected({
+    meta: {
+      ...META,
+      theme: { name: "fixture", uses: { data: ["workers"], actions: ["models.batch_apply", "models.batch_status"] } },
+      catalogue: { data: ["workers"], actions: [
+        { name: "models.batch_apply", confirm: false },
+        { name: "models.batch_status", confirm: false }
+      ] }
+    },
+    onPost: (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (mode === "drop") throw new Error("network down");
+      return { ok: true, status: 200, json: async () => ({ ok: true, result: { operation_id: body.request_id, status: "active", items: [] } }) };
+    }
+  });
+  await f.settle();
+
+  const args = { items: [{ worker_id: "w1", confirmation: "c1", edit: { model: "m2", expected: { worker_id: "w1", fence: "f1" } } }], role_batches: [], confirmed_restart_workers: [] };
+  // Unreserved arbitrary ID still fails retry_expired with zero POSTs.
+  const unreserved = await f.client.act("models.batch_apply", args, { requestId: "sb-arbitrary" });
+  expect(unreserved).toMatchObject({ ok: false, code: "retry_expired" });
+  expect(f.posts).toHaveLength(0);
+
+  // Reserved collision-resistant ID posts on first send, survives past RETRY_WINDOW_MS when durable, rejects altered payload/confirmed, and replays exact ID.
+  const opId = f.client.reserveAction("models.batch_apply", args, { durable: true });
+  expect(opId).toMatch(/^[0-9a-f]{32}$/);
+  const first = await f.client.act("models.batch_apply", args, { requestId: opId!, durable: true });
+  expect(first).toMatchObject({ ok: false, code: "unreachable", retry: true, request_id: opId });
+  expect(f.posts).toHaveLength(1);
+  expect(f.posts[0]!.body.request_id).toBe(opId);
+
+  // Advance past normal 45s retry window: durable reservation still allows exact-ID reconcile, while altered args or confirmed bit fail retry_expired.
+  f.clock.now += 120_000;
+  expect(await f.client.act("models.batch_apply", { ...args, items: [] }, { requestId: opId!, durable: true }))
+    .toMatchObject({ ok: false, code: "retry_expired" });
+  expect(await f.client.act("models.batch_apply", args, { requestId: opId!, confirmed: true, durable: true }))
+    .toMatchObject({ ok: false, code: "retry_expired" });
+  expect(f.posts).toHaveLength(1);
+
+  mode = "ok";
+  const replay = await f.client.act("models.batch_apply", args, { requestId: opId!, durable: true });
+  expect(replay).toMatchObject({ ok: true, request_id: opId, result: { operation_id: opId } });
+  expect(f.posts).toHaveLength(2);
+  expect(f.posts[1]!.body.request_id).toBe(opId);
+  f.portal.stop();
 });
