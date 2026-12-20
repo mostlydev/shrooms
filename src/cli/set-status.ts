@@ -1,3 +1,4 @@
+import { staleKeeperHint } from "./keeper-guidance.js";
 import { reconfirmLabel } from "./open-summary.js";
 import fs from "node:fs";
 import path from "node:path";
@@ -331,9 +332,7 @@ export function setKeeperLabel(state: SetKeeperState, since: (iso: string) => st
 export function setKeeperLines(state: SetKeeperState): string[] {
   const lines = [setKeeperLabel(state)];
   if (state.keeper && !state.keeper.reachable) {
-    lines.push(state.keeper.transport === "claude_inbox"
-      ? `  reattach: resume the session and run rooms keeper register ${state.keeper.alias} (or remove with rooms keeper unregister ${state.keeper.alias})`
-      : `  stale: remove with rooms keeper unregister ${state.keeper.alias}, or run rooms keeper register ${state.keeper.alias} from the new session`);
+    lines.push(staleKeeperHint(state.keeper));
   }
   if (state.status === "needs_renewal") {
     lines.push(...state.new_paths.map((entry) => `  new: ${entry}`),

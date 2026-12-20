@@ -4341,7 +4341,10 @@ describe("/keeper list and the /keeper set picker", () => {
       await until(() => state.out.includes("To remove a stale inbox"));
       expect(state.out).toContain("alpha · codex:alpha · codex/codex_queue · live · no ack yet · keeps nothing");
       expect(state.out).toContain("beta · codex:beta · codex/codex_queue · UNREACHABLE · no ack yet · keeps nothing");
-      expect(state.out).toContain("Unreachable: beta. To remove a stale inbox, run rooms keeper unregister <alias> from the operator shell.");
+      expect(state.out).toContain("Unreachable: beta. Resume the same Codex thread");
+      expect(state.out).toContain("rooms keeper register <alias> with operator approval");
+      expect(state.out).toContain("rooms keeper inbox --json");
+      expect(state.out).toContain("rooms keeper unregister");
     } finally {
       input.write("/quit\r");
       await session;

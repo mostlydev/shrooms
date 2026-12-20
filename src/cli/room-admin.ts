@@ -1,3 +1,4 @@
+import { staleKeeperHint } from "./keeper-guidance.js";
 import { changeRoomArchive } from "../room-archive.js";
 import { heldDeliveryLabel, heldDeliveryRemedy } from "../held-delivery.js";
 import { resolveDataDir } from "../config.js";
@@ -359,10 +360,7 @@ export async function handleKeeperCommand(
       lines.push(`  ${dispatching} in-flight ${dispatching === 1 ? "delivery continues" : "deliveries continue"} on the previous keeper.`);
     }
     if (action !== "show" || !inbox || inbox.reachable) return lines.join("\n");
-    const hint = inbox.transport === "claude_inbox"
-      ? `  reattach: resume the session and run rooms keeper register ${inbox.alias} (or remove with rooms keeper unregister ${inbox.alias})`
-      : `  stale: remove with rooms keeper unregister ${inbox.alias}, or run rooms keeper register ${inbox.alias} from the new session`;
-    lines.push(hint);
+    lines.push(staleKeeperHint(inbox));
     return lines.join("\n");
   });
 }

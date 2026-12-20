@@ -1,3 +1,4 @@
+import { codexRecovery } from "./keeper-guidance.js";
 import type { ChatModalKey } from "./chat-input.js";
 import { sanitizeChatText, type ChatFormatContext } from "./chat-format.js";
 import { textWidth, truncateStyled } from "./chat-view.js";
@@ -28,10 +29,11 @@ export function keeperListHint(keepers: readonly KeeperListEntry[]): string | nu
   const stale = keepers.filter((keeper) => !keeper.reachable);
   if (!stale.length) return null;
   const aliases = stale.map((keeper) => keeper.alias).join(", ");
+  const codex = stale.some(keeper => keeper.transport === "codex_queue") ? ` ${codexRecovery("<alias>")}` : "";
   if (stale.some((keeper) => keeper.transport === "claude_inbox")) {
-    return `Unreachable: ${aliases}. Resume a claude_inbox session and run rooms keeper register <alias> to reattach in place, or remove a stale inbox with rooms keeper unregister <alias> from the operator shell.`;
+    return `Unreachable: ${aliases}.${codex} Resume a claude_inbox session and run rooms keeper register <alias> to reattach in place, or remove a stale inbox with rooms keeper unregister <alias> from the operator shell.`;
   }
-  return `Unreachable: ${aliases}. To remove a stale inbox, run rooms keeper unregister <alias> from the operator shell.`;
+  return `Unreachable: ${aliases}.${codex} To remove a stale inbox, run rooms keeper unregister <alias> from the operator shell.`;
 }
 
 /** One line per inbox, then one hint when any is unreachable. */
@@ -297,6 +299,11 @@ export function renderKeeperPicker(picker: KeeperPicker, height: number, width: 
       ...[
         `${sanitizeChatText(keeper.agent_id)} · ${keeper.transport} · ${lastAck(keeper, now)}`,
         keeps(keeper),
+        ...(!keeper.reachable && keeper.transport === "codex_queue"
+          ? cut
+            ? ["Same Codex thread, operator approval", "rooms keeper register <alias>", "Check rooms keeper inbox --json"]
+            : [codexRecovery(keeper.alias)]
+          : []),
         ...(!keeper.reachable && keeper.transport === "claude_inbox"
           ? [`reattach: resume session and run rooms keeper register ${keeper.alias}`]
           : [])

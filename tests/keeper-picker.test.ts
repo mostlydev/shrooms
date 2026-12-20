@@ -87,6 +87,8 @@ describe("keeper picker", () => {
       "› beta · UNREACHABLE · codex",
       "    codex:beta · codex_queue · no ack yet",
       "    keeps web",
+      "    Resume the same Codex thread and run rooms keeper register beta with operator approval. Then",
+      "    check rooms keeper inbox --json for items and delivery gaps.",
       "↑↓ choose · Enter set for this room · u remove unreachable · Esc cancel"
     ]);
   });
@@ -119,6 +121,9 @@ describe("keeper picker", () => {
     // The unselected twin still shows its state, and the selected row names itself in full below.
     expect(lines.filter((line) => line.includes("UNREACHABLE"))).toHaveLength(2);
     expect(lines.map((line) => line.trim()).join("")).toContain(long);
+    expect(lines).toContain("    Same Codex thread, operator approval");
+    expect(lines).toContain("    rooms keeper register <alias>");
+    expect(lines).toContain("    Check rooms keeper inbox --json");
     keeperPickerKey(picker, "undo");
     const asking = renderKeeperPicker(picker, 14, 40, plain);
     for (const line of asking) expect(textWidth(line)).toBeLessThanOrEqual(40);
@@ -221,12 +226,22 @@ describe("keeper picker", () => {
 });
 
 describe("keeper list lines", () => {
+  test("stale Codex guidance wraps in the picker and coexists with Claude reattachment", () => {
+    const stale = keeper("beta", { reachable: false });
+    const lines = renderKeeperPicker(createKeeperPicker([stale], null), 24, 42, plain);
+    expect(lines.every(line => textWidth(line) <= 42)).toBe(true);
+    expect(lines.join(" ").replace(/\s+/g, " ")).toContain("Resume the same Codex thread and run rooms keeper register beta with operator approval");
+    const hint = keeperListHint([stale, keeper("other", { reachable: false, transport: "claude_inbox" })]);
+    expect(hint).toContain("same Codex thread");
+    expect(hint).toContain("reattach in place");
+  });
+
   test("one line per inbox and one hint for the unreachable ones", () => {
     expect(keeperListLines(keepers(), plain.now)).toEqual([
       "alpha · codex:alpha · codex/codex_queue · live · last ack 6m ago · keeps api · set flux",
       "gamma · codex:gamma · codex/codex_queue · live · no ack yet · keeps nothing",
       "beta · codex:beta · codex/codex_queue · UNREACHABLE · no ack yet · keeps web",
-      "Unreachable: beta. To remove a stale inbox, run rooms keeper unregister <alias> from the operator shell."
+      "Unreachable: beta. Resume the same Codex thread and run rooms keeper register <alias> with operator approval. Then check rooms keeper inbox --json for items and delivery gaps. To remove a stale inbox, run rooms keeper unregister <alias> from the operator shell."
     ]);
     expect(keeperListHint([keeper("alpha")])).toBeNull();
     expect(keeperListLines([])).toEqual(["No keeper inboxes are registered. From a harness session run rooms keeper register <alias>."]);
