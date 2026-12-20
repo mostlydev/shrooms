@@ -15,7 +15,8 @@ import { createChatIdentity } from "../src/identity.js";
 import { getCurrentProcessStartedAt } from "../src/process-utils.js";
 import type { WorkerSpec } from "../src/server/adapter.js";
 import { acquireOwnerLock } from "../src/server/daemon.js";
-import { prepareServerRoot } from "../src/server/root.js";
+import { inspectKeeperProfile } from "../src/server/adapters/codex-keeper-profile.js";
+import { prepareServerRoot, workerStateDirectory } from "../src/server/root.js";
 import { serverPaths, systemProcessLiveness } from "../src/server/run.js";
 import { ServerStore } from "../src/server/state.js";
 import { TalkingStickService } from "../src/service.js";
@@ -406,5 +407,132 @@ describe("rooms keeper start, stop and list", () => {
     await expect(run(["keeper", "stop", "lead", "--full"])).rejects.toThrow("keeper stop takes no --full");
     await expect(serverKeeper(f.runtime, parseCommand(["keeper", "start"]), "start", undefined, [], shell)).rejects.toThrow("tt keeper start");
     expect(f.store.workers()).toEqual([]);
+  });
+
+  test("validates starting model before writes, persists through Codex sign-in, preserves on omission, and refuses mismatches under lock", async () => {
+    const f = setup();
+    const keepersStateDir = path.join(f.root, "state", "server", "workers");
+    // Invalid model IDs are rejected BEFORE creating any worker or private profile!
+    for (const bad of ["", " ", "gpt 5", " gpt-5", "gpt-5\n", "-bad", "--dangerously-skip", "gpt\u202e5", "x".repeat(257)]) {
+      expect(() => f.start("bad-claude", { model: bad }), JSON.stringify(bad)).toThrow(/Model ID/);
+      if (process.platform === "darwin") {
+        expect(() => f.start("bad-codex", { harness: "codex", remote: false, model: bad }), JSON.stringify(bad)).toThrow(/Model ID/);
+      }
+    }
+    expect(f.store.workers()).toEqual([]);
+    expect(fs.existsSync(keepersStateDir)).toBe(false);
+
+    // Claude keeper persists spec.model, exposes configured_model (never as observed without generation proof), preserves on omission, and refuses mismatch without suggesting live switching.
+    const c1 = f.start("desk", { model: "claude-opus-4-6" });
+    expect(c1.status).toBe("started");
+    expect(c1.keeper.configured_model).toBe("claude-opus-4-6");
+    expect(c1.keeper.observed_model).toBeUndefined();
+    expect(f.spec("desk").model).toBe("claude-opus-4-6");
+    expect(f.start("desk").keeper.configured_model).toBe("claude-opus-4-6"); // omission preserves stored model
+    expect(f.start("desk", { model: "claude-opus-4-6" }).status).toBe("running"); // exact match allowed
+    f.store.hold("keeper-desk", "bootstrap_failed", "2026-12-15T10:01:00.000Z");
+    let mismatchMsg = "";
+    try {
+      f.start("desk", { model: "claude-sonnet-4-6" });
+    } catch (error) {
+      mismatchMsg = error instanceof Error ? error.message : String(error);
+    }
+    expect(mismatchMsg).toContain("already has configured model claude-opus-4-6");
+    expect(mismatchMsg).not.toMatch(/switch|catalog|models/i);
+    expect(f.store.worker("keeper-desk")!.hold_reason).toBe("bootstrap_failed"); // refused BEFORE resume!
+    expect(f.start("desk").status).toBe("resumed");
+    expect(f.spec("desk").model).toBe("claude-opus-4-6");
+
+    // Pin configured X with observed Y vs observed unknown on reuse!
+    f.store.recordGeneration({
+      worker_id: "keeper-desk", generation: 1, session_id: "s-desk-1", state: "idle",
+      pid: 4242, process_started_at: "t0", pgid: 4242, started_at: "2026-12-15T10:02:00.000Z"
+    });
+    // Unknown observed model: never claims configured X as observed!
+    f.store.updateGeneration("keeper-desk", 1, { thread_model: null, thread_model_source: "unknown" });
+    const reuseUnknown = f.start("desk");
+    expect(reuseUnknown.keeper.configured_model).toBe("claude-opus-4-6");
+    expect(reuseUnknown.keeper.observed_model).toBeUndefined();
+    const unknownOut = await cli(f, () => serverKeeper(f.runtime, parseCommand(["keeper", "start", "desk", "--text"]), "start", "desk", [], shell));
+    expect(unknownOut).toContain("configured model claude-opus-4-6");
+    expect(unknownOut).not.toContain("observed model");
+
+    // K11: non-null thread_model with source "configured" or "unknown" MUST NOT be surfaced as observed_model!
+    f.store.updateGeneration("keeper-desk", 1, { thread_model: "claude-configured-only", thread_model_source: "configured" });
+    expect(f.start("desk").keeper.observed_model).toBeUndefined();
+    f.store.updateGeneration("keeper-desk", 1, { thread_model: "claude-unknown-only", thread_model_source: "unknown" });
+    expect(f.start("desk").keeper.observed_model).toBeUndefined();
+
+    // K05/K06: effectiveSpecModel respects model_override_reset > model_override > spec.model on both view and existing-alias compare!
+    const baseDeskSpec = f.spec("desk");
+    f.store.db.prepare("UPDATE workers SET spec_json = ? WHERE worker_id = 'keeper-desk'")
+      .run(JSON.stringify({ ...baseDeskSpec, model: "claude-opus-4-6", model_override: "claude-override-1" }));
+    expect(f.start("desk").keeper.configured_model).toBe("claude-override-1");
+    expect(f.start("desk", { model: "claude-override-1" }).status).toBe("running");
+    expect(() => f.start("desk", { model: "claude-opus-4-6" }))
+      .toThrow("already has configured model claude-override-1");
+    f.store.db.prepare("UPDATE workers SET spec_json = ? WHERE worker_id = 'keeper-desk'")
+      .run(JSON.stringify({ ...baseDeskSpec, model: "claude-opus-4-6", model_override: "claude-override-1", model_override_reset: true }));
+    expect(f.start("desk").keeper.configured_model).toBeUndefined();
+    expect(() => f.start("desk", { model: "claude-override-1" }))
+      .toThrow("already has the configured harness default model");
+    expect(() => f.start("desk", { model: "claude-opus-4-6" }))
+      .toThrow("already has the configured harness default model");
+    // Restore original spec for subsequent assertions.
+    f.store.db.prepare("UPDATE workers SET spec_json = ? WHERE worker_id = 'keeper-desk'")
+      .run(JSON.stringify(baseDeskSpec));
+
+    // Observed live model Y differs from configured X: reports both truthfully and names both on mismatch refusal!
+    f.store.updateGeneration("keeper-desk", 1, { thread_model: "claude-live-actual", thread_model_source: "observed" });
+    const reuseObserved = f.start("desk");
+    expect(reuseObserved.keeper.configured_model).toBe("claude-opus-4-6");
+    expect(reuseObserved.keeper.observed_model).toBe("claude-live-actual");
+    const observedOut = await cli(f, () => serverKeeper(f.runtime, parseCommand(["keeper", "start", "desk", "--text"]), "start", "desk", [], shell));
+    expect(observedOut).toContain("configured model claude-opus-4-6, observed model claude-live-actual");
+    expect(() => f.start("desk", { model: "claude-sonnet-4-6" }))
+      .toThrow("already has configured model claude-opus-4-6 (observed live model claude-live-actual)");
+
+    // CLI --model works and refuses missing value.
+    await expect(serverKeeper(f.runtime, parseCommand(["keeper", "start", "cli-miss", "--model"]), "start", "cli-miss", [], shell))
+      .rejects.toThrow("--model needs a model ID");
+    const cliOut = await cli(f, () => serverKeeper(f.runtime, parseCommand(["keeper", "start", "cli-desk", "--model", "claude-sonnet-4-6", "--text"]), "start", "cli-desk", [], shell));
+    expect(cliOut).toContain("configured model claude-sonnet-4-6");
+    expect(f.spec("cli-desk").model).toBe("claude-sonnet-4-6");
+
+    // Codex keeper (macOS) persists spec.model through sign-in hold, preserves on omission, and refuses mismatch before sign-in/resume.
+    if (process.platform === "darwin") {
+      const k1 = f.start("priv", { harness: "codex", remote: false, model: "gpt-5.3-codex" });
+      expect(k1.status).toBe("sign_in_needed");
+      expect(k1.keeper.configured_model).toBe("gpt-5.3-codex");
+      expect(k1.keeper.observed_model).toBeUndefined();
+      expect(f.spec("priv").model).toBe("gpt-5.3-codex");
+      // Mismatch while still awaiting sign-in is refused under lock!
+      expect(() => f.start("priv", { harness: "codex", remote: false, model: "gpt-other" }))
+        .toThrow(/already has configured model gpt-5\.3-codex/);
+      // Omission during sign-in continuation preserves spec.model!
+      const k2 = f.start("priv", { harness: "codex", remote: false });
+      expect(k2.status).toBe("sign_in_needed");
+      expect(k2.keeper.configured_model).toBe("gpt-5.3-codex");
+      expect(f.spec("priv").model).toBe("gpt-5.3-codex");
+      // After sign-in marker exists, omission resumes while preserving spec.model; mismatch refuses before resuming!
+      const profileId = f.spec("priv").keeper!.profile_id!;
+      const profileDir = inspectKeeperProfile(workerStateDirectory(prepareServerRoot(f.dataDir, f.env)), profileId).profile;
+      fs.writeFileSync(path.join(profileDir, "auth.json"), "{}", { mode: 0o600 });
+      expect(() => f.start("priv", { harness: "codex", remote: false, model: "gpt-other" }))
+        .toThrow(/already has configured model gpt-5\.3-codex/);
+      expect(f.store.worker("keeper-priv")!.hold_reason).toBe("auth_required");
+      const k3 = f.start("priv", { harness: "codex", remote: false });
+      expect(k3.status).toBe("resumed");
+      expect(k3.keeper.configured_model).toBe("gpt-5.3-codex");
+      expect(f.spec("priv").model).toBe("gpt-5.3-codex");
+      // Pin Codex reuse with observed Y != configured X!
+      f.store.recordGeneration({
+        worker_id: "keeper-priv", generation: 1, session_id: "codex-t1", state: "idle",
+        pid: 4343, process_started_at: "t1", pgid: 4343, started_at: "2026-12-15T10:03:00.000Z"
+      });
+      f.store.updateGeneration("keeper-priv", 1, { thread_model: "gpt-live-y", thread_model_source: "observed" });
+      const codexOut = await cli(f, () => serverKeeper(f.runtime, parseCommand(["keeper", "start", "priv", "--harness", "codex", "--text"]), "start", "priv", [], shell));
+      expect(codexOut).toContain("configured model gpt-5.3-codex, observed model gpt-live-y");
+    }
   });
 });
