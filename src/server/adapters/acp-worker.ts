@@ -2,7 +2,7 @@ import { acpModels, capabilitiesFor, catalogId, catalogLabel, matchAcpModel } fr
 import type { ModelSetting } from "../adapter.js";
 import { ReadObserver } from "../../worker-view.js";
 import { createSystemProcessInspector } from "../../process-utils.js";
-import { StartProtocolError, type InputOutcome, type InterruptOutcome, type WorkerEvent, type WorkerHandle, type WorkerModelCatalog, type WorkerModelOption } from "../adapter.js";
+import { StartProtocolError, type InputOutcome, type InterruptOutcome, type TurnErrorInfo, type WorkerEvent, type WorkerHandle, type WorkerModelCatalog, type WorkerModelOption } from "../adapter.js";
 import { approvalDetail, approvalSummary } from "../approval-detail.js";
 import { AcpError, AcpRpc, acpObject, type AcpObject } from "./acp-rpc.js";
 import type { ManagedProcess } from "./process.js";
@@ -605,9 +605,15 @@ export class AcpWorkerHandle implements WorkerHandle {
         }
         resolve("uncertain");
         if (error instanceof AcpError && error.phase === "rejected") {
+          const turnError: TurnErrorInfo = {
+            kind: error.auth ? "auth_required" : (error.errorKind ?? "rejected"),
+            method: "session/prompt",
+            phase: "rejected",
+            code: typeof error.code === "number" && Number.isSafeInteger(error.code) ? error.code : null
+          };
           this.emit({ type: "input", input_id: turn.inputId, outcome: "uncertain", native_turn_id: turn.id });
-          this.finish(turn, "error");
           if (error.auth) this.emit({ type: "state", state: "auth_required" });
+          this.finish(turn, "error", turnError);
           return;
         }
         this.fail({ type: "protocol_error" });
@@ -615,11 +621,11 @@ export class AcpWorkerHandle implements WorkerHandle {
     });
   }
 
-  private finish(turn: Turn, outcome: "success" | "error" | "interrupted"): void {
+  private finish(turn: Turn, outcome: "success" | "error" | "interrupted", error?: TurnErrorInfo): void {
     if (this.turn === turn) this.turn = undefined;
     for (const native_request_id of this.requested.keys()) this.emit({ type: "approval_resolved", native_request_id });
     this.requested.clear();
-    this.emit({ type: "turn_completed", native_turn_id: turn.id, outcome });
+    this.emit({ type: "turn_completed", native_turn_id: turn.id, outcome, ...(error ? { error } : {}) });
     for (const resolve of turn.waiters.splice(0)) resolve(outcome);
   }
 

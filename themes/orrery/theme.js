@@ -4776,6 +4776,7 @@
         wInfo.appendChild(el("p", "detail-line", "Desired: " + str(workerCtx.desired || "unknown") +
           (workerCtx.actual_state ? " · Actual: " + str(workerCtx.actual_state) : "")));
         if (workerCtx.hold_reason) wInfo.appendChild(el("p", "detail-line", "Hold: " + str(workerCtx.hold_reason)));
+        if (workerCtx.last_turn_error_label) wInfo.appendChild(el("p", "detail-line", "Last turn failed: " + str(workerCtx.last_turn_error_label)));
         managementBox.appendChild(wInfo);
       }
     }
@@ -15602,6 +15603,9 @@
         statusSub = statusSub + " · holds stick";
       }
       if (queued) statusSub = statusSub + " · " + queuedText(queued);
+      if (!hold && agent.last_turn_error_label) {
+        statusSub = statusSub + " · last turn failed: " + str(agent.last_turn_error_label);
+      }
       nameCol.appendChild(el("span", "row-state is-" + state, statusSub));
       left.appendChild(nameCol);
       row.appendChild(left);
