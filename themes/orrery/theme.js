@@ -11053,6 +11053,22 @@
     return firstRow.observedEffort || firstRow.configuredEffort || null;
   }
 
+  function settingsPendingChangeSummary(row) {
+    var model = row && row.modelSnapshot ? row.modelSnapshot : null;
+    var ch = model && model.change ? model.change : null;
+    if (!ch || (ch.status !== "queued" && ch.status !== "applying")) return "";
+    var target = ch.requested_model === null
+      ? "Default"
+      : ch.requested_model
+        ? choiceDisplayLabel(model, str(ch.requested_model))
+        : (ch.requested_effort !== undefined ? ("effort " + (ch.requested_effort === null ? "default" : str(ch.requested_effort))) : "model");
+    if (ch.status === "applying") return "Applying: " + target;
+    var timing = ch.mode === "restart_same_session" || ch.mode === "restart_fresh"
+      ? "restart"
+      : (row && row.harness === "codex" ? "next turn" : "when idle");
+    return "Pending: " + target + " (" + timing + ")";
+  }
+
   function settingsRowImpact(row, draft) {
     if (!draft) return "";
     var parts = [];
@@ -11060,7 +11076,14 @@
       if (draft.applyError) parts.push("Error: " + draft.applyError);
       else if (draft.preview) {
         if (draft.preview.requiresRestart) parts.push("Restart · same chat");
-        else if (draft.preview.reason) parts.push(draft.preview.reason);
+        else if (draft.preview.reason) {
+          if (draft.preview.reason === "Pending model change") {
+            var pendingDesc = settingsPendingChangeSummary(row);
+            parts.push((pendingDesc || "Pending model change") + " — wait or cancel before editing");
+          } else {
+            parts.push(draft.preview.reason);
+          }
+        }
         else if (draft.preview.timing === "when_idle") parts.push("When idle");
         else parts.push("Next turn");
       } else {
@@ -11920,18 +11943,33 @@
           tr.appendChild(tdEff);
 
           var info = settingsRowImpact(r, d);
+          var hasModelDraft = Boolean(d && rowHasModelEdit(d));
           var hasErr = Boolean((d && d.applyError) || rCatalogBlocked);
           var rFailDetail = rCatalogBlocked ? catalogFailureDetail(r.modelSnapshot) : "";
-          var statusLabel = info
-            ? info
-            : rCatalogBlocked
-              ? (rCatalogMeta && rCatalogMeta.refresh_status === "failed"
-                ? ("Catalog failed" + (rFailDetail ? ": " + rFailDetail : ""))
-                : "Catalog stale")
-              : (rCatalogMeta && rCatalogMeta.refresh_status === "pending")
-                ? "Refreshing catalog…"
-                : r.stateText;
-          var tdStatus = el("td", "settings-status" + (hasErr ? " is-error" : info ? " is-changed" : ""));
+          var catalogBlockedText = rCatalogBlocked
+            ? (rCatalogMeta && rCatalogMeta.refresh_status === "failed"
+              ? ("Catalog failed" + (rFailDetail ? ": " + rFailDetail : ""))
+              : "Catalog stale")
+            : "";
+          var pendingSummary = settingsPendingChangeSummary(r);
+          var statusLabel = rCatalogBlocked
+            ? (hasModelDraft
+              ? (catalogBlockedText + " · Draft kept (refresh to apply)")
+              : info
+                ? (info + " · " + catalogBlockedText)
+                : catalogBlockedText)
+            : (rCatalogMeta && rCatalogMeta.refresh_status === "pending")
+              ? (hasModelDraft
+                ? "Refreshing catalog… · Draft kept"
+                : info
+                  ? (info + " · Refreshing catalog…")
+                  : "Refreshing catalog…")
+              : info
+                ? info
+                : pendingSummary
+                  ? pendingSummary
+                  : r.stateText;
+          var tdStatus = el("td", "settings-status" + (hasErr ? " is-error" : (info || pendingSummary) ? " is-changed" : ""));
           tdStatus.appendChild(el("span", null, statusLabel));
           if (rCatalogMeta && rCatalogMeta.refresh_mode === "live" &&
               (rCatalogBlocked || rCatalogMeta.refresh_status === "pending") &&
