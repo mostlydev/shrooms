@@ -5514,3 +5514,17 @@ body.is-placing-patch .orbit-group {
   color: var(--muted);
   white-space: nowrap;
 }
+
+/* A working room on the overview: its existing active ring pulses slowly and subtly. Only real work
+   starts it, idle and held rooms are unchanged, and reduced motion holds a steady, slightly brighter ring. */
+@keyframes room-working-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
+body.has-world .room-orb.is-working .region-cap-active {
+  animation: room-working-pulse 3600ms ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  body.has-world .room-orb.is-working .region-cap-active { animation: none; opacity: 1; }
+  body.has-world .room-orb.is-working .region-cap-outline { stroke-opacity: 0.86; }
+}
