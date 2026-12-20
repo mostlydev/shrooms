@@ -46,7 +46,7 @@ This repo uses strict TypeScript with ESM (`"type": "module"` and `moduleResolut
 - Use isolated branches or worktrees for implementation. Before writing to the shared checkout, verify `your_turn` and a live guardian. Preserve other operators' work.
 - For terminal changes requiring operator acceptance, first have a non-author run the pinned `scripts/try-pr <PR>@<SHA> <scenario>` in a real terminal or faithful emulator. Supply the command, observed output and fail conditions to the keeper. Keep fake-pane checks and real-harness acceptance distinct. Link work to its room goal and close the goal with evidence when complete.
 - For install and trust tests, isolate the home, room data and server state in scratch. Clear harness home overrides such as `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `GROK_HOME`. The operator runs any separately approved acceptance that intentionally touches real trust settings.
-- Load the [shrooms release skill](.agents/skills/shrooms-release/SKILL.md) when preparing or running a release. Build the exact approved commit, then schedule one restart and report its actual time so the keeper can wake the named deploy owner.
+- Load the [shrooms release skill](.agents/skills/shrooms-release/SKILL.md) when preparing or running a release.
 
 ## Chat UI Rules
 

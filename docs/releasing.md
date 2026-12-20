@@ -1,16 +1,12 @@
 # Release shrooms
 
-Maintainers in the shrooms room use the [project release skill](../.agents/skills/shrooms-release/SKILL.md) for the exact-head review, verification and shared deployment steps.
-
 1. Review `CHANGELOG.md` against the last release tag. Put upgrade steps and changed or removed
    commands under **Unreleased**. Write local links relative to the repository root and keep
    inline code on one line. Put multi-line examples in fenced blocks.
 2. On a release branch, run `npm version <new-version> --no-git-tag-version`. The version script
    moves the entries into the version section, generates `docs/releases/<version>.md`, and rebases
    local links. Review the generated files and run the [development checks](../README.md#development).
-3. Open a release PR and get independent review and green CI for the candidate. Merge the PR.
-   Verify the version and CI on the exact merge commit before pushing an annotated
-   `v<version>` tag for it.
+3. Tag the tested release commit `v<version>` and push the tag.
 4. Wait for the **Release** workflow. It builds and smoke-tests five targets (macOS and Linux
    on x64 and arm64, plus Windows x64) and publishes the archives and `checksums.txt` to GitHub.
 5. Check the tag target, assets, and checksums. Install the matching platform archive in
