@@ -28,71 +28,95 @@ Active rooms depend on Shrooms' talking-stick mechanics today. **Every change in
 
 ---
 
-## 3. Scope Discipline: What Already Suffices vs. Truly Missing for MVP vs. Future Constraints
+## 3. Scope Discipline: Split by Caller (Trusted Local vs. Isolated External MVP vs. Future)
 
-| Area | Status | Details |
-|------|--------|---------|
-| Room talking-stick engine, goals, blockers, handoffs, history, keeper-free local use | **Already suffices today** | No change required; preserved as a hard compatibility invariant. |
-| Read-only local discovery (`rooms keeper list`, `rooms room list`, `rooms room brief`) and keeper reply plumbing (`keeper_conversation_messages`, `tt msg reply kp-<id>`) | **Already suffices today** | Reusable local inspection and keeper-side reply primitives already exist (after fixing the `TZ` liveness bug below). |
-| Reviewed multi-host transport & unified portal foundation | **Already planned (`PR #610`)** | Cryptographic `host_id`, mTLS 1.3, `peer_grants`, cross-host keepers, and Remote HTTPS are specified in `PR #610` (not yet implemented). |
-| **Standalone `TZ` liveness bugfix** (`src/process-utils.ts`) | **Truly missing — independent bugfix PR** | Strip `TZ` alongside `LC_ALL=C` when probing `ps lstart=`, with an explicit test covering rows previously stored under a set `TZ` (never rewriting stored `process_started_at`). |
-| **MVP First Pass ("Thin Canopy"):** One external client → one keeper → authenticated send, dedicated receipt, reply, and resumable event cursor | **Truly missing — MVP deliverable** | Minimal local control-plane endpoint/CLI, daemon-owned auth boundary outside client-writable SQLite, structured `origin: delegate` enforcement, `request_key` idempotency + mismatch refusal, dedicated keeper receipt (separate from room `tt ack`), rate/size/expiry caps, and at-least-once non-model event wait with explicit `cursor_expired` resync. |
-| **Immutable `requirement_id@vN` provenance store, orthogonal domain/host registry, capability-based placement, dual portal views, multi-host remote adapter (`PR #610`), Room Move / Room Fork, optional management orchestration** | **Future architectural constraints ONLY — NOT MVP** | Kept cleanly decoupled in this design so MVP does not paint us into a corner; **none** of these are first-pass deliverables and **none** are authorized by `AD1`–`AD6` (each requires its own later design and operator decision). |
+| Caller / Area | Status | Details |
+|---------------|--------|---------|
+| **Existing rooms** — talking-stick engine, goals, blockers, handoffs, history, keeper-free local use | **Already suffices today (unchanged)** | Hard compatibility invariant (§2); zero behavioral changes. |
+| **Trusted local callers** — `rooms keeper list`, `rooms room list/brief`, `keeper_conversation_messages`, `tt msg reply kp-<id>` | **Already suffices for trusted local pull only** | Requires direct access to the local data directory (which fails the §5.2 isolation precondition). Note: `src/service.ts` updates `delivery` in place, so a message-sequence cursor alone misses status transitions; native wakes require direct socket access and `server_codex` accepts only `human:*`. |
+| **Standalone `TZ` liveness bugfix** (`src/process-utils.ts`) | **Independent bugfix candidate (`AD2`)** | Strip `TZ` alongside `LC_ALL=C` when probing `ps lstart=`, with an explicit test covering rows previously stored under `TZ=UTC` (never rewriting stored `process_started_at`). |
+| **Isolated external MVP delegate ("Thin Canopy"):** One client bound to one keeper → send, dedicated receipt, reply, and transition-event cursor | **Truly missing — MVP deliverable (gated on isolation + reachability proofs)** | Bound strictly to its authorized keeper (no keeper listing, no room access). Hosted in the existing daemon (`127.0.0.1`-only loopback endpoint) with **one protected delegate request history** outside `rooms.sqlite` that atomically records each state transition with a stable `event_id` for both status and replay. Zero mirrored room transcripts; zero per-provider outboxes. |
+| **Reviewed multi-host foundation (`PR #610`)** | **Already planned — Future** | Cryptographic `host_id`, mTLS 1.3, `peer_grants`, cross-host keepers, and Remote HTTPS (`PR #610` Phases 0–4, not yet implemented). |
+| **Immutable `requirement_id@vN` provenance store, orthogonal placement registry, dual portal views, closed-app push brokers, conceptual Room Move / Room Fork, optional management orchestration** | **Future architectural constraints ONLY — NOT MVP** | Kept cleanly decoupled so MVP does not paint us into a corner; **none** are first-pass deliverables and **none** are authorized by `AD1`–`AD5`. |
 
 ---
 
-## 4. Control-Plane Security Boundary & Local Transport Tradeoffs
+## 4. Three-Way Architecture Comparison & Smallest Workable Synthesis
 
-### 4.1 Why Flat SQLite Cannot Be an Authentication Boundary
+To avoid overbuilding or repeating flat-SQLite pitfalls, the design compares three concrete options against every operational requirement:
+
+| Dimension | Option 1: Existing Keeper Conversations / Events Alone | Option 2: Thin Authenticated Host Interface + Provider Wake Adapters *(Recommended MVP)* | Option 3: Separate Broker or Provider-Specific Integration |
+|-----------|--------------------------------------------------------|-------------------------------------------------------------------------------------------|------------------------------------------------------------|
+| **Permissions & Authority** | **Attribution-only / trusted local use.** Requires data-dir access (`rooms.sqlite`). Today `messageKeeper` needs direct socket wake for native keepers (`EPERM` in restricted sandboxes) and admits only `human:*` for `server_codex`. Cannot authenticate a client with local read/write access; adding a SQLite relay reintroduces forged-row dispatch. | **Sandbox-isolated authentication when §5.2 precondition holds** (client can neither read nor write `rooms.sqlite`, control store, or `portal-launch`). Bound to one keeper (no listing/room access); server derives `actor_kind: "delegate"` + `actor_id` from credential; protocol refuses `operator_approval`, `blocker.answer`, `resolves`, and lifecycle mutations. **If precondition or reachability fails → `unavailable` (no silent fallback).** | Second trust boundary & credential authority (broker ACLs + host ACLs can drift on revocation), or vendor-locked OAuth/session model. Still needs Option 2's host-side authority boundary anyway. |
+| **App Lifecycle Changes** | Tightly coupled to local shell/profile access; breaks if an app tightens its sandbox or drops local shell execution. Working pull chat proves catch-up on read, **not** cloud callbacks or closed-app wakes. | **Resilient to front-end churn.** Small versioned `v1` host contract stays stable while thin, replaceable wake adapters absorb desktop/mobile/voice app changes. Promises **catch-up on reopen** by default; **closed-app background wake** is treated as a separate decision. | Highest churn: vendor-specific callbacks break across app/SDK updates (already seen with failed cloud callbacks), and a separate broker adds independent upgrade/lifecycle management. |
+| **Reconnect & Idempotency** | `keeper_conversation_messages` updates `delivery` in place (`src/service.ts`), so a message-seq cursor misses transitions; lacks `request_key` mismatch refusal, dedicated keeper receipt, and `cursor_expired` resync. | **First-class in one history:** `request_key` bound to keeper+body (refuse changed retries), unknown fields refused, daemon-incarnation claim fencing (`held` on ambiguity, zero auto-retry), atomic transition events with stable `event_id`, per-subscriber scoped cursor (replay inside floor; `cursor_expired` only past floor). | Splits delivery idempotency across broker/cloud and host ledger; still requires host-side receipts and incarnation fencing to prevent duplicate execution. |
+| **Selective Wakes & Tokens** | Pull-only; no push signal and no structured non-coalescable status transitions. | **Zero LLM polling.** Non-model adapters carry **availability hints only** (zero independent authority); `request.held`, `request.refused`, `blocker.raised`, `decision.needed`, and `keeper.reply` are never coalesced away; LLM wakes only on actionable events. | Can push to closed cloud/mobile apps if publicly hosted, but requires tunnels/public endpoints that violate Shrooms' local-first default before `PR #610` Remote HTTPS. |
+| **Provenance** | Raw text + `request_id` only; today wake text reads as operator unless structured `origin` is added. | Delegated `origin` carried through replies with zero approval authority; optional opaque `correlation_id` keeps future `requirement_id@vN` lineage open without building a provenance engine in MVP. | Copies private payloads/context into external broker or vendor cloud storage, creating privacy and retention drift. |
+| **State Duplication** | **Zero extra store**, but cannot separate delegate state from trusted local state or replay in-place transitions. | **Minimal & non-overlapping:** one protected delegate request history in the daemon control store serves **both** status and cursor replay. Zero mirrored room conversations; zero per-provider outboxes. | **Highest:** duplicates messages, grants, delivery state, and cursors across external infrastructure and host SQLite. |
+| **Operating Cost** | **Lowest** (existing local files/CLI only). | **Low:** reuses existing Shrooms daemon (zero extra service, zero public listener); adds one `127.0.0.1`-only endpoint, one small protected store, and tiny replaceable adapters. | **Highest:** extra always-on broker, secrets, queue recovery, TLS/tunnels, and vendor-specific maintenance. |
+
+### Smallest Workable Synthesis Recommendation
+
+1. **Recommend Option 2 ("Thin Canopy") — strictly gated on two proofs for the target client:** **(a) isolation** (the client satisfies the §5.2 precondition: no read or write access to `rooms.sqlite`, the control store, or `portal-launch`) AND **(b) reachability** (the client can reach the `127.0.0.1`-bound endpoint). Until both proofs hold, delegated keeper access is explicitly **`unavailable`** to that client — **no silent fallback and no attribution-only mode**.
+2. **Keep Option 1 unchanged for existing trusted local use only.** Do not add a `rooms.sqlite` relay or an attribution-only delegate fallback.
+3. **Defer Option 3 (separate broker / provider-specific integration)** unless confirmed closed-app background delivery strictly requires one; any future adapter remains replaceable, carries availability hints only, and holds zero independent authority.
+4. **Preserve orthogonal invariants:** The room talking stick stays 100% unchanged (§2), domain ownership follows keeper designation independent of host or app placement, and `PR #610` remains the future multi-host transport foundation (§7).
+
+---
+
+## 5. Control-Plane Security Boundary & Local Transport Tradeoffs
+
+### 5.1 Why Flat SQLite Cannot Be an Authentication Boundary
 
 Shrooms' flat local `rooms.sqlite` works well for local terminal agents sharing one workstation, but breaks down for sandboxed external management clients:
 
 1. **Writable SQLite defeats allowlists:** If a client can write `rooms.sqlite`, it can insert its own allowlist rows or forge queued rows (including `human:*` rows) that an unsandboxed daemon would later dispatch. Any allowlist inside a client-writable file is **attribution only, not authentication**. Likewise, `isOperatorShellIdentity` (checking absence of known harness env vars) is a heuristic, not a credential.
 2. **Sandbox wake failures invite LLM polling:** Sandboxed desktop shells often block direct Unix-socket `connect()` (`connect:EPERM`) and sibling-process `ps`, while lacking a non-model event return path.
 
-### 4.2 Storage Separation, Daemon Dispatch Rule & Honest Threat Model
+### 5.2 Storage Separation, Daemon Dispatch Rule & Honest Threat Model
 
 To establish a real local control-plane boundary without overclaiming what same-user OS isolation can prove:
 
-- **Where grants, verifiers, and `control_plane_events` live:** In a **daemon-owned control-plane store** (e.g., `control-plane.sqlite` or grant/verifier files under a daemon/operator-only directory, mode `0700`/`0600`), strictly **outside `rooms.sqlite` and outside the external client's writable paths**.
+- **Where grants, verifiers, and the delegate request history live:** In a **daemon-owned control-plane store** (e.g., `control-plane.sqlite` or grant/verifier files under a daemon/operator-only directory, mode `0700`/`0600`), strictly **outside `rooms.sqlite` and outside the external client's readable or writable paths**.
 - **Precondition for authentication:** Option (A) or (B) authenticates a client **only if that client can neither read nor write** `rooms.sqlite`, the control-plane store, or the portal launch directory. This is a property of the client's sandbox, not something the endpoint can supply:
   - *Write access* lets a client forge operator questions, keeper registrations, and replies in `rooms.sqlite`. The daemon cannot tell a forged row from a real one, because both are written by the same OS user.
   - *Read access* exposes the wake addresses and secrets stored with keeper registrations, and possibly an unspent portal launch code.
-  - If the precondition fails, the client's requests are **attribution-only** (`authenticated: false`), even if they arrive through the endpoint with a valid token. The remedies are to narrow the client's sandbox, run the client under a separate OS user, or have the operator accept attribution-only.
-- **Delegate requests never come from `rooms.sqlite`:** A delegate request exists only in the control-plane store, written by the daemon after it verifies the credential. The daemon never turns a `rooms.sqlite` row into a delegate request, a grant, or a control-plane event. It rechecks the grant and expiry immediately before sending, whatever the keeper's transport.
+  - **Fail-closed when the precondition fails:** If the precondition fails, the endpoint refuses the client's requests, even with a valid token, until the operator narrows its sandbox or runs it under a separate OS user. There is **no attribution-only fallback**.
+- **Delegate requests never come from or mirror into `rooms.sqlite`:** A delegate request exists only in the control-plane store, written by the daemon after it verifies the credential. Delegate requests are **never** mirrored into `keeper_conversation_messages`, and the daemon never turns a `rooms.sqlite` row into a delegate request, a grant, or a control-plane event. It rechecks the grant and expiry immediately before sending, whatever the keeper's transport.
 - **Existing local dispatch is unchanged:** Keeper notices, and operator questions queued in `keeper_conversation_messages` for `server_codex` keepers, keep working exactly as they do today (§2). They trust every process that can write `rooms.sqlite`. This is an existing same-user limit that this proposal neither fixes nor widens. Moving the operator queue into the daemon-owned store would be a separate change with its own compatibility plan.
-- **Option (C) fallback queue:** If ever enabled, it accepts a request **only** after `connect:EPERM` / `EACCES` (never `ENOENT`, a missing keeper, or a generic local failure), never writes a `human:*` sender, and always records `authenticated: false` unless the request is signed as described in §4.3.
 - **Concrete operator grant confirmation (never `isOperatorShellIdentity` alone):** Creating or revoking a delegate grant requires direct operator action through a channel the sandboxed client cannot reach or forge:
   1. **MVP: portal operator UI only**, authenticated by the portal's private launch code and session token, with the exact `Host`/`Origin`/`Sec-Fetch-Site` checks in `src/portal/server.ts`. The launch page is written under the data directory (`portal-launch`), and file modes do not stop a process running as the same user, so this holds only under the precondition above.
   2. **Later option: `tt chat`.** The answer to a one-time challenge would have to go straight to the daemon, never as a room message, because room messages are stored in `rooms.sqlite`.
   3. A grant or approval requested through a relayed delegate message still requires **direct operator confirmation** on an authenticated operator channel.
 - **Explicit threat-model limit (honest boundary):** Because the external client must be able to read its own capability token, **any unsandboxed process running under the same OS user can likely read that token too** (and Unix `LOCAL_PEERCRED`/`SO_PEERCRED` proves only the OS UID, not which client process). Therefore, Options (A) and (B) isolate **sandboxed clients** (whose filesystem/IPC access is restricted), **not** hostile unsandboxed processes running as the same OS user. A sandboxed client that fails the precondition above gets no more protection than an unsandboxed one.
 
-### 4.3 Local Transport Options (`AD1` — Provisional Until Sandbox Probe)
+### 5.3 Local Transport Options for Option 2 (`AD1` — Gated on Sandbox Probe)
 
-| Local Transport Option | Security Boundary & Browser Defense | Sandboxed Client Fit | Return Path (Zero LLM Polling) | Trade-off |
-|------------------------|-------------------------------------|----------------------|--------------------------------|-----------|
-| **(A) Authenticated Loopback Control-Plane Endpoint (`127.0.0.1` HTTP/JSON + SSE) + thin `tt cp` CLI** *(Provisional recommendation)* | Daemon-owned grant/verifier store outside `rooms.sqlite`. Reuses `src/portal/server.ts` loopback discipline adapted for non-browser clients: exact `Host` (`127.0.0.1:<port>`), **refuse any `Origin` header and browser `Sec-Fetch-Site` headers** (a CLI/adapter has no `Origin`, and absent `Origin` never means browser-allowed), zero CORS, bearer token in `Authorization` header only (never URLs/logs). Isolates sandboxed clients; not same-user unsandboxed processes. | **Conditional:** Works only if the client sandbox allows `127.0.0.1` TCP *and* the client meets the §4.2 precondition (not yet verified for the first client). | Native SSE push + cheap non-model long-poll (`tt cp events`) with per-subscriber resumable cursor. | One loopback port (zero non-loopback exposure); same v1 JSON contract extends directly to `PR #610` mTLS 1.3 / Remote HTTPS later. |
-| **(B) Dedicated Unix Domain Socket (`control.sock`) + Per-Client Token** | Same daemon-owned store + OS peer UID check (`LOCAL_PEERCRED`/`SO_PEERCRED` proves user, not specific client) + token. | Blocked if client sandbox denies Unix `connect()` (`connect:EPERM`). | Native socket stream push. | Zero-port local transport for unsandboxed local clients; optional companion to (A). |
-| **(C) Flat SQLite Outbox + Out-of-Sandbox Operator Grant/Key Store** *(Fallback only)* | **Attribution-only (`authenticated: false`)** unless every request is cryptographically verified against an operator-owned key/grant file the client cannot write. | Works even if sandbox blocks **all** sockets (Unix and loopback TCP). | Requires non-model local poller. | Fallback only; must explicitly record `authenticated: false` when attribution-only and wait for explicit operator consent. |
+| Local Transport Option | Security Boundary & Bind / Browser Defense | Sandboxed Client Fit | Return Path (Zero LLM Polling) | Trade-off |
+|------------------------|--------------------------------------------|----------------------|--------------------------------|-----------|
+| **(A) Authenticated Loopback Control-Plane Endpoint (binds `127.0.0.1` ONLY, HTTP/JSON + SSE) + thin `tt cp` CLI** *(Recommended when precondition + reachability hold)* | Daemon-owned grant/verifier store and single protected delegate request history outside `rooms.sqlite`. **The socket itself binds `127.0.0.1` only** (zero non-loopback binding); as an additional defense, enforce exact `Host` (`127.0.0.1:<port>`), **refuse any `Origin` header and browser `Sec-Fetch-Site` headers** (a CLI/adapter has no `Origin`, and absent `Origin` never means browser-allowed), zero CORS, bearer token in `Authorization` header only (never URLs/logs). Isolates sandboxed clients; not same-user unsandboxed processes. | **Gated:** Available **only** if the client sandbox allows `127.0.0.1` TCP *and* satisfies the §5.2 precondition (otherwise **`unavailable`**). | Native SSE push + cheap non-model long-poll (`tt cp events`) with per-subscriber resumable cursor; catch-up on reopen by default. | One loopback port (opened only after separate explicit implementation approval); same `v1` JSON contract extends directly to `PR #610` mTLS 1.3 / Remote HTTPS later. |
+| **(B) Dedicated Unix Domain Socket (`control.sock`) + Per-Client Token** | Same daemon-owned store + OS peer UID check (`LOCAL_PEERCRED`/`SO_PEERCRED` proves user, not specific client) + token. | Blocked if client sandbox denies Unix `connect()` (`connect:EPERM`). | Native socket stream push. | Zero-port local transport for isolated clients that permit Unix sockets; optional companion to (A). |
 
-> **Required read-only sandbox probe before locking `AD1`:** From the first target external client's shell, verify: (1) `tt whoami --explain`, (2) whether `127.0.0.1` loopback TCP is permitted, and (3) whether the client can read or write the Shrooms data directory, including `rooms.sqlite` and `portal-launch`. A client that already runs `tt` directly against the local profile probably can, and would then fail the §4.2 precondition. Check file access without opening or printing secrets. **A probe result is diagnostic evidence only — never operator authorization.**
+*(A flat-SQLite fallback poller is intentionally excluded from MVP: consuming `rooms.sqlite` contradicts §5.2's isolation boundary and would reintroduce a second unauthenticated dispatch path.)*
+
+> **Required read-only sandbox probe before locking `AD1`:** From the first target external client's shell, verify: (1) `tt whoami --explain`, (2) whether `127.0.0.1` loopback TCP is permitted, and (3) whether the client can read or write the Shrooms data directory, including `rooms.sqlite` and `portal-launch`. A client that already runs `tt` directly against the local profile probably can, and would then fail the §5.2 precondition (making Option 2 `unavailable` until its sandbox is narrowed or isolated under a separate OS user). Check file access without opening or printing secrets. **A probe result is diagnostic evidence only — never operator authorization.**
 
 ---
 
-## 5. MVP First Pass: Thin Canopy Contract & Event-Driven Return Path
+## 6. MVP First Pass: Thin Canopy Contract & Event-Driven Return Path
 
-The first implementation milestone is intentionally tiny: **one external client → one keeper → authenticated send → dedicated keeper receipt → keeper reply → resumable at-least-once event cursor**, with zero LLM polling.
+The first implementation milestone is intentionally tiny: **one isolated external client bound to one keeper (no keeper listing, no room access) → authenticated send → dedicated keeper receipt → keeper reply → single protected request history with atomic transition events & scoped cursor**, with zero LLM polling.
 
-### 5.1 Contract Semantics (`contract_version: 1`)
+### 6.1 Contract Semantics (`contract_version: 1`)
 
 - **No premature cryptographic `host_id`:** MVP ships before `PR #610` Phase 0, so it omits cryptographic `host_id` (optionally emitting a clearly non-authoritative `host_label`, reserving `host_id` for `PR #610` Phase 0+).
 - **Strict contract schema:** **Unknown contract fields are refused** (fail-closed schema validation on `v1` requests).
+- **Single protected delegate request history (zero state duplication):** The daemon control store keeps **one protected delegate request history** that atomically records each state transition with a stable `event_id`, serving **both** status queries and cursor replay. Delegate requests are **never mirrored into `keeper_conversation_messages`**; MVP maintains **no** mirrored room transcript, **no** per-provider outboxes, **no** separate broker, and **no** placement registry.
 - **Server-derived structured origin (protocol-enforced, never text disclaimers alone):**
-  - The service derives `actor_kind` and `actor_id` **strictly from the verified credential** (`{ actor_kind: "delegate", actor_id, authenticated: true, issued_at, expires_at }`). Any caller-supplied body field claiming `operator` or spoofing origin is ignored or refused. Fallback attribution-only mode MUST record `authenticated: false`.
-  - Keepers and rooms enforce at the protocol layer that `actor_kind === "delegate"` **never** satisfies `operator_approval`, `blocker.answer`, or `resolves`, cannot manage grants, cannot read unauthorized keepers/rooms or operator-private portal history, and cannot mutate keeper/worker/room lifecycles (`start`/`stop`/`restart`/`remote`/`down`/`close`/`delete`).
+  - The service derives `actor_kind` and `actor_id` **strictly from the verified credential** (`{ actor_kind: "delegate", actor_id, authenticated: true, issued_at, expires_at }`) and carries delegated origin through replies. Any caller-supplied body field claiming `operator` or spoofing origin is ignored or refused.
+  - Keepers and rooms enforce at the protocol layer that `actor_kind === "delegate"` **never** satisfies `operator_approval`, `blocker.answer`, or `resolves`, cannot manage grants, cannot list or read unauthorized keepers/rooms or operator-private portal history, and cannot mutate keeper/worker/room lifecycles (`start`/`stop`/`restart`/`remote`/`down`/`close`/`delete`).
 - **Idempotency, mismatch refusal, caps & expiry:**
-  - Caller provides `request_key`. Reusing `request_key` with the same keeper and body returns the original request idempotently; reusing `request_key` with a **different body or target keeper is refused** (never silently dropped).
+  - Caller provides `request_key`, bound to credential, keeper incarnation, and exact request body. Reusing `request_key` with the same keeper and body returns the original request idempotently; reusing `request_key` with a **different body or target keeper is refused** (never silently dropped). Because a new `request_key` creates a new request, **clients must never mint a new `request_key` to retry a `held` send**.
   - Per-delegate payload size cap and rate limit enforced before persistence or wake.
   - Explicit `expires_at` rechecked immediately before delivery alongside active grant and exact keeper inbox/session incarnation.
   - **In-flight claim protection:** A delivery claim does **not** expire while that send is still in flight; claims are fenced by **daemon incarnation** (stale claims after a crash transition to `held` and are **never** auto-retried, avoiding short wall-clock timeouts racing a slow send).
@@ -100,10 +124,10 @@ The first implementation milestone is intentionally tiny: **one external client 
   - Keepers confirm receipt of a delegated control-plane request via a **dedicated keeper receipt command/token** (never reusing room `tt ack` tokens).
   - Distinct lifecycle states (none implies the next): `request.accepted` (stored) → `request.delivered` (wake confirmed) / `request.held` (ambiguous, no auto-retry) / `request.refused` (definite refusal) → `request.received` (verified keeper receipt) → `keeper.reply` / `blocker.raised` / `decision.needed`.
 - **Token-efficient return path (zero LLM polling, honest delivery semantics):**
-  - Non-model daemon/client adapter handles delivery and selective subscriptions so **LLM turns wake only on actionable events**.
-  - **Actionable events are never coalesced away:** `blocker.raised`, `decision.needed`, `request.refused`, and `keeper.reply` are always preserved individually; only noisy intermediate room chatter/status updates may be coalesced.
+  - Non-model client/wake adapters carry **availability hints only** (zero independent authority) so **LLM turns wake only on actionable events**. Without a supported closed-app background adapter, MVP promises **catch-up on reopen** only; closed-app background wake is a separate decision (`AD3`).
+  - **Actionable events are never coalesced away:** `request.held`, `request.refused`, `blocker.raised`, `decision.needed`, and `keeper.reply` are always preserved individually; only noisy intermediate status chatter may be coalesced.
   - **Per-subscriber cursors & scoped ACK:** Each subscriber maintains its **own independent cursor**, and an ACK covers **only events that subscriber was actually offered** (preventing one client from advancing another's cursor or acking unseen events).
-  - **At-least-once delivery with idempotent `event_id`s & `cursor_expired` resync:** Clients deduplicate on stable `event_id`. `control_plane_events` keeps a documented retention floor (age + count); if a reconnecting client presents an older cursor, the endpoint returns an explicit `cursor_expired` error (with current snapshot pointer) forcing a clean state resync rather than silently dropping gaps.
+  - **At-least-once delivery with idempotent `event_id`s & retention-floor `cursor_expired` resync:** Clients deduplicate on stable `event_id`. The protected request history keeps a documented retention floor (age + count): **any cursor inside the retention floor is replayed cleanly; `cursor_expired` is returned ONLY when a cursor falls past the retention floor, accompanied by a resync snapshot that still includes `held`, `refused`, and `received` states.**
 
 ### Diagram 1 — The Forest Canopy: Product Boundary (`[MVP]` vs. `[Future]`)
 
@@ -141,20 +165,20 @@ flowchart TB
 ```mermaid
 flowchart LR
   FE["[MVP] External Management Bot<br/>(Native Front End)"]
-  AD["[MVP] Non-Model Client Adapter<br/>(SSE Push or Cheap Long-Poll<br/>+ Idempotent event_id Dedup)"]
-  CP["[MVP] Host Control-Plane Service<br/>(Exact 127.0.0.1 Host, Reject Origin/CORS,<br/>Bearer Auth, Strict Schema, Caps)"]
-  CS["[MVP] Daemon-Owned Control Store<br/>(Grants, Verifiers, Per-Subscriber Cursors<br/>OUTSIDE rooms.sqlite; Client Must Have<br/>No Read/Write Access to Local State)"]
-  DK["[MVP] Domain Keeper<br/>(Dedicated Receipt + Reply)"]
+  AD["[MVP] Non-Model Hint-Only Adapter<br/>(Catch-Up on Reopen; Closed-App Wake Separate<br/>+ Idempotent event_id Dedup)"]
+  CP["[MVP] Host Control-Plane Service<br/>(Binds 127.0.0.1 ONLY, Exact Host, Reject Origin/CORS,<br/>Bearer Auth, Strict Schema, Bound to One Keeper)"]
+  CS["[MVP] One Protected Request History<br/>(Grants, Verifiers, Atomic Transition Events -> Status + Replay<br/>OUTSIDE rooms.sqlite; Client Has No Read/Write Local Access)"]
+  DK["[MVP] Bound Domain Keeper<br/>(Dedicated Receipt + Reply)"]
   TS["[Existing — Unchanged]<br/>Room Talking-Stick Engine"]
   REM["[Future — PR #610]<br/>mTLS 1.3 Remote Adapter"]
 
   FE -->|"1. Send (request_key)"| AD
   AD -->|"2. Authenticated v1 Request"| CP
-  CP -->|"3. Verify Grant & Persist"| CS
+  CP -->|"3. Verify Grant & Record Transition"| CS
   CP -->|"4. Single-Attempt Wake<br/>(Daemon Incarnation Fenced)"| DK
   DK <-->|"5. Existing Room Coordination"| TS
   DK -->|"6. Dedicated Receipt (not tt ack)<br/>+ Reply / Blocker"| CP
-  CS -->|"7. At-Least-Once Actionable Events<br/>(or cursor_expired -> Resync)"| AD
+  CS -->|"7. At-Least-Once Actionable Events<br/>(Replay in Floor; cursor_expired Only Past Floor)"| AD
   AD -->|"8. Wake LLM Only on Actionable Event"| FE
   AD -.->|"Future Multi-Host"| REM
   REM -.-> CP
@@ -162,9 +186,9 @@ flowchart LR
 
 ---
 
-## 6. Future Architectural Constraints (NOT MVP — Separate Later Decisions)
+## 7. Future Architectural Constraints (NOT MVP — Separate Later Decisions)
 
-The concepts below are documented strictly as **architectural constraints** so the MVP contract stays compatible with the roadmap. **None of these are part of the first-pass milestone, and none are authorized by `AD1`–`AD6`.**
+The concepts below are documented strictly as **architectural constraints** so the MVP contract stays compatible with the roadmap. **None of these are part of the first-pass milestone, and none are authorized by `AD1`–`AD5`.**
 
 1. **Orthogonal Logical vs. Physical Model ("Logical Volumes vs. Physical Volumes") — `[Future]`:**
    - Subject-matter domain ownership (Management Bot → Domain Keeper → Logical Rooms) and physical host placement (cloud build host, operator workstation, site edge host with local hardware) are orthogonal dimensions.
@@ -180,9 +204,9 @@ The concepts below are documented strictly as **architectural constraints** so t
 
 ---
 
-## 7. Conceptual Model: Room Move vs. Room Fork (`[Future Conceptual Only — Not Authorized]`)
+## 8. Conceptual Model: Room Move vs. Room Fork (`[Future Conceptual Only — Not Authorized]`)
 
-`PR #610` explicitly leaves whole-room cross-host migration as **"Not designed or authorized in this plan"** and requires its own dedicated design doc. This section records **conceptual invariants only** so earlier phases do not preclude them; **approving `AD1`–`AD6` carries zero authorization for Phase 5, `Gate U`, pairing, or opening any non-loopback listener. The MVP loopback endpoint also needs its own explicit approval at implementation time.**
+`PR #610` explicitly leaves whole-room cross-host migration as **"Not designed or authorized in this plan"** and requires its own dedicated design doc. This section records **conceptual invariants only** so earlier phases do not preclude them; **approving `AD1`–`AD5` carries zero authorization for Phase 5, `Gate U`, pairing, or opening any non-loopback listener. The MVP `127.0.0.1`-only loopback endpoint also needs its own explicit approval at implementation time.**
 
 | Dimension | `Room Move` (Fenced Placement Transfer — `[Future Conceptual]`) | `Room Fork` (Lineage Branch — `[Future Conceptual]`) |
 |-----------|-----------------------------------------------------------------|------------------------------------------------------|
@@ -213,7 +237,7 @@ flowchart LR
 
 ---
 
-## 8. Reconciliation with Existing Specs, Prototype & MVP Verification Plan
+## 9. Reconciliation with Existing Specs, Prototype & MVP Verification Plan
 
 | Artifact | Relationship |
 |----------|--------------|
@@ -225,24 +249,23 @@ flowchart LR
 ### MVP Synthetic Verification Plan (Executed Only After Architecture Review & Direct Operator Approval)
 
 1. **Talking-stick compatibility regression:** Full existing room CLI/service/portal suite passes unchanged.
-2. **MVP end-to-end synthetic test (1 external client → 1 fictional keeper, local host only):**
-   - Verify authenticated send, `request_key` idempotency, **refusal** on `request_key` body/keeper mismatch, **refusal** on unknown contract fields, server-derived `actor_kind`/`actor_id` (ignoring/refusing caller-supplied `operator`), per-delegate rate/size caps, and `expires_at` enforcement.
-   - Verify that **a forged `rooms.sqlite` row never becomes** an authenticated delegate request, a grant, or a control-plane event. Verify separately that existing operator questions to `server_codex` keepers and existing keeper notices are still delivered unchanged.
-   - Verify loopback HTTP browser defenses (`Host` exact `127.0.0.1:<port>`, reject any `Origin` or browser `Sec-Fetch-Site` header, no CORS, bearer token in `Authorization` header only — never URL/logs).
-   - Verify structured `origin: delegate` is rejected for operator approval, `blocker.answer`, and `resolves`.
-   - Verify dedicated keeper receipt token is separate from room `tt ack`, an in-flight claim does not expire mid-send, daemon-incarnation crash recovery marks stale claims `held` without auto-retry, per-subscriber cursors & scoped ACKs isolate subscribers, actionable events are never coalesced away, and `cursor_expired` triggers clean resync beyond the retention window.
+2. **MVP end-to-end synthetic test (1 isolated external client bound to 1 fictional keeper, local host only):**
+   - Verify authenticated send, `request_key` idempotency bound to credential/keeper/body, **refusal** on `request_key` body/keeper mismatch, **refusal** on unknown contract fields, server-derived `actor_kind`/`actor_id` (ignoring/refusing caller-supplied `operator`), per-delegate rate/size caps, and `expires_at` enforcement.
+   - Verify that **a forged `rooms.sqlite` row never becomes** an authenticated delegate request, a grant, or a control-plane event, and that an isolated delegate cannot list keepers or read rooms. Verify separately that existing operator questions to `server_codex` keepers and existing keeper notices are still delivered unchanged.
+   - Verify the loopback endpoint **binds `127.0.0.1` only** and enforces browser defenses (exact `Host`, reject any `Origin` or browser `Sec-Fetch-Site` header, no CORS, bearer token in `Authorization` header only — never URL/logs).
+   - Verify structured `origin: delegate` is carried through replies and rejected for operator approval, `blocker.answer`, and `resolves`.
+   - Verify dedicated keeper receipt token is separate from room `tt ack`, an in-flight claim does not expire mid-send, daemon-incarnation crash recovery marks stale claims `held` without auto-retry, delegate requests are never mirrored into `keeper_conversation_messages`, per-subscriber cursors & scoped ACKs isolate subscribers, actionable events (`request.held`, `request.refused`, `blocker.raised`, `decision.needed`, `keeper.reply`) are never coalesced away, cursors **inside** the retention floor replay cleanly, and `cursor_expired` triggers structured resync (retaining `held`, `refused`, and `received` states) **only past** the retention floor.
 
 ---
 
-## 9. Decision Points for Direct Operator Confirmation (Before Any Implementation)
+## 10. Decision Points for Direct Operator Confirmation (Before Any Implementation)
 
-> **Direct confirmation required:** Because portions of this direction arrived via relayed messages from an external client whose access is being designed, `AD1`–`AD6` — plus the explicit operator choices of **(a) whether a specific external client is authorized for keeper access at all** and **(b) if it fails the §4.2 precondition, whether attribution-only (`authenticated: false`) is acceptable or refused** — must be confirmed **directly by the operator** via an authenticated operator channel (such as `tt chat` or keeper), not solely by relay. None of `AD1`–`AD6` approves `PR #610` Phase 5, `Gate U`, host pairing, or any non-loopback listener. The MVP loopback endpoint in `AD1`/`AD3` is a listener too, and is opened only after separate explicit approval at implementation time.
+> **Direct confirmation required:** Because portions of this direction arrived via relayed messages from an external client whose access is being designed, `AD1`–`AD5` must be confirmed **directly by the operator** via an authenticated operator channel (such as `tt chat` or keeper), not solely by relay. None of `AD1`–`AD5` approves `PR #610` Phase 5, `Gate U`, host pairing, or any non-loopback listener. The MVP `127.0.0.1`-only loopback endpoint in `AD1`/`AD3` is a listener too, and is opened only after separate explicit approval at implementation time.
 
 | ID | Decision | Options | Recommendation |
 |----|----------|---------|----------------|
-| **AD1** *(Provisional)* | **MVP local transport & authentication boundary** *(pending read-only sandbox probe; probe is evidence, not approval)* | **(A)** Authenticated Loopback Control-Plane (`127.0.0.1` HTTP/JSON + SSE, reject any `Origin`/browser `Sec-Fetch-Site`, daemon-owned store outside `rooms.sqlite`)<br>**(B)** Dedicated Unix socket + per-client token<br>**(C)** Flat SQLite outbox (`authenticated: false` attribution-only unless signed against an out-of-sandbox operator key/grant store) | **Provisional: (A)** — lock only after the read-only probe reports `tt whoami --explain`, whether `127.0.0.1` TCP is allowed, and whether the client can read or write the Shrooms data directory, AND the operator directly confirms access. If the client fails the §4.2 precondition, (A) does not authenticate it: the operator chooses between narrowing its sandbox (or using a separate OS user), accepting attribution-only, and refusing access. |
+| **AD1** *(Gated on isolation + reachability proofs)* | **Access & isolation choice for the first external client** *(probe is diagnostic evidence only, not approval)* | **(A)** Restrict the first client's local read/write access (narrow sandbox or separate OS user so §5.2 precondition holds) and confirm `127.0.0.1` reachability, then build Option 2 (`127.0.0.1`-only loopback control plane)<br>**(B)** Leave the first client without delegated keeper access for now (`unavailable`). *Important existing-exposure note:* withholding delegated access does **not** remove local access the client already has — if the probe confirms it can write `rooms.sqlite`, it can already insert a row delivered as an operator question regardless of this proposal; only restricting its sandbox or OS user closes that exposure. | **(A) if the operator wants delegated keeper access for this client** (otherwise **(B)**). There is no attribution-only third option. |
 | **AD2** | **Standalone `TZ` liveness fix PR** | **(A)** Split `src/process-utils.ts` `TZ` strip + legacy-`TZ=UTC`-row test into its own small bugfix PR now (never rewriting `process_started_at`)<br>**(B)** Defer until control-plane implementation | **(A)** — fixes a real local liveness bug immediately with zero security ambiguity. |
-| **AD3** | **MVP first milestone scope** | **(A)** Thin Canopy MVP only: one client → one keeper → authenticated send, dedicated receipt, reply, at-least-once resumable cursor (`cursor_expired` resync), omitting cryptographic `host_id` until `PR #610` Phase 0<br>**(B)** Wait until `PR #610` Phases 0–1 (cryptographic `host_id` + mTLS 1.3) land first | **(A)** — smallest functional canopy that unblocks external management bots immediately without overbuilding provenance, registries, or multi-host subsystems. |
+| **AD3** | **MVP scope & wake expectation (catch-up vs. closed-app wake)** | **(A)** Thin Canopy MVP (one isolated client bound to one keeper; single protected request history with atomic transition events & scoped cursor; zero keeper listing/room access; omit cryptographic `host_id` until `PR #610` Phase 0) with **catch-up on reopen** only<br>**(B)** Same MVP plus separate closed-app background wake design (higher provider lifecycle cost)<br>**(C)** Wait until `PR #610` Phases 0–1 land first | **(A)** — smallest functional canopy; validate catch-up on reopen before taking on closed-app push/provider lifecycle complexity. |
 | **AD4** *(Conceptual only)* | **Future `Room Fork` default goal policy** *(no implementation authorized)* | **(A)** Start forked room with **empty** active goals, blockers, and asks (referencing immutable parent branch-point lineage) — guarantees zero double execution<br>**(B)** Copy parent goals strictly as `inactive` unconfirmed drafts (keep open blockers/asks on parent) | **(A)** — cleanest guarantee against accidental double execution; keeps open blockers/asks exclusively on the parent. |
 | **AD5** | **Disposition of Draft `PR #611`** | **(A)** Keep frozen in Draft as `[HOLD / Prototype Spike]` until `AD1`–`AD3` are confirmed, then close/replace<br>**(B)** Close immediately | **(A)** — preserves spike reference with zero merge risk. |
-| **AD6** | **Team presentation visual** | **(A)** Hold final rendered presentation graphic until room review converges on the architecture text/diagrams and the operator confirms `AD1`–`AD5`, then generate a slide-ready visual clearly distinguishing **The Forest Canopy (MVP)** from **Future Roadmap Constraints**<br>**(B)** Use the Mermaid diagrams in this document directly without a separate rendered graphic | **(A)** — prevents presenting unreviewed or outdated architecture diagrams. |
