@@ -20,6 +20,7 @@ interface ApprovalPromptOptions {
   timeoutMs?: number;
   slowOpenAfterMs?: number;
   observeOnly?: boolean;
+  openVisibleChrome?: (url: string, signal: AbortSignal) => Promise<void>;
 }
 
 function unavailable(reason: string): ApprovalPromptOutcome {
@@ -54,6 +55,7 @@ export async function promptKeeperInBrowser(
     let settled = false;
     let used = false;
     let pageFetched = false;
+    let retriedChrome = false;
     let origin = "";
     let slowOpenTimer: ReturnType<typeof setTimeout> | undefined;
     const opener = new AbortController();
@@ -86,6 +88,17 @@ export async function promptKeeperInBrowser(
         return;
       }
       if (req.method === "GET") {
+        // LaunchServices can send an ordinary URL to an automation profile.
+        // Keep the same pending request and never give that profile a form.
+        if (options.openVisibleChrome && /HeadlessChrome\//i.test(req.headers["user-agent"] ?? "")) {
+          res.writeHead(204).end();
+          if (!pageFetched && !retriedChrome) {
+            retriedChrome = true;
+            void options.openVisibleChrome(origin + route, opener.signal).catch(error =>
+              finish(unavailable(`Could not open visible Chrome. ${approvalErrorReason(error)}`)));
+          }
+          return;
+        }
         if (!pageFetched) {
           pageFetched = true;
           res.once("finish", () => options.onPageFetched?.(req.headers["user-agent"]));
@@ -227,6 +240,9 @@ export async function requestKeeperApproval(
   return promptKeeperInBrowser(request, async (url, signal) => {
     await execute(opener, [url], { env, signal });
   }, {
+    openVisibleChrome: process.platform === "darwin" ? async (url, signal) => {
+      await execute(opener, ["-n", "-a", "Google Chrome", url], { env, signal });
+    } : undefined,
     ...options,
     onOpened: options.onOpened ?? (() => {
       process.stderr.write(`[tt keeper] Waiting for browser approval for ${request.caller.alias}.\n`);

@@ -214,7 +214,7 @@ test("a repeated timed-out launch returns the operator command without opening a
   });
 });
 
-test("single-room and set approval pages are self-contained, themed for light and dark mode, and escape all dynamic fields", () => {
+test("single-room and set approval pages are self-contained, themed like Orrery, and escape all dynamic fields", () => {
   const singleHtml = renderKeeperApprovalPage({
     caller: { alias: 'overseer<"1">', transport: "claude_inbox", agent_id: "claude:<id>&1", pid: 777 },
     previous: { agent_id: "claude:<old>", reachable: true },
@@ -223,7 +223,8 @@ test("single-room and set approval pages are self-contained, themed for light an
   }, { route: "/approve/abc", token: "def", styleNonce: "0123456789abcdef0123456789abcdef" });
 
   expect(singleHtml).toContain("ui-sans-serif, system-ui");
-  expect(singleHtml).toContain("@media (prefers-color-scheme: dark)");
+  expect(singleHtml).toContain("color-scheme: dark");
+  expect(singleHtml).toContain("--bg: #080f19");
   expect(singleHtml).toContain("<svg class=\"mark\"");
   expect(singleHtml).toContain('aria-hidden="true"');
   expect(singleHtml).toContain('<style nonce="0123456789abcdef0123456789abcdef">');
@@ -260,4 +261,22 @@ test("single-room and set approval pages are self-contained, themed for light an
   expect(setHtml).not.toMatch(/https?:\/\/|<script|<link\b|@import|url\(| style=/i);
   expect(visibleText(setHtml)).toContain("Replacing codex:old (unverified)");
   expect(visibleText(setHtml)).toContain("Set team<set> · 2 folders · 1 new, 1 already approved");
+});
+
+test("a headless Chrome launch gets no form and retries once in visible Chrome", async () => {
+  const visible = vi.fn(async (_url: string) => {});
+  let launch = "";
+  const result = await promptKeeperInBrowser(request, async url => {
+    launch = url;
+    for (let i = 0; i < 2; i++) {
+      const response = await fetch(url, { headers: { "user-agent": "HeadlessChrome/159" } });
+      expect(response.status).toBe(204);
+    }
+    const html = await (await fetch(url)).text();
+    const token = html.match(/name="token" value="([^"]+)"/)![1];
+    await fetch(url, { method: "POST", body: new URLSearchParams({ token, decision: "decline" }) });
+  }, { openVisibleChrome: visible, timeoutMs: 3000 });
+  expect(result).toBe("declined");
+  expect(visible).toHaveBeenCalledTimes(1);
+  expect(visible.mock.calls[0][0]).toBe(launch);
 });
