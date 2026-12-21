@@ -233,6 +233,11 @@ export async function runServer(options: RunServerOptions): Promise<void> {
         } catch {
           log("overdue blocker check failed");
         }
+        try {
+          await server.flushQueuedKeeperQuestions();
+        } catch (error) {
+          log(`queued keeper request wake failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
       }
       if (intakeHealthy && !stopping) {
         try {

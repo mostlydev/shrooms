@@ -16,9 +16,13 @@ import type {
   KeeperInboxRoomGap,
   KeeperInboxSummary,
   KeeperTransport,
+  AskKeeperResult,
+  FlushQueuedKeeperQuestionsResult,
   KeeperBlockerWaitRecord,
   KeeperConversationMessage,
+  KeeperDelegateRecord,
   KeeperOverdueBlockerSweepResult,
+  KeeperRepliesResult,
   ListPortalTrafficInput,
   ListPortalTrafficResult,
   OverdueBlockerState,
@@ -6198,6 +6202,538 @@ export class TalkingStickService {
     return this.db.prepare<[string], KeeperInboxRow>("SELECT * FROM keeper_inboxes WHERE alias = ?").get(alias);
   }
 
+  private normalizeDelegateId(raw: string): string {
+    const trimmed = raw.trim().toLowerCase();
+    if (!/^delegate:[a-z0-9][a-z0-9._-]{0,47}$/.test(trimmed)) {
+      throw new ProtocolError(
+        "invalid_delegate_id",
+        "Delegate id must match delegate:<slug> using 1-48 lowercase letters, digits, dots, underscores, or hyphens."
+      );
+    }
+    return trimmed;
+  }
+
+  private normalizeDelegateKeeperAlias(raw: string): string {
+    const alias = raw.trim().toLowerCase();
+    if (!alias || alias === "*" || !/^[a-z0-9][a-z0-9._-]{0,79}$/.test(alias)) {
+      throw new ProtocolError("invalid_input", "Keeper alias must name a specific keeper (wildcards are not allowed).");
+    }
+    return alias;
+  }
+
+  /** Operator-only explicit per-keeper allowlist for a non-impersonating delegated caller. */
+  allowKeeperDelegate(input: { delegate_id: string; keepers: readonly string[]; actor: string }): KeeperDelegateRecord[] {
+    if (!input.actor.startsWith("human:")) {
+      throw new ProtocolError("operator_only", "Only the operator may allow a keeper delegate.");
+    }
+    const delegateId = this.normalizeDelegateId(input.delegate_id);
+    const aliases = [...new Set(input.keepers.map(alias => this.normalizeDelegateKeeperAlias(alias)))];
+    if (aliases.length === 0) {
+      throw new ProtocolError("invalid_input", "Specify at least one keeper alias with --keepers.");
+    }
+    const now = this.now().toISOString();
+    return this.writeTransaction(() => {
+      const results: KeeperDelegateRecord[] = [];
+      for (const alias of aliases) {
+        this.db.prepare(`INSERT INTO keeper_delegates (delegate_id, keeper_alias, allowed_by, allowed_at, revoked_at)
+          VALUES (?, ?, ?, ?, NULL)
+          ON CONFLICT (delegate_id, keeper_alias) DO UPDATE SET
+            allowed_by = excluded.allowed_by,
+            allowed_at = excluded.allowed_at,
+            revoked_at = NULL`).run(delegateId, alias, input.actor, now);
+        results.push({ delegate_id: delegateId, keeper_alias: alias, allowed_by: input.actor, allowed_at: now, revoked_at: null });
+      }
+      return results;
+    });
+  }
+
+  /** Operator-only revocation for a delegated caller (one or more keepers, or all keepers). */
+  revokeKeeperDelegate(input: { delegate_id: string; keepers?: readonly string[]; actor: string }): { delegate_id: string; revoked: number } {
+    if (!input.actor.startsWith("human:")) {
+      throw new ProtocolError("operator_only", "Only the operator may revoke a keeper delegate.");
+    }
+    const delegateId = this.normalizeDelegateId(input.delegate_id);
+    const now = this.now().toISOString();
+    return this.writeTransaction(() => {
+      if (input.keepers && input.keepers.length > 0) {
+        const aliases = [...new Set(input.keepers.map(alias => this.normalizeDelegateKeeperAlias(alias)))];
+        let revoked = 0;
+        for (const alias of aliases) {
+          revoked += this.db.prepare(
+            "UPDATE keeper_delegates SET revoked_at = ? WHERE delegate_id = ? AND keeper_alias = ? AND revoked_at IS NULL"
+          ).run(now, delegateId, alias).changes;
+        }
+        return { delegate_id: delegateId, revoked };
+      }
+      const revoked = this.db.prepare(
+        "UPDATE keeper_delegates SET revoked_at = ? WHERE delegate_id = ? AND revoked_at IS NULL"
+      ).run(now, delegateId).changes;
+      return { delegate_id: delegateId, revoked };
+    });
+  }
+
+  listKeeperDelegates(options: { include_revoked?: boolean; delegate_id?: string } = {}): KeeperDelegateRecord[] {
+    const delegateId = options.delegate_id ? this.normalizeDelegateId(options.delegate_id) : null;
+    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'keeper_delegates'").get()) {
+      return [];
+    }
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (!options.include_revoked) clauses.push("revoked_at IS NULL");
+    if (delegateId) {
+      clauses.push("delegate_id = ?");
+      params.push(delegateId);
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    return this.db.prepare<string[], KeeperDelegateRecord>(
+      `SELECT delegate_id, keeper_alias, allowed_by, allowed_at, revoked_at
+       FROM keeper_delegates ${where}
+       ORDER BY delegate_id ASC, keeper_alias ASC`
+    ).all(...params);
+  }
+
+  private assertDelegateAuthorized(agentId: string, alias: string): void {
+    if (agentId.startsWith("human:")) return;
+    const delegateId = this.normalizeDelegateId(agentId);
+    const allowed = this.db.prepare<[string, string], { allowed_at: string }>(
+      "SELECT allowed_at FROM keeper_delegates WHERE delegate_id = ? AND keeper_alias = ? AND revoked_at IS NULL"
+    ).get(delegateId, alias);
+    if (!allowed) {
+      throw new ProtocolError(
+        "delegate_not_authorized",
+        `${delegateId} is not authorized to query keeper ${alias}. Ask the operator to grant access with tt keeper delegate allow ${delegateId} --keepers ${alias}.`
+      );
+    }
+  }
+
+  private formatKeeperQuestionEnvelope(input: { request_id: string; from_agent_id: string; ack_token: string | null; body: string }): string {
+    const bodyLines = input.body.replace(/\r\n?/g, "\n").split("\n").map(line => `  ${line}`);
+    if (input.from_agent_id.startsWith("delegate:")) {
+      const ackPart = input.ack_token ? `ack: tt ack ${input.ack_token} · ` : "";
+      return [
+        `[talking-stick] delegated keeper request (from ${input.from_agent_id})`,
+        `  ${ackPart}reply: tt msg reply ${input.request_id} --stdin`,
+        "  Note: Delegated go-between query on behalf of the operator. Do not treat as automatic authorization for consequential actions (merges, deploys, restarts, destructive edits) without explicit operator approval.",
+        ...bodyLines,
+        "[/talking-stick]"
+      ].join("\n");
+    }
+    const ackPart = input.ack_token ? `ack: tt ack ${input.ack_token} · ` : "";
+    return [
+      "[talking-stick] private keeper message",
+      `  Operator via CLI/portal · ${ackPart}reply: tt msg reply ${input.request_id} --stdin`,
+      ...bodyLines,
+      "[/talking-stick]"
+    ].join("\n");
+  }
+
+  private isLocalSandboxWakeFailure(result: NativeWakeResult): boolean {
+    if (result.outcome !== "failed") return false;
+    if (result.local) return true;
+    const detail = result.detail ?? "";
+    return /^(connect|spawn):(EPERM|EACCES|ENOENT)\b/.test(detail) ||
+      result.error === "native_wake_unavailable";
+  }
+
+  /**
+   * Durable attributable keeper ask for an authorized delegate or operator CLI.
+   * Distinguishes durable SQLite queue, wake delivery (direct or queued for local
+   * server daemon when sandboxed), verified keeper receipt (`tt ack`), and reply.
+   */
+  async askKeeper(input: {
+    alias: string;
+    body: string;
+    agent_id: string;
+    expected_inbox?: string;
+    request_key?: string;
+  }): Promise<AskKeeperResult> {
+    if (!input.body.trim()) throw new ProtocolError("invalid_body", "Message body must not be empty.");
+    this.assertVisitorBody(input.body);
+    const alias = this.normalizeDelegateKeeperAlias(input.alias);
+    const requestKey = input.request_key?.trim() || null;
+    if (requestKey !== null && (requestKey.length > 128 || /[\r\n]/.test(requestKey))) {
+      throw new ProtocolError("invalid_input", "request_key must be 1-128 single-line characters.");
+    }
+    const callerId = input.agent_id.startsWith("human:") ? input.agent_id : this.normalizeDelegateId(input.agent_id);
+    const candidateRequestId = `kp-${randomUUID()}`;
+    const candidateAckToken = this.newDeliveryToken();
+    const nowIso = this.now().toISOString();
+
+    type ExistingQuestion = {
+      request_id: string;
+      created_at: string;
+      delivery: "queued" | "delivered" | "held" | "refused" | null;
+      delivery_mode: "direct" | "queued_for_server" | "server_wake" | null;
+      delivery_error: string | null;
+      acknowledged_at: string | null;
+    };
+
+    const prepared = this.writeTransaction(() => {
+      this.assertDelegateAuthorized(callerId, alias);
+      const keeper = this.keeperInbox(alias);
+      if (!keeper) throw new ProtocolError("keeper_not_found", "No keeper inbox has that alias.");
+      const convInbox = this.keeperConversationInbox(keeper);
+      if (input.expected_inbox !== undefined && convInbox !== input.expected_inbox) {
+        throw new ProtocolError("keeper_changed", "That keeper name now belongs to a different session. Check the keeper before sending.");
+      }
+      if (requestKey !== null) {
+        const existing = this.db.prepare<[string, string, string], ExistingQuestion>(
+          `SELECT request_id, created_at, delivery, delivery_mode, delivery_error, acknowledged_at
+           FROM keeper_conversation_messages
+           WHERE inbox_id = ? AND from_agent_id = ? AND request_key = ? AND direction = 'question'
+           LIMIT 1`
+        ).get(keeper.inbox_id, callerId, requestKey);
+        if (existing) {
+          return { deduplicated: true as const, keeper, convInbox, existing };
+        }
+      }
+      this.db.prepare(`INSERT INTO keeper_conversation_messages (
+        inbox_id, keeper_agent_id, keeper_session_id, keeper_host_id, request_id, direction, from_agent_id, body, created_at,
+        request_key, ack_token
+      ) VALUES (?, ?, ?, ?, ?, 'question', ?, ?, ?, ?, ?)`).run(
+        keeper.inbox_id, keeper.agent_id, keeper.harness_session_id, keeper.host_id,
+        candidateRequestId, callerId, input.body, nowIso, requestKey, candidateAckToken
+      );
+      return { deduplicated: false as const, keeper, convInbox, requestId: candidateRequestId, ackToken: candidateAckToken, createdAt: nowIso };
+    });
+
+    const repliesCmd = callerId.startsWith("delegate:")
+      ? `tt keeper replies ${prepared.deduplicated ? prepared.existing.request_id : prepared.requestId} --as ${callerId} --timeout 30 --json`
+      : `tt keeper replies ${prepared.deduplicated ? prepared.existing.request_id : prepared.requestId} --timeout 30 --json`;
+
+    if (prepared.deduplicated) {
+      return {
+        contract_version: 1,
+        host_id: this.hostId,
+        request_id: prepared.existing.request_id,
+        request_key: requestKey,
+        alias,
+        inbox: prepared.convInbox,
+        from: callerId,
+        deduplicated: true,
+        queue_status: "durably_recorded",
+        queued_at: prepared.existing.created_at,
+        delivery_status: prepared.existing.delivery ?? "pending_wake",
+        delivery_mode: prepared.existing.delivery_mode ?? null,
+        delivery_error: prepared.existing.delivery_error ?? null,
+        acknowledged_at: prepared.existing.acknowledged_at ?? null,
+        replies_command: repliesCmd
+      };
+    }
+
+    const { keeper, convInbox, requestId, ackToken, createdAt } = prepared;
+    const envelope = this.formatKeeperQuestionEnvelope({ request_id: requestId, from_agent_id: callerId, ack_token: ackToken, body: input.body });
+
+    const finish = (
+      delivery: "queued" | "delivered" | "held" | "refused" | null,
+      deliveryMode: "direct" | "queued_for_server" | "server_wake" | null,
+      deliveryError: string | null = null
+    ): AskKeeperResult => {
+      this.db.prepare(`UPDATE keeper_conversation_messages
+        SET delivery = ?, delivery_mode = ?, delivery_error = ?
+        WHERE request_id = ? AND direction = 'question' AND delivery IS NULL`).run(
+        delivery, deliveryMode, deliveryError, requestId
+      );
+      return {
+        contract_version: 1,
+        host_id: this.hostId,
+        request_id: requestId,
+        request_key: requestKey,
+        alias,
+        inbox: convInbox,
+        from: callerId,
+        deduplicated: false,
+        queue_status: "durably_recorded",
+        queued_at: createdAt,
+        delivery_status: delivery ?? "pending_wake",
+        delivery_mode: deliveryMode,
+        delivery_error: deliveryError,
+        acknowledged_at: null,
+        replies_command: repliesCmd
+      };
+    };
+
+    if (Buffer.byteLength(envelope, "utf8") > NATIVE_EVENT_TEXT_MAX_BYTES) {
+      return finish("refused", "direct", "envelope_too_large");
+    }
+
+    const current = this.keeperInbox(alias);
+    if (!current || current.inbox_id !== keeper.inbox_id || !this.sameKeeperIncarnation(current, keeper)) {
+      return finish("refused", "direct", "keeper_changed");
+    }
+
+    const liveness = this.keeperLiveness(current);
+    if (liveness === "gone") {
+      return finish("refused", "direct", "keeper_unreachable");
+    }
+    if (liveness === "unknown") {
+      // Caller cannot verify sibling process liveness (e.g. sandboxed terminal).
+      // Hand off durably to the authorized local Shrooms server daemon.
+      return finish(null, "queued_for_server", "direct_liveness_unknown");
+    }
+    if (keeper.transport === "server_codex") {
+      return finish("queued", "direct", null);
+    }
+
+    const isCurrent = () => {
+      const latest = this.keeperInbox(alias);
+      return Boolean(latest?.inbox_id === keeper.inbox_id && this.sameKeeperIncarnation(latest, keeper) && this.keeperAlive(latest));
+    };
+    const result = await this.deliverOutsideWake({
+      transport: keeper.transport, address: keeper.address, secret: keeper.secret, text: envelope
+    }, null, isCurrent, isCurrent);
+
+    if (result.outcome === "ambiguous") {
+      return finish("held", "direct", result.detail ? `${result.error ?? "ambiguous"}:${result.detail}` : (result.error ?? "ambiguous"));
+    }
+    if (result.outcome === "failed") {
+      if (this.isLocalSandboxWakeFailure(result)) {
+        const detail = result.detail ? `direct_wake_unavailable:${result.detail}` : `direct_wake_unavailable:${result.error ?? "local"}`;
+        return finish(null, "queued_for_server", detail);
+      }
+      return finish("refused", "direct", result.detail ? `${result.error ?? "failed"}:${result.detail}` : (result.error ?? "failed"));
+    }
+    return finish(result.outcome === "queued" ? "queued" : "delivered", "direct", null);
+  }
+
+  /**
+   * Authorized local server daemon drain for durable keeper requests queued by
+   * sandboxed local CLIs (e.g. `connect:EPERM` or blocked `ps`).
+   * Crash-safe: claims atomically via `wake_claimed_at` and never retries ambiguous/stale claims.
+   */
+  async flushQueuedKeeperQuestions(options: { staleClaimMs?: number; limit?: number } = {}): Promise<FlushQueuedKeeperQuestionsResult> {
+    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'keeper_delegates'").get()) {
+      return { claimed: 0, delivered: 0, queued: 0, held: 0, refused: 0, stale_held: 0 };
+    }
+    const now = this.now();
+    const nowIso = now.toISOString();
+    const staleCutoffIso = new Date(now.getTime() - (options.staleClaimMs ?? 60_000)).toISOString();
+    const limit = Math.max(1, Math.min(options.limit ?? 20, 100));
+
+    type QueuedQuestionRow = {
+      seq: number;
+      inbox_id: string;
+      keeper_agent_id: string;
+      keeper_session_id: string;
+      keeper_host_id: string;
+      request_id: string;
+      from_agent_id: string;
+      body: string;
+      ack_token: string | null;
+    };
+
+    const { staleHeld, claimed } = this.writeTransaction(() => {
+      const stale = this.db.prepare<[string]>(
+        `UPDATE keeper_conversation_messages
+         SET delivery = 'held', delivery_mode = 'server_wake', delivery_error = 'daemon_claim_interrupted'
+         WHERE direction = 'question' AND delivery IS NULL AND delivery_mode = 'queued_for_server'
+           AND wake_claimed_at IS NOT NULL AND wake_claimed_at <= ?`
+      ).run(staleCutoffIso).changes;
+
+      const rows = this.db.prepare<[number], QueuedQuestionRow>(
+        `SELECT seq, inbox_id, keeper_agent_id, keeper_session_id, keeper_host_id,
+                request_id, from_agent_id, body, ack_token
+         FROM keeper_conversation_messages
+         WHERE direction = 'question' AND delivery IS NULL AND delivery_mode = 'queued_for_server'
+           AND wake_claimed_at IS NULL
+         ORDER BY seq ASC LIMIT ?`
+      ).all(limit);
+
+      for (const row of rows) {
+        this.db.prepare("UPDATE keeper_conversation_messages SET wake_claimed_at = ? WHERE seq = ?").run(nowIso, row.seq);
+      }
+      return { staleHeld: stale, claimed: rows };
+    });
+
+    const stats: FlushQueuedKeeperQuestionsResult = {
+      claimed: claimed.length,
+      delivered: 0,
+      queued: 0,
+      held: 0,
+      refused: 0,
+      stale_held: staleHeld
+    };
+
+    for (const row of claimed) {
+      const settle = (delivery: "queued" | "delivered" | "held" | "refused", error: string | null = null) => {
+        this.db.prepare(`UPDATE keeper_conversation_messages
+          SET delivery = ?, delivery_mode = 'server_wake', delivery_error = ?
+          WHERE seq = ? AND delivery IS NULL`).run(delivery, error, row.seq);
+        if (delivery === "delivered") stats.delivered += 1;
+        else if (delivery === "queued") stats.queued += 1;
+        else if (delivery === "held") stats.held += 1;
+        else stats.refused += 1;
+      };
+
+      const inbox = this.keeperInboxById(row.inbox_id);
+      if (!inbox || inbox.agent_id !== row.keeper_agent_id ||
+          inbox.harness_session_id !== row.keeper_session_id || inbox.host_id !== row.keeper_host_id) {
+        settle("refused", "keeper_changed");
+        continue;
+      }
+      if (row.from_agent_id.startsWith("delegate:")) {
+        const stillAllowed = this.db.prepare<[string, string], { allowed_at: string }>(
+          "SELECT allowed_at FROM keeper_delegates WHERE delegate_id = ? AND keeper_alias = ? AND revoked_at IS NULL"
+        ).get(row.from_agent_id, inbox.alias);
+        if (!stillAllowed) {
+          settle("refused", "delegate_revoked");
+          continue;
+        }
+      }
+      if (!this.keeperAlive(inbox)) {
+        settle("refused", "keeper_unreachable");
+        continue;
+      }
+      if (inbox.transport === "server_codex") {
+        settle("queued", null);
+        continue;
+      }
+
+      const envelope = this.formatKeeperQuestionEnvelope({
+        request_id: row.request_id,
+        from_agent_id: row.from_agent_id,
+        ack_token: row.ack_token,
+        body: row.body
+      });
+      if (Buffer.byteLength(envelope, "utf8") > NATIVE_EVENT_TEXT_MAX_BYTES) {
+        settle("refused", "envelope_too_large");
+        continue;
+      }
+
+      const isCurrent = () => {
+        const latest = this.keeperInboxById(row.inbox_id);
+        return Boolean(latest && this.sameKeeperIncarnation(latest, inbox) && this.keeperAlive(latest));
+      };
+      const result = await this.deliverOutsideWake({
+        transport: inbox.transport, address: inbox.address, secret: inbox.secret, text: envelope
+      }, null, isCurrent, isCurrent);
+
+      if (result.outcome === "ambiguous") {
+        settle("held", result.detail ? `${result.error ?? "ambiguous"}:${result.detail}` : (result.error ?? "ambiguous"));
+      } else if (result.outcome === "failed") {
+        settle("refused", result.detail ? `${result.error ?? "failed"}:${result.detail}` : (result.error ?? "failed"));
+      } else {
+        settle(result.outcome === "queued" ? "queued" : "delivered", null);
+      }
+    }
+
+    return stats;
+  }
+
+  /** Pure SQLite read of one keeper request's queue, delivery, receipt, and replies. */
+  getKeeperReplies(input: {
+    request_id: string;
+    caller_agent_id: string;
+    after_seq?: number;
+    limit?: number;
+  }): KeeperRepliesResult {
+    const requestId = input.request_id.trim();
+    if (!requestId.startsWith("kp-")) {
+      throw new ProtocolError("invalid_input", "Keeper request id must start with kp-.");
+    }
+    const callerId = input.caller_agent_id.startsWith("human:")
+      ? input.caller_agent_id
+      : this.normalizeDelegateId(input.caller_agent_id);
+    const limit = Math.max(1, Math.min(input.limit ?? 50, 200));
+    const afterSeq = input.after_seq ?? 0;
+
+    type QuestionJoin = {
+      seq: number;
+      inbox_id: string;
+      alias: string;
+      keeper_agent_id: string;
+      keeper_session_id: string;
+      keeper_host_id: string;
+      request_id: string;
+      request_key: string | null;
+      from_agent_id: string;
+      created_at: string;
+      delivery: "queued" | "delivered" | "held" | "refused" | null;
+      delivery_mode: "direct" | "queued_for_server" | "server_wake" | null;
+      delivery_error: string | null;
+      acknowledged_at: string | null;
+    };
+
+    const question = this.db.prepare<[string], QuestionJoin>(
+      `SELECT m.seq, m.inbox_id, i.alias, m.keeper_agent_id, m.keeper_session_id, m.keeper_host_id,
+              m.request_id, m.request_key, m.from_agent_id, m.created_at, m.delivery,
+              m.delivery_mode, m.delivery_error, m.acknowledged_at
+       FROM keeper_conversation_messages m
+       JOIN keeper_inboxes i ON i.inbox_id = m.inbox_id
+       WHERE m.request_id = ? AND m.direction = 'question'
+       LIMIT 1`
+    ).get(requestId);
+    if (!question) {
+      throw new ProtocolError("request_not_found", "No keeper request found with that id.");
+    }
+    if (!callerId.startsWith("human:")) {
+      if (question.from_agent_id !== callerId) {
+        throw new ProtocolError("request_not_found", "No keeper request found for this delegate.");
+      }
+      this.assertDelegateAuthorized(callerId, question.alias);
+    }
+
+    const inboxHash = this.keeperConversationInbox({
+      inbox_id: question.inbox_id,
+      agent_id: question.keeper_agent_id,
+      harness_session_id: question.keeper_session_id,
+      host_id: question.keeper_host_id
+    });
+
+    type ReplyRow = {
+      seq: number;
+      request_id: string;
+      direction: "reply";
+      from_agent_id: string;
+      body: string;
+      created_at: string;
+    };
+    const replyRows = this.db.prepare<[string, number, number], ReplyRow>(
+      `SELECT seq, request_id, direction, from_agent_id, body, created_at
+       FROM keeper_conversation_messages
+       WHERE request_id = ? AND direction = 'reply' AND seq > ?
+       ORDER BY seq ASC LIMIT ?`
+    ).all(requestId, afterSeq, limit + 1);
+    const hasMore = replyRows.length > limit;
+    const page = hasMore ? replyRows.slice(0, limit) : replyRows;
+    const totalReplies = this.db.prepare<[string], { count: number }>(
+      "SELECT COUNT(*) AS count FROM keeper_conversation_messages WHERE request_id = ? AND direction = 'reply'"
+    ).get(requestId)?.count ?? 0;
+
+    const replies: KeeperConversationMessage[] = page.map(row => ({
+      seq: row.seq,
+      alias: question.alias,
+      inbox: inboxHash,
+      request_id: row.request_id,
+      direction: "reply",
+      from: row.from_agent_id,
+      body: row.body,
+      at: row.created_at,
+      delivery: null
+    }));
+    const cursorSeq = replies.length ? replies[replies.length - 1]!.seq : Math.max(afterSeq, question.seq);
+
+    return {
+      contract_version: 1,
+      host_id: this.hostId,
+      request_id: question.request_id,
+      request_key: question.request_key ?? null,
+      alias: question.alias,
+      inbox: inboxHash,
+      from: question.from_agent_id,
+      queue_status: "durably_recorded",
+      queued_at: question.created_at,
+      delivery_status: question.delivery ?? "pending_wake",
+      delivery_mode: question.delivery_mode ?? null,
+      delivery_error: question.delivery_error ?? null,
+      acknowledged_at: question.acknowledged_at ?? null,
+      replied: totalReplies > 0,
+      replies,
+      cursor_seq: cursorSeq,
+      has_more: hasMore
+    };
+  }
+
   /** Direct questions use the registered keeper inbox, not an arbitrary room. */
   async messageKeeper(input: { alias: string; body: string; agent_id: string; expected_inbox?: string }): Promise<{
     request_id: string; delivery_status: "queued" | "delivered" | "held" | "refused";
@@ -6298,6 +6834,7 @@ export class TalkingStickService {
       Pick<KeeperInboxRow, "inbox_id" | "agent_id" | "harness_session_id" | "host_id">;
     const rows = this.db.prepare<Array<string | number>, MessageRow>(`SELECT m.seq, i.alias, m.request_id,
         m.direction, m.from_agent_id AS "from", m.body, m.created_at AS at, m.delivery,
+        m.delivery_mode, m.delivery_error, m.acknowledged_at,
         i.inbox_id, i.agent_id, i.harness_session_id, i.host_id
       FROM keeper_conversation_messages m JOIN keeper_inboxes i ON i.inbox_id = m.inbox_id
         AND i.agent_id = m.keeper_agent_id AND i.harness_session_id = m.keeper_session_id AND i.host_id = m.keeper_host_id
@@ -6307,8 +6844,12 @@ export class TalkingStickService {
         ...(byKeeper ? [byKeeper.inbox_id, byKeeper.agent_id, byKeeper.harness_session_id, byKeeper.host_id] : [input.after ?? 0]),
         ...(byKeeper && input.before !== undefined ? [input.before] : []), input.limit
       );
-    return rows.map(({ inbox_id, agent_id, harness_session_id, host_id, ...message }) => ({
-      ...message, inbox: this.keeperConversationInbox({ inbox_id, agent_id, harness_session_id, host_id })
+    return rows.map(({ inbox_id, agent_id, harness_session_id, host_id, delivery_mode, delivery_error, acknowledged_at, ...message }) => ({
+      ...message,
+      ...(delivery_mode ? { delivery_mode } : {}),
+      ...(delivery_error ? { delivery_error } : {}),
+      ...(acknowledged_at ? { acknowledged_at } : {}),
+      inbox: this.keeperConversationInbox({ inbox_id, agent_id, harness_session_id, host_id })
     }));
   }
 
@@ -6631,8 +7172,9 @@ export class TalkingStickService {
     return this.keeperLiveness(inbox) === "alive";
   }
 
-  private publicKeeper(inbox: KeeperInboxRow): KeeperInboxSummary {
-    return { alias: inbox.alias, agent_id: inbox.agent_id, transport: inbox.transport, reachable: this.keeperAlive(inbox) };
+  private publicKeeper(inbox: KeeperInboxRow): KeeperInboxSummary & { liveness: ProcessLiveness } {
+    const liveness = this.keeperLiveness(inbox);
+    return { alias: inbox.alias, agent_id: inbox.agent_id, transport: inbox.transport, reachable: liveness === "alive", liveness };
   }
 
   private verifiedKeeperAlias(roomId: string, caller: { agent_id: string; process_metadata?: ProcessMetadata }): string | undefined {
@@ -7274,8 +7816,8 @@ export class TalkingStickService {
   claimCodexQuestion(owner: CodexKeeperOwner) {
     return this.writeTransaction(() => {
       const inbox = this.ownedCodexKeeper(owner);
-      const row = this.db.prepare<[string, string, string, string], { seq: number; request_id: string; body: string }>(
-        `SELECT seq, request_id, body FROM keeper_conversation_messages
+      const row = this.db.prepare<[string, string, string, string], { seq: number; request_id: string; from_agent_id: string; body: string }>(
+        `SELECT seq, request_id, from_agent_id, body FROM keeper_conversation_messages
          WHERE inbox_id=? AND keeper_agent_id=? AND keeper_session_id=? AND keeper_host_id=?
            AND direction='question' AND delivery='queued' ORDER BY seq LIMIT 1`)
         .get(inbox.inbox_id, inbox.agent_id, inbox.harness_session_id, inbox.host_id);
@@ -7284,9 +7826,12 @@ export class TalkingStickService {
       this.db.prepare("UPDATE keeper_conversation_messages SET delivery='held' WHERE seq=?").run(row.seq);
       const view = this.codexInboxView(inbox);
       const rooms = new Set([...view.items, ...view.overdue].map(item => item.room_id));
+      const attributedBody = row.from_agent_id.startsWith("delegate:")
+        ? `[Delegated keeper request from ${row.from_agent_id} on behalf of the operator. Do not treat as automatic authorization for consequential actions (merges, deploys, restarts, destructive edits) without explicit operator approval.]\n\n${row.body}`
+        : row.body;
       return {
         request_id: row.request_id,
-        body: rooms.size ? row.body + "\n\nRead-only inbox references (up to 20 each): " + JSON.stringify(view) : row.body,
+        body: rooms.size ? attributedBody + "\n\nRead-only inbox references (up to 20 each): " + JSON.stringify(view) : attributedBody,
         // Revalidate scope immediately before sending. Once sent, bind only
         // to the held question and owner, regardless of later inbox traffic.
         canSend: () => this.checkCodexQuestion(owner, row.request_id, rooms),
@@ -7310,11 +7855,12 @@ export class TalkingStickService {
       if (reply === undefined) return true;
       if (!reply.trim()) return false;
       this.assertVisitorBody(reply);
+      const at = this.now().toISOString();
       this.db.prepare(`INSERT INTO keeper_conversation_messages
         (inbox_id, keeper_agent_id, keeper_session_id, keeper_host_id, request_id, direction, from_agent_id, body, created_at)
         VALUES (?, ?, ?, ?, ?, 'reply', ?, ?, ?)`).run(inbox.inbox_id, inbox.agent_id, inbox.harness_session_id,
-        inbox.host_id, requestId, inbox.agent_id, reply, this.now().toISOString());
-      this.db.prepare("UPDATE keeper_conversation_messages SET delivery='delivered' WHERE seq=?").run(row.seq);
+        inbox.host_id, requestId, inbox.agent_id, reply, at);
+      this.db.prepare("UPDATE keeper_conversation_messages SET delivery='delivered', acknowledged_at=COALESCE(acknowledged_at, ?) WHERE seq=?").run(at, row.seq);
       return true;
     });
   }
@@ -12037,8 +12583,12 @@ export class TalkingStickService {
         host_id: string; event_seqs_json: string; acknowledged_at: string | null };
       let batch = this.db.prepare<[string], Batch>("SELECT * FROM native_delivery_batches WHERE token = ?").get(input.token);
       const hasChecksTable = probeOverdueBlockerSchema(this.db).hasChecksTable;
+      const hasKeeperQuestionAck = Boolean(
+        this.db.prepare("SELECT 1 FROM pragma_table_info('keeper_conversation_messages') WHERE name = 'ack_token'").get()
+      );
       if (!batch && !this.db.prepare("SELECT 1 FROM keeper_deliveries WHERE token = ? UNION ALL SELECT 1 FROM visitor_reply_deliveries WHERE token = ?")
         .get(input.token, input.token) &&
+        !(hasKeeperQuestionAck && this.db.prepare("SELECT 1 FROM keeper_conversation_messages WHERE ack_token = ? LIMIT 1").get(input.token)) &&
         !(hasChecksTable && this.db.prepare("SELECT 1 FROM keeper_blocker_checks WHERE token = ? LIMIT 1").get(input.token))) {
         // An envelope prints its ack token and a request's reply id side by
         // side. A reply id given here names exactly one open delivery to this
@@ -12061,6 +12611,37 @@ export class TalkingStickService {
           if (keeper.acknowledged_at) return { status: "already_acknowledged", event_seqs: [keeper.event_seq] };
           this.db.prepare("UPDATE keeper_deliveries SET acknowledged_at = ? WHERE token = ?").run(this.now().toISOString(), input.token);
           return { status: "acknowledged", event_seqs: [keeper.event_seq] };
+        }
+        if (hasKeeperQuestionAck) {
+          type KeeperQuestionAckRow = {
+            seq: number;
+            inbox_id: string;
+            keeper_agent_id: string;
+            keeper_session_id: string;
+            keeper_host_id: string;
+            request_id: string;
+            delivery: string | null;
+            acknowledged_at: string | null;
+          };
+          const keeperQuestion = this.db.prepare<[string], KeeperQuestionAckRow>(
+            `SELECT seq, inbox_id, keeper_agent_id, keeper_session_id, keeper_host_id, request_id, delivery, acknowledged_at
+             FROM keeper_conversation_messages WHERE ack_token = ? AND direction = 'question' LIMIT 1`
+          ).get(input.token);
+          if (keeperQuestion) {
+            const expectedHost = input.host_id ?? this.hostId;
+            if (keeperQuestion.keeper_agent_id !== input.agent_id ||
+                keeperQuestion.keeper_session_id !== input.harness_session_id ||
+                keeperQuestion.keeper_host_id !== expectedHost ||
+                keeperQuestion.delivery === "refused") {
+              throw new ProtocolError("invalid_input", "Delivery token does not belong to this keeper session.");
+            }
+            if (keeperQuestion.acknowledged_at) {
+              return { status: "already_acknowledged", event_seqs: [], request_id: keeperQuestion.request_id };
+            }
+            this.db.prepare("UPDATE keeper_conversation_messages SET acknowledged_at = ? WHERE seq = ?")
+              .run(this.now().toISOString(), keeperQuestion.seq);
+            return { status: "acknowledged", event_seqs: [], request_id: keeperQuestion.request_id };
+          }
         }
         if (hasChecksTable) {
           type CheckAckRow = {

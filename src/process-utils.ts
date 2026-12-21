@@ -137,16 +137,20 @@ function inspectSystemProcess(
   }
 
   try {
+    // Drop TZ so `ps -o lstart=` always formats in the host's system localtime
+    // (/etc/localtime) regardless of a caller shell overriding TZ (e.g. TZ=UTC).
+    const psEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      LC_ALL: "C"
+    };
+    delete psEnv.TZ;
     const output = (options.execFile ?? defaultExecFile)(
       "ps",
       ["-o", "ppid=", "-o", "lstart=", "-o", "command=", "-p", String(pid)],
       {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "ignore"],
-        env: {
-          ...process.env,
-          LC_ALL: "C"
-        }
+        env: psEnv
       }
     ).trimEnd();
 

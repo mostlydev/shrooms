@@ -1321,6 +1321,30 @@ const migrations: Migration[] = [
       reviewed_at TEXT NOT NULL,
       PRIMARY KEY (event_seq, fingerprint)
     );`
+  }, {
+    id: 69,
+    name: "keeper_delegates_and_receipts",
+    up: `CREATE TABLE keeper_delegates (
+      delegate_id TEXT NOT NULL,
+      keeper_alias TEXT NOT NULL,
+      allowed_by TEXT NOT NULL,
+      allowed_at TEXT NOT NULL,
+      revoked_at TEXT,
+      PRIMARY KEY (delegate_id, keeper_alias)
+    );
+    CREATE INDEX keeper_delegates_active ON keeper_delegates (delegate_id, revoked_at);
+    ALTER TABLE keeper_conversation_messages ADD COLUMN request_key TEXT;
+    ALTER TABLE keeper_conversation_messages ADD COLUMN ack_token TEXT;
+    ALTER TABLE keeper_conversation_messages ADD COLUMN acknowledged_at TEXT;
+    ALTER TABLE keeper_conversation_messages ADD COLUMN delivery_mode TEXT;
+    ALTER TABLE keeper_conversation_messages ADD COLUMN delivery_error TEXT;
+    ALTER TABLE keeper_conversation_messages ADD COLUMN wake_claimed_at TEXT;
+    CREATE UNIQUE INDEX keeper_conversations_request_key
+      ON keeper_conversation_messages (inbox_id, from_agent_id, request_key)
+      WHERE direction = 'question' AND request_key IS NOT NULL;
+    CREATE UNIQUE INDEX keeper_conversations_ack_token
+      ON keeper_conversation_messages (ack_token)
+      WHERE ack_token IS NOT NULL;`
   }
 ];
 

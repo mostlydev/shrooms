@@ -30,7 +30,7 @@ import { getStringOption, hasOption, parseOptionalInteger, parseWaitTimeout, typ
 import { resolveRoomSelector, roomShortName, selectedRoom } from "./room-selector.js";
 import type { Runtime } from "./runtime.js";
 import { deriveCliIdentity, isKnownHarnessCliEnv, isOperatorShellIdentity } from "./identity.js";
-import { runningInsideHarness } from "../identity.js";
+import { deriveHumanCliIdentity, runningInsideHarness } from "../identity.js";
 import { keeperOpenLines, openKeeperSession, planKeeperOpen } from "../keeper-open.js";
 import { keeperRenameLines, keeperRenameNoticeLine, renameKeeper, tellRenamedKeeper } from "../keeper-rename.js";
 import { signInServerKeeper, listServerKeepers, restartServerKeeper, serverKeeperLine, setServerKeeperRemoteControl, startServerKeeper, stopServerKeeper, type ServerKeeper } from "../keeper-server.js";
@@ -140,6 +140,9 @@ export const KEEPER_USAGE = [
   "tt keeper notice <event-seq> [--mark-reviewed <fingerprint>] (registered session only)",
   "tt keeper inbox [--limit 1..100] [--timeout 0..60s] [--json] (registered session only)",
   "tt keeper list | register <alias> | unregister <alias> | rename <alias> <new-alias>",
+  "tt keeper delegate allow <delegate-id> --keepers <alias[,alias]> | revoke <delegate-id> [--keepers <alias[,alias]>] | list [--all]",
+  "tt keeper ask <alias> [--as <delegate-id>] [--request-key KEY] [--inbox HASH] [--timeout 0..60s] [<body...> | --stdin]",
+  "tt keeper replies <request-id> [--as <delegate-id>] [--after SEQ] [--limit N] [--timeout 0..60s]",
   "tt keeper start <alias> [--harness claude|codex] [--model <id>] [--restricted|--full] [--no-remote] | sign-in <alias> (private Codex, macOS only) | stop <alias> | restart <alias> | remote <alias> on|off",
   "tt keeper open <alias> [--harness claude|codex] [--print]",
   "tt keeper set <alias> [--in ROOM] | show [--in ROOM] | clear [--in ROOM]",
@@ -301,6 +304,9 @@ export async function handleKeeperCommand(
     });
     return;
   }
+  if (action === "delegate") return handleKeeperDelegateCommand(runtime, parsed, alias, rest);
+  if (action === "ask") return handleKeeperAskCommand(runtime, parsed, alias, rest);
+  if (action === "replies") return handleKeeperRepliesCommand(runtime, parsed, alias, rest);
   if (action === "sign-in") {
     if (!alias || rest.length || parsed.options.size) throw new Error("Usage: rooms keeper sign-in <alias>");
     const identity = deriveCliIdentity(parsed);
@@ -401,6 +407,202 @@ export async function handleKeeperCommand(
  * `keeper rename <alias> <new-alias>`: the operator gives a keeper a new name.
  * Its rooms, conversation and session are the same ones.
  */
+export async function handleKeeperDelegateCommand(
+  runtime: Runtime,
+  parsed: ParsedCommand,
+  subcommand: string | undefined,
+  rest: string[]
+): Promise<void> {
+  if (subcommand === "list") {
+    if (rest.length > 1) throw new Error(KEEPER_USAGE);
+    for (const flag of parsed.options.keys()) {
+      if (!["all", "json", "text"].includes(flag)) throw new Error(`keeper delegate list takes no --${flag}.\n${KEEPER_USAGE}`);
+    }
+    const delegates = runtime.commands.listKeeperDelegates({
+      include_revoked: hasOption(parsed, "all"),
+      ...(rest[0] ? { delegate_id: rest[0] } : {})
+    });
+    printResult(parsed, { delegates }, () => delegates.length
+      ? delegates.map(entry => `${entry.delegate_id} -> ${entry.keeper_alias} · ${entry.revoked_at ? `revoked ${entry.revoked_at}` : `allowed by ${entry.allowed_by} at ${entry.allowed_at}`}`).join("\n")
+      : "No keeper delegates configured.");
+    return;
+  }
+  if (subcommand !== "allow" && subcommand !== "revoke") {
+    throw new Error(KEEPER_USAGE);
+  }
+  const delegateId = rest[0];
+  if (!delegateId || rest.length !== 1) throw new Error(KEEPER_USAGE);
+  if (hasOption(parsed, "agent") || hasOption(parsed, "as")) {
+    throw new Error("Manage keeper delegates from a real operator shell without --agent or --as.");
+  }
+  for (const flag of parsed.options.keys()) {
+    if (!["keepers", "json", "text"].includes(flag)) {
+      throw new Error(`keeper delegate ${subcommand} takes no --${flag}.\n${KEEPER_USAGE}`);
+    }
+  }
+  const identity = deriveCliIdentity(parsed);
+  if (!isOperatorShellIdentity(identity)) {
+    throw new Error("Only a real operator shell (outside harness sessions) may manage keeper delegates.");
+  }
+  const keepersOption = getStringOption(parsed, "keepers");
+  const keepers = keepersOption ? keepersOption.split(",").map(item => item.trim()).filter(Boolean) : undefined;
+  if (subcommand === "allow") {
+    if (!keepers || keepers.length === 0) {
+      throw new Error("Usage: tt keeper delegate allow <delegate-id> --keepers <alias[,alias]>");
+    }
+    const granted = runtime.commands.allowKeeperDelegate(identity, { delegate_id: delegateId, keepers });
+    printResult(parsed, { delegates: granted }, () =>
+      granted.map(entry => `Allowed ${entry.delegate_id} to query keeper ${entry.keeper_alias}.`).join("\n"));
+    return;
+  }
+  const result = runtime.commands.revokeKeeperDelegate(identity, { delegate_id: delegateId, ...(keepers ? { keepers } : {}) });
+  printResult(parsed, result, () =>
+    result.revoked > 0
+      ? `Revoked ${result.revoked} keeper grant${result.revoked === 1 ? "" : "s"} for ${result.delegate_id}.`
+      : `No active keeper grants found for ${result.delegate_id}.`);
+}
+
+function resolveKeeperAskIdentity(parsed: ParsedCommand) {
+  const asOption = getStringOption(parsed, "as");
+  if (asOption !== undefined) {
+    if (hasOption(parsed, "agent")) {
+      throw new Error("Use either --as delegate:<slug> or an operator shell, not --agent.");
+    }
+    const normalized = asOption.trim().toLowerCase();
+    if (!normalized.startsWith("delegate:")) {
+      throw new Error("--as must be a delegate:<slug> identity (operator impersonation is not allowed).");
+    }
+    return deriveHumanCliIdentity({ agentId: normalized, displayName: normalized.slice("delegate:".length) });
+  }
+  const identity = deriveCliIdentity(parsed);
+  if (!isOperatorShellIdentity(identity)) {
+    throw new Error("Use --as delegate:<slug> from an authorized external/delegate session, or run from an operator shell.");
+  }
+  return identity;
+}
+
+async function waitForKeeperReplies(
+  runtime: Runtime,
+  identity: ReturnType<typeof deriveCliIdentity>,
+  requestId: string,
+  options: { after_seq?: number; limit?: number; timeoutMs: number }
+) {
+  const stop = new AbortController();
+  const onSignal = () => stop.abort();
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
+  let result = runtime.commands.getKeeperReplies(identity, {
+    request_id: requestId,
+    after_seq: options.after_seq,
+    limit: options.limit
+  });
+  try {
+    const deadline = Date.now() + options.timeoutMs;
+    while (result.replies.length === 0 && Date.now() < deadline && !stop.signal.aborted) {
+      await new Promise(resolve => setTimeout(resolve, Math.min(250, Math.max(deadline - Date.now(), 0))));
+      result = runtime.commands.getKeeperReplies(identity, {
+        request_id: requestId,
+        after_seq: options.after_seq,
+        limit: options.limit
+      });
+    }
+  } finally {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+  }
+  const interrupted = stop.signal.aborted && result.replies.length === 0;
+  if (interrupted) process.exitCode = 130;
+  return { ...result, timed_out: !interrupted && options.timeoutMs > 0 && result.replies.length === 0, interrupted };
+}
+
+function formatKeeperRepliesText(result: Awaited<ReturnType<typeof waitForKeeperReplies>>): string {
+  const lines = result.replies.map(reply =>
+    `#${reply.seq} ${sanitizeChatText(reply.alias)} (${sanitizeChatText(reply.from)}):\n${reply.body.trimEnd().split("\n").map(line => `  ${sanitizeChatText(line)}`).join("\n")}`);
+  if (lines.length === 0) {
+    lines.push(`No replies yet to ${result.request_id}${result.interrupted ? " (stopped waiting)" : ""}.`);
+  }
+  const deliveryBits = [
+    result.delivery_status,
+    result.delivery_mode ? `via ${result.delivery_mode}` : null,
+    result.delivery_error ? `(${sanitizeChatText(result.delivery_error)})` : null
+  ].filter(Boolean).join(" ");
+  lines.push(
+    `Queue: ${result.queue_status} at ${result.queued_at}`,
+    `Delivery: ${deliveryBits}`,
+    `Receipt: ${result.acknowledged_at ? `acknowledged ${result.acknowledged_at}` : "unacknowledged"}`,
+    `Replied: ${result.replied ? "yes" : "no"}`
+  );
+  const asPart = result.from.startsWith("delegate:") ? ` --as ${result.from}` : "";
+  lines.push(result.has_more
+    ? `More: tt keeper replies ${result.request_id}${asPart} --after ${result.cursor_seq}`
+    : `Poll: tt keeper replies ${result.request_id}${asPart} --after ${result.cursor_seq} --timeout 30`);
+  return lines.join("\n");
+}
+
+async function handleKeeperAskCommand(
+  runtime: Runtime,
+  parsed: ParsedCommand,
+  alias: string | undefined,
+  rest: string[]
+): Promise<void> {
+  if (!alias) throw new Error(KEEPER_USAGE);
+  for (const flag of parsed.options.keys()) {
+    if (!["as", "request-key", "inbox", "timeout", "stdin", "json", "text"].includes(flag)) {
+      throw new Error(`keeper ask takes no --${flag}.\n${KEEPER_USAGE}`);
+    }
+  }
+  rejectTextWithStdin(parsed, rest);
+  const body = rest.length > 0 ? rest.join(" ") : hasOption(parsed, "stdin") ? await readAllStdin() : "";
+  if (!body.trim()) {
+    throw new Error("Message body is required (pass as positional text or use --stdin).");
+  }
+  const waitMs = parseWaitTimeout(parsed) ?? 0;
+  if (waitMs > 60_000) throw new Error("--timeout is at most 60 seconds.");
+  const identity = resolveKeeperAskIdentity(parsed);
+  const asked = await runtime.commands.askKeeper(identity, {
+    alias,
+    body,
+    ...(getStringOption(parsed, "request-key") ? { request_key: getStringOption(parsed, "request-key") } : {}),
+    ...(getStringOption(parsed, "inbox") ? { expected_inbox: getStringOption(parsed, "inbox") } : {})
+  });
+  if (waitMs > 0) {
+    const waited = await waitForKeeperReplies(runtime, identity, asked.request_id, { timeoutMs: waitMs });
+    const combined = { ...asked, ...waited, replies_command: asked.replies_command };
+    printResult(parsed, combined, () => formatKeeperRepliesText(waited));
+    return;
+  }
+  printResult(parsed, asked, () => [
+    `${asked.deduplicated ? "Already asked" : "Asked"} keeper ${asked.alias} as ${asked.from} (${asked.request_id}).`,
+    `Queue: ${asked.queue_status} at ${asked.queued_at}`,
+    `Delivery: ${asked.delivery_status}${asked.delivery_mode ? ` via ${asked.delivery_mode}` : ""}${asked.delivery_error ? ` (${sanitizeChatText(asked.delivery_error)})` : ""}`,
+    `Receipt: ${asked.acknowledged_at ? `acknowledged ${asked.acknowledged_at}` : "unacknowledged"}`,
+    `Replies: ${asked.replies_command}`
+  ].join("\n"));
+}
+
+async function handleKeeperRepliesCommand(
+  runtime: Runtime,
+  parsed: ParsedCommand,
+  requestId: string | undefined,
+  rest: string[]
+): Promise<void> {
+  if (!requestId || rest.length) throw new Error(KEEPER_USAGE);
+  for (const flag of parsed.options.keys()) {
+    if (!["as", "after", "limit", "timeout", "json", "text"].includes(flag)) {
+      throw new Error(`keeper replies takes no --${flag}.\n${KEEPER_USAGE}`);
+    }
+  }
+  const waitMs = parseWaitTimeout(parsed) ?? 0;
+  if (waitMs > 60_000) throw new Error("--timeout is at most 60 seconds.");
+  const identity = resolveKeeperAskIdentity(parsed);
+  const waited = await waitForKeeperReplies(runtime, identity, requestId, {
+    after_seq: parseOptionalInteger(parsed, "after"),
+    limit: parseOptionalInteger(parsed, "limit"),
+    timeoutMs: waitMs
+  });
+  printResult(parsed, waited, () => formatKeeperRepliesText(waited));
+}
+
 export async function renameKeeperCommand(
   runtime: Runtime, parsed: ParsedCommand, alias: string | undefined, rest: string[],
   deps: { insideHarness: () => boolean } = { insideHarness: () => runningInsideHarness() !== null }

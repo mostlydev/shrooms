@@ -8,6 +8,8 @@ export type ProtocolErrorCode =
   | "keeper_changed"
   | "keeper_registered"
   | "keeper_not_found"
+  | "invalid_delegate_id"
+  | "delegate_not_authorized"
   | "goal_not_found"
   | "goal_closed"
   | "goal_changed"
