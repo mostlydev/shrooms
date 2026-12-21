@@ -653,7 +653,7 @@ test("active Codex keeper fences notices and registered visitor replies, reads w
   expect(sent).toHaveLength(3);
 });
 
-test("keeper hook coalesces a burst without consuming and excludes moved rooms", async () => {
+test("direct deliveries suppress hook reminders and legacy notices coalesce without consuming", async () => {
   const f = setup();
   f.register("alpha", ALPHA);
   f.designate("alpha");
@@ -661,6 +661,9 @@ test("keeper hook coalesces a burst without consuming and excludes moved rooms",
   f.open("Second");
   await f.service.flushWakes();
   const target = { sessionId: "alpha", pid: 1005, processStartedAt: "exact start" };
+  expect(f.service.claimKeeperHint(target)).toBe(false);
+  // A pre-upgrade queue can still contain a generic wake instead of an envelope.
+  f.service.db.exec("UPDATE keeper_deliveries SET keeper_hint_sent=0");
   expect(f.service.claimKeeperHint({ ...target, pid: 456 })).toBe(false);
   expect(f.service.claimKeeperHint(target)).toBe(true);
   expect(f.service.claimKeeperHint(target)).toBe(false);

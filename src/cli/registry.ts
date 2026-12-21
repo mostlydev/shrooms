@@ -135,10 +135,12 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
     name: "ack", needsRuntime: true, startupMaintenance: false, internal: false,
     usage: "tt ack <delivery-token> [--json]",
     description: "Acknowledge native event delivery without claiming the stick.",
-    handler: ({ parsed, runtime }) => {
+    handler: async ({ parsed, runtime }) => {
       const token = parsed.positionals[0];
       if (!token) throw new Error("Usage: tt ack <delivery-token> [--json]");
-      const result = runtime!.commands.acknowledgeNativeDelivery(deriveCliIdentity(parsed), token);
+      const identity = deriveCliIdentity(parsed);
+      const result = runtime!.commands.acknowledgeNativeDelivery(identity, token);
+      await runtime!.commands.clearAcknowledgedKeeperBatch(identity, token);
       printResult(parsed, result, () => result.status);
     }
   },

@@ -1,3 +1,4 @@
+import { queueKeeperBatch } from "./codex-keeper-queue.js";
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import net from "node:net";
@@ -38,8 +39,8 @@ export interface NativeWakeRequest extends NativeWakeRegistration {
   start_queued?: boolean;
   /** Optional strict auto-drain correlation for unique native room wake envelopes only. */
   queue_correlation?: { token: string; expected_text: string };
-  keeper_hint?: {
-    queue: KeeperHintQueue;
+  keeper_batch?: {
+    queue: KeeperBatchQueue;
     incarnation: string;
     acknowledged: () => boolean;
     canSkipStart: (allAcknowledged: () => boolean) => boolean;
@@ -413,15 +414,10 @@ export function deliverClaudeInbox(request: NativeWakeRequest, options: NativeWa
 
 const CODEX_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-// Only simultaneous, definitely-unsent keeper fallbacks share a hint. Close
-// admission before spawning: a reader may consume the hint before queue()
-// returns. Never suppress a later wake based on an unacknowledged receipt.
-export const KEEPER_HINT = "[shrooms] Run tt keeper inbox --json. Check items, delivery_gaps, and overdue_blockers; if all are empty, do nothing. Read and ack each new item once. [/shrooms]";
+type Waiter = { request: NativeWakeRequest; resolve: (result: NativeWakeResult) => void };
 
-type HintWaiter = { request: NativeWakeRequest; resolve: (result: NativeWakeResult) => void };
-
-export class KeeperHintQueue {
-  private readonly windows = new Map<string, HintWaiter[]>();
+export class KeeperBatchQueue {
+  private readonly windows = new Map<string, Waiter[]>();
 
   enqueue(key: string, request: NativeWakeRequest, options: NativeWakeOptions): Promise<NativeWakeResult> {
     return new Promise(resolve => {
@@ -431,27 +427,38 @@ export class KeeperHintQueue {
       this.windows.set(key, entries);
       setTimeout(() => {
         this.windows.delete(key);
-        const ready = entries.filter(entry => {
-          try {
-            if (admitQueue(entry.request)) return true;
-          } catch { /* fail this item closed before any queue write */ }
-          entry.resolve({ outcome: "failed", error: "native_wake_unavailable", local: true });
-          return false;
-        });
-        if (!ready.length) return;
-        const finish = (result: NativeWakeResult) => {
-          // Starting the hint says nothing about delivery of any individual item.
-          for (const entry of ready) entry.resolve(result.outcome === "woken" ? { outcome: "queued" } : result);
-        };
-        // Freeze the admitted batch before spawn. Its service checks every proof
-        // and the rest of this inbox in one read transaction at start time.
-        const covered = ready.map(entry => entry.request.keeper_hint!.acknowledged);
-        const check = ready[0].request.keeper_hint!.canSkipStart;
-        void spawnCodexQueue({ ...ready[0].request, text: KEEPER_HINT, queue_correlation: undefined }, options, null,
-          () => check(() => covered.every(acknowledged => acknowledged())))
-          .then(finish, () => finish({ outcome: "ambiguous", error: "codex_queue_unconfirmed" }));
+        let group: Waiter[] = [], bytes = 0;
+        for (const entry of entries) {
+          const size = Buffer.byteLength(entry.request.text);
+          if (group.length && (bytes + size > NATIVE_EVENT_TEXT_MAX_BYTES || group.length >= NATIVE_EVENT_MAX_COUNT)) {
+            this.send(group, options);
+            group = []; bytes = 0;
+          }
+          group.push(entry);
+          bytes += size + 1;
+        }
+        this.send(group, options);
       }, 50);
     });
+  }
+
+  private send(entries: Waiter[], options: NativeWakeOptions) {
+    const first = entries[0].request;
+    const socket = options.codex_socket ?? codexControlSocket(options.env);
+    let ready = entries;
+    const finish = (result: NativeWakeResult) => ready.forEach(entry => entry.resolve(result));
+    void queueKeeperBatch(first.address, socket, options.timeout_ms ?? 3000, () => {
+      // Recheck ownership and receipt after connecting, immediately before the write.
+      ready = entries.filter(entry => {
+        try {
+          if (admitQueue(entry.request)) return true;
+        } catch { /* invalidated during the collection window */ }
+        entry.resolve({ outcome: "failed", error: "native_wake_unavailable", local: true });
+        return false;
+      });
+      return ready.map(entry => entry.request.text).join("\n") || null;
+    }, () => first.keeper_batch!.canSkipStart(() => ready.every(e => e.request.keeper_batch!.acknowledged())))
+      .then(finish, () => finish({ outcome: "ambiguous", error: "codex_queue_unconfirmed" }));
   }
 }
 
@@ -475,10 +482,10 @@ export async function deliverCodexQueue(request: NativeWakeRequest, options: Nat
     // The thread is idle, the method unsupported, or no steer bytes were sent.
     // Queuing is safe only in these definitely-unsent cases.
   }
-  if (request.keeper_hint) {
-    const key = JSON.stringify([request.keeper_hint.incarnation, request.address,
+  if (request.keeper_batch) {
+    const key = JSON.stringify([request.keeper_batch.incarnation, request.address,
       options.codex_socket ?? codexControlSocket(options.env)]);
-    return request.keeper_hint.queue.enqueue(key, request, options);
+    return request.keeper_batch.queue.enqueue(key, request, options);
   }
   const socketPath = options.codex_socket ?? codexControlSocket(options.env);
   let baseline: CodexTurnWatermark | null = null;
@@ -493,8 +500,7 @@ export async function deliverCodexQueue(request: NativeWakeRequest, options: Nat
 function spawnCodexQueue(
   request: NativeWakeRequest,
   options: NativeWakeOptions,
-  baseline: CodexTurnWatermark | null,
-  skipStart?: () => boolean
+  baseline: CodexTurnWatermark | null
 ): Promise<NativeWakeResult> {
   return new Promise((resolve) => {
     // Keep queue insertion and the loaded-thread start on the same daemon.
@@ -519,7 +525,7 @@ function spawnCodexQueue(
           ? { token: request.queue_correlation.token, expectedText: request.queue_correlation.expected_text, baseline }
           : undefined;
         void startQueuedCodexThread(request.address, receipt[1],
-          options.codex_socket ?? codexControlSocket(options.env), options.timeout_ms ?? 3_000, correlation, skipStart)
+          options.codex_socket ?? codexControlSocket(options.env), options.timeout_ms ?? 3_000, correlation)
           .then((started) => resolve(started.started ? { outcome: "woken", turn_id: started.turnId } : unconfirmed), () => resolve(unconfirmed));
         return;
       }

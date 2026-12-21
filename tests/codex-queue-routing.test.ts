@@ -1,3 +1,4 @@
+import { pruneKeeperBatch } from "../src/codex-keeper-queue.js";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -29,16 +30,21 @@ console.log(${JSON.stringify(receipt)});\n`, { mode: 0o700 });
   process.env.CODEX_HOME = path.join(root, "wrong-default");
   const server = http.createServer(); const ws = new WebSocketServer({ server });
   const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+  let submission: Record<string, unknown> = { id: queueHead };
+  let holdAdd: ((send: () => void) => void) | undefined;
   let holdList: ((send: () => void) => void) | undefined;
   ws.on("connection", client => client.on("message", raw => {
     const r = JSON.parse(raw.toString()); requests.push(r);
     if (r.id === undefined) return;
-    const result = r.method === "thread/read" ? { thread: { id: thread, status: { type: status } } }
+    if (r.method === "thread/queue/add") submission = { id: queueHead, ...r.params };
+    const result = r.method === "thread/queue/add" ? { queuedSubmission: submission }
+      : r.method === "thread/read" ? { thread: { id: thread, status: { type: status } } }
       : r.method === "thread/turns/list" ? { data: [{ id: "old", status: "completed" }] }
-      : r.method === "thread/queue/list" ? { data: [{ id: queueHead }] }
+      : r.method === "thread/queue/list" ? { data: [submission] }
       : r.method === "thread/queue/start" ? { turn: { id: "started-existing-item" } } : {};
     const send = () => client.send(JSON.stringify({ id: r.id, result }));
-    if (r.method === "thread/queue/list" && holdList) holdList(send);
+    if (r.method === "thread/queue/add" && holdAdd) holdAdd(send);
+    else if (r.method === "thread/queue/list" && holdList) { const hold = holdList; holdList = undefined; hold(send); }
     else send();
   }));
   cleanup.push(async () => {
@@ -50,6 +56,9 @@ console.log(${JSON.stringify(receipt)});\n`, { mode: 0o700 });
   });
   await new Promise<void>(resolve => server.listen(socket, resolve));
   return { home, socket, requests, env: { PATH: bin, CODEX_HOME: home, CAPTURE: capture },
+    holdAdd: (hold: (send: () => void) => void) => { holdAdd = hold; },
+    submission: () => submission,
+    messages: () => requests.filter(r => r.method === "thread/queue/add").map(r => (r.params.input as {text:string}[])[0].text),
     holdList: (hold: (send: () => void) => void) => { holdList = hold; },
     argv: () => fs.readFileSync(capture, "utf8").trim().split("\n").map(line => JSON.parse(line)) };
 }
@@ -98,10 +107,9 @@ describe.skipIf(process.platform === "win32")("Codex queue wake routing", () => 
   });
 
   test.each(["before receipt", "after receipt", "reply", "unread", "new item", "gap", "overdue",
-    "missing proof", "incarnation change", "read error"])("keeper hint start with a second service: %s", async scenario => {
+    "missing proof", "incarnation change", "read error"])("keeper batch start with a second service: %s", async scenario => {
     const f = await fixture();
-    const release = path.join(f.home, "release");
-    if (scenario === "before receipt") Object.assign(f.env, { HOLD_RECEIPT: release });
+    const added = new Promise<() => void>(resolve => f.holdAdd(resolve));
     let now = Date.now();
     const options = { dataDir: path.join(f.home, "data"), hostId: "test", now: () => new Date(now),
       processLivenessChecker: () => "alive" as const };
@@ -142,11 +150,9 @@ describe.skipIf(process.platform === "win32")("Codex queue wake routing", () => 
       }
     };
     const pending = dispatch();
-    if (scenario === "before receipt") {
-      await expect.poll(() => fs.existsSync(f.env.CAPTURE)).toBe(true);
-      ack();
-      fs.writeFileSync(release, "ok");
-    }
+    const release = await added;
+    if (scenario === "before receipt") ack();
+    release();
     const resume = await listed;
     if (scenario !== "before receipt" && scenario !== "unread") {
       const items = ack();
@@ -167,17 +173,18 @@ describe.skipIf(process.platform === "win32")("Codex queue wake routing", () => 
         reader.db.prepare("DELETE FROM keeper_deliveries WHERE token=?").run(items[1].token);
       }
       if (scenario === "incarnation change") reader.db.exec("UPDATE keeper_inboxes SET pid=333");
-      if (scenario === "read error") service.listOverdueBlockers = () => { throw new Error("read failed"); };
+      if (scenario === "read error") service.db.exec("ALTER TABLE keeper_inboxes RENAME TO missing_inboxes");
     }
     resume();
     await pending;
-    expect(f.argv()).toHaveLength(1);
-    const queueMethods = f.requests.map(r => r.method).filter(m => m.startsWith("thread/queue/"));
-    expect(queueMethods).toEqual(["before receipt", "after receipt", "reply"].includes(scenario)
-      ? ["thread/queue/list"] : ["thread/queue/list", "thread/queue/start"]);
+    expect(f.messages()).toHaveLength(1);
+    const actions = f.requests.filter(r => ["thread/queue/start","thread/queue/delete"].includes(r.method));
+    expect(actions.map(a => a.method)).toEqual(["unread", "missing proof", "incarnation change", "read error"].includes(scenario)
+      ? ["thread/queue/start"] : ["thread/queue/delete"]);
+    expect(actions[0].params).toEqual({ threadId: thread, queuedSubmissionId: queued });
   });
 
-  test.each(["idle", "notLoaded"] as const)("keeper queue stores only a hint on %s and late hints find no ACKed work", async status => {
+  test.each(["idle", "notLoaded"] as const)("keeper queue delivers the actual notices and replies on %s", async status => {
     const f = await fixture(status);
     const service = new TalkingStickService({ dataDir: path.join(f.home, "data"),
       processLivenessChecker: () => "alive", hostId: "test",
@@ -195,32 +202,70 @@ describe.skipIf(process.platform === "win32")("Codex queue wake routing", () => 
     service.addBlocker({ room_id, agent_id: "agy:member", body: "Another blocker" });
     service.addBlocker({ room_id, agent_id: "agy:member", body: "Third blocker" });
     await service.flushWakes();
-    expect(f.argv()).toHaveLength(1);
+    expect(f.messages()).toHaveLength(1);
     await service.replyToRequestAndWake({ agent_id: "agy:member", request_id, body: "Sensitive reply" });
     const page = service.keeperInboxCatchUp(keeper);
     expect(page.items.map(i => i.status)).toEqual(Array(4).fill("queued"));
     expect(page.items[0].text).toContain("Sensitive blocker");
     expect(page.items[3].text).toContain("Sensitive reply");
-    expect(f.argv()).toHaveLength(2);
-    const expectedHint = "[shrooms] Run tt keeper inbox --json. Check items, delivery_gaps, and overdue_blockers; if all are empty, do nothing. Read and ack each new item once. [/shrooms]";
-    for (const argv of f.argv()) {
-      expect(argv).toEqual(["queue", "--thread", thread, "--message", expectedHint]);
+    expect(f.messages()).toHaveLength(2);
+    for (const item of page.items) {
+      const message = f.messages()[item.request_id ? 1 : 0];
+      expect(message).toContain("tt ack " + item.token);
+      expect(message).not.toContain("keeper inbox");
     }
+    expect(f.messages()[0]).toContain("Sensitive blocker");
+    expect(f.messages()[0]).toContain("Third blocker");
+    expect(f.messages()[1]).toContain("Sensitive reply");
+    expect(fs.existsSync(f.env.CAPTURE)).toBe(false);
+    expect(service.claimKeeperHint({ sessionId: thread, pid: 222, processStartedAt: "start" })).toBe(false);
     expect(f.requests.filter(r => r.method === "thread/queue/start")).toHaveLength(status === "idle" ? 2 : 0);
     for (const item of page.items) {
       expect(service.acknowledgeNativeDelivery({ agent_id: keeper.agent_id, host_id: "test",
         harness_session_id: endpoint.harness_session_id, token: item.token }).status).toBe("acknowledged");
     }
-    // An old Desktop queue item can surface after catch-up. Its only instruction
-    // reads the same inbox again. No text or token remains to apply a second time.
     expect(service.keeperInboxCatchUp(keeper)).toEqual({ items: [], has_more: false });
     await service.flushWakes();
-    expect(f.argv()).toHaveLength(2);
-    // A later reply after acknowledgement still emits the same compact hint (no suppressed future wake).
+    expect(f.messages()).toHaveLength(2);
     await service.replyToRequestAndWake({ agent_id: "agy:member", request_id, body: "Follow-up reply" });
-    expect(f.argv()).toHaveLength(3);
-    expect(f.argv()[2]).toEqual(["queue", "--thread", thread, "--message", expectedHint]);
+    expect(f.messages()).toHaveLength(3);
+    expect(f.messages()[2]).toContain("Follow-up reply");
+    expect(f.messages()[2]).not.toContain("Sensitive reply");
     expect(f.requests.some(r => ["thread/resume", "turn/steer", "thread/queue/delete", "thread/queue/update"].includes(r.method))).toBe(false);
+  });
+
+  test("late ACK clears only the unedited batch belonging to this keeper after every receipt", async () => {
+    const f = await fixture("notLoaded");
+    const service = new TalkingStickService({ dataDir: path.join(f.home, "data"),
+      processLivenessChecker: () => "alive", hostId: "test",
+      nativeWakeTransport: { deliver: request => deliverCodexQueue(request, { env: f.env, timeout_ms: 2_000 }) } });
+    cleanup.push(async () => service.close());
+    const endpoint = { transport: "codex_queue" as const, address: thread, secret: null,
+      harness_session_id: `harness:${thread}`, host_id: "test", pid: 222, process_started_at: "start" };
+    const keeper = { agent_id: "codex:alpha", process_metadata: { ...endpoint, harness_name: "codex" } };
+    const { room_id } = service.joinPath({ agent_id: "agy:member", context_path: f.home });
+    service.registerKeeper({ ...keeper, endpoint, alias: "alpha" });
+    service.setRoomKeeper({ room_id, agent_id: "human:operator", alias: "alpha" });
+    for (const body of ["First", "Second"]) service.addBlocker({ room_id, agent_id: "agy:member", body });
+    await service.flushWakes();
+    const [first, second] = service.keeperInboxCatchUp(keeper).items;
+    const ack = (token: string) => service.acknowledgeNativeDelivery({ agent_id: keeper.agent_id,
+      host_id: "test", harness_session_id: endpoint.harness_session_id, token });
+    const deletes = () => f.requests.filter(r => r.method === "thread/queue/delete");
+    ack(first.token);
+    await pruneKeeperBatch(thread, service.keeperQueueReceipt(keeper, first.token)!.reviewed, f.socket);
+    expect(deletes()).toEqual([]);
+    expect(service.keeperQueueReceipt(keeper, second.token)).toBeNull();
+    ack(second.token);
+    const receipt = service.keeperQueueReceipt(keeper, second.token)!;
+    const original = f.submission().input;
+    f.submission().input = [{type: "text", text: f.messages()[0] + " edited"}];
+    await pruneKeeperBatch(thread, receipt.reviewed, f.socket);
+    expect(deletes()).toEqual([]);
+    f.submission().input = original;
+    await pruneKeeperBatch(thread, receipt.reviewed, f.socket);
+    expect(deletes().map(r => r.params)).toEqual([{threadId: thread, queuedSubmissionId: queued}]);
+    expect(service.keeperInboxCatchUp(keeper).items).toEqual([]);
   });
 
   test("two back-to-back room envelopes correlate strictly to their own auto-drained turns and never re-queue", async () => {

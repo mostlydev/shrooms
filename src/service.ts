@@ -127,7 +127,7 @@ import {
 import { HUMAN_CHAT_SESSION_KIND } from "./types.js";
 import type { WakeTransport } from "./wake.js";
 import {
-  KeeperHintQueue,
+  KeeperBatchQueue,
   NATIVE_WAKE_TRANSPORTS,
   eventInNativeRecipientScope,
   formatNativeWakeText,
@@ -976,7 +976,7 @@ export class TalkingStickService {
   // Batches this process already failed to deliver for local reasons. Another
   // process may retry them; this one never repeats the same attempt.
   private readonly localWakeFailures = new Set<string>();
-  private readonly keeperHints = new KeeperHintQueue();
+  private readonly keeperBatches = new KeeperBatchQueue();
   private readonly wakeJobs = new Map<Promise<unknown>, { room: string; agent: string }>();
   private readonly now: () => Date;
   private readonly ownsDatabase: boolean;
@@ -10452,7 +10452,7 @@ export class TalkingStickService {
           .run(row.event_seq, claimAt);
         return muted.changes > 0;
       };
-      const hint = transport === "codex_queue" ? this.keeperHint(claimed.inbox, row) : null;
+      const hint = transport === "codex_queue" ? this.keeperBatch(claimed.inbox, row) : null;
       const fence = () => this.writeTransaction(() => {
         if (this.activeDeliveryClaims.get(claimKey) !== claimToken) return false;
         if (this.getRoomRow(row.room_id)?.archived_at) {
@@ -10463,7 +10463,7 @@ export class TalkingStickService {
         if (!current || current.inbox_id !== row.inbox_id || !this.sameKeeperIncarnation(current, claimed.inbox) ||
             !this.keeperAlive(current) || !this.isKeeperDeliveryActionable(row) ||
             !this.keeperDigestSendable(row.event_seq)) return false;
-        return Boolean(this.db.prepare(`UPDATE keeper_deliveries SET delivery_mode = 'codex_queue_held'
+        return Boolean(this.db.prepare(`UPDATE keeper_deliveries SET delivery_mode = 'codex_queue_held', keeper_hint_sent = 1
           WHERE event_seq = ? AND status = 'dispatching' AND acknowledged_at IS NULL AND attempted_at = ?
             AND EXISTS (SELECT 1 FROM room_keepers WHERE room_id = ? AND inbox_id = ?)`)
           .run(row.event_seq, claimAt, row.room_id, row.inbox_id).changes);
@@ -10534,10 +10534,24 @@ export class TalkingStickService {
     }
   }
 
-  private keeperHint(inbox: KeeperInboxRow, row: KeeperDeliveryRow | VisitorReplyDeliveryRow) {
+  keeperQueueReceipt(input: { agent_id: string; process_metadata: ProcessMetadata }, token: string) {
+    if (input.process_metadata.harness_name !== "codex") return null;
+    const inbox = this.verifiedRegisteredKeeper(input)?.row;
+    if (!inbox || inbox.transport !== "codex_queue" || inbox.host_id !== this.hostId) return null;
+    const receipt = this.db.prepare(`SELECT 1 FROM keeper_deliveries
+      WHERE token=? AND inbox_id=? AND agent_id=? AND harness_session_id=? AND host_id=? AND acknowledged_at IS NOT NULL
+      UNION ALL SELECT 1 FROM visitor_reply_deliveries
+      WHERE token=? AND keeper_inbox=? AND requester_agent_id=? AND harness_session_id=? AND host_id=? AND acknowledged_at IS NOT NULL`);
+    const owns = (key: string) => Boolean(receipt.get(key, inbox.inbox_id, inbox.agent_id, inbox.harness_session_id,
+      inbox.host_id, key, this.keeperConversationInbox(inbox), inbox.agent_id, inbox.harness_session_id, inbox.host_id));
+    if (!owns(token)) return null;
+    return { thread: inbox.address, reviewed: (tokens: string[]) => tokens.includes(token) && tokens.every(owns) };
+  }
+
+  private keeperBatch(inbox: KeeperInboxRow, row: KeeperDeliveryRow | VisitorReplyDeliveryRow) {
     const incarnation = this.keeperIncarnation(inbox);
     return {
-      queue: this.keeperHints,
+      queue: this.keeperBatches,
       incarnation,
       // Absence from catch-up alone is insufficient: a delivery can disappear
       // or change owners without ever having been acknowledged.
@@ -10552,9 +10566,7 @@ export class TalkingStickService {
         this.db.exec("BEGIN");
         try {
           const current = this.keeperInboxById(inbox.inbox_id);
-          return Boolean(current && this.keeperIncarnation(current) === incarnation && allAcknowledged() &&
-            !this.keeperCatchUpRows(current, 1).length && !this.readKeeperDeliveryGaps(current) &&
-            !this.listOverdueBlockers({ inbox_id: current.inbox_id, include_active_waits: false }).length);
+          return Boolean(current && this.keeperIncarnation(current) === incarnation && allAcknowledged());
         } finally {
           this.db.exec("ROLLBACK");
         }
@@ -10564,7 +10576,7 @@ export class TalkingStickService {
 
   private async deliverOutsideWake(
     input: { transport: VisitorReturnTransportName; address: string; secret: string | null; text: string },
-    hint: NativeWakeRequest["keeper_hint"] | null,
+    hint: NativeWakeRequest["keeper_batch"] | null,
     onQueue: () => boolean,
     canSend?: () => boolean
   ): Promise<NativeWakeResult> {
@@ -10574,7 +10586,7 @@ export class TalkingStickService {
       // turn/steer bypasses the queue callbacks. Fence the same durable delivery
       // before either write, including fallback after a definite rejection.
       return await this.nativeWakeTransport.deliver({ ...input, interrupt: false, steer, start_queued: true,
-        ...(hint ? { keeper_hint: hint,
+        ...(hint ? { keeper_batch: hint,
           on_steer_target: () => (!canSend || canSend()) && onQueue() } : {}),
         ...(canSend ? { can_send: canSend } : {}),
         ...(input.transport === "codex_queue" ? { on_queue: onQueue } : {}) });
@@ -10744,8 +10756,8 @@ export class TalkingStickService {
       });
       if (!claimed) return;
       const original = claimed.keeper;
-      const codexKeeperHint = claimed.transport === "codex_queue" && original
-        ? this.keeperHint(original, row)
+      const codexKeeperBatch = claimed.transport === "codex_queue" && original
+        ? this.keeperBatch(original, row)
         : null;
       let settledInCanSend = false;
       const muteIfArchived = (): boolean => {
@@ -10784,7 +10796,7 @@ export class TalkingStickService {
               })) return false;
         }
         return Boolean(this.db.prepare(`UPDATE visitor_reply_deliveries
-          SET delivery_mode = 'codex_queue_held'
+          SET delivery_mode = 'codex_queue_held', keeper_hint_sent = 1
           WHERE request_id = ? AND event_seq = ? AND status = 'dispatching' AND acknowledged_at IS NULL AND attempted_at = ?`)
           .run(row.request_id, row.event_seq, claimAt).changes);
       });
@@ -10832,7 +10844,7 @@ export class TalkingStickService {
       } : undefined;
       const result = await this.deliverOutsideWake(
         { transport: claimed.transport, address: claimed.address, secret: claimed.secret, text: claimed.text },
-        codexKeeperHint,
+        codexKeeperBatch,
         fence,
         canSend
       );

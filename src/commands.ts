@@ -1,3 +1,4 @@
+import { pruneKeeperBatch } from "./codex-keeper-queue.js";
 import type { RoomHandoffLogbook } from "./room-handoff.js";
 import os from "node:os";
 import { ProtocolError } from "./errors.js";
@@ -836,6 +837,13 @@ export class TalkingStickCommands {
 
   getRoomState(input: GetRoomStateInput): GetRoomStateResult {
     return this.service.getRoomState(input);
+  }
+
+  async clearAcknowledgedKeeperBatch(identity: DerivedIdentity, token: string) {
+    try {
+      const receipt = this.service.keeperQueueReceipt(identity, token);
+      if (receipt) await pruneKeeperBatch(receipt.thread, receipt.reviewed);
+    } catch { /* Native cleanup cannot roll back the durable acknowledgement. */ }
   }
 
   acknowledgeNativeDelivery(identity: DerivedIdentity, token: string) {

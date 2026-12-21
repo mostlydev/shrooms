@@ -7,7 +7,7 @@ import { TalkingStickCommands } from "../src/commands.js";
 import { resolveDatabasePath } from "../src/db.js";
 import { TalkingStickService } from "../src/service.js";
 import { openSqlite } from "../src/sqlite.js";
-import { KEEPER_HINT, type NativeWakeRequest, type NativeWakeResult } from "../src/native-wake.js";
+import { type NativeWakeRequest, type NativeWakeResult } from "../src/native-wake.js";
 import { handleBlockerCommand, handleKeeperCommand, handleRoomCommand } from "../src/cli/room-admin.js";
 import { handleHealthCommand } from "../src/cli/room-commands.js";
 import { parseCommand } from "../src/cli/parser.js";
@@ -846,12 +846,6 @@ describe("G49 overdue blocker checks and explicit waiting-for-operator deferrals
     expect(opChatOut).toContain("putting a real question to the operator");
     expect(opChatOut).toContain("Recorded explicit wait #");
     expect(opChatOut).toContain("SECRET_CHAT_NOTE_6611");
-
-    // 3c. Compact Codex keeper hint never claims empty `items` means do nothing while delivery_gaps or overdue_blockers remain.
-    expect(KEEPER_HINT).toContain("items");
-    expect(KEEPER_HINT).toContain("delivery_gaps");
-    expect(KEEPER_HINT).toContain("overdue_blockers");
-    expect(KEEPER_HINT).not.toContain("If empty, do nothing.");
 
     // 4. CLI `tt status` & `tt room brief` show overdue no-keeper blocker cleanly.
     const readStatusOut = captureStdout();

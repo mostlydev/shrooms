@@ -716,13 +716,13 @@ The designated session receives newly raised blockers, resolutions,
 withdrawals, and goal closures. Each notification has the same event sequence
 as the room record. For an external Codex keeper, notices and visitor replies bound
 to that registration use `turn/steer` when the exact thread has an active turn.
-A definite non-send falls back to a fixed queue hint. Concurrent fallbacks to the same
-registration in one process can share that hint for 50 ms before spawn. A later
-delivery can wake again. Just before requesting a start, Rooms checks the same
-registration in SQLite. It skips the explicit start only if every covered delivery
-has been acknowledged and the inbox has no unread items, delivery gaps or overdue
-blockers. A failed check preserves the wake. Codex can still consume the queued
-hint independently. Starting a hint never acknowledges an item.
+If steering definitely did not send the message, Rooms queues the actual envelopes
+over the local Codex socket. Deliveries to the same registration within 50 ms can
+share a batch. Read each message and run its `tt ack` command once. No separate
+inbox read is needed for a complete envelope. After the final acknowledgment,
+Rooms checks for a leftover native queue entry and removes the matching unchanged
+batch if it is still pending. Room history and receipts remain available. If Codex
+already started the turn, the same token still describes just one delivery.
 Uncertain writes stay fenced.
 Private operator chat and ordinary visitors keep their existing delivery routes. An
 envelope supplies its `tt ack` command, which records receipt. A queued or
@@ -754,9 +754,10 @@ threshold). Check failed pushes through `tt room brief` and `tt room replies`. I
 chat, `/keeper inbox` shows routing and receipt guidance.
 
 A working Desktop session can appear as `notLoaded` on the supported control socket.
-Use inbox catch-up at tool boundaries even when no notification arrives. If an operator
+Use inbox catch-up after a disconnect or an uncertain delivery. If an operator
 has already configured and trusted a synchronous [Codex PostToolUse hook](https://learn.chatgpt.com/docs/hooks#posttooluse)
-running `tt codex-inbox-hook`, it can emit a fixed inbox hint after a tool completes.
+running `tt codex-inbox-hook`, it can emit a recovery hint for older pending notices.
+Direct deliveries suppress that extra hint.
 The hint requires matching local keeper process and session evidence. It carries no
 message text, token or authority. The command stores no tool input or response.
 This optional integration requires an upgraded database. Installation leaves this
