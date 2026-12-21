@@ -2152,10 +2152,9 @@ test("fleet keeps working status static and shows captions without duplicate tot
   expect(arcs("room-a")).toHaveLength(0);
 
   const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
-  // Status marks stay static. The one infinite animation is a working room's slow pulse on its existing
-  // overview ring, which reduced motion turns off (pinned in the working-ring tests).
+  // Overview and focus share one work-only animation.
   expect([...css.matchAll(/animation:[^;]*infinite/g)].map(match => match[0]))
-    .toEqual(["animation: room-working-pulse 3600ms ease-in-out infinite"]);
+    .toEqual(["animation: work-orbit 2400ms linear infinite"]);
   expect(css).toMatch(/\.arc-held \{ stroke: var\(--held\); stroke-width: 4\.2; \}/);
   expect(css).toMatch(/prefers-reduced-motion: reduce\) \{\s*\.arc-working \{ stroke-width: 4\.8; \}\s*\*, \*::before, \*::after \{\s*animation: none/);
 });
@@ -13313,14 +13312,14 @@ test("only a really working room's existing overview ring pulses, and it stops w
   expect(cap("room-held").classList.contains("is-working")).toBe(false);
 });
 
-test("the working pulse is CSS only, on the overview active ring, and reduced motion holds a steady brighter ring", () => {
+test("motion is opt-in and scoped to working rooms and working members", () => {
   const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
-  expect(css).toMatch(/@keyframes room-working-pulse \{\s*0%, 100% \{ opacity: 1; \}\s*50% \{ opacity: 0\.55; \}\s*\}/);
-  expect(css).toMatch(/body\.has-world \.room-orb\.is-working \.region-cap-active \{\s*animation: room-working-pulse 3600ms ease-in-out infinite;\s*\}/);
-  expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\) \{\s*body\.has-world \.room-orb\.is-working \.region-cap-active \{ animation: none; opacity: 1; \}\s*body\.has-world \.room-orb\.is-working \.region-cap-outline \{ stroke-opacity: 0\.86; \}\s*\}/);
-  // Nothing in the theme drives it from script: no hover trigger and no animation loop for it.
-  const js = fs.readFileSync(path.join(THEME_DIR, "theme.js"), "utf8");
-  expect(js).not.toMatch(/room-working-pulse/);
+  const motion = css.slice(css.indexOf("@keyframes work-orbit")).split("@media (prefers-reduced-motion: reduce)")[0];
+  expect(motion).toContain("@media (prefers-reduced-motion: no-preference)");
+  expect(motion).toContain(".room-orb.is-working .region-cap-ring::before");
+  expect(motion).toContain(".member-orb.is-working .ring-working");
+  expect(motion).toContain("animation-delay: var(--work-phase, 0ms)");
+  expect(css).toContain(".room-orb.is-working .region-cap-outline { stroke-opacity: 0.86; }");
   expect(css).not.toMatch(/:hover[^{]*is-working|is-working[^{]*:hover/);
 });
 

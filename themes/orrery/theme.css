@@ -5749,14 +5749,27 @@ body.is-placing-patch .orbit-group {
   white-space: nowrap;
 }
 
-/* A working room on the overview: its existing active ring pulses slowly and subtly. Only real work
-   starts it, idle and held rooms are unchanged, and reduced motion holds a steady, slightly brighter ring. */
-@keyframes room-working-pulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.55; }
-}
-body.has-world .room-orb.is-working .region-cap-active {
-  animation: room-working-pulse 3600ms ease-in-out infinite;
+/* Keep the count and active fraction fixed. A small glint travels just outside the rim. */
+@keyframes work-orbit { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: no-preference) {
+  body.has-world .room-orb.is-working .region-cap-ring::before {
+    content: "";
+    position: absolute;
+    inset: -5px;
+    border-radius: 50%;
+    pointer-events: none;
+    background: conic-gradient(transparent 290deg, var(--working) 354deg, #f3fcff 359deg, transparent);
+    mask: radial-gradient(closest-side, transparent calc(100% - 3px), black calc(100% - 2px), black calc(100% - 1px), transparent);
+  }
+  body.has-world .room-orb.is-working .region-cap-ring::before,
+  .member-orb.is-working .ring-working {
+    animation: work-orbit 2400ms linear infinite;
+    animation-delay: var(--work-phase, 0ms);
+  }
+  body.has-world .room-orb.is-working .region-cap-active,
+  .member-orb.is-working .ring-working {
+    filter: drop-shadow(0 0 3px var(--working));
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   body.has-world .room-orb.is-working .region-cap-active { animation: none; opacity: 1; }

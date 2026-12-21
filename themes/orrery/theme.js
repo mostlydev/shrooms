@@ -6304,11 +6304,18 @@
     return wrap;
   }
 
+  // Redrawing a live snapshot should continue the orbit, even for freshly created nodes.
+  function activityPhase(node, id) {
+    var period = 2400;
+    var offset = Math.round(hashSeedNumber(id) * 1000);
+    node.style.setProperty("--work-phase", -((Date.now() + offset) % period) + "ms");
+  }
+
   function roomOrb(room, layout, attentionRooms, regionColor) {
     var counts = roomCounts(room);
     var state = roomState(room);
     var isRegion = Boolean(regionColor);
-    // A room with a really working member, open and with nobody held: its existing active ring pulses slowly.
+    // A room with a really working member, open and with nobody held: light tracks the existing ring.
     var working = state === "open" && counts.working > 0 && !counts.held;
     var orb = el("button", "room-orb" + (isRegion ? " is-region-cap" : "") + (counts.blockers ? " has-blocker" : "") + (counts.held ? " has-held" : "") +
       (state === "down" ? " is-down" : "") + (!isRegion && layout.scale < 0.75 ? " is-small" : "") + (working ? " is-working" : ""));
@@ -6322,6 +6329,7 @@
     keep(orb, "room:" + room.id);
     orb.setAttribute("data-room-id", room.id);
     if (isRegion) {
+      if (working) activityPhase(orb, room.id);
       var totalMembers = list(room.agents).length;
       var busyMembers = counts.working || 0;
       orb.appendChild(regionCapGraphic(totalMembers, busyMembers, regionColor));
@@ -14434,6 +14442,7 @@
       keep(orb, "member:" + agent.id);
       wireManagement(orb, { kind: "member", room: room.id, id: agent.id, label: label });
       var disc = el("span", "member-disc");
+      if (state === "working") activityPhase(disc, agent.id);
       disc.appendChild(memberRing(agent));
       disc.appendChild(harnessMark(agent));
       disc.appendChild(el("span", "member-label", label));
