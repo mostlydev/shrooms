@@ -4,7 +4,7 @@ import os from "node:os";
 import type { HeldDelivery } from "../held-delivery.js";
 import type { TalkingStickService } from "../service.js";
 import type { EvaluateIdleRoomInput, EvaluateIdleRoomResult, IdleCheckFlushOutcome } from "../room-idle.js";
-import type { KeeperOverdueBlockerSweepResult, ProcessMetadata } from "../types.js";
+import type { FlushQueuedKeeperQuestionsResult, KeeperOverdueBlockerSweepResult, ProcessMetadata } from "../types.js";
 import { readCliSessions, resolveCliSessionPath } from "../session-store.js";
 import { withImmediateTransaction } from "../db.js";
 import { findWorkerGcTarget, listReleasedManagedGuards, sharingGenerations, type ManagedGuard, type WorkerGcTarget } from "./membership-gc.js";
@@ -124,6 +124,8 @@ export interface RoomBridge {
   flushIdleCheckWake?(input: { room_id: string; agent_id: string; event_seq: number; endpoint?: { endpoint_address: string; delivery_secret: string } | null }): Promise<IdleCheckFlushOutcome>;
   /** Dedicated server-side sweep for overdue tracked blockers and expired explicit waits. */
   checkOverdueKeeperBlockers?(input?: { now?: Date; check_interval_ms?: number }): Promise<KeeperOverdueBlockerSweepResult>;
+  /** Drains durable keeper questions queued by sandboxed local CLIs via the authorized server daemon. */
+  flushQueuedKeeperQuestions?(options?: { staleClaimMs?: number; limit?: number }): Promise<FlushQueuedKeeperQuestionsResult>;
   recordWorkerSteer?(input: {
     cwd: string; room_id: string | null; actor: string; keeper_alias: string | null; worker_id: string;
     outcome: SteerOutcome; how: SteerMode | null; text: string | null; request_id: string;
@@ -456,6 +458,9 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
     },
     checkOverdueKeeperBlockers(input) {
       return service.sweepOverdueKeeperBlockers(input);
+    },
+    flushQueuedKeeperQuestions(options) {
+      return service.flushQueuedKeeperQuestions(options);
     },
     recordWorkerApprovalDenied(input) { service.recordWorkerApprovalDenied(input); },
     recordWorkerInterrupt(input) {

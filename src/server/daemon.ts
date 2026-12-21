@@ -1575,6 +1575,18 @@ export class Server {
   }
 
   /**
+   * Drains durable keeper requests queued for the local server daemon by sandboxed
+   * external CLIs (e.g. direct wake connect:EPERM or blocked sibling ps).
+   */
+  async flushQueuedKeeperQuestions(options?: { staleClaimMs?: number; limit?: number }) {
+    const bridge = this.bridge;
+    if (this.shuttingDown || !bridge?.flushQueuedKeeperQuestions) {
+      return { claimed: 0, delivered: 0, queued: 0, held: 0, refused: 0, stale_held: 0 };
+    }
+    return bridge.flushQueuedKeeperQuestions(options);
+  }
+
+  /**
    * G53: Periodic server-side sweep for open rooms with open goals that have
    * been continuously idle room-wide (default 15 minutes). Evaluates actual
    * worker/turn/input/ownership activity, wakes one verified current liaison

@@ -3093,8 +3093,20 @@ export async function runChatSession(
         } else if (verb === "messages" && alias && !rest.length) {
           const messages = runtime.commands.listKeeperConversation(identity, alias);
           const title = `Private keeper conversation · ${sanitizeChatText(alias)}`;
-          print(messages.length ? [title, ...messages.map(message =>
-            `  ${message.direction === "reply" ? sanitizeChatText(alias) : "you"}: ${sanitizeChatText(message.body)}`)].join("\n") : `${title} · no messages`);
+          print(messages.length ? [title, ...messages.map(message => {
+            const sender = message.direction === "reply"
+              ? sanitizeChatText(alias)
+              : message.from.startsWith("delegate:")
+                ? sanitizeChatText(message.from)
+                : "you";
+            const statusTag = message.direction === "question"
+              ? [
+                  message.delivery === null && message.delivery_mode === "queued_for_server" ? "pending-wake" : message.delivery,
+                  message.acknowledged_at ? "acked" : null
+                ].filter(Boolean).join(", ")
+              : "";
+            return `  ${sender}${statusTag ? ` [${statusTag}]` : ""}: ${sanitizeChatText(message.body)}`;
+          })].join("\n") : `${title} · no messages`);
         } else if (verb === "set" && !alias) {
           openKeeperPicker();
         } else if (!rest.length && ((verb === "set" && alias) || (verb === "clear" && !alias))) {

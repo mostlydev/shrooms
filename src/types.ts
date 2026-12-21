@@ -1017,6 +1017,11 @@ export interface RoomKeeperMoveState {
 /** One registered keeper inbox, with everything it keeps. */
 export interface KeeperListEntry extends KeeperInboxSummary {
   /**
+   * Process liveness as observed by this caller ("alive" | "gone" | "unknown").
+   * "unknown" distinguishes caller-side inspection limits (e.g. sandboxed ps) from a dead process.
+   */
+  liveness?: "alive" | "gone" | "unknown";
+  /**
    * Opaque token for this exact registration: the inbox and the session and process
    * behind it. It changes when the alias is registered again or transferred.
    */
@@ -1384,6 +1389,66 @@ export interface KeeperConversationMessage {
   body: string;
   at: string;
   delivery: "queued" | "delivered" | "held" | "refused" | null;
+  delivery_mode?: "direct" | "queued_for_server" | "server_wake" | null;
+  delivery_error?: string | null;
+  acknowledged_at?: string | null;
+}
+
+export interface KeeperDelegateRecord {
+  delegate_id: string;
+  keeper_alias: string;
+  allowed_by: string;
+  allowed_at: string;
+  revoked_at: string | null;
+}
+
+export type KeeperAskDeliveryStatus = "pending_wake" | "queued" | "delivered" | "held" | "refused";
+
+export interface AskKeeperResult {
+  contract_version: 1;
+  host_id: string;
+  request_id: string;
+  request_key: string | null;
+  alias: string;
+  inbox: string;
+  from: string;
+  deduplicated: boolean;
+  queue_status: "durably_recorded";
+  queued_at: string;
+  delivery_status: KeeperAskDeliveryStatus;
+  delivery_mode: "direct" | "queued_for_server" | "server_wake" | null;
+  delivery_error: string | null;
+  acknowledged_at: string | null;
+  replies_command: string;
+}
+
+export interface KeeperRepliesResult {
+  contract_version: 1;
+  host_id: string;
+  request_id: string;
+  request_key: string | null;
+  alias: string;
+  inbox: string;
+  from: string;
+  queue_status: "durably_recorded";
+  queued_at: string;
+  delivery_status: KeeperAskDeliveryStatus;
+  delivery_mode: "direct" | "queued_for_server" | "server_wake" | null;
+  delivery_error: string | null;
+  acknowledged_at: string | null;
+  replied: boolean;
+  replies: KeeperConversationMessage[];
+  cursor_seq: number;
+  has_more: boolean;
+}
+
+export interface FlushQueuedKeeperQuestionsResult {
+  claimed: number;
+  delivered: number;
+  queued: number;
+  held: number;
+  refused: number;
+  stale_held: number;
 }
 
 export type PortalTrafficRouteKind = "keeper_ask" | "keeper_delivery" | "visitor_reply";

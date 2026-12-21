@@ -955,6 +955,36 @@ export class TalkingStickCommands {
     return this.service.messageKeeper({ ...input, agent_id: identity.agent_id });
   }
 
+  allowKeeperDelegate(identity: DerivedIdentity, input: { delegate_id: string; keepers: readonly string[] }) {
+    if (!identity.agent_id.startsWith("human:")) {
+      throw new ProtocolError("operator_only", "Only the operator may allow a keeper delegate.");
+    }
+    return this.service.allowKeeperDelegate({ ...input, actor: identity.agent_id });
+  }
+
+  revokeKeeperDelegate(identity: DerivedIdentity, input: { delegate_id: string; keepers?: readonly string[] }) {
+    if (!identity.agent_id.startsWith("human:")) {
+      throw new ProtocolError("operator_only", "Only the operator may revoke a keeper delegate.");
+    }
+    return this.service.revokeKeeperDelegate({ ...input, actor: identity.agent_id });
+  }
+
+  listKeeperDelegates(options?: { include_revoked?: boolean; delegate_id?: string }) {
+    return this.service.listKeeperDelegates(options);
+  }
+
+  askKeeper(identity: DerivedIdentity, input: { alias: string; body: string; expected_inbox?: string; request_key?: string }) {
+    return this.service.askKeeper({ ...input, agent_id: identity.agent_id });
+  }
+
+  getKeeperReplies(identity: DerivedIdentity, input: { request_id: string; after_seq?: number; limit?: number }) {
+    return this.service.getKeeperReplies({ ...input, caller_agent_id: identity.agent_id });
+  }
+
+  flushQueuedKeeperQuestions(options?: { staleClaimMs?: number; limit?: number }) {
+    return this.service.flushQueuedKeeperQuestions(options);
+  }
+
   listKeeperConversation(identity: DerivedIdentity, alias: string) {
     if (!identity.agent_id.startsWith("human:")) {
       throw new ProtocolError("operator_only", "Only the operator may read a private keeper conversation.");
