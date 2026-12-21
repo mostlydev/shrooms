@@ -122,6 +122,13 @@ export function getCurrentProcessStartedAt(
   );
 }
 
+// Persisted ps start times use the host timezone, independent of the calling shell.
+export function processTableEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, LC_ALL: "C" };
+  delete env.TZ;
+  return env;
+}
+
 function inspectSystemProcess(
   pid: number,
   options: ProcessInspectorOptions
@@ -143,10 +150,7 @@ function inspectSystemProcess(
       {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "ignore"],
-        env: {
-          ...process.env,
-          LC_ALL: "C"
-        }
+        env: processTableEnv()
       }
     ).trimEnd();
 

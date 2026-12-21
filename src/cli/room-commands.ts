@@ -1,3 +1,4 @@
+import { processTableEnv } from "../process-utils.js";
 import { readContext, renderWorkerView } from "../worker-view.js";
 import { detectsIdleResume, openSummaryForCli } from "./open-summary.js";
 import { formatRoomHandoffHeader } from "./room-handoff-view.js";
@@ -1036,10 +1037,7 @@ function readProcessTable(): ProcessTableRow[] {
     {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
-      env: {
-        ...process.env,
-        LC_ALL: "C"
-      }
+      env: processTableEnv()
     }
   ) as string;
   return output

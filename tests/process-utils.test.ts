@@ -107,6 +107,27 @@ describe("terminateKnownProcess", () => {
 });
 
 describe("createSystemProcessInspector", () => {
+  test("a UTC caller matches host-local identities without accepting a different stored start", () => {
+    vi.stubEnv("TZ", "UTC");
+    const local = "Mon Dec 21 12:00:00 2026";
+    const utc = "Mon Dec 21 17:00:00 2026";
+    const inspector = createSystemProcessInspector({
+      platform: "darwin",
+      processExists: () => true,
+      execFile: (_file, _args, options) =>
+        `  1 ${options.env?.TZ === undefined ? local : utc} node keeper\n`
+    });
+    try {
+      expect(inspector.inspect(42)?.startTime).toBe(local);
+      expect(process.env.TZ).toBe("UTC");
+      const kill = vi.fn();
+      const legacy = { pid: 42, process_started_at: utc };
+      expect(terminateKnownProcess(legacy, { inspector, signaler: { kill } })).toBe(false);
+      expect(kill).not.toHaveBeenCalled();
+      expect(legacy.process_started_at).toBe(utc);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   test("starts the cache lifetime after a slow probe completes", () => {
     let clock = 0;
     let calls = 0;
