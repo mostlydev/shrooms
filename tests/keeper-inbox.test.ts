@@ -945,3 +945,15 @@ test("dependency: no peer refuses clarification and a replacement verifies only 
   expect(()=>s.dependency({...A,room_id:b,action:"verify",dependency_id:"D1"})).toThrow(/no longer matches/);
   expect(s.listBlockers({room_id:a})).toHaveLength(1);
 });
+
+test("dependency: same-alias takeover reissues pending work to the new session", async () => {
+  const {f,s,B,request,accept} = dependencyFixture();
+  s.dependency(request);
+  const replacement = {...B, process_metadata:{...B.process_metadata,
+    harness_session_id:"harness:latest", harness_pid:1006}};
+  s.prepareKeeperTakeover({alias:"beta",agent_id:BETA,endpoint:f.endpoint("latest")}).commit();
+  await s.flushWakes();
+  expect(JSON.stringify(s.keeperInboxCatchUp(replacement))).toContain("tt dep show D1");
+  expect(() => s.dependency(accept)).toThrow(/designated/);
+  expect(s.dependency({...accept,...replacement})).toMatchObject({status:"accepted"});
+});

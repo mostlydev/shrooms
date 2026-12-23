@@ -7824,11 +7824,18 @@ export class TalkingStickService {
     ensureRoomMapSlot(this.db, room.room_id, inbox?.inbox_id ?? null, nowIso);
     this.roomLifecycleEvent(room, actor, "keeper_changed", this.now(), null,
       inbox ? `Keeper set to ${inbox.alias}` : "Keeper cleared");
-    if (inbox) {
-      const pending = this.db.prepare<[string,string], DependencyRow>(dependencySelect +
-        " WHERE (target_room_id=? AND status IN ('requested','pending_verification')) OR (requester_room_id=? AND status='satisfied')")
-        .all(room.room_id,room.room_id);
-      for (const d of pending) this.dependencyNotice(d, room.room_id, actor, `${d.status}: review with tt dep show ${d.dependency_id} --in ${room.room_id}`);
+    if (inbox) this.reissueDependencyNotices(room.room_id);
+  }
+
+  private reissueDependencyNotices(roomId: string) {
+    const pending = this.db.prepare<[string, string], DependencyRow>(dependencySelect +
+      " WHERE (target_room_id=? AND status IN ('requested','pending_verification')) OR (requester_room_id=? AND status='satisfied')")
+      .all(roomId, roomId);
+    // A takeover is initiated by the new keeper. System attribution avoids
+    // suppressing the new session's notice as a wake to the sender.
+    for (const d of pending) {
+      this.dependencyNotice(d, roomId, "dependency:system",
+        `${d.status}: review with tt dep show ${d.dependency_id} --in ${roomId}`);
     }
   }
 
@@ -8008,6 +8015,8 @@ export class TalkingStickService {
         };
         if (sameContinuity) {
           this.recoverSameSessionKeeperDeliveries(updatedInbox);
+        } else {
+          for (const room of rooms) this.reissueDependencyNotices(room.room_id);
         }
         bumpTopologyRevision(this.db, this.now().toISOString());
         const now = this.now();
