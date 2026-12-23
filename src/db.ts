@@ -1321,6 +1321,34 @@ const migrations: Migration[] = [
       reviewed_at TEXT NOT NULL,
       PRIMARY KEY (event_seq, fingerprint)
     );`
+  }, {
+    id: 69,
+    name: "keeper_dependencies",
+    up: `CREATE TABLE keeper_dependencies (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      requester_room_id TEXT REFERENCES path_rooms(room_id) ON DELETE SET NULL,
+      requester_goal_id TEXT, requester_blocker_id TEXT UNIQUE,
+      requester_inbox_id TEXT, requester_designation_epoch TEXT,
+      requested_by_agent_id TEXT NOT NULL, request_key TEXT NOT NULL,
+      target_room_id TEXT REFERENCES path_rooms(room_id) ON DELETE SET NULL,
+      brief TEXT NOT NULL, completion_criterion TEXT NOT NULL,
+      status TEXT NOT NULL, provider_inbox_id TEXT, provider_agent_id TEXT, provider_goal_id TEXT,
+      outcome_evidence TEXT, outcome_by_agent_id TEXT, outcome_at TEXT,
+      resolution_event_seq INTEGER, cleared_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+      CHECK(requester_room_id <> target_room_id), UNIQUE(target_room_id, provider_goal_id)
+    );
+    CREATE UNIQUE INDEX dependency_requests ON keeper_dependencies
+      (requester_room_id, COALESCE(requester_inbox_id, ''), request_key);
+    ALTER TABLE room_blockers ADD COLUMN dependency_id INTEGER REFERENCES keeper_dependencies(id) ON DELETE SET NULL;
+    ALTER TABLE room_goals ADD COLUMN dependency_id INTEGER REFERENCES keeper_dependencies(id) ON DELETE SET NULL;
+    CREATE UNIQUE INDEX dependency_blocker ON room_blockers(dependency_id) WHERE dependency_id IS NOT NULL;
+    CREATE UNIQUE INDEX dependency_goal ON room_goals(dependency_id) WHERE dependency_id IS NOT NULL;
+    CREATE TABLE dependency_messages (
+      dependency_id INTEGER NOT NULL REFERENCES keeper_dependencies(id) ON DELETE CASCADE,
+      room_id TEXT NOT NULL, actor TEXT NOT NULL, request_key TEXT NOT NULL,
+      kind TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL,
+      PRIMARY KEY(dependency_id, room_id, request_key)
+    );`
   }
 ];
 

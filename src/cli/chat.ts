@@ -74,7 +74,7 @@ import {
   EMPTY_HEADLESS_VIEW, createHeadlessLookups, headlessBusyMembers, headlessCountParts, headlessCounts, headlessMarker, headlessTransitions, headlessWhoLines,
   routeHeadlessWorkers, unopenedHeadlessRooms, workersInRoom, type HeadlessView, type HeadlessWorker
 } from "./chat-server.js";
-import { createDeclaredRoom, formatKeeperNotice, formatReconfirmed, serverKeeperStartLines } from "./room-admin.js";
+import { createDeclaredRoom, formatDependency, formatKeeperNotice, formatReconfirmed, serverKeeperStartLines } from "./room-admin.js";
 import { inviteToRoom, parseInviteHarness, renderHeadlessInvite, renderChatPaneInvite, type InviteCommandOptions } from "./room-invite.js";
 import type { InviteMode } from "../types.js";
 import type { LaunchAgent } from "../workspace-launch.js";
@@ -1176,7 +1176,7 @@ export async function runChatSession(
     refreshGoalsPanel(goalsPanel, goals, blockers);
   };
   const closeGoalWith = (goalId: string, status: "done" | "failed" | "withdrawn", evidence: string) => {
-    const goal = runtime.commands.closeGoal(identity, { room_id: roomId, goal_id: goalId, status, evidence });
+    const goal = runtime.commands.closeGoal(identity, { operator: isOperator, room_id: roomId, goal_id: goalId, status, evidence });
     refreshStrip();
     return goal;
   };
@@ -1254,7 +1254,7 @@ export async function runChatSession(
       }
       const heading = all ? `Goals (${goals.length}):` : `Open goals (${goals.length}):`;
       const lines = goals.map((goal) => {
-        const link = goal.set_goal_id ? ` → ${goal.set_goal_id}` : "";
+        const link = goal.dependency_id ? " → " + goal.dependency_id : goal.set_goal_id ? ` → ${goal.set_goal_id}` : "";
         const brief = sanitizeChatText(goal.brief).replace(/\s+/g, " ").trim();
         return `  ${reconfirmLabel(goal.goal_id, goal.needs_reconfirm)}${link} (${goal.status}) · ${brief}`;
       });
@@ -2826,6 +2826,19 @@ export async function runChatSession(
       }
       case "set": {
         openSet(args);
+        return;
+      }
+      case "dep": {
+        const [action = "list", dependency_id, ...words] = args.trim().split(/\s+/).filter(Boolean);
+        if (!["show","list","note","accept","decline","cancel","verify","clear"].includes(action) ||
+            (words.length && !["note","decline","cancel"].includes(action))) {
+          print("Use /dep, /dep show D1 or tt dep request for a new dependency.");
+          return;
+        }
+        const result = runtime.commands.dependency(identity, { room_id: roomId, action,
+          operator: isOperator, dependency_id, body: words.join(" ") });
+        print(formatDependency(result));
+        void runtime.commands.flushWakes().catch(() => print("Pending notices remain queued."));
         return;
       }
       case "goals": {

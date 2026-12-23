@@ -8,7 +8,7 @@ import { runCodexInboxHookCommand } from "./codex-inbox-hook.js";
 import { runSessionHookCommand } from "./session-hook.js";
 import { runAntigravityHookCommand } from "./antigravity-hook.js";
 import { runInterruptHookCommand } from "./interrupt-hook.js";
-import { BLOCKER_USAGE, GOAL_USAGE, KEEPER_USAGE, briefTarget, handleBlockerCommand, handleGoalCommand, handleLiaisonCommand, handleKeeperCommand, handleRoomCommand } from "./room-admin.js";
+import { DEP_USAGE, handleDependencyCommand, BLOCKER_USAGE, GOAL_USAGE, KEEPER_USAGE, briefTarget, handleBlockerCommand, handleGoalCommand, handleLiaisonCommand, handleKeeperCommand, handleRoomCommand } from "./room-admin.js";
 import { handleInviteCommand, ROOM_INVITE_USAGE } from "./room-invite.js";
 import { handleRolesCommand } from "./role-commands.js";
 import { deriveCliIdentity } from "./identity.js";
@@ -73,7 +73,7 @@ export interface CommandEntry {
 /** How help groups the public commands: managing rooms, taking turns inside one, and setup. */
 export const HELP_GROUPS = [
   { title: "Manage rooms",
-    commands: ["chat", "up", "down", "archive", "restore", "move", "invite", "set", "room", "list", "snapshot", "portal", "roles", "liaison", "server", "keeper", "handoff", "goal", "blocker", "kick"] },
+    commands: ["chat", "up", "down", "archive", "restore", "move", "invite", "set", "room", "list", "snapshot", "portal", "roles", "liaison", "server", "keeper", "handoff", "goal", "blocker", "dep", "kick"] },
   { title: "Inside a room (the talking stick)",
     commands: ["join", "leave", "wait", "standby", "park", "try", "take", "release", "pass", "assign", "msg", "ack", "notes",
       "state", "health", "events"] },
@@ -505,6 +505,12 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
     usage: KEEPER_USAGE,
     description: "List, register or unregister native keeper inboxes, or designate one for a room's blockers and goal outcomes.",
     handler: ({ parsed, runtime }) => handleKeeperCommand(runtime!, parsed)
+  },
+  {
+    name: "dep", needsRuntime: true, startupMaintenance: false, internal: false,
+    usage: DEP_USAGE,
+    description: "Request, clarify, or verify a dependency between local keepers.",
+    handler: ({ parsed, runtime }) => handleDependencyCommand(runtime!, parsed)
   },
   {
     name: "goal", needsRuntime: true, startupMaintenance: false, internal: false,

@@ -197,6 +197,8 @@ export type EventType =
 export type DeliveryHint = "normal" | "interrupt";
 
 export interface MessagePayload {
+  dependency_actor?: string;
+  dependency_id?: string;
   body: string;
   /** Open blockers to review when this room resumes or reopens. */
   blocker_review_count?: number;
@@ -719,6 +721,7 @@ export interface SendMessageInput {
 export type GoalOutcome = "done" | "failed" | "withdrawn";
 
 export interface RoomGoal {
+  dependency_id?: string;
   goal_id: string;
   room_id: string;
   set_goal_id: string | null;
@@ -1033,6 +1036,7 @@ export interface KeeperListEntry extends KeeperInboxSummary {
 }
 
 export interface RoomBlocker {
+  dependency_id?: string;
   blocker_id: string;
   goal_id?: string | null;
   room_id: string;

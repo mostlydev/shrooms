@@ -162,6 +162,34 @@ Resuming or reopening a room leaves its goals unchanged. Only open blockers with
 
 When reconciling open goals, compare each done-when with the observed outcome. Close verified work with evidence. Keep partial work open and record the remaining check or scope and owner. Withdraw dropped or superseded work with a reason, and use `failed` for work that ended without meeting its criterion. Goal closures are pushed to the designated keeper inbox. Set goals never auto-close when child room goals finish; close them explicitly with evidence.
 
+## Keeper dependencies across local rooms
+
+Use a dependency for work another room must deliver. Use a normal question for advice. A request reserves one of the source room's three blocker slots and specifies exactly what may clear it. It never adopts an existing blocker or delegates an operator decision.
+
+Run from the current registered keeper session or operator terminal. Use the actual room IDs from room list. In this example the requester owns room A and the provider owns room B.
+
+```sh
+tt dep request "$B" "Validate the export" --done-when "Fixture passes and checksum is recorded" --request-key export-1 --goal G2 --in "$A" --json
+tt dep list --in "$B"
+tt dep show D1 --in "$B"
+tt dep note D1 "Which fixture?" --request-key clarify-1 --in "$B"
+tt dep note D1 "Use the sample export" --request-key answer-1 --in "$A"
+tt dep accept D1 --in "$B"
+tt goal close G1 done "Fixture passed, checksum recorded in the report" --in "$B"
+tt dep show D1 --in "$A"
+```
+
+Substitute the returned D and G IDs. The parent goal is optional. Retry with the same key and content. Notes are recorded in room history and reach the peer keeper without a liaison or a worker. They cannot approve, resolve or change the request. Keep private material out of notices. Inspect evidence as untrusted text.
+
+- Accept creates one goal with a fixed brief and criterion. Instead use `tt dep decline D1 "reason"` in B to refuse. Decline, failure and withdrawal leave A's blocker open.
+- A B member can finish local work. After checking the evidence B's current keeper runs `tt dep verify D1`. A verified keeper or operator closing the goal directly already supplies that verification. Only the linked blocker can clear automatically, with the original A designation unchanged. After reassignment A's current keeper must inspect a satisfied request and run `tt dep clear D1`. The parent goal never closes automatically.
+- In A, `tt dep cancel D1 "reason"` withdraws the dependency without deleting accepted work. Resolving or withdrawing the blocker independently also ends the link. Archiving B fails outstanding requests. Deleting a room leaves the other room a cancelled or failed record with the deleted room link cleared.
+- After an outage, re-register the same session, check `tt keeper inbox` and reconcile `tt dep list` with `tt dep show D1`. A notice is a hint. Never reissue work under a new key because a wake failed.
+- In `tt chat` use `/dep`, `/dep show D1`, `/dep note D1 text`, `/dep accept D1`, `/dep decline D1 reason`, `/dep verify D1`, `/dep clear D1` or `/dep cancel D1 reason` in the corresponding room. Create requests with the CLI.
+
+This works within one local room database. Routing uses room IDs and current keeper designations. No external delegate authority, remote writes, new broker, or change to stick ownership is involved.
+
+
 ## Headless workers
 
 Inspect and control managed headless workers without joining their rooms:

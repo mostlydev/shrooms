@@ -274,6 +274,10 @@ When an operator chat console is in the room (a `human:*:chat:*` member in `tt j
 
 Completion requires a final verdict, no pending assignment or next action, closed questions, and recorded verification. Do not stop merely because one implementation turn ended.
 
+## Cross-room dependencies
+
+A blocker labelled `Waiting on D…` belongs to a typed keeper request. Keep the stick local. Do not resolve another room's blocker or interpret a clarification as approval. Finish your linked goal with evidence using `tt goal close` as usual. A member's completion waits for verification by the current keeper or operator. Use `/goals` and `/blockers` in chat to see the link. The operator and designated keepers can inspect `tt dep show D1 --in ROOM` and manage requests as described in the rooms-keeper skill.
+
 ## Recovery
 
 Use these only to answer a specific diagnostic question:

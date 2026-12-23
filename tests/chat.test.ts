@@ -5215,3 +5215,40 @@ awk '{ sub(/\\r$/, ""); sub(/^Old brief$/, "New brief"); print }' "$1" > "$1.new
     try { await session; } finally { vi.unstubAllEnvs(); }
   }
 });
+
+test("/dep shows the current room's requests and accepts without a stick turn", async () => {
+  const {root,service} = setupService({processLivenessChecker:()=>"alive", nativeWakeTransport:{deliver:()=>({outcome:"queued"})}});
+  const source = service.joinPath({agent_id:"agy:fixture",context_path:root}).room_id;
+  const other = fs.mkdtempSync(path.join(os.tmpdir(),"tt-peer-"));
+  cleanups.push(()=>fs.rmSync(other,{recursive:true,force:true}));
+  const room_id = service.joinPath({agent_id:"agy:fixture",context_path:other}).room_id;
+  const actor = "human:fixture";
+  service.registerKeeper({alias:"peer",agent_id:"codex:peer",endpoint:{
+    transport:"codex_queue",address:"fixture",secret:null,harness_session_id:"harness:fixture",host_id:os.hostname(),
+    pid:1234,process_started_at:"fixture"
+  }});
+  service.setRoomKeeper({room_id,agent_id:actor,alias:"peer"});
+  service.dependency({room_id:source,target_room_id:room_id,action:"request",agent_id:actor,operator:true,
+    request_key:"fixture",body:"Review fixture",completion_criterion:"Checks green"});
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let text = "";
+  output.on("data",chunk=>{ text+=chunk.toString(); });
+  const session = runChatSession({
+    runtime:{commands:new TalkingStickCommands(service),close(){}}, identity:createChatIdentity(actor),
+    room_id,context_path:other,input,output,inside_harness:()=>false,
+    terminal:false,inline:false,color:false,history:0,show_turn_events:false,poll_ms:5
+  });
+  try {
+    input.write("/dep\n");
+    await until(()=>text.includes("D1 requested"));
+    input.write("/dep accept D1\n");
+    await until(()=>text.includes("D1 accepted"));
+    input.write("/goals\n");
+    await until(()=>text.includes("G1 → D1"));
+    expect(service.listGoals({room_id})).toHaveLength(1);
+  } finally {
+    input.end();
+    await session;
+  }
+});
