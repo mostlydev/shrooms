@@ -613,7 +613,7 @@ export const DEP_USAGE = [
 export function formatDependency(result: ReturnType<Runtime["commands"]["dependency"]>) {
   const rows = "id" in result ? [result] : result.dependencies;
   const lines = rows.map(d => [
-    `${d.dependency_id} ${d.status} · ${d.requester_room_id} ${d.requester_goal_id ?? ""} ${d.requester_blocker_id} → ${d.target_room_id} ${d.provider_goal_id ?? ""}`,
+    `${d.dependency_id} ${d.status} · ${d.requester_room_id ?? "(deleted)"} ${d.requester_goal_id ?? ""} ${d.requester_blocker_id} → ${d.target_room_id ?? "(deleted)"} ${d.provider_goal_id ?? ""}`,
     d.brief, "Done when: " + d.completion_criterion, d.outcome_evidence
   ].filter(Boolean).join("\n"));
   if ("notes" in result) for (const n of result.notes) lines.push(`${n.created_at} ${n.actor} (${n.room_id}): ${n.body}`);

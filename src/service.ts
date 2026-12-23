@@ -3836,11 +3836,15 @@ export class TalkingStickService {
     return liveness === "alive" || liveness === "unknown" && this.hasRecentPresence(member, now);
   }
 
+  private dependencyColumn() {
+    return this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='keeper_dependencies'").get()
+      ? "'D'||dependency_id AS dependency_id," : "";
+  }
+
   listGoals(input: { room_id: string; all?: boolean; limit?: number }): RoomGoal[] {
     this.requireRoom(input.room_id);
-    const links = this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='keeper_dependencies'").get();
     return this.db.prepare<[string, number, number], RoomGoal>(`
-      SELECT 'G' || id AS goal_id, room_id, ${links ? "'D'||dependency_id AS dependency_id," : ""}
+      SELECT 'G' || id AS goal_id, room_id, ${this.dependencyColumn()}
         CASE WHEN set_goal_id IS NOT NULL THEN 'SG' || set_goal_id ELSE NULL END AS set_goal_id,
         brief, completion_criterion, created_by, created_at,
         status, evidence, closed_by, closed_at, closure_event_seq
@@ -4543,14 +4547,15 @@ export class TalkingStickService {
       }).map((entry) => [entry.blocker_id, entry])
     );
     return this.db.prepare<[string, number], RoomBlocker>(`
-      SELECT 'B' || id AS blocker_id, room_id, author_agent_id, body, created_at,
+      SELECT 'B' || id AS blocker_id, room_id, author_agent_id, body, created_at, ${this.dependencyColumn()}
              closed_at, closed_by_agent_id, withdrawal_reason, resolution_event_seq, 'G' || goal_id AS goal_id
       FROM room_blockers WHERE room_id = ? AND (? OR closed_at IS NULL) ORDER BY id
     `).all(input.room_id, input.all ? 1 : 0)
-      .map(blocker => {
+      .map(({dependency_id, ...blocker}) => {
         const overdue = blocker.closed_at === null ? overdueById.get(blocker.blocker_id) : undefined;
         return {
           ...blocker,
+          ...(dependency_id ? {dependency_id} : {}),
           ...(pending.has(blocker.blocker_id) ? { needs_reconfirm: true as const } : {}),
           ...(overdue ? { overdue } : {})
         };
@@ -4586,11 +4591,12 @@ export class TalkingStickService {
   private requireBlocker(roomId: string, blockerId: string): RoomBlocker {
     const id = /^B([1-9]\d*)$/i.exec(blockerId.trim());
     const blocker = id && this.db.prepare<[string, string], RoomBlocker>(`
-      SELECT 'B' || id AS blocker_id, room_id, author_agent_id, body, created_at,
+      SELECT 'B' || id AS blocker_id, room_id, author_agent_id, body, created_at, ${this.dependencyColumn()}
              closed_at, closed_by_agent_id, withdrawal_reason, resolution_event_seq, 'G' || goal_id AS goal_id
       FROM room_blockers WHERE room_id = ? AND id = ?
     `).get(roomId, id[1]);
     if (!blocker) throw new ProtocolError("blocker_not_found", `No blocker ${blockerId} in this room.`);
+    if (!blocker.dependency_id) delete blocker.dependency_id;
     return blocker;
   }
 
@@ -9965,7 +9971,7 @@ export class TalkingStickService {
 
     const results: OverdueBlockerSummary[] = [];
     const dependencies = this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='keeper_dependencies'").get()
-      ? this.db.prepare<[string], {id:number; status:string}>("SELECT id,status FROM keeper_dependencies WHERE requester_blocker_id=?") : null;
+      ? this.db.prepare<[string,string], {id:number; status:string}>("SELECT id,status FROM keeper_dependencies WHERE requester_room_id=? AND requester_blocker_id=?") : null;
     const privateAuthByRoom = new Map<string, boolean>();
     const canSeeReason = (roomId: string): boolean => {
       const cached = privateAuthByRoom.get(roomId);
@@ -10130,7 +10136,7 @@ export class TalkingStickService {
         nextAction = `tt room brief ${row.room_id} --json or /resolve ${blockerId} <answer>`;
       }
 
-      const dependency = dependencies?.get(blockerId);
+      const dependency = dependencies?.get(row.room_id, blockerId);
       results.push({
         room_id: row.room_id,
         room_name: roomName,
@@ -15934,9 +15940,9 @@ export class TalkingStickService {
     this.db.prepare("DELETE FROM launch_catchup_events WHERE room_id = ?").run(roomId);
     this.db.prepare("DELETE FROM launch_catchup WHERE room_id = ?").run(roomId);
     this.db.prepare("UPDATE room_set_members SET room_id = NULL WHERE room_id = ?").run(roomId);
-    this.db.prepare("DELETE FROM keeper_dependencies WHERE requester_room_id IS NULL AND target_room_id IS NULL").run();
     this.pruneCompletedMoves(roomId);
     this.db.prepare("DELETE FROM path_rooms WHERE room_id = ?").run(roomId);
+    this.db.prepare("DELETE FROM keeper_dependencies WHERE requester_room_id IS NULL AND target_room_id IS NULL").run();
     bumpTopologyRevision(this.db, this.now().toISOString());
     new RoomHandoffStore(this.db).pruneRetiredForRoom(roomId);
     this.pruneOrphanedRemovedSetGoals();

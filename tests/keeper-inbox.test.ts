@@ -924,7 +924,11 @@ test.each(["requester", "target"])("dependency: deleting %s retains a terminal a
   const audit = s.dependency({...(requester ? B : A),action:"show",dependency_id:"D1"});
   expect(audit).toMatchObject({status:requester ? "cancelled" : "failed", [side+"_room_id"]:null,
     outcome_evidence:side+"_room_deleted",resolution_event_seq:null});
-  if (!requester) expect(s.listBlockers({room_id:a})).toHaveLength(1);
+  if (!requester) expect(s.listBlockers({room_id:a})).toMatchObject([{dependency_id:"D1"}]);
+  const remaining = requester ? b : a;
+  s.leaveRoom({room_id:remaining,agent_id:MEMBER});
+  s.closeRoom({room_id:remaining,then:"delete",operator_id:OPERATOR,observer_id:OPERATOR,members:[],verify(){}});
+  expect(s.db.prepare("SELECT * FROM keeper_dependencies").all()).toEqual([]);
   expect(s.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
