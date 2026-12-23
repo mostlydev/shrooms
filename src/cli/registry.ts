@@ -73,7 +73,7 @@ export interface CommandEntry {
 /** How help groups the public commands: managing rooms, taking turns inside one, and setup. */
 export const HELP_GROUPS = [
   { title: "Manage rooms",
-    commands: ["chat", "up", "down", "archive", "restore", "move", "invite", "set", "room", "list", "snapshot", "portal", "roles", "liaison", "server", "keeper", "handoff", "goal", "blocker", "kick"] },
+    commands: ["chat", "up", "down", "archive", "restore", "move", "invite", "set", "room", "list", "snapshot", "portal", "roles", "liaison", "server", "keeper", "handoff", "goal", "blocker", "dep", "kick"] },
   { title: "Inside a room (the talking stick)",
     commands: ["join", "leave", "wait", "standby", "park", "try", "take", "release", "pass", "assign", "msg", "ack", "notes",
       "state", "health", "events"] },

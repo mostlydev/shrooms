@@ -957,3 +957,28 @@ test("dependency: same-alias takeover reissues pending work to the new session",
   expect(() => s.dependency(accept)).toThrow(/designated/);
   expect(s.dependency({...accept,...replacement})).toMatchObject({status:"accepted"});
 });
+
+test("dependency: deleting a satisfied provider preserves evidence for manual clearance", () => {
+  const {f,s,a,b,A,B,request,accept,close} = dependencyFixture();
+  s.dependency(request);
+  s.dependency(accept);
+  f.designate("beta");
+  s.closeGoal(close);
+  const current = {...B,room_id:a,dependency_id:"D1"};
+  const show = () => s.dependency({...current,action:"show"});
+  expect(show()).toMatchObject({status:"satisfied",outcome_evidence:close.evidence});
+  s.leaveRoom({room_id:b,agent_id:MEMBER});
+  s.closeRoom({room_id:b,then:"delete",operator_id:OPERATOR,observer_id:OPERATOR,members:[],verify(){}});
+  expect(show()).toMatchObject({status:"satisfied",outcome_evidence:close.evidence,target_room_id:null});
+  expect(() => s.dependency({...A,action:"clear",dependency_id:"D1"})).toThrow(/designated/);
+  expect(s.listBlockers({room_id:a})).toMatchObject([{dependency_id:"D1"}]);
+  const clear = () => s.dependency({...current,action:"clear"});
+  const result = clear();
+  expect(result).toMatchObject({status:"cleared",outcome_evidence:close.evidence});
+  expect(clear()).toEqual(result);
+  expect(s.listBlockers({room_id:a})).toEqual([]);
+  const resolved = s.getRecentRoomEvents({room_id:a,event_types:["message_sent"],limit:20})
+    .filter(event => event.payload?.resolves);
+  expect(resolved).toHaveLength(1);
+  expect(resolved[0].payload!.body).toContain("D1 satisfied by (deleted) G1");
+});

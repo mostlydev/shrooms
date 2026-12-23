@@ -181,6 +181,7 @@ test("room deletion clears every room-owned table discovered through sqlite_mast
   // These ids are provenance owned by a different entity. The tests for
   // those owners define how long the records themselves can survive.
   const provenance = new Set([
+    "dependency_messages.room_id", // retained until the last room of the dependency is deleted
     "room_handoff_snapshots.source_room_id", // room declaration
     "set_goal_child_archive.room_id", // set goal
     "managed_room_memberships.room_id", // server worker
@@ -188,6 +189,7 @@ test("room deletion clears every room-owned table discovered through sqlite_mast
   ]);
   // Older schema entries use explicit deletes or nullable references.
   const manual = new Set([
+    "keeper_dependencies.requester_room_id", "keeper_dependencies.target_room_id", // SET NULL
     "path_rooms.room_id", "room_members.room_id", "room_events.room_id",
     "visitor_requests.room_id", "room_set_members.room_id", "room_moves.destination_room_id",
     // No cascade on purpose: a summary's coverage never narrows silently. Deleting a room voids

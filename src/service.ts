@@ -3973,13 +3973,20 @@ export class TalkingStickService {
   }
 
   private completeDependency(d: DependencyRow, actor: string, manual = false) {
-    if (!d.target_room_id || !d.requester_room_id) throw new ProtocolError("invalid_input", "Dependency room deleted.");
-    const goal = this.getGoal({ room_id: d.target_room_id, goal_id: d.provider_goal_id! });
-    if (goal.status !== "done" || !goal.evidence || goal.evidence !== d.outcome_evidence ||
-        goal.brief !== d.brief || goal.completion_criterion !== d.completion_criterion ||
-        !this.db.prepare("SELECT 1 FROM room_goals WHERE room_id=? AND id=? AND dependency_id=?")
-          .get(d.target_room_id, goal.goal_id.slice(1), d.id)) {
-      throw new ProtocolError("invalid_input", "The linked completion no longer matches.");
+    const evidence = d.outcome_evidence;
+    if (!d.requester_room_id || !d.provider_goal_id || !evidence) {
+      throw new ProtocolError("invalid_input", "Missing dependency completion.");
+    }
+    if (d.target_room_id) {
+      const goal = this.getGoal({ room_id: d.target_room_id, goal_id: d.provider_goal_id });
+      if (goal.status !== "done" || goal.evidence !== evidence ||
+          goal.brief !== d.brief || goal.completion_criterion !== d.completion_criterion ||
+          !this.db.prepare("SELECT 1 FROM room_goals WHERE room_id=? AND id=? AND dependency_id=?")
+            .get(d.target_room_id, goal.goal_id.slice(1), d.id)) {
+        throw new ProtocolError("invalid_input", "The linked completion no longer matches.");
+      }
+    } else if (!manual || d.status !== "satisfied") {
+      throw new ProtocolError("invalid_input", "Dependency provider deleted before verification.");
     }
     const source = this.requireRoom(d.requester_room_id);
     const open = this.db.prepare(`SELECT 1 FROM room_blockers
@@ -3988,10 +3995,10 @@ export class TalkingStickService {
     const unchanged = this.roomDesignationEpoch(source.room_id) === d.requester_designation_epoch &&
       (!d.requester_inbox_id || this.designatedKeeper(source.room_id)?.inbox_id === d.requester_inbox_id);
     const available = !source.archived_at && source.state !== "closed";
-    const message = `satisfied by ${d.target_room_id} ${goal.goal_id} (verified by ${actor}): ${goal.evidence.slice(0, 800)}`;
+    const message = `satisfied by ${d.target_room_id ?? "(deleted)"} ${d.provider_goal_id} (verified by ${actor}): ${evidence.slice(0, 800)}`;
     if (!available || !open || (!unchanged && !manual)) {
       if (manual) throw new ProtocolError("invalid_input", "No matching open dependency blocker.");
-      this.dependencyOutcome(d, "satisfied", actor, goal.evidence);
+      this.dependencyOutcome(d, "satisfied", actor, evidence);
       if (available) this.dependencyNotice(d, source.room_id, actor, message + "\nNot cleared. Review before clearing.");
       return;
     }
@@ -4000,7 +4007,7 @@ export class TalkingStickService {
     this.db.prepare(`UPDATE room_blockers SET closed_at=?, closed_by_agent_id=?, resolution_event_seq=?
       WHERE dependency_id=? AND room_id=?`).run(now, actor, seq, d.id, source.room_id);
     this.retireBlockerChecksForBlocker(source.room_id, Number(d.requester_blocker_id.slice(1)), "resolved", now);
-    this.dependencyOutcome(d, "cleared", actor, goal.evidence);
+    this.dependencyOutcome(d, "cleared", actor, evidence);
     this.db.prepare("UPDATE keeper_dependencies SET resolution_event_seq=?, cleared_at=? WHERE id=?").run(seq, now, d.id);
   }
 
@@ -4026,8 +4033,9 @@ export class TalkingStickService {
   }
 
   private retireDependencies(roomId: string, deleting: boolean) {
-    const rows = this.db.prepare<[string,string,number], DependencyRow>(dependencySelect +
-      ` WHERE (requester_room_id=? OR target_room_id=?) AND (${dependencyActive} OR (status='satisfied' AND ?))`).all(roomId, roomId, Number(deleting));
+    const rows = this.db.prepare<[string, string, string | null], DependencyRow>(dependencySelect +
+      ` WHERE (requester_room_id=? OR target_room_id=?) AND ${dependencyActive}
+         OR (requester_room_id=? AND status='satisfied')`).all(roomId, roomId, deleting ? roomId : null);
     for (const d of rows) {
       const reason = deleting ? "target_room_deleted" : "target_room_archived";
       if (d.target_room_id === roomId) {
