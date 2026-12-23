@@ -604,6 +604,39 @@ async function handleSetKeeperCommand(
   });
 }
 
+export const DEP_USAGE = [
+  "tt dep request ROOM BRIEF --done-when CRITERION --request-key KEY [--goal G1] [--in ROOM]",
+  "tt dep list | show D1 | accept D1 | decline D1 REASON | verify D1 | clear D1 | cancel D1 REASON [--in ROOM]",
+  "tt dep note D1 TEXT [--request-key KEY] [--in ROOM]"
+].join("\n");
+
+export function formatDependency(result: ReturnType<Runtime["commands"]["dependency"]>) {
+  const rows = "id" in result ? [result] : result.dependencies;
+  const lines = rows.map(d => [
+    `${d.dependency_id} ${d.status} · ${d.requester_room_id} ${d.requester_goal_id ?? ""} ${d.requester_blocker_id} → ${d.target_room_id} ${d.provider_goal_id ?? ""}`,
+    d.brief, "Done when: " + d.completion_criterion, d.outcome_evidence
+  ].filter(Boolean).join("\n"));
+  if ("notes" in result) for (const n of result.notes) lines.push(`${n.created_at} ${n.actor} (${n.room_id}): ${n.body}`);
+  return lines.map(sanitizeChatText).join("\n") || "No dependencies.";
+}
+
+export async function handleDependencyCommand(runtime: Runtime, parsed: ParsedCommand) {
+  const [action, id, ...words] = parsed.positionals;
+  if (!["request","list","show","accept","decline","verify","clear","cancel","note"].includes(action) ||
+      (action === "list" ? !!id : !id) || (words.length && !["request","note","decline","cancel"].includes(action)) ||
+      (hasOption(parsed,"in") && !getStringOption(parsed,"in"))) throw new Error(DEP_USAGE);
+  const identity = deriveCliIdentity(parsed);
+  const result = runtime.commands.dependency(identity, {
+    room_id: briefTarget(runtime, parsed, undefined, true).room_id, action,
+    operator: isOperatorShellIdentity(identity) && !hasOption(parsed,"agent"),
+    ...(action === "request" ? { target_room_id: briefTarget(runtime, parsed, id, true).room_id } : { dependency_id: id }),
+    request_key: getStringOption(parsed, "request-key"), goal_id: getStringOption(parsed, "goal"),
+    completion_criterion: getStringOption(parsed,"done-when"), body: await readRoomText(parsed, words)
+  });
+  printResult(parsed, result, () => formatDependency(result));
+}
+
+
 export const GOAL_USAGE = [
   "tt goal add <brief> --done-when CRITERION [--in ROOM] [--set-goal SG<N>] [--stdin]",
   "tt goal add <brief> --done-when CRITERION --set <set> [--stdin]",
@@ -763,6 +796,7 @@ export async function handleGoalCommand(runtime: Runtime, parsed: ParsedCommand)
   }
   const roomId = briefTarget(runtime, parsed, undefined).room_id;
   const goal = runtime.commands.closeGoal(identity, {
+    operator: isOperatorShellIdentity(identity) && !hasOption(parsed, "agent"),
     room_id: roomId,
     goal_id: goalId,
     status,

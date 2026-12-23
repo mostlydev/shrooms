@@ -732,3 +732,182 @@ test("compiled keeper inbox waits on an existing profile without flushing pendin
   await expect(run("inbox", "--agent", MEMBER)).rejects.toThrow();
   await expect(run("inbox", "--timeout", "61")).rejects.toThrow();
 }, 15000);
+
+function dependencyFixture() {
+  const f = setup();
+  const s = f.service;
+  const a = f.roomId;
+  const folder = path.join(f.dir, "second");
+  fs.mkdirSync(folder);
+  const b = s.joinPath({ context_path: folder, agent_id: MEMBER }).room_id;
+  f.register("alpha", ALPHA);
+  f.register("beta", BETA);
+  f.designate("alpha");
+  s.setRoomKeeper({ room_id:b, agent_id:OPERATOR, alias:"beta" });
+  const A = { ...keeperCaller, room_id:a };
+  const B = { room_id:b, agent_id:BETA, process_metadata:{ harness_host_id:HOST,
+    harness_session_id:"harness:beta", harness_pid:1004, harness_process_started_at:"exact start" } };
+  const request = { ...A, action:"request", target_room_id:b, body:"Build fixture", completion_criterion:"Pass checks", request_key:"key" };
+  const accept = { ...B, action:"accept", dependency_id:"D1" };
+  const close = { ...B, goal_id:"G1", status:"done" as const, evidence:"Checks passed" };
+  return { f,s,a,b,A,B,request,accept,close };
+}
+
+test("dependency: two keepers clarify offline without workers, accept once and clear once", async () => {
+  const { f,s,a,b,A,B,request,accept,close } = dependencyFixture();
+  for (const room_id of [a,b]) s.addGoal({room_id, agent_id:OPERATOR, brief:"Local work", completion_criterion:"Ready"});
+  s.leaveRoom({room_id:a,agent_id:MEMBER});
+  s.leaveRoom({room_id:b,agent_id:MEMBER});
+  expect(s.db.prepare("SELECT count(*) AS n FROM room_members").get()).toEqual({n:0});
+  f.gone.add("harness:beta");
+  const d = s.dependency(request);
+  expect(s.dependency(request)).toEqual(d);
+  expect(() => s.dependency({...request,body:"different"})).toThrow(/key/);
+  await s.flushWakes();
+  f.gone.clear();
+  f.register("beta", BETA);
+  await s.flushWakes();
+  expect(JSON.stringify(s.keeperInboxCatchUp(B))).toContain("Build fixture");
+  const question = {...B,action:"note",dependency_id:"D1",request_key:"question",body:"Which fixture?"};
+  s.dependency(question);
+  s.dependency(question);
+  await s.flushWakes();
+  expect(JSON.stringify(s.keeperInboxCatchUp(A))).toContain("Which fixture?");
+  s.dependency({...A,action:"note",dependency_id:"D1",body:"Blue fixture"});
+  await s.flushWakes();
+  expect(JSON.stringify(s.keeperInboxCatchUp(B))).toContain("Blue fixture");
+  expect(s.dependency({...A,action:"show",dependency_id:"D1"})).toMatchObject({status:"requested",notes:[{body:"Which fixture?"},{body:"Blue fixture"}]});
+  expect(s.listGoals({room_id:b})).toHaveLength(1);
+  expect(s.listBlockers({room_id:a})).toHaveLength(1);
+  s.dependency(accept);
+  s.dependency(accept);
+  expect(s.listGoals({room_id:b})[1]).toMatchObject({goal_id:"G2",dependency_id:"D1"});
+  expect(() => s.updateGoal({...B,goal_id:"G2",brief:"changed"})).toThrow(/cannot be edited/);
+  s.closeGoal({...close,goal_id:"G2"});
+  s.closeGoal({...close,goal_id:"G2"});
+  expect(s.dependency({...A,action:"show",dependency_id:"D1"})).toMatchObject({status:"cleared",outcome_evidence:"Checks passed"});
+  expect(s.listBlockers({room_id:a})).toHaveLength(0);
+  expect(s.db.prepare("SELECT event_seq FROM room_events WHERE json_extract(payload_json,'$.resolves')='B1'").all()).toHaveLength(1);
+});
+
+test("dependency: member evidence requires current provider verification and stale requester needs explicit clear", () => {
+  const { f,s,a,b,A,B,request,accept,close } = dependencyFixture();
+  f.open("Operator decision");
+  s.dependency(request);
+  expect(() => s.dependency({...accept, process_metadata:undefined})).toThrow(/designated/);
+  expect(() => s.dependency({...accept,...A})).toThrow();
+  expect(() => s.dependency({...request,...B,target_room_id:a})).toThrow(/cycle/);
+  s.dependency(accept);
+  s.closeGoal({...close,agent_id:MEMBER,process_metadata:undefined});
+  expect(s.dependency({...accept,action:"show"})).toMatchObject({status:"pending_verification"});
+  f.designate("beta");
+  expect(() => s.dependency({...A,action:"clear",dependency_id:"D1"})).toThrow(/designated/);
+  expect(s.dependency({...accept,action:"verify"})).toMatchObject({status:"satisfied"});
+  expect(s.listBlockers({room_id:a})).toHaveLength(2);
+  s.dependency({...B,room_id:a,action:"clear",dependency_id:"D1"});
+  expect(s.listBlockers({room_id:a})).toMatchObject([{body:"Operator decision"}]);
+  expect(s.getGoal({room_id:b,goal_id:"G1"}).status).toBe("done");
+});
+
+test("dependency: refusal, cancellation and blocker limit are atomic", () => {
+  const {f,s,A,a,b,request,accept} = dependencyFixture();
+  expect(() => s.dependency({...request,target_room_id:a})).toThrow(/cycle/);
+  s.dependency(request);
+  s.dependency({...accept,action:"decline",body:"Unavailable"});
+  expect(() => s.dependency(accept)).toThrow(/declined/);
+  s.dependency({...request,request_key:"key2"});
+  s.dependency({...A,action:"cancel",dependency_id:"D2",body:"Stop"});
+  expect(() => s.dependency({...accept,dependency_id:"D2"})).toThrow(/cancelled/);
+  f.open("Second");
+  f.open("Third");
+  expect(() => s.dependency({...request,request_key:"key3"})).toThrow(/three/);
+  expect(s.dependency({...A,action:"list"})).toMatchObject({dependencies:[{},{}]});
+  expect(s.listGoals({room_id:b})).toHaveLength(0);
+});
+
+
+test("dependency: current keeper inherits work, stale actor cannot accept, member wake is resolution only", () => {
+  const {f,s,a,b,request,accept,close} = dependencyFixture();
+  s.dependency(request);
+  s.setRoomKeeper({room_id:b,agent_id:OPERATOR,alias:"alpha"});
+  expect(() => s.dependency(accept)).toThrow(/designated/);
+  const current = {...keeperCaller,room_id:b,dependency_id:"D1"};
+  expect(s.dependency({...current,action:"list"})).toMatchObject({dependencies:[{status:"requested"}]});
+  s.dependency({...current,action:"note",body:"Is this still needed?"});
+  s.dependency({...current,action:"accept"});
+  expect(f.rows().length).toBeGreaterThan(1);
+  const messages = (room_id:string) => s.getRecentRoomEvents({room_id,event_types:["message_sent"],limit:20});
+  for (const event of [...messages(a),...messages(b)]) {
+    expect(event.payload?.sent_to).toBeUndefined();
+    expect(event.payload?.resolves).toBeUndefined();
+  }
+  s.closeGoal({...close,...current,evidence:"x".repeat(4096)});
+  const resolved = messages(a).filter(event => event.payload?.resolves);
+  expect(resolved).toHaveLength(1);
+  expect(resolved[0].payload).toMatchObject({dependency_id:"D1",dependency_actor:ALPHA,sent_to:[MEMBER]});
+  expect(resolved[0].payload?.keeper_alias).toBeUndefined();
+  expect(Buffer.byteLength(resolved[0].payload!.body)).toBeLessThan(4096);
+});
+
+test("dependency: withdrawal after acceptance detaches the effect, unrelated goals cannot clear", () => {
+  const {s,a,b,B,request,accept,close} = dependencyFixture();
+  s.dependency(request);
+  s.dependency(accept);
+  const other = s.addGoal({...B,brief:"Unrelated",completion_criterion:"Complete"});
+  s.closeGoal({...close,goal_id:other.goal_id});
+  expect(s.listBlockers({room_id:a})).toHaveLength(1);
+  s.withdrawBlocker({room_id:a,agent_id:MEMBER,blocker_id:"B1",reason:"No longer needed"});
+  s.closeGoal(close);
+  expect(s.getGoal({room_id:b,goal_id:"G1"}).status).toBe("done");
+  expect(s.dependency({...accept,action:"show"})).toMatchObject({status:"cancelled",resolution_event_seq:null});
+});
+
+test("dependency: an archived requester needs a manual decision after restoration", () => {
+  const {s,a,request,accept,close} = dependencyFixture();
+  s.dependency(request);
+  s.dependency(accept);
+  s.leaveRoom({room_id:a,agent_id:MEMBER});
+  expect(()=>s.setRoomArchived({room_id:a,agent_id:OPERATOR,archived:true})).toThrow(/open blockers/);
+  // Simulate a restored archive without weakening the normal archive gate.
+  s.db.prepare("UPDATE path_rooms SET archived_at=? WHERE room_id=?").run(new Date().toISOString(),a);
+  s.closeGoal(close);
+  expect(s.dependency({...accept,action:"show"})).toMatchObject({status:"satisfied",resolution_event_seq:null});
+});
+
+test("dependency: archive of provider fails the request and leaves its blocker open", () => {
+  const {s,a,b,A,request} = dependencyFixture();
+  s.dependency(request);
+  s.leaveRoom({room_id:b,agent_id:MEMBER});
+  s.setRoomArchived({room_id:b,agent_id:OPERATOR,archived:true});
+  expect(s.dependency({...A,action:"show",dependency_id:"D1"})).toMatchObject({status:"failed"});
+  expect(s.listBlockers({room_id:a})).toHaveLength(1);
+});
+
+test("dependency: compiled CLI uses the keeper's actual registration, not an agent override", async () => {
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(),"dep-cli-"));
+  cleanup.push(() => fs.rmSync(dir,{force:true,recursive:true}));
+  const dataDir = path.join(dir,"data");
+  const run = async (...args:string[]) => JSON.parse((await promisify(execFile)(process.execPath,
+    [path.resolve("dist/cli.js"), ...args, "--json"], {cwd:dir,timeout:8000,env:{
+      PATH:process.env.PATH,HOME:dir,TALKING_STICK_DATA_DIR:dataDir,TALKING_STICK_DISABLE_SKILL_SYNC:"1",
+      TALKING_STICK_DISABLE_SKILLER:"1",CODEX_THREAD_ID:"11111111-2222-3333-4444-555555555555"
+    }})).stdout);
+  await run("keeper","register","fixture");
+  const service = new TalkingStickService({dataDir});
+  cleanup.push(()=>service.close());
+  const rooms = ["one","two"].map(name=>{
+    const context_path = path.join(dir,name);
+    fs.mkdirSync(context_path);
+    const {room_id} = service.joinPath({agent_id:MEMBER,context_path});
+    service.setRoomKeeper({room_id,agent_id:OPERATOR,alias:"fixture"});
+    return room_id;
+  });
+  const [a,b] = rooms;
+  const args = ["dep","request",b,"Test fixture","--in",a,"--done-when","Green","--request-key","k"];
+  await expect(run(...args,"--agent","human:fake")).rejects.toThrow();
+  expect(await run(...args)).toMatchObject({dependency_id:"D1",status:"requested"});
+  expect(await run("dep","accept","D1","--in",b)).toMatchObject({provider_goal_id:"G1"});
+  expect(await run("dep","list","--in",a)).toMatchObject({dependencies:[{status:"accepted"}]});
+},30000);

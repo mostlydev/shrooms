@@ -365,7 +365,8 @@ function formatCurrentChatEvent(event: RoomEvent, context: ChatFormatContext): s
         : "";
     const resolves = event.payload?.resolves;
     const resolution = resolves && /^B[1-9]\d*$/.test(resolves) ? ` ${paint(context, "2", `resolves ${resolves}`)}` : "";
-    const header = `${sender}${route}${marker}${resolution}  ${paint(context, "2", time)}`;
+    const actor = event.payload?.dependency_actor ? ` via ${sanitizeChatText(event.payload.dependency_actor)}` : "";
+    const header = `${sender}${actor}${route}${marker}${resolution}  ${paint(context, "2", time)}`;
     const styled = context.color
       ? highlightChatBody(body, { paint: (code, text) => paint(context, code, text), agent_color: agentColor,
         agent_style: name => agentStyle(name, context.color_mode), color_mode: context.color_mode })

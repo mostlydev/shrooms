@@ -967,6 +967,40 @@ function goalText(value: string, instruction: string, limit: number): string {
 /** What makes a keeper inbox the same registered session and process. */
 const KEEPER_INCARNATION_FIELDS = ["agent_id", "harness_session_id", "host_id", "pid", "process_started_at", "transport", "address", "secret"] as const;
 
+export interface DependencyInput {
+  room_id: string;
+  agent_id: string;
+  process_metadata?: ProcessMetadata;
+  operator?: boolean;
+  action: string;
+  dependency_id?: string;
+  target_room_id?: string;
+  goal_id?: string;
+  request_key?: string;
+  body?: string;
+  completion_criterion?: string;
+}
+
+export interface DependencyRow {
+  id: number;
+  dependency_id: string;
+  requester_room_id: string;
+  requester_goal_id: string | null;
+  requester_blocker_id: string;
+  requester_inbox_id: string | null;
+  requester_designation_epoch: string | null;
+  target_room_id: string;
+  provider_goal_id: string | null;
+  brief: string;
+  completion_criterion: string;
+  status: "requested" | "accepted" | "pending_verification" | "declined" | "satisfied" | "cleared" | "failed" | "withdrawn" | "cancelled";
+  outcome_evidence: string | null;
+  resolution_event_seq: number | null;
+}
+
+const dependencySelect = "SELECT *, 'D'||id AS dependency_id FROM keeper_dependencies";
+const dependencyActive = "status IN ('requested','accepted','pending_verification')";
+
 export class TalkingStickService {
   readonly db: SqliteDatabase;
   readonly policy: Policy;
@@ -3605,7 +3639,7 @@ export class TalkingStickService {
     // "known" lets a non-member send (role notices); "visitor" also leaves a
     // member's presence untouched, since asking is not taking part.
     sender: "member" | "known" | "visitor" = "member",
-    link: { request_id?: string; in_reply_to?: string; keeper_alias?: string; traffic_source_keeper?: { inbox: string; alias: string; cross_group?: boolean } } = {}): {
+    link: { dependency_actor?: string; dependency_id?: string; request_id?: string; in_reply_to?: string; keeper_alias?: string; traffic_source_keeper?: { inbox: string; alias: string; cross_group?: boolean } } = {}): {
     event_seq: number; event_id: string; created_at: string; wake_target_ids: AgentId[]; held?: HeldRecipient[];
   } {
     // Validated by sendMessage before the transaction: checking a stored
@@ -3692,6 +3726,7 @@ export class TalkingStickService {
         body, delivery_hint: deliveryHint,
         ...(attachments.length ? { attachments } : {}),
         ...(scoped ? { recipients: scoped } : {}),
+        ...(link.dependency_id ? { dependency_id: link.dependency_id, dependency_actor: link.dependency_actor } : {}),
         ...(link.request_id ? { request_id: link.request_id } : {}),
         ...(input.client_request_id ? { client_request_id: input.client_request_id } : {}),
         ...(link.keeper_alias ? { keeper_alias: link.keeper_alias } : {}),
@@ -3803,13 +3838,15 @@ export class TalkingStickService {
 
   listGoals(input: { room_id: string; all?: boolean; limit?: number }): RoomGoal[] {
     this.requireRoom(input.room_id);
+    const links = this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='keeper_dependencies'").get();
     return this.db.prepare<[string, number, number], RoomGoal>(`
-      SELECT 'G' || id AS goal_id, room_id,
+      SELECT 'G' || id AS goal_id, room_id, ${links ? "'D'||dependency_id AS dependency_id," : ""}
         CASE WHEN set_goal_id IS NOT NULL THEN 'SG' || set_goal_id ELSE NULL END AS set_goal_id,
         brief, completion_criterion, created_by, created_at,
         status, evidence, closed_by, closed_at, closure_event_seq
       FROM room_goals WHERE room_id = ? AND (? OR status = 'open') ORDER BY id LIMIT ?
-    `).all(input.room_id, input.all ? 1 : 0, input.limit ?? -1);
+    `).all(input.room_id, input.all ? 1 : 0, input.limit ?? -1).map(({dependency_id, ...goal}) =>
+      dependency_id ? { ...goal, dependency_id } : goal);
   }
 
   getGoalCounts(): Array<{ room_id: string; count: number }> {
@@ -3835,56 +3872,301 @@ export class TalkingStickService {
     return goal;
   }
 
+  private dependencyById(id: number): DependencyRow {
+    const row = this.db.prepare<[number], DependencyRow>(dependencySelect + " WHERE id=?").get(id);
+    if (!row) throw new ProtocolError("invalid_input", "No such dependency.");
+    return row;
+  }
+
+  // Both rooms share this local database. Events and keeper deliveries commit
+  // with the transition. Only an actual blocker resolution wakes room members.
+  private dependencyNotice(d: DependencyRow, roomId: string, actor: string, text: string, resolves?: string) {
+    const room = this.requireRoom(roomId);
+    if (room.archived_at || room.state === "closed") return 0;
+    const body = d.dependency_id + " " + text;
+    // Use a neutral event sender even when the transition was operator initiated.
+    // A human broadcast would wake every member for a mere clarification.
+    const sent = this.sendMessageLocked({
+      room_id: roomId, agent_id: "dependency:" + d.dependency_id, body, resolves
+    }, body, "normal", this.now().toISOString(), "visitor", {
+      dependency_id: d.dependency_id, dependency_actor: actor
+    });
+    this.queueKeeperEvent(roomId, sent.event_seq, resolves ? null : actor);
+    return sent.event_seq;
+  }
+
+  private checkDependencyGraph(source: string, target: string) {
+    // Follow both directions so inserting an edge in the middle of a
+    // chain cannot bypass the eight-hop limit. Bound work on diamonds.
+    const rows = this.db.prepare<[], DependencyRow>(dependencySelect + " WHERE " + dependencyActive).all();
+    const depth = (start: string, reverse: boolean) => {
+      let frontier = new Set([start]);
+      for (let n = 0; n < 8; n++) {
+        if (!reverse && frontier.has(source)) throw new ProtocolError("invalid_input", "Dependency cycle.");
+        const next = new Set<string>();
+        for (const edge of rows) {
+          const a = edge.requester_room_id, b = edge.target_room_id;
+          if (frontier.has(reverse ? b : a)) next.add(reverse ? a : b);
+        }
+        if (!next.size) return n;
+        frontier = next;
+      }
+      return 8;
+    };
+    if (depth(target, false) + depth(source, true) >= 8) throw new ProtocolError("invalid_input", "Dependency depth exceeds eight.");
+  }
+
+  private requestDependency(input: DependencyInput, inbox: string | null): DependencyRow {
+    const source = input.room_id;
+    const target = input.target_room_id ?? "";
+    const key = goalText(input.request_key ?? "", "Supply --request-key", 128);
+    const brief = goalText(input.body ?? "", "Supply a brief", 1024);
+    const criterion = goalText(input.completion_criterion ?? "", "Supply --done-when", 2000);
+    const parent = input.goal_id ? this.getGoal({ room_id: source, goal_id: input.goal_id }) : null;
+    const old = this.db.prepare<[string, string | null, string], DependencyRow>(
+      dependencySelect + " WHERE requester_room_id=? AND requester_inbox_id IS ? AND request_key=?"
+    ).get(source, inbox, key);
+    if (old) {
+      if (old.target_room_id !== target || old.brief !== brief || old.completion_criterion !== criterion ||
+          old.requester_goal_id !== (parent?.goal_id ?? null)) {
+        throw new ProtocolError("request_key_conflict", "That key belongs to another request.");
+      }
+      return old;
+    }
+    const peer = this.requireRoom(target);
+    this.assertRoomNotArchived(peer);
+    if (peer.state === "closed" || !this.designatedKeeper(target)) {
+      throw new ProtocolError("invalid_input", "Choose an open room with a designated keeper.");
+    }
+    this.checkDependencyGraph(source, target);
+    const now = this.now().toISOString();
+    const id = Number(this.db.prepare(`INSERT INTO keeper_dependencies
+      (requester_room_id, requester_goal_id, requester_inbox_id, requester_designation_epoch,
+       requested_by_agent_id, request_key, target_room_id, brief, completion_criterion, status, created_at, updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,'requested',?,?)`).run(source, parent?.goal_id ?? null, inbox,
+        this.roomDesignationEpoch(source), input.agent_id, key, target, brief, criterion, now, now).lastInsertRowid);
+    const blocker = this.addBlockerLocked({
+      room_id: source, agent_id: input.agent_id, goal_id: parent?.goal_id, body: `Waiting on D${id} (requested): ${brief}`
+    }, id);
+    this.db.prepare("UPDATE keeper_dependencies SET requester_blocker_id=? WHERE id=?").run(blocker.blocker_id, id);
+    const d = this.dependencyById(id);
+    this.dependencyNotice(d, target, input.agent_id,
+      `requested by ${source} via ${input.agent_id}: ${brief}\nDone when: ${criterion}\nReview with tt dep show D${id} --in ${target}`);
+    return d;
+  }
+
+  private dependencyOutcome(d: DependencyRow, status: DependencyRow["status"], actor: string, evidence: string) {
+    const now = this.now().toISOString();
+    this.db.prepare(`UPDATE keeper_dependencies SET status=?, outcome_by_agent_id=?, outcome_evidence=?,
+      outcome_at=?, updated_at=? WHERE id=?`).run(status, actor, evidence, now, now, d.id);
+    this.labelDependency(d, status);
+  }
+
+  private labelDependency(d: DependencyRow, status: DependencyRow["status"]) {
+    this.db.prepare("UPDATE room_blockers SET body=? WHERE dependency_id=? AND closed_at IS NULL")
+      .run(`Waiting on ${d.dependency_id} (${status}): ${d.brief}`, d.id);
+  }
+
+  private completeDependency(d: DependencyRow, actor: string, manual = false) {
+    const goal = this.getGoal({ room_id: d.target_room_id, goal_id: d.provider_goal_id! });
+    if (goal.status !== "done" || !goal.evidence || goal.evidence !== d.outcome_evidence ||
+        goal.brief !== d.brief || goal.completion_criterion !== d.completion_criterion ||
+        !this.db.prepare("SELECT 1 FROM room_goals WHERE room_id=? AND id=? AND dependency_id=?")
+          .get(d.target_room_id, goal.goal_id.slice(1), d.id)) {
+      throw new ProtocolError("invalid_input", "The linked completion no longer matches.");
+    }
+    const source = this.requireRoom(d.requester_room_id);
+    const open = this.db.prepare(`SELECT 1 FROM room_blockers
+      WHERE room_id=? AND id=? AND dependency_id=? AND closed_at IS NULL`)
+      .get(source.room_id, d.requester_blocker_id.slice(1), d.id);
+    const unchanged = this.roomDesignationEpoch(source.room_id) === d.requester_designation_epoch &&
+      (!d.requester_inbox_id || this.designatedKeeper(source.room_id)?.inbox_id === d.requester_inbox_id);
+    const available = !source.archived_at && source.state !== "closed";
+    const message = `satisfied by ${d.target_room_id} ${goal.goal_id} (verified by ${actor}): ${goal.evidence.slice(0, 800)}`;
+    if (!available || !open || (!unchanged && !manual)) {
+      if (manual) throw new ProtocolError("invalid_input", "No matching open dependency blocker.");
+      this.dependencyOutcome(d, "satisfied", actor, goal.evidence);
+      if (available) this.dependencyNotice(d, source.room_id, actor, message + "\nNot cleared. Review before clearing.");
+      return;
+    }
+    const seq = this.dependencyNotice(d, source.room_id, actor, message, d.requester_blocker_id);
+    const now = this.now().toISOString();
+    this.db.prepare(`UPDATE room_blockers SET closed_at=?, closed_by_agent_id=?, resolution_event_seq=?
+      WHERE dependency_id=? AND room_id=?`).run(now, actor, seq, d.id, source.room_id);
+    this.retireBlockerChecksForBlocker(source.room_id, Number(d.requester_blocker_id.slice(1)), "resolved", now);
+    this.dependencyOutcome(d, "cleared", actor, goal.evidence);
+    this.db.prepare("UPDATE keeper_dependencies SET resolution_event_seq=?, cleared_at=? WHERE id=?").run(seq, now, d.id);
+  }
+
+  private finishLinkedGoal(goal: RoomGoal, actor: string, verified: boolean) {
+    const d = this.db.prepare<[string,string], DependencyRow>(
+      dependencySelect + " WHERE target_room_id=? AND provider_goal_id=? AND status='accepted'"
+    ).get(goal.room_id, goal.goal_id);
+    if (!d || goal.status === "open") return;
+    const status = goal.status === "done" ? "pending_verification" : goal.status;
+    this.dependencyOutcome(d, status, actor, goal.evidence!);
+    if (status === "pending_verification" && verified) {
+      this.completeDependency(this.dependencyById(d.id), actor);
+    } else {
+      const verify = status === "pending_verification";
+      this.dependencyNotice(d, verify ? goal.room_id : d.requester_room_id, actor,
+        `${goal.goal_id} ${status}: ${goal.evidence!.slice(0, 800)}` + (verify ? `\nReview before tt dep verify ${d.dependency_id}` : ""));
+    }
+  }
+
+  private cancelDependency(d: DependencyRow, actor: string, reason: string) {
+    this.dependencyOutcome(d, "cancelled", actor, reason);
+    this.dependencyNotice(d, d.target_room_id, actor, `cancelled by ${actor}: ${reason.slice(0, 800)}`);
+  }
+
+  private retireDependencies(roomId: string, deleting: boolean) {
+    const rows = this.db.prepare<[string,string], DependencyRow>(dependencySelect +
+      ` WHERE (requester_room_id=? OR target_room_id=?) AND ${dependencyActive}`).all(roomId, roomId);
+    for (const d of rows) {
+      const reason = deleting ? "Room deleted" : "Room archived";
+      if (d.target_room_id === roomId) {
+        this.dependencyOutcome(d, "failed", "dependency:system", reason);
+        this.dependencyNotice(d, d.requester_room_id, "dependency:system", "failed: " + reason);
+      } else if (deleting) this.cancelDependency(d, "dependency:system", reason);
+    }
+  }
+
+  dependency(input: DependencyInput) {
+    return this.writeTransaction(() => {
+      const { room_id: room, agent_id: actor, action } = input;
+      const local = this.requireRoom(room);
+      const keeper = this.verifiedKeeperAlias(room, input);
+      if (!keeper && !(input.operator && actor.startsWith("human:"))) {
+        throw new ProtocolError("operator_only", "Only the current designated keeper or operator may manage dependencies.");
+      }
+      if (action === "list") return { dependencies: this.db.prepare<[string,string], DependencyRow>(
+        dependencySelect + " WHERE requester_room_id=? OR target_room_id=? ORDER BY id DESC").all(room, room) };
+      if (action !== "show") {
+        this.assertRoomNotArchived(local);
+        if (local.state === "closed") throw new ProtocolError("room_closed", "Room closed.");
+      }
+      const inbox = keeper ? this.designatedKeeper(room)!.inbox_id : null;
+      if (action === "request") return this.requestDependency(input, inbox);
+      if (!/^D[1-9]\d*$/i.test(input.dependency_id ?? "")) throw new ProtocolError("invalid_input", "Specify D<number>.");
+      const d = this.dependencyById(Number(input.dependency_id!.slice(1)));
+      const source = room === d.requester_room_id;
+      if (!source && room !== d.target_room_id) throw new ProtocolError("invalid_input", "This dependency belongs to another room.");
+      if (action === "show") return { ...d, notes: this.db.prepare<[number], {room_id:string; actor:string; body:string; created_at:string}>(
+        "SELECT room_id,actor,body,created_at FROM dependency_messages WHERE dependency_id=? ORDER BY rowid").all(d.id) };
+      const now = this.now().toISOString();
+      const result = () => this.dependencyById(d.id);
+      const refuse = () => new ProtocolError("invalid_input", `${d.dependency_id} is ${d.status}. Cannot ${action} from this room.`);
+      if (action === "note") {
+        const body = goalText(input.body ?? "", "Supply a clarification", 2000);
+        const key = goalText(input.request_key ?? randomUUID(), "Supply a request key", 128);
+        const prev = this.db.prepare<[number,string,string], {body:string;actor:string}>(
+          "SELECT body,actor FROM dependency_messages WHERE dependency_id=? AND room_id=? AND request_key=?").get(d.id, room, key);
+        if (prev) {
+          if (prev.body !== body || prev.actor !== actor) throw new ProtocolError("request_key_conflict", "Note key already used.");
+          return d;
+        }
+        if (!["requested","accepted","pending_verification","satisfied"].includes(d.status)) throw refuse();
+        const peer = source ? d.target_room_id : d.requester_room_id;
+        if (!this.designatedKeeper(peer)) throw new ProtocolError("invalid_input", "No peer keeper designated.");
+        this.assertRoomNotArchived(this.requireRoom(peer));
+        this.db.prepare(`INSERT INTO dependency_messages (dependency_id, room_id, actor, request_key, kind, body, created_at)
+          VALUES (?,?,?,?,'note',?,?)`).run(d.id, room, actor, key, body, now);
+        this.dependencyNotice(d, peer, actor, `note from ${room} via ${actor} (clarification only): ${body}`);
+        return d;
+      }
+      if (source && action === "clear") {
+        if (d.status === "cleared") return d;
+        if (d.status !== "satisfied") throw refuse();
+        this.completeDependency(d, actor, true);
+        return result();
+      }
+      if (source && action === "cancel") {
+        const reason = goalText(input.body ?? "", "Supply a reason", 2000);
+        if (d.status === "cancelled" && d.outcome_evidence === reason) return d;
+        if (!["requested","accepted","pending_verification","satisfied"].includes(d.status)) throw refuse();
+        this.withdrawBlockerLocked({room_id:room, agent_id:actor, blocker_id:d.requester_blocker_id, reason}, d.id);
+        return result();
+      }
+      if (source) throw refuse();
+      if (action === "verify") {
+        if (d.status === "cleared" || d.status === "satisfied") return d;
+        if (d.status !== "pending_verification") throw refuse();
+        this.completeDependency(d, actor);
+        return result();
+      }
+      if (action === "accept" && d.status === "accepted") return d;
+      if (action === "decline" && d.status === "declined" && d.outcome_evidence === input.body?.trim()) return d;
+      if (d.status !== "requested" || this.requireBlocker(d.requester_room_id, d.requester_blocker_id).closed_at) throw refuse();
+      if (action === "accept") {
+        this.assertRoomNotArchived(this.requireRoom(d.requester_room_id));
+        const goal = this.addGoalLocked({ room_id: room, agent_id:actor, brief:d.brief, completion_criterion:d.completion_criterion }, d.id);
+        this.db.prepare(`UPDATE keeper_dependencies SET status='accepted', provider_goal_id=?, provider_inbox_id=?,
+          provider_agent_id=?, updated_at=? WHERE id=?`).run(goal.goal_id, inbox, actor, now, d.id);
+        this.labelDependency(d, "accepted");
+        this.dependencyNotice(d, d.requester_room_id, actor, `accepted by ${actor} as ${room} ${goal.goal_id}`);
+      } else if (action === "decline") {
+        const reason = goalText(input.body ?? "", "Supply a reason", 2000);
+        this.dependencyOutcome(d, "declined", actor, reason);
+        this.dependencyNotice(d, d.requester_room_id, actor, `declined by ${actor}: ${reason}`);
+      } else throw refuse();
+      return result();
+    });
+  }
+
+
   // An outside manager can send work to a room without becoming a member.
   addGoal(input: { room_id: string; agent_id: string; brief: string; completion_criterion: string; set_goal_id?: string | null }): RoomGoal {
+    return this.writeTransaction(() => this.addGoalLocked(input));
+  }
+
+  private addGoalLocked(input: { room_id: string; agent_id: string; brief: string; completion_criterion: string; set_goal_id?: string | null }, dependencyId?: number): RoomGoal {
     assertNonEmpty(input.agent_id, "agent_id");
     const brief = goalText(input.brief, "Write a goal brief", 4_096);
     const criterion = goalText(input.completion_criterion, "State the completion criterion", 2_000);
     const setGoalNumericId = input.set_goal_id ? parseSetGoalId(input.set_goal_id) : null;
-    return this.writeTransaction(() => {
-      const room = this.requireRoom(input.room_id);
-      this.assertRoomNotArchived(room);
-      if (room.state === "closed") throw new ProtocolError("room_closed", "Cannot add a goal to a closed room.");
-      if (setGoalNumericId !== null) {
-        const setGoal = this.db.prepare<[number], { id: number; set_name: string; status: string; set_removed_at: string | null }>(
-          "SELECT id, set_name, status, set_removed_at FROM set_goals WHERE id = ?"
-        ).get(setGoalNumericId);
-        if (!setGoal) throw new ProtocolError("goal_not_found", `No set goal SG${setGoalNumericId}.`);
-        if (setGoal.set_removed_at !== null) {
-          throw new ProtocolError("set_not_found", `Saved set "${setGoal.set_name}" for SG${setGoalNumericId} was removed.`);
-        }
-        if (setGoal.status !== "open") {
-          throw new ProtocolError("goal_closed", `SG${setGoalNumericId} is already ${setGoal.status}.`);
-        }
-        const member = this.db.prepare<[string, string, string], { present: number }>(
-          "SELECT 1 AS present FROM room_set_members WHERE set_name = ? AND (room_id = ? OR canonical_path = ?) LIMIT 1"
-        ).get(setGoal.set_name, room.room_id, room.canonical_path);
-        if (!member) {
-          throw new ProtocolError(
-            "invalid_input",
-            `Room ${room.canonical_path} is not in saved set "${setGoal.set_name}" (for SG${setGoalNumericId}).`
-          );
-        }
+    const room = this.requireRoom(input.room_id);
+    this.assertRoomNotArchived(room);
+    if (room.state === "closed") throw new ProtocolError("room_closed", "Cannot add a goal to a closed room.");
+    if (setGoalNumericId !== null) {
+      const setGoal = this.db.prepare<[number], { id: number; set_name: string; status: string; set_removed_at: string | null }>(
+        "SELECT id, set_name, status, set_removed_at FROM set_goals WHERE id = ?"
+      ).get(setGoalNumericId);
+      if (!setGoal) throw new ProtocolError("goal_not_found", `No set goal SG${setGoalNumericId}.`);
+      if (setGoal.set_removed_at !== null) {
+        throw new ProtocolError("set_not_found", `Saved set "${setGoal.set_name}" for SG${setGoalNumericId} was removed.`);
       }
-      const timestamp = this.now().toISOString();
-      const { id } = this.db.prepare<[string], { id: number }>(
-        "SELECT COALESCE(MAX(id), 0) + 1 AS id FROM room_goals WHERE room_id = ?").get(room.room_id)!;
-      this.db.prepare(`INSERT INTO room_goals (room_id, id, set_goal_id, brief, completion_criterion, created_by, created_at, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'open')`).run(room.room_id, id, setGoalNumericId, brief, criterion, input.agent_id, timestamp);
-      this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id, event_type: "goal_added",
-        from_agent_id: input.agent_id, to_agent_id: null, handoff: null, reason: null, created_at: timestamp,
-        goal: {
-          goal_id: `G${id}`,
-          ...(setGoalNumericId !== null ? { set_goal_id: `SG${setGoalNumericId}` } : {}),
-          status: "open",
-          brief,
-          completion_criterion: criterion
-        } });
-      return this.getGoal({ room_id: room.room_id, goal_id: `G${id}` });
-    });
+      if (setGoal.status !== "open") {
+        throw new ProtocolError("goal_closed", `SG${setGoalNumericId} is already ${setGoal.status}.`);
+      }
+      const member = this.db.prepare<[string, string, string], { present: number }>(
+        "SELECT 1 AS present FROM room_set_members WHERE set_name = ? AND (room_id = ? OR canonical_path = ?) LIMIT 1"
+      ).get(setGoal.set_name, room.room_id, room.canonical_path);
+      if (!member) {
+        throw new ProtocolError(
+          "invalid_input",
+          `Room ${room.canonical_path} is not in saved set "${setGoal.set_name}" (for SG${setGoalNumericId}).`
+        );
+      }
+    }
+    const timestamp = this.now().toISOString();
+    const { id } = this.db.prepare<[string], { id: number }>(
+      "SELECT COALESCE(MAX(id), 0) + 1 AS id FROM room_goals WHERE room_id = ?").get(room.room_id)!;
+    this.db.prepare(`INSERT INTO room_goals (room_id, id, set_goal_id, brief, completion_criterion, created_by, created_at, status)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'open')`).run(room.room_id, id, setGoalNumericId, brief, criterion, input.agent_id, timestamp);
+    if (dependencyId) this.db.prepare("UPDATE room_goals SET dependency_id=? WHERE room_id=? AND id=?").run(dependencyId, room.room_id, id);
+    this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id, event_type: "goal_added",
+      from_agent_id: input.agent_id, to_agent_id: null, handoff: null, reason: null, created_at: timestamp,
+      goal: {
+        goal_id: `G${id}`,
+        ...(setGoalNumericId !== null ? { set_goal_id: `SG${setGoalNumericId}` } : {}),
+        status: "open",
+        brief,
+        completion_criterion: criterion
+      } });
+    return this.getGoal({ room_id: room.room_id, goal_id: `G${id}` });
   }
 
-  closeGoal(input: { room_id: string; agent_id: string; goal_id: string; status: GoalOutcome; evidence: string; process_metadata?: ProcessMetadata }): RoomGoal {
+  closeGoal(input: { operator?: boolean; room_id: string; agent_id: string; goal_id: string; status: GoalOutcome; evidence: string; process_metadata?: ProcessMetadata }): RoomGoal {
     assertNonEmpty(input.agent_id, "agent_id");
     if (input.status !== "done" && input.status !== "failed" && input.status !== "withdrawn") {
       throw new ProtocolError("invalid_input", "Choose done, failed or withdrawn.");
@@ -3914,7 +4196,9 @@ export class TalkingStickService {
       this.queueKeeperEvent(room.room_id, eventSeq, input.agent_id);
       this.db.prepare(`UPDATE room_goals SET status = ?, evidence = ?, closed_by = ?, closed_at = ?, closure_event_seq = ?
         WHERE room_id = ? AND id = ?`).run(input.status, evidence, input.agent_id, timestamp, eventSeq, room.room_id, goal.goal_id.slice(1));
-      return this.getGoal(input);
+      const closed = this.getGoal(input);
+      this.finishLinkedGoal(closed, input.agent_id, Boolean(keeperAlias || (input.operator && input.agent_id.startsWith("human:"))));
+      return closed;
     });
   }
 
@@ -3942,6 +4226,8 @@ export class TalkingStickService {
       const room = this.requireRoom(input.room_id);
       this.assertRoomNotArchived(room);
       const goal = this.getGoal(input);
+      if (this.db.prepare("SELECT 1 FROM room_goals WHERE room_id=? AND id=? AND dependency_id IS NOT NULL")
+        .get(room.room_id, goal.goal_id.slice(1))) throw new ProtocolError("invalid_input", "Linked dependency goals cannot be edited.");
       const keeperAlias = this.verifiedKeeperAlias(room.room_id, input);
       if (!input.agent_id.startsWith("human:") && !keeperAlias && !this.getMember(room.room_id, input.agent_id)) {
         throw new ProtocolError("unknown_member", "Only a room member, operator, or designated keeper can edit this goal.");
@@ -4307,58 +4593,73 @@ export class TalkingStickService {
   }
 
   addBlocker(input: { room_id: string; agent_id: string; body: string; goal_id?: string }): RoomBlocker {
+    return this.writeTransaction(() => this.addBlockerLocked(input));
+  }
+
+  private addBlockerLocked(input: { room_id: string; agent_id: string; body: string; goal_id?: string }, dependencyId?: number): RoomBlocker {
     const body = input.body.trim();
     if (!body || Buffer.byteLength(body) > 2_000) {
       throw new ProtocolError("invalid_body", "Write the facts and one question in 1–2,000 bytes.");
     }
-    return this.writeTransaction(() => {
-      const room = this.requireRoom(input.room_id);
-      this.assertRoomNotArchived(room);
-      if (room.state === "closed") throw new ProtocolError("room_closed", "Cannot add a blocker to a closed room.");
-      if (!this.getMember(input.room_id, input.agent_id)) {
-        throw new ProtocolError("unknown_member", "Join the room before raising a blocker.");
-      }
-      const goal = input.goal_id === undefined ? null : this.getGoal({ room_id: input.room_id, goal_id: input.goal_id });
-      if (goal && goal.status !== "open") throw new ProtocolError("goal_closed", `${goal.goal_id} is already ${goal.status}.`);
-      const open = this.listBlockers(input);
-      const repeated = open.find(blocker => blocker.body === body && blocker.goal_id === (goal?.goal_id ?? null));
-      if (repeated) return repeated;
-      if (open.length >= 3) {
-        throw new ProtocolError("blocker_limit", `This room has three open blockers (${open.map(b => b.blocker_id).join(", ")}). Finish safe cleanup and park.`);
-      }
-      const timestamp = this.now().toISOString();
-      const id = this.db.prepare("INSERT INTO room_blockers (room_id, author_agent_id, body, created_at, goal_id, overdue_check_provenance) VALUES (?, ?, ?, ?, ?, 'tracked')")
-        .run(input.room_id, input.agent_id, body, timestamp, goal?.goal_id.slice(1) ?? null).lastInsertRowid;
-      const blocker = this.requireBlocker(input.room_id, `B${id}`);
-      const seq = this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id, event_type: "blocker_added",
-        from_agent_id: input.agent_id, to_agent_id: null, handoff: null, reason: null, created_at: timestamp,
-        blocker: { blocker_id: blocker.blocker_id, goal_id: blocker.goal_id ?? null, status: "open", body } });
-      this.queueKeeperEvent(room.room_id, seq, input.agent_id);
-      return blocker;
-    });
+    const room = this.requireRoom(input.room_id);
+    this.assertRoomNotArchived(room);
+    if (room.state === "closed") throw new ProtocolError("room_closed", "Cannot add a blocker to a closed room.");
+    if (!dependencyId && !this.getMember(input.room_id, input.agent_id)) {
+      throw new ProtocolError("unknown_member", "Join the room before raising a blocker.");
+    }
+    const goal = input.goal_id === undefined ? null : this.getGoal({ room_id: input.room_id, goal_id: input.goal_id });
+    if (goal && goal.status !== "open") throw new ProtocolError("goal_closed", `${goal.goal_id} is already ${goal.status}.`);
+    const open = this.listBlockers(input);
+    const repeated = open.find(blocker => blocker.body === body && blocker.goal_id === (goal?.goal_id ?? null));
+    if (repeated && !dependencyId) return repeated;
+    if (open.length >= 3) {
+      throw new ProtocolError("blocker_limit", `This room has three open blockers (${open.map(b => b.blocker_id).join(", ")}). Finish safe cleanup and park.`);
+    }
+    const timestamp = this.now().toISOString();
+    const id = this.db.prepare("INSERT INTO room_blockers (room_id, author_agent_id, body, created_at, goal_id, overdue_check_provenance) VALUES (?, ?, ?, ?, ?, 'tracked')")
+      .run(input.room_id, input.agent_id, body, timestamp, goal?.goal_id.slice(1) ?? null).lastInsertRowid;
+    if (dependencyId) this.db.prepare("UPDATE room_blockers SET dependency_id=? WHERE id=?").run(dependencyId, id);
+    const blocker = this.requireBlocker(input.room_id, `B${id}`);
+    const seq = this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id, event_type: "blocker_added",
+      from_agent_id: input.agent_id, to_agent_id: null, handoff: null, reason: null, created_at: timestamp,
+      blocker: { blocker_id: blocker.blocker_id, goal_id: blocker.goal_id ?? null, status: "open", body } });
+    this.queueKeeperEvent(room.room_id, seq, input.agent_id);
+    return blocker;
   }
 
   withdrawBlocker(input: { room_id: string; agent_id: string; blocker_id: string; reason: string }): RoomBlocker {
+    return this.writeTransaction(() => this.withdrawBlockerLocked(input));
+  }
+
+  private endBlockerDependency(blocker: RoomBlocker, actor: string, reason: string, expected?: number) {
+    const d = this.db.prepare<[string,string], DependencyRow>(dependencySelect +
+      " WHERE requester_room_id=? AND requester_blocker_id=?").get(blocker.room_id, blocker.blocker_id);
+    if (expected && d?.id !== expected) throw new ProtocolError("invalid_input", "Dependency blocker changed.");
+    if (d && ["requested","accepted","pending_verification","satisfied"].includes(d.status)) {
+      this.cancelDependency(d, actor, reason);
+    }
+  }
+
+  private withdrawBlockerLocked(input: { room_id: string; agent_id: string; blocker_id: string; reason: string }, expected?: number): RoomBlocker {
     const reason = input.reason.trim();
     if (!reason || Buffer.byteLength(reason) > 2_000) throw new ProtocolError("invalid_body", "Give a short reason for withdrawal.");
-    return this.writeTransaction(() => {
-      if (!this.getMember(input.room_id, input.agent_id)) {
-        throw new ProtocolError("unknown_member", "Join the room before withdrawing a blocker.");
-      }
-      const blocker = this.requireBlocker(input.room_id, input.blocker_id);
-      if (blocker.resolution_event_seq !== null) throw new ProtocolError("blocker_resolved", `${blocker.blocker_id} was already resolved.`);
-      if (blocker.closed_at) return blocker;
-      const timestamp = this.now().toISOString();
-      this.db.prepare(`UPDATE room_blockers SET closed_at = ?, closed_by_agent_id = ?, withdrawal_reason = ? WHERE id = ?`)
-        .run(timestamp, input.agent_id, reason, blocker.blocker_id.slice(1));
-      this.retireBlockerChecksForBlocker(input.room_id, Number(blocker.blocker_id.slice(1)), "withdrawn", timestamp);
-      const room = this.requireRoom(input.room_id);
-      const seq = this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id, event_type: "blocker_withdrawn",
-        from_agent_id: input.agent_id, to_agent_id: null, handoff: null, reason: null, created_at: timestamp,
-        blocker: { blocker_id: blocker.blocker_id, goal_id: blocker.goal_id ?? null, status: "withdrawn", reason } });
-      this.queueKeeperEvent(room.room_id, seq, input.agent_id);
-      return this.requireBlocker(input.room_id, blocker.blocker_id);
-    });
+    if (!expected && !this.getMember(input.room_id, input.agent_id)) {
+      throw new ProtocolError("unknown_member", "Join the room before withdrawing a blocker.");
+    }
+    const blocker = this.requireBlocker(input.room_id, input.blocker_id);
+    this.endBlockerDependency(blocker, input.agent_id, reason, expected);
+    if (blocker.resolution_event_seq !== null) throw new ProtocolError("blocker_resolved", `${blocker.blocker_id} was already resolved.`);
+    if (blocker.closed_at) return blocker;
+    const timestamp = this.now().toISOString();
+    this.db.prepare(`UPDATE room_blockers SET closed_at = ?, closed_by_agent_id = ?, withdrawal_reason = ? WHERE id = ?`)
+      .run(timestamp, input.agent_id, reason, blocker.blocker_id.slice(1));
+    this.retireBlockerChecksForBlocker(input.room_id, Number(blocker.blocker_id.slice(1)), "withdrawn", timestamp);
+    const room = this.requireRoom(input.room_id);
+    const seq = this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id, event_type: "blocker_withdrawn",
+      from_agent_id: input.agent_id, to_agent_id: null, handoff: null, reason: null, created_at: timestamp,
+      blocker: { blocker_id: blocker.blocker_id, goal_id: blocker.goal_id ?? null, status: "withdrawn", reason } });
+    this.queueKeeperEvent(room.room_id, seq, input.agent_id);
+    return this.requireBlocker(input.room_id, blocker.blocker_id);
   }
 
   sendMessage(input: SendMessageInput): SendMessageResult {
@@ -4415,6 +4716,7 @@ export class TalkingStickService {
         return { event_seq: original.event_seq, event_id: original.event_id, created_at: original.created_at,
           resolves: blocker.blocker_id, deduplicated: true, wake_target_ids: [] };
       }
+      this.endBlockerDependency(blocker, input.agent_id, "Blocker resolved separately");
       const sourceKeeper = this.verifiedRegisteredKeeper(input);
       const designatedAtResolve = this.designatedKeeper(input.room_id);
       const resolveCrossGroup = sourceKeeper
@@ -5538,6 +5840,7 @@ export class TalkingStickService {
   /** Archives an eligible room. The caller holds the write transaction and has checked who is asking. */
   private archiveRoomWrite(room: PathRoomRow, actor: string): void {
     this.assertRoomArchivable(room);
+    this.retireDependencies(room.room_id, false);
     const now = this.now();
     this.db.prepare("UPDATE path_rooms SET archived_at = ?, updated_at = ? WHERE room_id = ?")
       .run(now.toISOString(), now.toISOString(), room.room_id);
@@ -5655,12 +5958,14 @@ export class TalkingStickService {
 
   private hasRetainedRoomState(roomId: string): boolean {
     return Boolean(this.db.prepare(`
+      SELECT 1 FROM keeper_dependencies WHERE target_room_id = ? AND ${dependencyActive}
+      UNION ALL
       SELECT 1 FROM lost_room_members WHERE room_id = ?
       UNION ALL
       SELECT 1 FROM keeper_deliveries d JOIN room_keepers k USING (room_id, inbox_id)
       WHERE d.room_id = ? AND d.acknowledged_at IS NULL
         AND d.status IN ('pending', 'dispatching')
-      LIMIT 1`).get(roomId, roomId));
+      LIMIT 1`).get(roomId, roomId, roomId));
   }
 
   private pruneCompletedMoves(removedDestination?: string): void {
@@ -7511,6 +7816,12 @@ export class TalkingStickService {
     ensureRoomMapSlot(this.db, room.room_id, inbox?.inbox_id ?? null, nowIso);
     this.roomLifecycleEvent(room, actor, "keeper_changed", this.now(), null,
       inbox ? `Keeper set to ${inbox.alias}` : "Keeper cleared");
+    if (inbox) {
+      const pending = this.db.prepare<[string,string], DependencyRow>(dependencySelect +
+        " WHERE (target_room_id=? AND status IN ('requested','pending_verification')) OR (requester_room_id=? AND status='satisfied')")
+        .all(room.room_id,room.room_id);
+      for (const d of pending) this.dependencyNotice(d, room.room_id, actor, `${d.status}: review with tt dep show ${d.dependency_id} --in ${room.room_id}`);
+    }
   }
 
   private roomKeeperRevision(roomId: string): number | null {
@@ -9651,6 +9962,8 @@ export class TalkingStickService {
     };
 
     const results: OverdueBlockerSummary[] = [];
+    const dependencies = this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='keeper_dependencies'").get()
+      ? this.db.prepare<[string], {id:number; status:string}>("SELECT id,status FROM keeper_dependencies WHERE requester_blocker_id=?") : null;
     const privateAuthByRoom = new Map<string, boolean>();
     const canSeeReason = (roomId: string): boolean => {
       const cached = privateAuthByRoom.get(roomId);
@@ -9815,6 +10128,7 @@ export class TalkingStickService {
         nextAction = `tt room brief ${row.room_id} --json or /resolve ${blockerId} <answer>`;
       }
 
+      const dependency = dependencies?.get(blockerId);
       results.push({
         room_id: row.room_id,
         room_name: roomName,
@@ -9825,7 +10139,7 @@ export class TalkingStickService {
         age_label: formatOverdueAge(ageMs),
         provenance,
         state,
-        state_label: describeOverdueBlockerState(state, {
+        state_label: dependency ? `Waiting on D${dependency.id} (${dependency.status})` : describeOverdueBlockerState(state, {
           review_at: activeWait?.review_at ?? null,
           check_failed: checkFailed
         }),
@@ -9840,7 +10154,7 @@ export class TalkingStickService {
         check_acknowledged_at: latestCheck?.acknowledged_at ?? null,
         ...(latestCheck?.error ? { check_error: latestCheck.error } : {}),
         ...(explicitWaitView ? { explicit_wait: explicitWaitView } : {}),
-        next_action: nextAction
+        next_action: dependency ? `tt dep show D${dependency.id} --in ${row.room_id}` : nextAction
       });
     }
 
@@ -15597,6 +15911,7 @@ export class TalkingStickService {
   }
 
   private deleteRoom(roomId: string): void {
+    this.retireDependencies(roomId, true);
     this.invalidateDigestsCovering(roomId);
     this.markManagedDeparture(roomId, null, "room_removed", this.now().toISOString());
     this.db.prepare("DELETE FROM visitor_reply_deliveries WHERE room_id = ?").run(roomId);

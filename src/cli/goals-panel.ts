@@ -170,7 +170,7 @@ function goalRowLabel(goal: RoomGoal, width: number, context: ChatFormatContext,
   const marker = selected ? "›" : " ";
   const glyph = STATUS_GLYPH[goal.status];
   const prefix = `${marker} ${goal.goal_id} ${glyph} `;
-  const brief = oneLine(goal.brief);
+  const brief = (goal.dependency_id ? goal.dependency_id + " · " : "") + oneLine(goal.brief);
   const room = Math.max(1, width - textWidth(prefix));
   const shown = textWidth(brief) > room ? `${truncateStyled(brief, Math.max(0, room - 1))}…` : brief;
   if (selected) {

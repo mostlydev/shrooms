@@ -1411,7 +1411,7 @@ export class PortalActions {
       case "goal.confirm":
         return { confirmed: commands.confirmGoals(this.operator, { room_id: input.args.room_id, goal_ids: [input.args.goal_id] }) };
       case "goal.close": {
-        const goal = commands.closeGoal(this.operator, input.args);
+        const goal = commands.closeGoal(this.operator, { ...input.args, operator: true });
         // Like the CLI, wake the keeper for the command's queued room event.
         await commands.flushWakes(input.args.room_id);
         return goal;
