@@ -984,12 +984,12 @@ export interface DependencyInput {
 export interface DependencyRow {
   id: number;
   dependency_id: string;
-  requester_room_id: string;
+  requester_room_id: string | null;
   requester_goal_id: string | null;
   requester_blocker_id: string;
   requester_inbox_id: string | null;
   requester_designation_epoch: string | null;
-  target_room_id: string;
+  target_room_id: string | null;
   provider_goal_id: string | null;
   brief: string;
   completion_criterion: string;
@@ -3880,7 +3880,8 @@ export class TalkingStickService {
 
   // Both rooms share this local database. Events and keeper deliveries commit
   // with the transition. Only an actual blocker resolution wakes room members.
-  private dependencyNotice(d: DependencyRow, roomId: string, actor: string, text: string, resolves?: string) {
+  private dependencyNotice(d: DependencyRow, roomId: string | null, actor: string, text: string, resolves?: string) {
+    if (!roomId) return 0;
     const room = this.requireRoom(roomId);
     if (room.archived_at || room.state === "closed") return 0;
     const body = d.dependency_id + " " + text;
@@ -3906,7 +3907,7 @@ export class TalkingStickService {
         const next = new Set<string>();
         for (const edge of rows) {
           const a = edge.requester_room_id, b = edge.target_room_id;
-          if (frontier.has(reverse ? b : a)) next.add(reverse ? a : b);
+          if (a && b && frontier.has(reverse ? b : a)) next.add(reverse ? a : b);
         }
         if (!next.size) return n;
         frontier = next;
@@ -3968,6 +3969,7 @@ export class TalkingStickService {
   }
 
   private completeDependency(d: DependencyRow, actor: string, manual = false) {
+    if (!d.target_room_id || !d.requester_room_id) throw new ProtocolError("invalid_input", "Dependency room deleted.");
     const goal = this.getGoal({ room_id: d.target_room_id, goal_id: d.provider_goal_id! });
     if (goal.status !== "done" || !goal.evidence || goal.evidence !== d.outcome_evidence ||
         goal.brief !== d.brief || goal.completion_criterion !== d.completion_criterion ||
@@ -4020,14 +4022,14 @@ export class TalkingStickService {
   }
 
   private retireDependencies(roomId: string, deleting: boolean) {
-    const rows = this.db.prepare<[string,string], DependencyRow>(dependencySelect +
-      ` WHERE (requester_room_id=? OR target_room_id=?) AND ${dependencyActive}`).all(roomId, roomId);
+    const rows = this.db.prepare<[string,string,number], DependencyRow>(dependencySelect +
+      ` WHERE (requester_room_id=? OR target_room_id=?) AND (${dependencyActive} OR (status='satisfied' AND ?))`).all(roomId, roomId, Number(deleting));
     for (const d of rows) {
-      const reason = deleting ? "Room deleted" : "Room archived";
+      const reason = deleting ? "target_room_deleted" : "target_room_archived";
       if (d.target_room_id === roomId) {
         this.dependencyOutcome(d, "failed", "dependency:system", reason);
         this.dependencyNotice(d, d.requester_room_id, "dependency:system", "failed: " + reason);
-      } else if (deleting) this.cancelDependency(d, "dependency:system", reason);
+      } else if (deleting) this.cancelDependency(d, "dependency:system", "requester_room_deleted");
     }
   }
 
@@ -4067,7 +4069,7 @@ export class TalkingStickService {
         }
         if (!["requested","accepted","pending_verification","satisfied"].includes(d.status)) throw refuse();
         const peer = source ? d.target_room_id : d.requester_room_id;
-        if (!this.designatedKeeper(peer)) throw new ProtocolError("invalid_input", "No peer keeper designated.");
+        if (!peer || !this.designatedKeeper(peer)) throw new ProtocolError("no_peer_keeper", "No peer keeper designated.");
         this.assertRoomNotArchived(this.requireRoom(peer));
         this.db.prepare(`INSERT INTO dependency_messages (dependency_id, room_id, actor, request_key, kind, body, created_at)
           VALUES (?,?,?,?,'note',?,?)`).run(d.id, room, actor, key, body, now);
@@ -4096,7 +4098,7 @@ export class TalkingStickService {
       }
       if (action === "accept" && d.status === "accepted") return d;
       if (action === "decline" && d.status === "declined" && d.outcome_evidence === input.body?.trim()) return d;
-      if (d.status !== "requested" || this.requireBlocker(d.requester_room_id, d.requester_blocker_id).closed_at) throw refuse();
+      if (!d.requester_room_id || d.status !== "requested" || this.requireBlocker(d.requester_room_id, d.requester_blocker_id).closed_at) throw refuse();
       if (action === "accept") {
         this.assertRoomNotArchived(this.requireRoom(d.requester_room_id));
         const goal = this.addGoalLocked({ room_id: room, agent_id:actor, brief:d.brief, completion_criterion:d.completion_criterion }, d.id);
@@ -15932,6 +15934,7 @@ export class TalkingStickService {
     this.db.prepare("DELETE FROM launch_catchup_events WHERE room_id = ?").run(roomId);
     this.db.prepare("DELETE FROM launch_catchup WHERE room_id = ?").run(roomId);
     this.db.prepare("UPDATE room_set_members SET room_id = NULL WHERE room_id = ?").run(roomId);
+    this.db.prepare("DELETE FROM keeper_dependencies WHERE requester_room_id IS NULL AND target_room_id IS NULL").run();
     this.pruneCompletedMoves(roomId);
     this.db.prepare("DELETE FROM path_rooms WHERE room_id = ?").run(roomId);
     bumpTopologyRevision(this.db, this.now().toISOString());

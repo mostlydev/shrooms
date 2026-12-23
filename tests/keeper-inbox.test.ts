@@ -911,3 +911,33 @@ test("dependency: compiled CLI uses the keeper's actual registration, not an age
   expect(await run("dep","accept","D1","--in",b)).toMatchObject({provider_goal_id:"G1"});
   expect(await run("dep","list","--in",a)).toMatchObject({dependencies:[{status:"accepted"}]});
 },30000);
+
+test.each(["requester", "target"])("dependency: deleting %s retains a terminal audit on the surviving side", side => {
+  const {s,a,b,A,B,request,accept,close} = dependencyFixture();
+  s.dependency(request);
+  s.dependency(accept);
+  const requester = side === "requester";
+  const room_id = requester ? a : b;
+  s.leaveRoom({room_id,agent_id:MEMBER});
+  s.closeRoom({room_id,then:"delete",operator_id:OPERATOR,observer_id:OPERATOR,members:[],verify(){}});
+  if (requester) s.closeGoal(close);
+  const audit = s.dependency({...(requester ? B : A),action:"show",dependency_id:"D1"});
+  expect(audit).toMatchObject({status:requester ? "cancelled" : "failed", [side+"_room_id"]:null,
+    outcome_evidence:side+"_room_deleted",resolution_event_seq:null});
+  if (!requester) expect(s.listBlockers({room_id:a})).toHaveLength(1);
+  expect(s.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
+test("dependency: no peer refuses clarification and a replacement verifies only unchanged evidence", () => {
+  const {s,a,b,A,request,accept,close} = dependencyFixture();
+  s.dependency(request);
+  s.dependency(accept);
+  s.closeGoal({...close,agent_id:MEMBER,process_metadata:undefined});
+  s.setRoomKeeper({room_id:b,agent_id:OPERATOR,alias:null});
+  expect(()=>s.dependency({...A,action:"note",dependency_id:"D1",body:"Confirm?"})).toThrow(expect.objectContaining({code:"no_peer_keeper"}));
+  s.setRoomKeeper({room_id:b,agent_id:OPERATOR,alias:"alpha"});
+  expect(()=>s.dependency({...accept,action:"verify"})).toThrow(/designated/);
+  s.db.prepare("UPDATE room_goals SET evidence='drift' WHERE room_id=?").run(b);
+  expect(()=>s.dependency({...A,room_id:b,action:"verify",dependency_id:"D1"})).toThrow(/no longer matches/);
+  expect(s.listBlockers({room_id:a})).toHaveLength(1);
+});

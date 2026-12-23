@@ -19,6 +19,7 @@ export type ProtocolErrorCode =
   | "request_not_found"
   | "operation_not_found"
   | "request_id_conflict"
+  | "no_peer_keeper"
   | "request_key_conflict"
   | "no_recipients"
   | "not_liaison"

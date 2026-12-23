@@ -183,7 +183,7 @@ Substitute the returned D and G IDs. The parent goal is optional. Retry with the
 
 - Accept creates one goal with a fixed brief and criterion. Instead use `tt dep decline D1 "reason"` in B to refuse. Decline, failure and withdrawal leave A's blocker open.
 - A B member can finish local work. After checking the evidence B's current keeper runs `tt dep verify D1`. A verified keeper or operator closing the goal directly already supplies that verification. Only the linked blocker can clear automatically, with the original A designation unchanged. After reassignment A's current keeper must inspect a satisfied request and run `tt dep clear D1`. The parent goal never closes automatically.
-- In A, `tt dep cancel D1 "reason"` withdraws the dependency without deleting accepted work. Resolving or withdrawing the blocker independently also ends the link. Archiving B fails outstanding requests. Deleting a room removes links and retains the other room's history.
+- In A, `tt dep cancel D1 "reason"` withdraws the dependency without deleting accepted work. Resolving or withdrawing the blocker independently also ends the link. Archiving B fails outstanding requests. Deleting a room leaves the other room a cancelled or failed record with the deleted room link cleared.
 - After an outage, re-register the same session, check `tt keeper inbox` and reconcile `tt dep list` with `tt dep show D1`. A notice is a hint. Never reissue work under a new key because a wake failed.
 - In `tt chat` use `/dep`, `/dep show D1`, `/dep note D1 text`, `/dep accept D1`, `/dep decline D1 reason`, `/dep verify D1`, `/dep clear D1` or `/dep cancel D1 reason` in the corresponding room. Create requests with the CLI.
 

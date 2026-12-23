@@ -1326,11 +1326,11 @@ const migrations: Migration[] = [
     name: "keeper_dependencies",
     up: `CREATE TABLE keeper_dependencies (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      requester_room_id TEXT NOT NULL REFERENCES path_rooms(room_id) ON DELETE CASCADE,
+      requester_room_id TEXT REFERENCES path_rooms(room_id) ON DELETE SET NULL,
       requester_goal_id TEXT, requester_blocker_id TEXT UNIQUE,
       requester_inbox_id TEXT, requester_designation_epoch TEXT,
       requested_by_agent_id TEXT NOT NULL, request_key TEXT NOT NULL,
-      target_room_id TEXT NOT NULL REFERENCES path_rooms(room_id) ON DELETE CASCADE,
+      target_room_id TEXT REFERENCES path_rooms(room_id) ON DELETE SET NULL,
       brief TEXT NOT NULL, completion_criterion TEXT NOT NULL,
       status TEXT NOT NULL, provider_inbox_id TEXT, provider_agent_id TEXT, provider_goal_id TEXT,
       outcome_evidence TEXT, outcome_by_agent_id TEXT, outcome_at TEXT,
