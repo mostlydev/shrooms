@@ -2916,7 +2916,7 @@ export async function runChatSession(
         const [verb, alias, ...rest] = args.trim().split(/\s+/).filter(Boolean);
         if (!verb) {
           refreshMembers();
-          print([describeKeeper(), "Chat privately with /keeper message <alias> <text> or read /keeper messages <alias>."].join("\n"));
+          print([describeKeeper(), "Chat privately with /keeper message <alias> <text> or read /keeper messages <alias>.", "External mail counts · /keeper canopy <alias>"].join("\n"));
         } else if (verb === "notice") {
           if (!alias || !/^[1-9]\d*$/.test(alias) ||
               (rest.length && (rest.length !== 2 || rest[0] !== "--mark-reviewed" || !/^[a-f0-9]{64}$/.test(rest[1]!)))) {
@@ -3098,6 +3098,13 @@ export async function runChatSession(
           } catch (error) {
             print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`);
           }
+        } else if (verb === "canopy" && alias && !rest.length) {
+          if (!isOperator) {
+            print("Only an operator terminal can inspect Canopy delivery counts.");
+            return;
+          }
+          const counts = runtime.commands.canopy(alias).status();
+          print(`Canopy · ${sanitizeChatText(alias)} · ${counts.map(r => `${r.state} ${r.count}`).join(" · ") || "no outstanding mail"}`);
         } else if (verb === "message" && alias && rest.length) {
           const body = args.trim().replace(/^message\s+\S+\s+/, "");
           void runtime.commands.messageKeeper(identity, { alias, body })
@@ -3180,7 +3187,7 @@ export async function runChatSession(
           refreshMembers();
           redraw();
         } else {
-          print("Usage: /keeper [list|inbox|notice|set [alias]|clear|start <alias> [--harness claude|codex]|stop <alias>|restart <alias>|remote <alias> on|off|rename <alias> <new-alias>|place [<alias> [<x> <y>]]|message <alias> <text>|messages <alias>]");
+          print("Usage: /keeper [list|inbox|canopy <alias>|notice|set [alias]|clear|start <alias> [--harness claude|codex]|stop <alias>|restart <alias>|remote <alias> on|off|rename <alias> <new-alias>|place [<alias> [<x> <y>]]|message <alias> <text>|messages <alias>]");
         }
         return;
       }

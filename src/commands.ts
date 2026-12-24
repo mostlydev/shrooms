@@ -244,6 +244,10 @@ export class TalkingStickCommands {
     return this.service.keeperNotice(identity, seq, markReviewed);
   }
 
+  canopy(alias: string, identity?: DerivedIdentity) {
+    return this.service.canopy(alias, identity);
+  }
+
   keeperInboxCatchUp(identity: DerivedIdentity, limit?: number) {
     return this.service.keeperInboxCatchUp(identity, limit);
   }

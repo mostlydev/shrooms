@@ -1,3 +1,4 @@
+import { bridgeConfig, CanopyUnavailable } from "../canopy.js";
 import { staleKeeperHint } from "./keeper-guidance.js";
 import { changeRoomArchive } from "../room-archive.js";
 import { heldDeliveryLabel, heldDeliveryRemedy } from "../held-delivery.js";
@@ -137,6 +138,7 @@ async function sendResolution(runtime: Runtime, parsed: ParsedCommand, target: s
 }
 
 export const KEEPER_USAGE = [
+  "tt keeper canopy binding <alias> | rebind <private-config> <old-inbox> | sync <private-config> [--follow] | inbox <alias> | artifact <alias> <seq> <id> --json | reply|reply-file <alias> <seq> --stdin",
   "tt keeper notice <event-seq> [--mark-reviewed <fingerprint>] (registered session only)",
   "tt keeper inbox [--limit 1..100] [--timeout 0..60s] [--json] (registered session only)",
   "tt keeper list | register <alias> | unregister <alias> | rename <alias> <new-alias>",
@@ -233,6 +235,66 @@ export async function handleKeeperCommand(
   runtime: Runtime, parsed: ParsedCommand, prompt: ApprovalPrompter = requestKeeperApproval
 ): Promise<void> {
   const [action, alias, ...rest] = parsed.positionals;
+  if (action === "canopy") {
+    const identity = deriveCliIdentity(parsed);
+    const [target, seq] = rest;
+    const replying = alias === "reply" || alias === "reply-file";
+    const operator = alias === "binding" || alias === "sync" || alias === "rebind";
+    const allowed = ["json", "text", ...(alias === "sync" ? ["follow"] : replying ? ["stdin"] : [])];
+    if (!target || rest.length !== (alias === "artifact" ? 3 : replying || alias === "rebind" ? 2 : 1) ||
+        [...parsed.options.keys()].some(key => !allowed.includes(key))) throw new Error(KEEPER_USAGE);
+    if (operator && !isOperatorShellIdentity(identity)) throw new Error("Run from an operator terminal.");
+    if (alias === "rebind") {
+      const config = bridgeConfig(target);
+      const result = runtime.commands.canopy(config.alias).rebind(config,seq);
+      return printResult(parsed,result,()=>`Transferred ${result.moved} unfinished Canopy items.`);
+    }
+    if (alias === "sync") {
+      const follow = hasOption(parsed, "follow");
+      let retry = 1000;
+      do {
+        const config = bridgeConfig(target);
+        let stats;
+        try {
+          stats = await runtime.commands.canopy(config.alias).sync(config, undefined, follow);
+          if (!stats.deferred) retry = 1000;
+        } catch (error) {
+          if (!follow || !(error instanceof CanopyUnavailable)) throw error;
+          process.stderr.write(`Canopy unavailable. Retrying in ${retry / 1000}s.\n`);
+          await new Promise(resolve => setTimeout(resolve, retry));
+          retry = Math.min(retry * 2, 60000);
+          continue;
+        }
+        if (!follow || stats.sent || stats.received || stats.cancelled || stats.failed || stats.other_binding || stats.deferred || stats.wake !== "none")
+          printResult(parsed, stats, () => JSON.stringify(stats));
+        if (follow) {
+          await new Promise(resolve => setTimeout(resolve, stats.deferred ? retry : 1000));
+          if (stats.deferred) retry = Math.min(60000,retry*2);
+        }
+      } while (follow);
+      return;
+    }
+    if (alias === "binding") {
+      const inbox = runtime.commands.canopy(target).inbox;
+      return printResult(parsed, { alias:target, inbox }, () => inbox);
+    }
+    const box = runtime.commands.canopy(target, identity);
+    if (alias === "inbox") {
+      const items = box.list();
+      const failures = box.failures();
+      return printResult(parsed, { items, failures }, () => [...failures.map(f=>`#${f.seq} failed (${f.failure})`),...items.map(item =>
+        sanitizeChatText(`External · #${item.seq} · ${item.external.from} · no authority${item.unavailable?.length ? " · attachments unavailable" : ""}
+${item.external.body}`)
+      )].join("\n\n") || "No external mail.");
+    }
+    if (alias === "artifact" && hasOption(parsed, "json") && !hasOption(parsed, "text") && /^[1-9]\d*$/.test(seq)) {
+      return printResult(parsed, box.artifact(Number(seq), rest[2]), () => "");
+    }
+    if (!replying || !hasOption(parsed, "stdin") || !/^[1-9]\d*$/.test(seq)) throw new Error(KEEPER_USAGE);
+    const body = await readAllStdin();
+    const result = alias === "reply-file" ? box.replyFile(Number(seq), body) : box.reply(Number(seq), body);
+    return printResult(parsed, result, () => `Canopy #${result.seq} ${result.state}`);
+  }
   if (action === "notice") {
     const proof = getStringOption(parsed, "mark-reviewed");
     if (!alias || !/^[1-9]\d*$/.test(alias) || rest.length ||

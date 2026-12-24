@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { CanopyUnauthorized } from "./canopy.js";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -102,6 +103,14 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
     return;
   }
 
+  // The outbound bridge must never run worker maintenance or flush room wakes.
+  if (command.name === "keeper" && parsed.positionals[0] === "canopy") {
+    const runtime = createRuntime();
+    try { await command.handler({ parsed, runtime, cliEntryUrl: import.meta.url }); }
+    finally { runtime.close(); }
+    return;
+  }
+
   // Catch-up must also work against an existing Desktop profile before an
   // upgrade. No migration, startup maintenance, or unrelated wake flush.
   if (command.name === "keeper" && (parsed.positionals[0] === "inbox" || parsed.positionals[0] === "notice")) {
@@ -198,7 +207,7 @@ export async function runCliMain(argv = process.argv.slice(2)): Promise<void> {
           : String(error);
       process.stderr.write(`${message}\n`);
     }
-    process.exit(1);
+    process.exit(error instanceof CanopyUnauthorized ? 78 : 1);
   });
 }
 
