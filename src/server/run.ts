@@ -229,6 +229,14 @@ export async function runServer(options: RunServerOptions): Promise<void> {
           log("idle room progress check failed");
         }
         try {
+          const recovered = await service.flushRecoverableKeeperDeliveries();
+          if (recovered.mismatch_keepers.length) {
+            log(`keeper process mismatch needs attention: ${recovered.mismatch_keepers.join(", ")}`);
+          }
+        } catch (error) {
+          log(`keeper delivery sweep failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        try {
           await server.checkOverdueKeeperBlockers();
         } catch {
           log("overdue blocker check failed");

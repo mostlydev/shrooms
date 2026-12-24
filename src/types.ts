@@ -809,7 +809,12 @@ export interface KeeperInboxSummary {
 
 export interface KeeperApprovalRequest {
   caller: Pick<KeeperInboxSummary, "alias" | "agent_id" | "transport"> & { pid: number };
-  previous?: Pick<KeeperInboxSummary, "agent_id" | "reachable">;
+  previous?: Pick<KeeperInboxSummary, "agent_id" | "reachable"> & { pid?: number };
+  /**
+   * True only when the caller reports the same keeper continuity as the existing
+   * inbox and the previously registered process is definitely gone (never unknown or live).
+   */
+  same_session?: boolean;
   rooms: Array<{ room_id: string; canonical_path: string }>;
   /** Saved sets whose keeper approval moves with a transferred inbox. */
   sets?: string[];
@@ -1017,6 +1022,24 @@ export interface RoomKeeperMoveState {
   pending_digest: string;
 }
 
+export type KeeperLivenessStatus = "unverified" | "process_mismatch";
+
+export interface KeeperListDeliveryIssues {
+  pending: number;
+  recoverable_failed: number;
+  manual_failed: number;
+  in_flight_unknown: number;
+}
+
+export interface KeeperRecoverySweepResult {
+  dispatched_notices: number;
+  dispatched_replies: number;
+  superseded_notices: number;
+  superseded_replies: number;
+  deferred_settled: number;
+  mismatch_keepers: string[];
+}
+
 /** One registered keeper inbox, with everything it keeps. */
 export interface KeeperListEntry extends KeeperInboxSummary {
   /**
@@ -1030,6 +1053,14 @@ export interface KeeperListEntry extends KeeperInboxSummary {
   harness: string;
   /** When the inbox last acknowledged a delivery; null when it never has. Inboxes record no other activity. */
   last_acknowledged_at: string | null;
+  /**
+   * Present when liveness is neither live nor definitely gone:
+   * - `unverified`: process inspection failed (e.g. sandboxed ps) or inbox belongs to another host.
+   * - `process_mismatch`: the recorded PID is live on this host with a different start time (needs attention).
+   */
+  liveness_status?: KeeperLivenessStatus;
+  /** Present when the current registration has unacknowledged pending, failed, or in-flight delivery issues. */
+  delivery_issues?: KeeperListDeliveryIssues;
   rooms: Array<{ room_id: string; path: string; name: string }>;
   /** Saved sets this inbox holds the keeper approval for. */
   sets: string[];

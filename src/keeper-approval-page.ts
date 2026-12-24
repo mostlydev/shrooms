@@ -10,6 +10,7 @@ export function escapeHtml(value: string): string {
 
 export function requestLabel(request: KeeperApprovalRequest): string {
   if (request.set) return `${request.previous ? "Replace the keeper" : "Designate a keeper"} for set ${clean(request.set.name)}`;
+  if (request.same_session && request.previous) return "Reattach keeper after process restart";
   return request.previous ? "Move a keeper designation" : "Designate a keeper";
 }
 
@@ -550,16 +551,27 @@ ${items}
 
 function renderWarnings(request: KeeperApprovalRequest): string {
   const lines: string[] = [];
-  if (request.previous) {
+  if (request.same_session && request.previous) {
+    const subject = request.caller.transport === "codex_queue" ? "Codex thread" : "session";
+    const pidChange = request.previous.pid !== undefined
+      ? `Previous process <code class="mono">PID ${escapeHtml(String(request.previous.pid))}</code> (gone) → <code class="mono">PID ${escapeHtml(String(request.caller.pid))}</code>.`
+      : `Previous process is gone; requesting process is <code class="mono">PID ${escapeHtml(String(request.caller.pid))}</code>.`;
+    lines.push(`<p>The caller reports the same ${subject} (<code class="mono">${escapeHtml(clean(request.previous.agent_id))}</code>) on a new process. Shrooms cannot independently verify that continuity across a process restart, so operator approval is required.</p>`);
+    lines.push(`<p>${pidChange} Approving preserves room assignments${request.sets?.length ? ", set approvals," : ""} and pending deliveries without duplicates.</p>`);
+  } else if (request.previous) {
     lines.push(`<p>Replacing <code class="mono">${escapeHtml(clean(request.previous.agent_id))}</code> (${request.previous.reachable ? "live" : "unverified"})</p>`);
   }
   if (request.sets?.length) {
     const label = request.sets.length === 1 ? "set" : "sets";
     const names = request.sets.map(name => `<code class="mono">${escapeHtml(clean(name))}</code>`).join(", ");
-    lines.push(`<p>Also moves the keeper approval of ${label} ${names}</p>`);
+    lines.push(`<p>${request.same_session ? "Preserves" : "Also moves"} the keeper approval of ${label} ${names}</p>`);
   }
   if (!lines.length) return "";
-  const label = request.previous ? "Replacement warning" : "Scope warning";
+  const label = request.same_session && request.previous
+    ? "Process restart — approval required"
+    : request.previous
+      ? "Replacement warning"
+      : "Scope warning";
   return `<div class="callout" role="note">
 <span class="callout-label">${label}</span>
 ${lines.join("\n")}

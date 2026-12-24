@@ -262,9 +262,9 @@ describe("held-worker keeper notices", () => {
     liveness = "unknown";
     expect(await server.noticeHolds()).toBe(1);
     expect(f.requests).toHaveLength(0);
-    const [failed] = f.service.db.prepare<[], { event_seq: number; token: string; status: string; error: string }>(
+    const [deferred] = f.service.db.prepare<[], { event_seq: number; token: string; status: string; error: string }>(
       "SELECT event_seq, token, status, error FROM keeper_deliveries").all();
-    expect(failed).toMatchObject({ status: "failed", error: "keeper_process_unverified" });
+    expect(deferred).toMatchObject({ status: "pending", error: "keeper_liveness_unverified" });
 
     // Too soon: nothing is re-armed, whatever the keeper's state.
     liveness = "alive";
@@ -276,7 +276,7 @@ describe("held-worker keeper notices", () => {
     expect(await server.noticeHolds()).toBe(0);
     expect(f.requests).toHaveLength(1);
     expect(f.requests[0].text).toContain("Next: tt server resume w1");
-    expect(f.requests[0].text).toContain(failed.token);
+    expect(f.requests[0].text).toContain(deferred.token);
     expect(f.events()).toHaveLength(1);
     expect(f.notices()).toHaveLength(1);
 
@@ -287,12 +287,12 @@ describe("held-worker keeper notices", () => {
 
   test("a delivery that becomes a refusal between the eligibility read and the write is left alone", async () => {
     let at = Date.parse("2026-11-29T09:00:00.000Z");
-    let liveness: "alive" | "unknown" = "alive";
+    let liveness: "alive" | "gone" = "alive";
     const f = setup({ now: () => new Date(at), keeperLiveness: () => liveness });
     f.keeper("alpha", KEEPER, f.roomId);
     f.held("w1", "crash_loop");
     const server = f.make();
-    liveness = "unknown";
+    liveness = "gone";
     expect(await server.noticeHolds()).toBe(1);
     expect(f.requests).toHaveLength(0);
     at += 6 * 60_000;

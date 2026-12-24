@@ -188,8 +188,8 @@ test("refuses to wake uncertain processes and does not retry an ambiguous write"
   f.uncertain.delete("harness:alpha");
   await f.service.flushWakes();
   expect(f.requests).toEqual([]);
-  expect(f.service.getRoomKeeper(f.roomId)).toMatchObject({ reachable: true, failed: 1 });
-  expect(f.rows()).toMatchObject([{ status: "failed" }]);
+  expect(f.service.getRoomKeeper(f.roomId)).toMatchObject({ reachable: true, pending: 1, failed: 0 });
+  expect(f.rows()).toMatchObject([{ status: "pending" }]);
   f.setOutcome({ outcome: "ambiguous", error: "codex_queue_timeout" });
   f.open("A separate question");
   await f.service.flushWakes();
