@@ -452,6 +452,14 @@ function visitorReplyDefinitelyUnsent(v: string): string {
     AND (${v}.error IN ('return_process_gone', 'keeper_process_unverified', 'native_wake_unavailable') OR ${v}.error_detail LIKE 'connect:%')`;
 }
 
+/**
+ * Whether a request already bound to a keeper identity still names that keeper's endpoint.
+ * Takes the current inbox address as its one parameter. See refreshKeeperReturnEndpoint.
+ */
+function keeperReturnAddressMatches(transport: string, address: string): string {
+  return `(${address} = ? OR ${transport} = 'claude_inbox')`;
+}
+
 const TERMINAL_KEEPER_DELIVERY_ERRORS = new Set([
   "keeper_changed",
   "keeper_changed_in_flight",
@@ -807,7 +815,6 @@ function safeWakeDetail(detail: string | undefined): string | undefined {
 const DEFAULT_EVENT_VIEW_LIMIT = 50;
 /** The actor of a held-worker notice: the worker server, not a room member. */
 const WORKER_HOLD_ACTOR = "server";
-/** How long a held-worker notice waits before its keeper delivery is tried again. */
 function sanitizeSweepRejectionError(reason: unknown): string {
   const err = reason instanceof Error ? reason : null;
   const rawCode = err && "code" in err ? (err as Error & { code?: unknown }).code : undefined;
@@ -828,7 +835,8 @@ function sanitizeSweepRejectionError(reason: unknown): string {
       const prefix = match[0] === "/" ? "" : match[0]!;
       return `${prefix}<path>`;
     })
-    .replace(/\b(?:bearer|token|secret|password|authorization)\s*[:=]\s*[^\s,;)]+/gi, "<redacted>")
+    .replace(/\b(?:authorization\s*[:=]\s*)?bearer\s*[:=]?\s*[^\s,;)]+/gi, "<redacted>")
+    .replace(/\b(?:token|secret|password|authorization)\s*[:=]\s*[^\s,;)]+/gi, "<redacted>")
     .replace(/\b[0-9a-f]{32,}\b/gi, "<redacted>")
     .replace(/\s+/g, " ")
     .trim();
@@ -836,6 +844,7 @@ function sanitizeSweepRejectionError(reason: unknown): string {
   return cleaned.length > 120 ? `${cleaned.slice(0, 117)}...` : cleaned;
 }
 
+/** How long a held-worker notice waits before its keeper delivery is tried again. */
 const WORKER_HOLD_RETRY_MS = 5 * 60_000;
 const PENDING_LIVENESS_RETRY_MS = 30_000;
 const KNOWN_EVENT_TYPES: readonly EventType[] = [
@@ -5959,7 +5968,7 @@ export class TalkingStickService {
         this.keeperConversationInbox(inbox) === req.return_keeper_inbox &&
         inbox.agent_id === req.requester_agent_id &&
         inbox.transport === req.return_transport &&
-        inbox.address === req.return_address
+        (inbox.transport === "claude_inbox" || inbox.address === req.return_address)
       ) {
         addCandidate(inbox);
       }
@@ -7393,6 +7402,42 @@ export class TalkingStickService {
   }
 
   /**
+   * Moves the return endpoint of requests bound to this exact keeper identity onto the verified
+   * inbox row. A claude_inbox address and secret belong to one Claude process, so both change on
+   * every restart of the same session; host and session name a single inbox, so the stored address
+   * is not needed to identify it. A Codex address is the thread itself and must match exactly.
+   * The values come only from the inbox row. Must run inside a write transaction.
+   */
+  private refreshKeeperReturnEndpoint(inbox: KeeperInboxRow, scope: { room_id?: string; request_id?: string }): void {
+    this.db.prepare(`UPDATE visitor_requests
+      SET return_pid = ?, return_process_started_at = ?, return_address = ?, return_secret = ?
+      WHERE return_keeper_inbox = ?
+        AND requester_agent_id = ?
+        AND return_harness_session_id = ?
+        AND return_host_id = ?
+        AND return_transport = ?
+        AND ${keeperReturnAddressMatches("return_transport", "return_address")}
+        ${scope.room_id !== undefined ? "AND room_id = ?" : ""}
+        ${scope.request_id !== undefined ? "AND request_id = ?" : ""}
+        AND EXISTS (SELECT 1 FROM path_rooms p WHERE p.room_id = visitor_requests.room_id AND p.archived_at IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM room_members m WHERE m.room_id = visitor_requests.room_id AND m.agent_id = visitor_requests.requester_agent_id)`)
+      .run(
+        inbox.pid,
+        inbox.process_started_at,
+        inbox.address,
+        inbox.secret,
+        this.keeperConversationInbox(inbox),
+        inbox.agent_id,
+        inbox.harness_session_id,
+        inbox.host_id,
+        inbox.transport,
+        inbox.address,
+        ...(scope.room_id !== undefined ? [scope.room_id] : []),
+        ...(scope.request_id !== undefined ? [scope.request_id] : [])
+      );
+  }
+
+  /**
    * Shared atomic recovery for same-session keeper reattach, approved same-session move,
    * ancestor-anchor upgrade, and idempotent registration reconciliation. Must run inside a
    * write transaction. Never replays dispatching, queued, woken, ambiguous, acknowledged,
@@ -7451,31 +7496,10 @@ export class TalkingStickService {
       }
     }
 
-    // 2. Refresh return_pid / return_process_started_at ONLY for exact keeper-bound
-    //    unarchived non-member visitor_requests so existing and future replies deliver.
+    // 2. Point the keeper's own open requests at the process it runs in now, so existing
+    //    and future replies deliver.
     const convInbox = this.keeperConversationInbox(inbox);
-    this.db.prepare(`UPDATE visitor_requests
-      SET return_pid = ?, return_process_started_at = ?
-      WHERE return_keeper_inbox = ?
-        AND requester_agent_id = ?
-        AND return_harness_session_id = ?
-        AND return_host_id = ?
-        AND return_transport = ?
-        AND return_address = ?
-        ${scopeRoomId !== undefined ? "AND room_id = ?" : ""}
-        AND EXISTS (SELECT 1 FROM path_rooms p WHERE p.room_id = visitor_requests.room_id AND p.archived_at IS NULL)
-        AND NOT EXISTS (SELECT 1 FROM room_members m WHERE m.room_id = visitor_requests.room_id AND m.agent_id = visitor_requests.requester_agent_id)`)
-      .run(
-        inbox.pid,
-        inbox.process_started_at,
-        convInbox,
-        inbox.agent_id,
-        inbox.harness_session_id,
-        inbox.host_id,
-        inbox.transport,
-        inbox.address,
-        ...(scopeRoomId !== undefined ? [scopeRoomId] : [])
-      );
+    this.refreshKeeperReturnEndpoint(inbox, scopeRoomId !== undefined ? { room_id: scopeRoomId } : {});
 
     // 3. Reconcile and re-arm ONLY post-fix actionable pre-write visitor_reply_deliveries
     //    bound to this exact keeper identity.
@@ -9923,7 +9947,8 @@ export class TalkingStickService {
           FROM visitor_reply_deliveries v
           JOIN path_rooms p USING (room_id)
           JOIN visitor_requests r ON r.request_id = v.request_id AND r.room_id = v.room_id
-          WHERE v.keeper_inbox = ? AND r.return_keeper_inbox = v.keeper_inbox AND r.return_address = ?
+          WHERE v.keeper_inbox = ? AND r.return_keeper_inbox = v.keeper_inbox
+            AND ${keeperReturnAddressMatches("r.return_transport", "r.return_address")}
             AND r.requester_agent_id = v.requester_agent_id AND r.return_transport = v.transport
             AND r.return_host_id = v.host_id AND r.return_harness_session_id = v.harness_session_id
             AND v.requester_agent_id = ? AND v.host_id = ? AND v.harness_session_id = ? AND v.transport = ?
@@ -11545,13 +11570,7 @@ export class TalkingStickService {
         finish({ outcome: "failed", error: "superseded" });
         return false;
       }
-      this.db.prepare(`UPDATE visitor_requests
-        SET return_pid = ?, return_process_started_at = ?
-        WHERE request_id = ? AND return_keeper_inbox = ? AND requester_agent_id = ?
-          AND return_harness_session_id = ? AND return_host_id = ?
-          AND return_transport = ? AND return_address = ?`)
-        .run(current.pid, current.process_started_at, row.request_id, row.keeper_inbox ?? "",
-          current.agent_id, current.harness_session_id, current.host_id, current.transport, current.address);
+      this.refreshKeeperReturnEndpoint(current, { request_id: row.request_id });
       const rearmed = this.db.prepare(`UPDATE visitor_reply_deliveries
         SET status = 'pending', error = NULL, error_detail = NULL, attempted_at = ?
         WHERE request_id = ? AND event_seq = ? AND status = 'dispatching'
@@ -11602,9 +11621,15 @@ export class TalkingStickService {
           this.keeperConversationInbox(boundKeeper) !== row.keeper_inbox ||
           boundKeeper.agent_id !== row.requester_agent_id ||
           boundKeeper.transport !== request.return_transport ||
-          boundKeeper.address !== request.return_address
+          (boundKeeper.transport !== "claude_inbox" && boundKeeper.address !== request.return_address)
         )) {
           finish({ outcome: "failed", error: "keeper_changed" });
+          return null;
+        }
+        if (boundKeeper && boundKeeper.address !== request.return_address) {
+          // The same keeper in a newer process, and this request was not moved onto it yet.
+          // Nothing was sent, so leave it for the keeper's next verified registration.
+          finish({ outcome: "failed", error: "keeper_process_unverified" });
           return null;
         }
         if (request.return_pid !== null && request.return_process_started_at) {
