@@ -808,6 +808,34 @@ const DEFAULT_EVENT_VIEW_LIMIT = 50;
 /** The actor of a held-worker notice: the worker server, not a room member. */
 const WORKER_HOLD_ACTOR = "server";
 /** How long a held-worker notice waits before its keeper delivery is tried again. */
+function sanitizeSweepRejectionError(reason: unknown): string {
+  const err = reason instanceof Error ? reason : null;
+  const rawCode = err && "code" in err ? (err as Error & { code?: unknown }).code : undefined;
+  const code = typeof rawCode === "string" ? rawCode.trim() : "";
+  const rawMessage = err
+    ? err.message
+    : typeof reason === "string"
+      ? reason
+      : "";
+  const combined = code && rawMessage && !rawMessage.toLowerCase().includes(code.toLowerCase())
+    ? `${code}: ${rawMessage}`
+    : (rawMessage || code || (err?.name ?? ""));
+  const cleaned = combined
+    .replace(/\u001b\[[0-9;]*[A-Za-z]/g, " ")
+    .replace(/[\p{Cc}\p{Cf}]+/gu, " ")
+    .replace(/[A-Za-z]:\\[^\s'"`,;)]+/g, "<path>")
+    .replace(/(?:^|[\s('"`:=])\/(?:[\w.~+-]+\/)+[\w.~+-]*/g, (match) => {
+      const prefix = match[0] === "/" ? "" : match[0]!;
+      return `${prefix}<path>`;
+    })
+    .replace(/\b(?:bearer|token|secret|password|authorization)\s*[:=]\s*[^\s,;)]+/gi, "<redacted>")
+    .replace(/\b[0-9a-f]{32,}\b/gi, "<redacted>")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "dispatch_rejected";
+  return cleaned.length > 120 ? `${cleaned.slice(0, 117)}...` : cleaned;
+}
+
 const WORKER_HOLD_RETRY_MS = 5 * 60_000;
 const PENDING_LIVENESS_RETRY_MS = 30_000;
 const KNOWN_EVENT_TYPES: readonly EventType[] = [
@@ -9517,7 +9545,8 @@ export class TalkingStickService {
       superseded_notices: 0,
       superseded_replies: 0,
       deferred_settled: 0,
-      mismatch_keepers: []
+      mismatch_keepers: [],
+      failed_dispatches: []
     };
     if (this.db.readonly) return result;
     if (
@@ -9772,19 +9801,39 @@ export class TalkingStickService {
 
     // Dispatch all selected rows concurrently so slow sockets do not serialize the
     // server tick and Codex rows can share KeeperBatchQueue's coalescing window.
-    const outcomes = await Promise.allSettled([
-      ...selectedNotices.map(async (notice) => ({
+    const tasks: Array<{
+      kind: "notice" | "reply";
+      event_seq: number;
+      request_id?: string;
+      promise: Promise<boolean>;
+    }> = [
+      ...selectedNotices.map((notice) => ({
         kind: "notice" as const,
-        dispatched: await this.dispatchKeeperEvent(notice)
+        event_seq: notice.event_seq,
+        promise: this.dispatchKeeperEvent(notice)
       })),
-      ...selectedReplies.map(async (reply) => ({
+      ...selectedReplies.map((reply) => ({
         kind: "reply" as const,
-        dispatched: await this.dispatchVisitorReplyDelivery(reply)
+        event_seq: reply.event_seq,
+        request_id: reply.request_id,
+        promise: this.dispatchVisitorReplyDelivery(reply)
       }))
-    ]);
-    for (const outcome of outcomes) {
-      if (outcome.status !== "fulfilled" || !outcome.value.dispatched) continue;
-      if (outcome.value.kind === "notice") result.dispatched_notices += 1;
+    ];
+    const outcomes = await Promise.allSettled(tasks.map((task) => task.promise));
+    for (let i = 0; i < outcomes.length; i += 1) {
+      const task = tasks[i]!;
+      const outcome = outcomes[i]!;
+      if (outcome.status === "rejected") {
+        result.failed_dispatches.push({
+          kind: task.kind,
+          event_seq: task.event_seq,
+          ...(task.request_id ? { request_id: task.request_id } : {}),
+          error: sanitizeSweepRejectionError(outcome.reason)
+        });
+        continue;
+      }
+      if (!outcome.value) continue;
+      if (task.kind === "notice") result.dispatched_notices += 1;
       else result.dispatched_replies += 1;
     }
     return result;

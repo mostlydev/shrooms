@@ -240,6 +240,16 @@ export async function runServer(options: RunServerOptions): Promise<void> {
             }
             lastMismatchKey = mismatchKey;
           }
+          if (recovered.failed_dispatches.length) {
+            const preview = recovered.failed_dispatches
+              .slice(0, 5)
+              .map((failure) => `${failure.kind}#${failure.event_seq}${failure.request_id ? `(${failure.request_id})` : ""}: ${failure.error}`)
+              .join("; ");
+            const extra = recovered.failed_dispatches.length > 5
+              ? ` (+${recovered.failed_dispatches.length - 5} more)`
+              : "";
+            log(`keeper delivery sweep hit ${recovered.failed_dispatches.length} dispatch failure${recovered.failed_dispatches.length === 1 ? "" : "s"}: ${preview}${extra}`);
+          }
         } catch (error) {
           log(`keeper delivery sweep failed: ${error instanceof Error ? error.message : String(error)}`);
         }

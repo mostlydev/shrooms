@@ -1031,6 +1031,13 @@ export interface KeeperListDeliveryIssues {
   in_flight_unknown: number;
 }
 
+export interface KeeperRecoverySweepFailure {
+  kind: "notice" | "reply";
+  event_seq: number;
+  request_id?: string;
+  error: string;
+}
+
 export interface KeeperRecoverySweepResult {
   dispatched_notices: number;
   dispatched_replies: number;
@@ -1038,6 +1045,7 @@ export interface KeeperRecoverySweepResult {
   superseded_replies: number;
   deferred_settled: number;
   mismatch_keepers: string[];
+  failed_dispatches: KeeperRecoverySweepFailure[];
 }
 
 /** One registered keeper inbox, with everything it keeps. */
