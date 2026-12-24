@@ -333,9 +333,11 @@ export async function handleKeeperCommand(
       const takeover = runtime.commands.prepareKeeperTakeover({ alias, agent_id: identity.agent_id, endpoint });
       const normalized = takeover.request.caller.alias;
       const commands = takeover.request.rooms.map(room => `tt keeper set ${normalized} --in ${room.room_id}`);
-      const fallback = [`From the operator shell run tt keeper unregister ${normalized}.`,
-        `From the new session run tt keeper register ${normalized}.`,
-        ...(commands.length ? [`From the operator shell restore the rooms with ${commands.join(" and ")}.`] : [])].join(" ");
+      const fallback = takeover.request.same_session
+        ? `Re-run tt keeper register ${normalized} from this same session when browser approval is available to preserve room assignments and pending deliveries. Only run tt keeper unregister ${normalized} from the operator shell if you want to permanently retire this inbox and drop its room assignments.`
+        : [`From the operator shell run tt keeper unregister ${normalized}.`,
+          `From the new session run tt keeper register ${normalized}.`,
+          ...(commands.length ? [`From the operator shell restore the rooms with ${commands.join(" and ")}.`] : [])].join(" ");
       const result = await fulfillKeeperApproval(takeover, fallback, prompt);
       if (result.keeper_approval === "approved") {
         await runtime.commands.flushWakes(undefined, identity.agent_id).catch(() => { /* pending wakes stay durable */ });

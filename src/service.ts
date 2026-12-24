@@ -18,7 +18,10 @@ import type {
   KeeperTransport,
   KeeperBlockerWaitRecord,
   KeeperConversationMessage,
+  KeeperListDeliveryIssues,
+  KeeperLivenessStatus,
   KeeperOverdueBlockerSweepResult,
+  KeeperRecoverySweepResult,
   ListPortalTrafficInput,
   ListPortalTrafficResult,
   OverdueBlockerState,
@@ -806,6 +809,7 @@ const DEFAULT_EVENT_VIEW_LIMIT = 50;
 const WORKER_HOLD_ACTOR = "server";
 /** How long a held-worker notice waits before its keeper delivery is tried again. */
 const WORKER_HOLD_RETRY_MS = 5 * 60_000;
+const PENDING_LIVENESS_RETRY_MS = 30_000;
 const KNOWN_EVENT_TYPES: readonly EventType[] = [
   "join",
   "leave",
@@ -892,6 +896,7 @@ export interface TalkingStickServiceOptions extends OpenDatabaseOptions {
   db?: SqliteDatabase;
   now?: () => Date;
   policy?: Partial<Policy>;
+  processInspector?: ProcessInspector;
   processLivenessChecker?: ProcessLivenessChecker;
   receiverLivenessChecker?: ProcessLivenessChecker;
   hostId?: string;
@@ -1016,6 +1021,8 @@ export class TalkingStickService {
   private readonly ownsDatabase: boolean;
   private readonly previousKeeperProcess: ProcessLivenessChecker;
   private readonly processLivenessChecker: ProcessLivenessChecker;
+  private readonly keeperProcessInspector: ProcessInspector | null;
+  private readonly customReceiverLiveness: boolean;
   private readonly refreshesProcessSnapshot: boolean;
   private readonly receiverLivenessChecker: ProcessLivenessChecker;
   private readonly hostId: string;
@@ -1042,16 +1049,25 @@ export class TalkingStickService {
     this.policy = { ...defaultPolicy, ...options.policy };
     this.hostId = options.hostId ?? os.hostname();
     this.dataDir = options.dataDir ? path.resolve(options.dataDir) : path.dirname(resolveDatabasePath(options));
-    this.refreshesProcessSnapshot = !options.processLivenessChecker || !options.receiverLivenessChecker;
+    this.refreshesProcessSnapshot = (!options.processLivenessChecker && !options.processInspector) || !options.receiverLivenessChecker;
+    this.customReceiverLiveness = Boolean(options.receiverLivenessChecker);
+    const defaultInspector = options.processLivenessChecker
+      ? null
+      : (options.processInspector ??
+          createSystemProcessInspector({
+            cacheTtlMs: process.platform === "win32" ? 5_000 : 1_000,
+            canRefresh: () => !this.db.inTransaction
+          }));
+    this.keeperProcessInspector = defaultInspector;
     // Immediate restart can replace a process inside the normal polling cache interval.
     this.previousKeeperProcess = options.processLivenessChecker ??
-      createExactProcessLivenessChecker(this.hostId, createSystemProcessInspector({ cacheTtlMs: 0 }));
+      createExactProcessLivenessChecker(this.hostId, options.processInspector ?? createSystemProcessInspector({ cacheTtlMs: 0 }));
     this.processLivenessChecker =
       options.processLivenessChecker ??
-      createDefaultProcessLivenessChecker(this.hostId, undefined, () => !this.db.inTransaction);
+      createDefaultProcessLivenessChecker(this.hostId, defaultInspector ?? undefined, () => !this.db.inTransaction);
     this.receiverLivenessChecker =
       options.receiverLivenessChecker ??
-      createExactProcessLivenessChecker(this.hostId, undefined, () => !this.db.inTransaction);
+      createExactProcessLivenessChecker(this.hostId, defaultInspector ?? undefined, () => !this.db.inTransaction);
     this.wakeTransport = options.wakeTransport ?? null;
     this.nativeWakeTransport = options.nativeWakeTransport ?? null;
     this.keeperSessionProof =
@@ -5250,7 +5266,7 @@ export class TalkingStickService {
     // never delivered (killed after commit, or a long wait that queued them).
     const rooms = roomId ? [roomId] : [...new Set([...this.wakeRooms,
       ...this.db.prepare<[], { room_id: string }>(
-        "SELECT room_id FROM member_wake_endpoints WHERE wake_pending = 1 UNION SELECT room_id FROM interrupt_deliveries WHERE status = 'pending' UNION SELECT room_id FROM visitor_reply_deliveries WHERE status = 'pending' UNION SELECT room_id FROM keeper_deliveries WHERE status = 'pending'"
+        "SELECT room_id FROM member_wake_endpoints WHERE wake_pending = 1 UNION SELECT room_id FROM interrupt_deliveries WHERE status = 'pending' UNION SELECT room_id FROM visitor_reply_deliveries WHERE status = 'pending' AND (error IS NULL OR error != 'keeper_liveness_unverified') UNION SELECT room_id FROM keeper_deliveries WHERE status = 'pending' AND (error IS NULL OR error != 'keeper_liveness_unverified')"
       ).all().map((row) => row.room_id)])];
     for (const room of rooms) {
       // A recipient-scoped flush leaves other recipients queued for a later
@@ -5275,7 +5291,7 @@ export class TalkingStickService {
         void job.finally(() => this.wakeJobs.delete(job)).catch(() => {});
       }
       const notifications = this.db.prepare<[string], KeeperDeliveryRow>(
-        "SELECT * FROM keeper_deliveries WHERE room_id = ? AND status = 'pending' ORDER BY event_seq"
+        "SELECT * FROM keeper_deliveries WHERE room_id = ? AND status = 'pending' AND (error IS NULL OR error != 'keeper_liveness_unverified') ORDER BY event_seq"
       ).all(room);
       for (const row of notifications) {
         if (agentId && row.agent_id !== agentId) continue;
@@ -5284,7 +5300,7 @@ export class TalkingStickService {
         void job.finally(() => this.wakeJobs.delete(job)).catch(() => {});
       }
       const visitorReplies = this.db.prepare<[string], VisitorReplyDeliveryRow>(
-        "SELECT * FROM visitor_reply_deliveries WHERE room_id = ? AND status = 'pending' ORDER BY event_seq"
+        "SELECT * FROM visitor_reply_deliveries WHERE room_id = ? AND status = 'pending' AND (error IS NULL OR error != 'keeper_liveness_unverified') ORDER BY event_seq"
       ).all(room);
       for (const row of visitorReplies) {
         if (agentId && row.requester_agent_id !== agentId) continue;
@@ -6948,6 +6964,45 @@ export class TalkingStickService {
     });
   }
 
+  private keeperLivenessState(inbox: KeeperInboxRow): {
+    liveness: ProcessLiveness;
+    reason: "alive" | "gone" | "other_host" | "start_time_mismatch" | "unverifiable";
+  } {
+    if (inbox.host_id !== this.hostId) {
+      return { liveness: "unknown", reason: "other_host" };
+    }
+    const liveness = this.keeperLiveness(inbox);
+    if (liveness === "alive") return { liveness: "alive", reason: "alive" };
+    if (liveness === "gone") return { liveness: "gone", reason: "gone" };
+    // Distinguish a live PID with a different start time (reused PID / start-time drift)
+    // from an unavailable process inspection (e.g. sandboxed ps). Neither counts as `gone`.
+    if (this.keeperProcessInspector) {
+      const inspection = this.keeperProcessInspector.inspect(inbox.pid);
+      if (
+        inspection &&
+        inspection.startTime &&
+        inbox.process_started_at.trim() &&
+        inspection.startTime.trim() !== inbox.process_started_at.trim()
+      ) {
+        return { liveness: "unknown", reason: "start_time_mismatch" };
+      }
+    } else if (this.customReceiverLiveness) {
+      const exact = this.receiverLivenessChecker({
+        host_id: inbox.host_id,
+        pid: inbox.pid,
+        process_started_at: inbox.process_started_at,
+        harness_session_id: inbox.harness_session_id,
+        harness_host_id: inbox.host_id,
+        harness_pid: inbox.pid,
+        harness_process_started_at: inbox.process_started_at
+      });
+      if (exact === "gone") {
+        return { liveness: "unknown", reason: "start_time_mismatch" };
+      }
+    }
+    return { liveness: "unknown", reason: "unverifiable" };
+  }
+
   private keeperAlive(inbox: KeeperInboxRow): boolean {
     return this.keeperLiveness(inbox) === "alive";
   }
@@ -7358,6 +7413,12 @@ export class TalkingStickService {
           .run(row.event_seq);
         if (rearmed.changes > 0) this.wakeRooms.add(row.room_id);
       } else if (row.status === "pending") {
+        if (row.error === "keeper_liveness_unverified") {
+          this.db.prepare(`UPDATE keeper_deliveries
+            SET error = NULL, error_detail = NULL
+            WHERE event_seq = ? AND status = 'pending' AND error = 'keeper_liveness_unverified' AND acknowledged_at IS NULL`)
+            .run(row.event_seq);
+        }
         this.wakeRooms.add(row.room_id);
       }
     }
@@ -7430,6 +7491,12 @@ export class TalkingStickService {
           .run(reply.request_id, reply.event_seq);
         if (rearmed.changes > 0) this.wakeRooms.add(reply.room_id);
       } else if (reply.status === "pending") {
+        if (reply.error === "keeper_liveness_unverified") {
+          this.db.prepare(`UPDATE visitor_reply_deliveries
+            SET error = NULL, error_detail = NULL
+            WHERE request_id = ? AND event_seq = ? AND status = 'pending' AND error = 'keeper_liveness_unverified' AND acknowledged_at IS NULL`)
+            .run(reply.request_id, reply.event_seq);
+        }
         this.wakeRooms.add(reply.room_id);
       }
     }
@@ -7929,11 +7996,12 @@ export class TalkingStickService {
     });
   }
 
-  private keeperApprovalRequest(inbox: KeeperInboxRow, rooms: PathRoomRow[], previous?: KeeperInboxRow) {
+  private keeperApprovalRequest(inbox: KeeperInboxRow, rooms: PathRoomRow[], previous?: KeeperInboxRow, sameSession = false) {
     return {
       caller: { alias: inbox.alias, agent_id: inbox.agent_id, pid: inbox.pid, transport: inbox.transport },
       rooms: rooms.map(({ room_id, canonical_path }) => ({ room_id, canonical_path })),
-      ...(previous ? { previous: { agent_id: previous.agent_id, reachable: this.keeperAlive(previous) } } : {})
+      ...(previous ? { previous: { agent_id: previous.agent_id, reachable: this.keeperAlive(previous), pid: previous.pid } } : {}),
+      ...(sameSession ? { same_session: true } : {})
     };
   }
 
@@ -7968,11 +8036,15 @@ export class TalkingStickService {
         "SELECT * FROM set_keepers WHERE inbox_id = ? ORDER BY set_name").all(inbox.inbox_id));
       const sets = approvals();
       const setNames = (JSON.parse(sets) as SetKeeperRow[]).map((row) => row.set_name);
-      return { request: { ...this.keeperApprovalRequest(caller, rooms, inbox), ...(setNames.length ? { sets: setNames } : {}) },
+      // Same-session restart wording applies ONLY when the caller claims the same continuity
+      // AND the previous process is definitely gone (never unknown, mismatched, or live).
+      const sameSession = this.isSameKeeperContinuity(inbox, caller) && this.keeperLiveness(inbox) === "gone";
+      return { request: { ...this.keeperApprovalRequest(caller, rooms, inbox, sameSession), ...(setNames.length ? { sets: setNames } : {}) },
         commit: () => this.writeTransaction(() => {
         const current = this.keeperInbox(inbox.alias);
         if (!current || current.inbox_id !== inbox.inbox_id || !this.sameKeeperIncarnation(current, inbox) ||
-            !this.keeperAlive(caller) || snapshot(this.keeperRooms(inbox.inbox_id)) !== roster || approvals() !== sets) {
+            !this.keeperAlive(caller) || (sameSession && this.keeperLiveness(current) !== "gone") ||
+            snapshot(this.keeperRooms(inbox.inbox_id)) !== roster || approvals() !== sets) {
           throw new ProtocolError("keeper_approval_stale", "The inbox or its rooms changed while approval was pending.");
         }
         for (const room of rooms) this.assertKeeperIsNotMember(room.room_id, caller);
@@ -8029,7 +8101,9 @@ export class TalkingStickService {
         bumpTopologyRevision(this.db, this.now().toISOString());
         const now = this.now();
         for (const room of rooms) this.roomLifecycleEvent(room, caller.agent_id, "keeper_changed", now, null,
-          `Keeper ${caller.alias} moved to ${caller.agent_id}`);
+          sameContinuity
+            ? `Keeper ${caller.alias} reattached on same session (${caller.agent_id})`
+            : `Keeper ${caller.alias} moved to ${caller.agent_id}`);
         return sameContinuity ? { ...this.publicKeeper(updatedInbox), reattached: true } : this.publicKeeper(updatedInbox);
       }) };
     });
@@ -8443,19 +8517,46 @@ export class TalkingStickService {
       "SELECT MAX(acknowledged_at) AS at FROM keeper_deliveries WHERE inbox_id = ?");
     const sets = this.db.prepare<[string], { set_name: string }>(
       "SELECT set_name FROM set_keepers WHERE inbox_id = ? ORDER BY set_name");
-    return inboxes.map((inbox): KeeperListEntry => ({
-      ...this.publicKeeper(inbox),
-      incarnation: this.keeperIncarnation(inbox),
-      ...(options.conversationTokens ? { conversation_inbox: this.keeperConversationInbox(inbox) } : {}),
-      harness: inbox.agent_id.split(":", 1)[0],
-      last_acknowledged_at: acknowledged.get(inbox.inbox_id)?.at ?? null,
-      rooms: this.keeperRooms(inbox.inbox_id).filter(room => !room.archived_at).map((room) => ({ room_id: room.room_id, path: room.canonical_path,
-        // The declared name when there is one, as room selectors show it.
-        name: readDeclaration(path.join(room.canonical_path, ROOM_DECLARATION_FILE)).name ??
-          (path.basename(room.canonical_path) || room.canonical_path) }))
-        .sort((left, right) => left.path.localeCompare(right.path)),
-      sets: sets.all(inbox.inbox_id).map((row) => row.set_name)
-    })).sort((a, b) => Number(b.reachable) - Number(a.reachable) || a.alias.localeCompare(b.alias));
+    return inboxes.map((inbox): KeeperListEntry => {
+      const state = this.keeperLivenessState(inbox);
+      const livenessStatus: KeeperLivenessStatus | undefined =
+        state.reason === "start_time_mismatch"
+          ? "process_mismatch"
+          : (state.reason === "unverifiable" || state.reason === "other_host")
+            ? "unverified"
+            : undefined;
+      const gaps = this.readKeeperDeliveryGaps(inbox);
+      const deliveryIssues: KeeperListDeliveryIssues | undefined = gaps
+        ? {
+            pending: gaps.pending_notices + gaps.pending_replies,
+            recoverable_failed: gaps.recoverable_failed_notices + gaps.recoverable_failed_replies,
+            manual_failed: gaps.manual_failed_notices + gaps.manual_failed_replies,
+            in_flight_unknown: gaps.in_flight_notices + gaps.in_flight_replies
+          }
+        : undefined;
+      const hasDeliveryIssues = Boolean(
+        deliveryIssues &&
+        (deliveryIssues.pending > 0 ||
+          deliveryIssues.recoverable_failed > 0 ||
+          deliveryIssues.manual_failed > 0 ||
+          deliveryIssues.in_flight_unknown > 0)
+      );
+      return {
+        ...this.publicKeeper(inbox),
+        incarnation: this.keeperIncarnation(inbox),
+        ...(options.conversationTokens ? { conversation_inbox: this.keeperConversationInbox(inbox) } : {}),
+        harness: inbox.agent_id.split(":", 1)[0],
+        last_acknowledged_at: acknowledged.get(inbox.inbox_id)?.at ?? null,
+        ...(livenessStatus ? { liveness_status: livenessStatus } : {}),
+        ...(hasDeliveryIssues ? { delivery_issues: deliveryIssues } : {}),
+        rooms: this.keeperRooms(inbox.inbox_id).filter(room => !room.archived_at).map((room) => ({ room_id: room.room_id, path: room.canonical_path,
+          // The declared name when there is one, as room selectors show it.
+          name: readDeclaration(path.join(room.canonical_path, ROOM_DECLARATION_FILE)).name ??
+            (path.basename(room.canonical_path) || room.canonical_path) }))
+          .sort((left, right) => left.path.localeCompare(right.path)),
+        sets: sets.all(inbox.inbox_id).map((row) => row.set_name)
+      };
+    }).sort((a, b) => Number(b.reachable) - Number(a.reachable) || a.alias.localeCompare(b.alias));
   }
 
   /** Snapshot the explicitly designated recipient within the event transaction. */
@@ -9360,7 +9461,10 @@ export class TalkingStickService {
     const cutoff = new Date(this.now().getTime() - WORKER_HOLD_RETRY_MS).toISOString();
     // One predicate for the cheap read and for the write, so a row that turned
     // into a refusal, or whose keeper changed, between the two is left alone.
-    const eligible = `${keeperDeliveryRetryable("d")}
+    const eligible = `(${keeperDeliveryRetryable("d")}
+        OR (d.status = 'pending' AND d.error = 'keeper_liveness_unverified' AND d.acknowledged_at IS NULL
+          AND (d.delivery_mode IS NULL OR d.delivery_mode != 'codex_queue_held')
+          AND ${keeperDeliverySendable("d")}))
         AND (d.attempted_at IS NULL OR d.attempted_at <= ?)
         AND EXISTS (SELECT 1 FROM room_keepers k WHERE k.room_id = d.room_id AND k.inbox_id = d.inbox_id)
         AND EXISTS (SELECT 1 FROM keeper_inboxes i WHERE ${keeperDeliveryMatchesInbox("d", "i")})`;
@@ -9384,6 +9488,306 @@ export class TalkingStickService {
     return this.db.prepare<[], { room_id: string }>(`SELECT DISTINCT d.room_id FROM keeper_deliveries d
       WHERE d.status = 'pending' AND (d.digest_boot IS NOT NULL OR EXISTS (SELECT 1 FROM keeper_worker_notices n
         WHERE d.event_seq = COALESCE(n.digest_seq, n.event_seq)))`).all().map(row => row.room_id);
+  }
+
+  /**
+   * Dedicated periodic daemon sweep for recoverable keeper notices and keeper-bound
+   * visitor replies on this host.
+   * - Strictly requires host_id = this host and verified `alive` liveness to dispatch.
+   * - Never calls recoverSameSessionKeeperDeliveries (leaves keeper_blocker_checks and
+   *   visitor_requests.return_pid untouched).
+   * - Applies attempted_at backoff to both eligible failed rows and pending rows (including
+   *   rows deferred on `unknown` liveness), caps rows per pass, and re-checks eligibility
+   *   inside the atomic UPDATE.
+   * - Skips return_process_gone unless visitor_requests return_pid/start match the live keeper.
+   * - Dispatches ONLY the selected keeper and reply rows (never flushWakes, member wakes, or
+   *   interrupts).
+   * - Settles deferred `keeper_liveness_unverified` pending rows to pre-write `failed`
+   *   (`keeper_process_unverified`) when this unsandboxed process sees `start_time_mismatch`
+   *   or `gone` so they never wait silently.
+   */
+  async flushRecoverableKeeperDeliveries(options?: {
+    backoffMs?: number;
+    pendingBackoffMs?: number;
+    limit?: number;
+  }): Promise<KeeperRecoverySweepResult> {
+    const result: KeeperRecoverySweepResult = {
+      dispatched_notices: 0,
+      dispatched_replies: 0,
+      superseded_notices: 0,
+      superseded_replies: 0,
+      deferred_settled: 0,
+      mismatch_keepers: []
+    };
+    if (this.db.readonly) return result;
+    if (
+      !this.hasTableColumn("keeper_deliveries", "auto_rearm_eligible") ||
+      !this.hasTableColumn("visitor_reply_deliveries", "auto_rearm_eligible")
+    ) {
+      return result;
+    }
+
+    const failedBackoffMs = Math.max(0, options?.backoffMs ?? WORKER_HOLD_RETRY_MS);
+    const pendingBackoffMs = Math.max(
+      0,
+      options?.pendingBackoffMs ?? (options?.backoffMs !== undefined ? options.backoffMs : PENDING_LIVENESS_RETRY_MS)
+    );
+    const limit = Math.max(1, Math.min(100, options?.limit ?? 20));
+    const now = this.now();
+    const nowIso = now.toISOString();
+    const failedCutoff = new Date(now.getTime() - failedBackoffMs).toISOString();
+    const pendingCutoff = new Date(now.getTime() - pendingBackoffMs).toISOString();
+
+    const { selectedNotices, selectedReplies } = this.writeTransaction(() => {
+      const localInboxes = this.db.prepare<[string], KeeperInboxRow>(
+        "SELECT * FROM keeper_inboxes WHERE host_id = ? ORDER BY alias ASC"
+      ).all(this.hostId);
+
+      const aliveInboxes: KeeperInboxRow[] = [];
+      const nonAliveSettleInboxes: KeeperInboxRow[] = [];
+
+      for (const inbox of localInboxes) {
+        const state = this.keeperLivenessState(inbox);
+        if (state.liveness === "alive") {
+          aliveInboxes.push(inbox);
+        } else if (state.reason === "start_time_mismatch") {
+          result.mismatch_keepers.push(inbox.alias);
+          nonAliveSettleInboxes.push(inbox);
+        } else if (state.reason === "gone") {
+          nonAliveSettleInboxes.push(inbox);
+        }
+      }
+
+      // If a sandboxed caller parked a row as pending/keeper_liveness_unverified and this
+      // unsandboxed host process sees a start-time mismatch or dead process, settle it to
+      // recoverable pre-write failed so it surfaces as needing attention instead of waiting silently.
+      for (const inbox of nonAliveSettleInboxes) {
+        const settledNotices = this.db.prepare(`UPDATE keeper_deliveries AS d
+          SET status = 'failed', error = 'keeper_process_unverified', error_detail = NULL,
+              auto_rearm_eligible = 1, attempted_at = ?
+          WHERE d.inbox_id = ? AND d.agent_id = ? AND d.harness_session_id = ?
+            AND d.host_id = ? AND d.transport = ?
+            AND d.status = 'pending' AND d.error = 'keeper_liveness_unverified'
+            AND d.acknowledged_at IS NULL
+            AND (d.delivery_mode IS NULL OR d.delivery_mode != 'codex_queue_held')
+            AND EXISTS (SELECT 1 FROM room_keepers k WHERE k.room_id = d.room_id AND k.inbox_id = d.inbox_id)
+            AND EXISTS (SELECT 1 FROM path_rooms p WHERE p.room_id = d.room_id AND p.archived_at IS NULL)`)
+          .run(nowIso, inbox.inbox_id, inbox.agent_id, inbox.harness_session_id, inbox.host_id, inbox.transport);
+        result.deferred_settled += settledNotices.changes;
+
+        const convInbox = this.keeperConversationInbox(inbox);
+        const settledReplies = this.db.prepare(`UPDATE visitor_reply_deliveries AS v
+          SET status = 'failed', error = 'keeper_process_unverified', error_detail = NULL,
+              auto_rearm_eligible = 1, attempted_at = ?
+          WHERE v.keeper_inbox = ? AND v.requester_agent_id = ? AND v.harness_session_id = ?
+            AND v.host_id = ? AND v.transport = ?
+            AND v.status = 'pending' AND v.error = 'keeper_liveness_unverified'
+            AND v.acknowledged_at IS NULL
+            AND (v.delivery_mode IS NULL OR v.delivery_mode != 'codex_queue_held')
+            AND EXISTS (
+              SELECT 1 FROM visitor_requests r
+              JOIN path_rooms p ON p.room_id = r.room_id
+              WHERE r.request_id = v.request_id AND r.room_id = v.room_id
+                AND p.archived_at IS NULL
+                AND r.return_keeper_inbox = v.keeper_inbox
+                AND r.requester_agent_id = v.requester_agent_id
+                AND r.return_harness_session_id = v.harness_session_id
+                AND r.return_host_id = v.host_id
+                AND r.return_transport = v.transport
+                AND r.return_address = ?
+            )`)
+          .run(nowIso, convInbox, inbox.agent_id, inbox.harness_session_id, inbox.host_id, inbox.transport, inbox.address);
+        result.deferred_settled += settledReplies.changes;
+      }
+
+      const notices: KeeperDeliveryRow[] = [];
+      const replies: VisitorReplyDeliveryRow[] = [];
+
+      for (const inbox of aliveInboxes) {
+        let remaining = limit - (notices.length + replies.length);
+        if (remaining <= 0) break;
+
+        // 1. Eligible keeper_deliveries (pending after pendingCutoff, or proven pre-write recoverable failed after failedCutoff)
+        const noticeCandidates = this.db.prepare<unknown[], KeeperDeliveryRow>(`SELECT d.*
+          FROM keeper_deliveries d
+          WHERE d.inbox_id = ? AND d.agent_id = ? AND d.harness_session_id = ?
+            AND d.host_id = ? AND d.transport = ?
+            AND d.acknowledged_at IS NULL
+            AND (d.delivery_mode IS NULL OR d.delivery_mode != 'codex_queue_held')
+            AND EXISTS (SELECT 1 FROM room_keepers k WHERE k.room_id = d.room_id AND k.inbox_id = d.inbox_id)
+            AND EXISTS (SELECT 1 FROM path_rooms p WHERE p.room_id = d.room_id AND p.archived_at IS NULL)
+            AND (
+              (d.status = 'pending' AND (d.attempted_at IS NULL OR d.attempted_at <= ?))
+              OR (${keeperDeliveryRetryable("d")} AND (d.attempted_at IS NULL OR d.attempted_at <= ?))
+            )
+            AND ${keeperDeliverySendable("d")}
+          ORDER BY COALESCE(d.attempted_at, '') ASC, d.event_seq ASC
+          LIMIT ?`)
+          .all(
+            inbox.inbox_id,
+            inbox.agent_id,
+            inbox.harness_session_id,
+            inbox.host_id,
+            inbox.transport,
+            pendingCutoff,
+            failedCutoff,
+            remaining
+          );
+
+        for (const row of noticeCandidates) {
+          if (notices.length + replies.length >= limit) break;
+          if (!this.isKeeperDeliveryActionable(row)) {
+            const superseded = this.db.prepare(`UPDATE keeper_deliveries AS d
+              SET status = 'failed', error = 'superseded', error_detail = NULL, auto_rearm_eligible = 0
+              WHERE d.event_seq = ? AND d.acknowledged_at IS NULL
+                AND (d.delivery_mode IS NULL OR d.delivery_mode != 'codex_queue_held')
+                AND (d.status = 'pending' OR ${keeperDeliveryRetryable("d")})`)
+              .run(row.event_seq);
+            if (superseded.changes > 0) result.superseded_notices += 1;
+            continue;
+          }
+          if (row.status === "failed") {
+            const rearmed = this.db.prepare(`UPDATE keeper_deliveries AS d
+              SET status = 'pending', error = NULL, error_detail = NULL
+              WHERE d.event_seq = ?
+                AND ${keeperDeliveryRetryable("d")}
+                AND (d.delivery_mode IS NULL OR d.delivery_mode != 'codex_queue_held')
+                AND (d.attempted_at IS NULL OR d.attempted_at <= ?)
+                AND EXISTS (SELECT 1 FROM room_keepers k WHERE k.room_id = d.room_id AND k.inbox_id = d.inbox_id)
+                AND EXISTS (SELECT 1 FROM keeper_inboxes i WHERE ${keeperDeliveryMatchesInbox("d", "i")} AND i.host_id = ?)`)
+              .run(row.event_seq, failedCutoff, this.hostId);
+            if (rearmed.changes !== 1) continue;
+            notices.push({ ...row, status: "pending", error: null, error_detail: null });
+          } else {
+            notices.push(row);
+          }
+        }
+
+        remaining = limit - (notices.length + replies.length);
+        if (remaining <= 0) break;
+
+        // 2. Eligible keeper-bound visitor_reply_deliveries
+        const convInbox = this.keeperConversationInbox(inbox);
+        const inboxStartedAt = inbox.process_started_at.trim();
+        const replyCandidates = this.db.prepare<unknown[], VisitorReplyDeliveryRow>(`SELECT v.*
+          FROM visitor_reply_deliveries v
+          JOIN visitor_requests r ON r.request_id = v.request_id AND r.room_id = v.room_id
+          WHERE v.keeper_inbox = ? AND r.return_keeper_inbox = v.keeper_inbox
+            AND v.requester_agent_id = ? AND r.requester_agent_id = v.requester_agent_id
+            AND v.harness_session_id = ? AND r.return_harness_session_id = v.harness_session_id
+            AND v.host_id = ? AND r.return_host_id = v.host_id
+            AND v.transport = ? AND r.return_transport = v.transport
+            AND r.return_address = ?
+            AND v.acknowledged_at IS NULL
+            AND (v.delivery_mode IS NULL OR v.delivery_mode != 'codex_queue_held')
+            AND EXISTS (SELECT 1 FROM path_rooms p WHERE p.room_id = v.room_id AND p.archived_at IS NULL)
+            AND NOT EXISTS (SELECT 1 FROM room_members m WHERE m.room_id = v.room_id AND m.agent_id = v.requester_agent_id)
+            AND (
+              (v.status = 'pending' AND (v.attempted_at IS NULL OR v.attempted_at <= ?))
+              OR (${visitorReplyDefinitelyUnsent("v")} AND v.auto_rearm_eligible = 1 AND (v.attempted_at IS NULL OR v.attempted_at <= ?))
+            )
+            AND (v.error IS NULL OR v.error != 'return_process_gone'
+                 OR (r.return_pid = ? AND trim(COALESCE(r.return_process_started_at, '')) = ?))
+          ORDER BY COALESCE(v.attempted_at, '') ASC, v.event_seq ASC
+          LIMIT ?`)
+          .all(
+            convInbox,
+            inbox.agent_id,
+            inbox.harness_session_id,
+            inbox.host_id,
+            inbox.transport,
+            inbox.address,
+            pendingCutoff,
+            failedCutoff,
+            inbox.pid,
+            inboxStartedAt,
+            remaining
+          );
+
+        for (const reply of replyCandidates) {
+          if (notices.length + replies.length >= limit) break;
+          if (!this.isVisitorReplyDeliveryActionable(reply)) {
+            const superseded = this.db.prepare(`UPDATE visitor_reply_deliveries AS v
+              SET status = 'failed', error = 'superseded', error_detail = NULL, auto_rearm_eligible = 0
+              WHERE v.request_id = ? AND v.event_seq = ? AND v.acknowledged_at IS NULL
+                AND (v.delivery_mode IS NULL OR v.delivery_mode != 'codex_queue_held')
+                AND (v.status = 'pending' OR (${visitorReplyDefinitelyUnsent("v")} AND v.auto_rearm_eligible = 1))`)
+              .run(reply.request_id, reply.event_seq);
+            if (superseded.changes > 0) result.superseded_replies += 1;
+            continue;
+          }
+          if (reply.status === "failed") {
+            const rearmed = this.db.prepare(`UPDATE visitor_reply_deliveries AS v
+              SET status = 'pending', error = NULL, error_detail = NULL
+              WHERE v.request_id = ? AND v.event_seq = ?
+                AND ${visitorReplyDefinitelyUnsent("v")}
+                AND v.auto_rearm_eligible = 1
+                AND (v.delivery_mode IS NULL OR v.delivery_mode != 'codex_queue_held')
+                AND (v.attempted_at IS NULL OR v.attempted_at <= ?)
+                AND EXISTS (
+                  SELECT 1 FROM visitor_requests r
+                  JOIN path_rooms p ON p.room_id = r.room_id
+                  WHERE r.request_id = v.request_id AND r.room_id = v.room_id
+                    AND p.archived_at IS NULL
+                    AND r.return_keeper_inbox = v.keeper_inbox
+                    AND r.requester_agent_id = v.requester_agent_id
+                    AND r.return_harness_session_id = v.harness_session_id
+                    AND r.return_host_id = v.host_id
+                    AND r.return_transport = v.transport
+                    AND r.return_address = ?
+                    AND (v.error IS NULL OR v.error != 'return_process_gone'
+                         OR (r.return_pid = ? AND trim(COALESCE(r.return_process_started_at, '')) = ?))
+                )
+                AND EXISTS (
+                  SELECT 1 FROM keeper_inboxes i
+                  WHERE i.inbox_id = ? AND i.agent_id = v.requester_agent_id
+                    AND i.harness_session_id = v.harness_session_id
+                    AND i.host_id = v.host_id AND i.host_id = ?
+                    AND i.transport = v.transport AND i.address = ?
+                    AND i.pid = ? AND trim(i.process_started_at) = ?
+                )`)
+              .run(
+                reply.request_id,
+                reply.event_seq,
+                failedCutoff,
+                inbox.address,
+                inbox.pid,
+                inboxStartedAt,
+                inbox.inbox_id,
+                this.hostId,
+                inbox.address,
+                inbox.pid,
+                inboxStartedAt
+              );
+            if (rearmed.changes !== 1) continue;
+            replies.push({ ...reply, status: "pending", error: null, error_detail: null });
+          } else {
+            replies.push(reply);
+          }
+        }
+      }
+
+      return { selectedNotices: notices, selectedReplies: replies };
+    });
+
+    // Dispatch all selected rows concurrently so slow sockets do not serialize the
+    // server tick and Codex rows can share KeeperBatchQueue's coalescing window.
+    const outcomes = await Promise.allSettled([
+      ...selectedNotices.map(async (notice) => ({
+        kind: "notice" as const,
+        dispatched: await this.dispatchKeeperEvent(notice)
+      })),
+      ...selectedReplies.map(async (reply) => ({
+        kind: "reply" as const,
+        dispatched: await this.dispatchVisitorReplyDelivery(reply)
+      }))
+    ]);
+    for (const outcome of outcomes) {
+      if (outcome.status !== "fulfilled" || !outcome.value.dispatched) continue;
+      if (outcome.value.kind === "notice") result.dispatched_notices += 1;
+      else result.dispatched_replies += 1;
+    }
+    return result;
   }
 
   /** Bind turn content to one room only; a worker in more than one room is operator-only. */
@@ -9664,6 +10068,36 @@ export class TalkingStickService {
     try {
       const keeper = this.verifiedRegisteredKeeper(input);
       if (!keeper || keeper.row.host_id !== this.hostId) {
+        const metadata = input.process_metadata;
+        const hostId = metadata?.harness_host_id ?? metadata?.host_id;
+        const sessionId = metadata?.harness_session_id;
+        if (metadata && hostId === this.hostId && sessionId) {
+          const sameSessionRows = this.db.prepare<[string, string, string], KeeperInboxRow>(
+            "SELECT * FROM keeper_inboxes WHERE agent_id = ? AND host_id = ? AND harness_session_id = ? AND transport != 'server_codex'"
+          ).all(input.agent_id, hostId, sessionId);
+          if (sameSessionRows.length === 1) {
+            const row = sameSessionRows[0]!;
+            const state = this.keeperLivenessState(row);
+            if (state.reason === "gone") {
+              throw new ProtocolError(
+                "invalid_input",
+                `Keeper inbox ${row.alias} is anchored to exited PID ${row.pid}. Re-run rooms keeper register ${row.alias} from this session with operator approval to reattach without losing rooms or pending deliveries.`
+              );
+            }
+            if (state.reason === "start_time_mismatch") {
+              throw new ProtocolError(
+                "invalid_input",
+                `Keeper inbox ${row.alias} is anchored to PID ${row.pid}, whose process start time no longer matches (needs attention). Check rooms keeper list and re-run rooms keeper register ${row.alias} with operator approval.`
+              );
+            }
+            if (state.reason === "unverifiable") {
+              throw new ProtocolError(
+                "invalid_input",
+                `Keeper inbox ${row.alias} could not be verified from this process (process inspection unavailable). Check rooms keeper list from an unsandboxed shell.`
+              );
+            }
+          }
+        }
         throw new ProtocolError("invalid_input", "Read this inbox from its registered keeper session. Check rooms keeper list for an unreachable registration and recovery steps.");
       }
       const rows = this.keeperCatchUpRows(keeper.row, limit + 1);
@@ -10695,8 +11129,8 @@ export class TalkingStickService {
     });
   }
 
-  private async dispatchKeeperEvent(row: KeeperDeliveryRow, retryOnReattach = true): Promise<void> {
-    if (this.getRoomRow(row.room_id)?.archived_at) return;
+  private async dispatchKeeperEvent(row: KeeperDeliveryRow, retryOnReattach = true): Promise<boolean> {
+    if (this.getRoomRow(row.room_id)?.archived_at) return false;
     const claimKey = `keeper:${row.event_seq}`;
     const claimToken = ++this.deliveryClaimSeq;
     let claimAt = "";
@@ -10707,9 +11141,31 @@ export class TalkingStickService {
       const detail = terminal ? null : (safeWakeDetail(result.detail) ?? null);
       const rearmEligible = isDefinitelyUnsentKeeperOutcome(result, detail) ? 1 : 0;
       this.db.prepare(`UPDATE keeper_deliveries
-        SET status = ?, error = ?, error_detail = ?, auto_rearm_eligible = ?, attempted_at = ?
+        SET status = ?, error = ?, error_detail = ?,
+            auto_rearm_eligible = CASE WHEN delivery_mode = 'codex_queue_held' THEN 0 ELSE ? END,
+            attempted_at = ?
         WHERE event_seq = ? AND status = 'dispatching' AND acknowledged_at IS NULL AND attempted_at = ?`)
         .run(status, result.error ?? null, detail, rearmEligible, this.now().toISOString(), row.event_seq, claimAt);
+    };
+    const deferIfLivenessUnverifiable = (): boolean => {
+      if (this.activeDeliveryClaims.get(claimKey) !== claimToken) return false;
+      const deferred = this.db.prepare(`UPDATE keeper_deliveries
+        SET status = 'pending', error = 'keeper_liveness_unverified', error_detail = NULL,
+            auto_rearm_eligible = 1, attempted_at = ?
+        WHERE event_seq = ? AND status = 'dispatching' AND acknowledged_at IS NULL
+          AND attempted_at = ? AND (delivery_mode IS NULL OR delivery_mode != 'codex_queue_held')`)
+        .run(this.now().toISOString(), row.event_seq, claimAt);
+      return deferred.changes > 0;
+    };
+    const failPreWrite = (error: string): boolean => {
+      if (this.activeDeliveryClaims.get(claimKey) !== claimToken) return false;
+      const rearmEligible = isDefinitelyUnsentKeeperOutcome({ outcome: "failed", error }, null) ? 1 : 0;
+      const updated = this.db.prepare(`UPDATE keeper_deliveries
+        SET status = 'failed', error = ?, error_detail = NULL, auto_rearm_eligible = ?, attempted_at = ?
+        WHERE event_seq = ? AND status = 'dispatching' AND acknowledged_at IS NULL
+          AND attempted_at = ? AND (delivery_mode IS NULL OR delivery_mode != 'codex_queue_held')`)
+        .run(error, rearmEligible, this.now().toISOString(), row.event_seq, claimAt);
+      return updated.changes > 0;
     };
     const rearmIfReattached = (claimedInbox: KeeperInboxRow): boolean => {
       if (this.activeDeliveryClaims.get(claimKey) !== claimToken) return false;
@@ -10722,12 +11178,15 @@ export class TalkingStickService {
       const rearmed = this.db.prepare(`UPDATE keeper_deliveries AS d
         SET status = 'pending', error = NULL, error_detail = NULL, attempted_at = ?
         WHERE d.event_seq = ? AND d.status = 'dispatching' AND d.acknowledged_at IS NULL
-          AND d.attempted_at = ? AND d.auto_rearm_eligible = 1 AND ${keeperDeliverySendable("d")}`)
+          AND d.attempted_at = ? AND d.auto_rearm_eligible = 1
+          AND (d.delivery_mode IS NULL OR d.delivery_mode != 'codex_queue_held')
+          AND ${keeperDeliverySendable("d")}`)
         .run(this.now().toISOString(), row.event_seq, claimAt);
       if (rearmed.changes > 0) this.wakeRooms.add(row.room_id);
       return rearmed.changes > 0;
     };
     let shouldRedispatch = false;
+    let dispatched = false;
     try {
       const claimed = this.writeTransaction(() => {
         if (this.getRoomRow(row.room_id)?.archived_at) return null;
@@ -10758,8 +11217,13 @@ export class TalkingStickService {
           finish({ outcome: "failed", error: "digest_ineligible" });
           return null;
         }
-        if (!this.keeperAlive(inbox)) {
-          finish({ outcome: "failed", error: "keeper_process_unverified" });
+        const livenessState = this.keeperLivenessState(inbox);
+        if (livenessState.liveness !== "alive") {
+          if (livenessState.reason === "unverifiable") {
+            deferIfLivenessUnverifiable();
+          } else {
+            finish({ outcome: "failed", error: "keeper_process_unverified" });
+          }
           return null;
         }
         // A summary covers several rooms, so its envelope is labelled as such and carries the summary.
@@ -10773,12 +11237,13 @@ export class TalkingStickService {
         }
         return { inbox, text };
       });
-      if (!claimed) return;
+      if (!claimed) return false;
+      dispatched = true;
       const { transport, address, secret } = claimed.inbox;
       if (transport === "server_codex") {
         // The durable row is the inbox. It remains unread until explicit ACK.
         finish({ outcome: "queued" });
-        return;
+        return true;
       }
       let settledInCanSend = false;
       const muteIfArchived = (): boolean => {
@@ -10800,8 +11265,16 @@ export class TalkingStickService {
         }
         const current = this.designatedKeeper(row.room_id);
         if (!current || current.inbox_id !== row.inbox_id || !this.sameKeeperIncarnation(current, claimed.inbox) ||
-            !this.keeperAlive(current) || !this.isKeeperDeliveryActionable(row) ||
-            !this.keeperDigestSendable(row.event_seq)) return false;
+            !this.isKeeperDeliveryActionable(row) || !this.keeperDigestSendable(row.event_seq)) return false;
+        const livenessState = this.keeperLivenessState(current);
+        if (livenessState.liveness !== "alive") {
+          if (livenessState.reason === "unverifiable") {
+            if (deferIfLivenessUnverifiable()) settledInCanSend = true;
+          } else if (failPreWrite("keeper_process_unverified")) {
+            settledInCanSend = true;
+          }
+          return false;
+        }
         return Boolean(this.db.prepare(`UPDATE keeper_deliveries SET delivery_mode = 'codex_queue_held', keeper_hint_sent = 1
           WHERE event_seq = ? AND status = 'dispatching' AND acknowledged_at IS NULL AND attempted_at = ?
             AND EXISTS (SELECT 1 FROM room_keepers WHERE room_id = ? AND inbox_id = ?)`)
@@ -10819,18 +11292,25 @@ export class TalkingStickService {
               return false;
             }
             if (!this.isKeeperDeliveryActionable(row)) {
-              finish({ outcome: "failed", error: "superseded" });
-              settledInCanSend = true;
+              if (failPreWrite("superseded")) settledInCanSend = true;
               return false;
             }
             const current = this.designatedKeeper(row.room_id);
             // The one rule again, just before the bytes go out: a newer startup or a changed room stops it here.
             if (!this.keeperDigestSendable(row.event_seq)) {
-              finish({ outcome: "failed", error: "digest_ineligible" });
-              settledInCanSend = true;
+              if (failPreWrite("digest_ineligible")) settledInCanSend = true;
               return false;
             }
-            if (current?.inbox_id === row.inbox_id && this.sameKeeperIncarnation(current, claimed.inbox)) return true;
+            if (current?.inbox_id === row.inbox_id && this.sameKeeperIncarnation(current, claimed.inbox)) {
+              const livenessState = this.keeperLivenessState(current);
+              if (livenessState.liveness === "alive") return true;
+              if (livenessState.reason === "unverifiable") {
+                if (deferIfLivenessUnverifiable()) settledInCanSend = true;
+              } else if (failPreWrite("keeper_process_unverified")) {
+                settledInCanSend = true;
+              }
+              return false;
+            }
             // Checked before any byte is written: if the same inbox reattached in place,
             // re-arm for the new incarnation instead of stranding or fencing it.
             if (rearmIfReattached(claimed.inbox)) {
@@ -10838,8 +11318,7 @@ export class TalkingStickService {
               shouldRedispatch = true;
               return false;
             }
-            finish({ outcome: "failed", error: "keeper_changed" });
-            settledInCanSend = true;
+            if (failPreWrite("keeper_changed")) settledInCanSend = true;
             return false;
           });
         } catch {
@@ -10871,6 +11350,7 @@ export class TalkingStickService {
     if (shouldRedispatch && retryOnReattach) {
       await this.dispatchKeeperEvent(row, false);
     }
+    return dispatched;
   }
 
   keeperQueueReceipt(input: { agent_id: string; process_metadata: ProcessMetadata }, token: string) {
@@ -10965,8 +11445,8 @@ export class TalkingStickService {
     };
   }
 
-  private async dispatchVisitorReplyDelivery(row: VisitorReplyDeliveryRow, retryOnReattach = true): Promise<void> {
-    if (this.getRoomRow(row.room_id)?.archived_at) return;
+  private async dispatchVisitorReplyDelivery(row: VisitorReplyDeliveryRow, retryOnReattach = true): Promise<boolean> {
+    if (this.getRoomRow(row.room_id)?.archived_at) return false;
     const claimKey = `reply:${row.request_id}:${row.event_seq}`;
     const claimToken = ++this.deliveryClaimSeq;
     let claimAt = "";
@@ -10977,10 +11457,32 @@ export class TalkingStickService {
       const detail = terminal ? null : (safeWakeDetail(result.detail) ?? null);
       const rearmEligible = isDefinitelyUnsentVisitorReplyOutcome(result, detail) ? 1 : 0;
       this.db.prepare(`UPDATE visitor_reply_deliveries
-        SET status = ?, error = ?, error_detail = ?, auto_rearm_eligible = ?, attempted_at = ?
+        SET status = ?, error = ?, error_detail = ?,
+            auto_rearm_eligible = CASE WHEN delivery_mode = 'codex_queue_held' THEN 0 ELSE ? END,
+            attempted_at = ?
         WHERE request_id = ? AND event_seq = ? AND status = 'dispatching' AND acknowledged_at IS NULL AND attempted_at = ?`)
         .run(stored, result.error ?? null, detail, rearmEligible, this.now().toISOString(),
           row.request_id, row.event_seq, claimAt);
+    };
+    const deferIfLivenessUnverifiable = (): boolean => {
+      if (this.activeDeliveryClaims.get(claimKey) !== claimToken) return false;
+      const deferred = this.db.prepare(`UPDATE visitor_reply_deliveries
+        SET status = 'pending', error = 'keeper_liveness_unverified', error_detail = NULL,
+            auto_rearm_eligible = 1, attempted_at = ?
+        WHERE request_id = ? AND event_seq = ? AND status = 'dispatching' AND acknowledged_at IS NULL
+          AND attempted_at = ? AND (delivery_mode IS NULL OR delivery_mode != 'codex_queue_held')`)
+        .run(this.now().toISOString(), row.request_id, row.event_seq, claimAt);
+      return deferred.changes > 0;
+    };
+    const failPreWrite = (error: string): boolean => {
+      if (this.activeDeliveryClaims.get(claimKey) !== claimToken) return false;
+      const rearmEligible = isDefinitelyUnsentVisitorReplyOutcome({ outcome: "failed", error }, null) ? 1 : 0;
+      const updated = this.db.prepare(`UPDATE visitor_reply_deliveries
+        SET status = 'failed', error = ?, error_detail = NULL, auto_rearm_eligible = ?, attempted_at = ?
+        WHERE request_id = ? AND event_seq = ? AND status = 'dispatching' AND acknowledged_at IS NULL
+          AND attempted_at = ? AND (delivery_mode IS NULL OR delivery_mode != 'codex_queue_held')`)
+        .run(error, rearmEligible, this.now().toISOString(), row.request_id, row.event_seq, claimAt);
+      return updated.changes > 0;
     };
     const currentKeeper = () => this.db.prepare<[string, string], KeeperInboxRow>(
       "SELECT * FROM keeper_inboxes WHERE host_id = ? AND harness_session_id = ?"
@@ -11004,12 +11506,14 @@ export class TalkingStickService {
       const rearmed = this.db.prepare(`UPDATE visitor_reply_deliveries
         SET status = 'pending', error = NULL, error_detail = NULL, attempted_at = ?
         WHERE request_id = ? AND event_seq = ? AND status = 'dispatching'
-          AND acknowledged_at IS NULL AND attempted_at = ? AND auto_rearm_eligible = 1`)
+          AND acknowledged_at IS NULL AND attempted_at = ? AND auto_rearm_eligible = 1
+          AND (delivery_mode IS NULL OR delivery_mode != 'codex_queue_held')`)
         .run(this.now().toISOString(), row.request_id, row.event_seq, claimAt);
       if (rearmed.changes > 0) this.wakeRooms.add(row.room_id);
       return rearmed.changes > 0;
     };
     let shouldRedispatch = false;
+    let dispatched = false;
     try {
       const claimed = this.writeTransaction(() => {
         if (this.getRoomRow(row.room_id)?.archived_at) return null;
@@ -11069,9 +11573,16 @@ export class TalkingStickService {
             return null;
           }
         }
-        if (boundKeeper && !this.keeperAlive(boundKeeper)) {
-          finish({ outcome: "failed", error: "keeper_process_unverified" });
-          return null;
+        if (boundKeeper) {
+          const livenessState = this.keeperLivenessState(boundKeeper);
+          if (livenessState.liveness !== "alive") {
+            if (livenessState.reason === "unverifiable") {
+              deferIfLivenessUnverifiable();
+            } else {
+              finish({ outcome: "failed", error: "keeper_process_unverified" });
+            }
+            return null;
+          }
         }
         const formatted = formatNativeEventText({
           token: row.token,
@@ -11093,7 +11604,8 @@ export class TalkingStickService {
           keeper: boundKeeper
         };
       });
-      if (!claimed) return;
+      if (!claimed) return false;
+      dispatched = true;
       const original = claimed.keeper;
       const codexKeeperBatch = claimed.transport === "codex_queue" && original
         ? this.keeperBatch(original, row)
@@ -11122,7 +11634,7 @@ export class TalkingStickService {
           ).get(row.request_id);
           const room = this.getRoomRow(row.room_id);
           if (!room || room.archived_at || this.getMember(row.room_id, row.requester_agent_id) ||
-              !keeper || !this.sameKeeperIncarnation(original, keeper) || keeper.agent_id !== row.requester_agent_id || !this.keeperAlive(keeper) ||
+              !keeper || !this.sameKeeperIncarnation(original, keeper) || keeper.agent_id !== row.requester_agent_id ||
               this.keeperConversationInbox(keeper) !== row.keeper_inbox ||
               !request || request.room_id !== row.room_id || request.requester_agent_id !== row.requester_agent_id ||
               request.return_host_id !== row.host_id || request.return_harness_session_id !== row.harness_session_id ||
@@ -11133,6 +11645,15 @@ export class TalkingStickService {
                 harness_session_id: row.harness_session_id, pid: request.return_pid,
                 process_started_at: request.return_process_started_at
               })) return false;
+          const livenessState = this.keeperLivenessState(keeper);
+          if (livenessState.liveness !== "alive") {
+            if (livenessState.reason === "unverifiable") {
+              if (deferIfLivenessUnverifiable()) settledInCanSend = true;
+            } else if (failPreWrite("keeper_process_unverified")) {
+              settledInCanSend = true;
+            }
+            return false;
+          }
         }
         return Boolean(this.db.prepare(`UPDATE visitor_reply_deliveries
           SET delivery_mode = 'codex_queue_held', keeper_hint_sent = 1
@@ -11148,8 +11669,7 @@ export class TalkingStickService {
             }
             const room = this.getRoomRow(row.room_id);
             if (!room) {
-              finish({ outcome: "failed", error: "superseded" });
-              settledInCanSend = true;
+              if (failPreWrite("superseded")) settledInCanSend = true;
               return false;
             }
             if (room.archived_at) {
@@ -11163,17 +11683,23 @@ export class TalkingStickService {
               return false;
             }
             const current = currentKeeper();
-            if (current && this.sameKeeperIncarnation(original, current) && this.keeperAlive(current) &&
+            if (current && this.sameKeeperIncarnation(original, current) &&
                 this.keeperConversationInbox(current) === row.keeper_inbox) {
-              return true;
+              const livenessState = this.keeperLivenessState(current);
+              if (livenessState.liveness === "alive") return true;
+              if (livenessState.reason === "unverifiable") {
+                if (deferIfLivenessUnverifiable()) settledInCanSend = true;
+              } else if (failPreWrite("keeper_process_unverified")) {
+                settledInCanSend = true;
+              }
+              return false;
             }
             if (rearmIfReattached(original)) {
               settledInCanSend = true;
               shouldRedispatch = true;
               return false;
             }
-            finish({ outcome: "failed", error: "keeper_changed" });
-            settledInCanSend = true;
+            if (failPreWrite("keeper_changed")) settledInCanSend = true;
             return false;
           });
         } catch {
@@ -11206,6 +11732,7 @@ export class TalkingStickService {
     if (shouldRedispatch && retryOnReattach) {
       await this.dispatchVisitorReplyDelivery(row, false);
     }
+    return dispatched;
   }
 
   // The endpoint row holds only its latest attempt. Report it only when it

@@ -11,6 +11,32 @@ import type { KeeperListEntry, RoomKeeperMoveState } from "../types.js";
 // chat.ts feeds keys in and draws the lines.
 
 const UNREACHABLE = "UNREACHABLE";
+const CANNOT_VERIFY = "cannot verify from here";
+const PROCESS_MISMATCH = "process mismatch — needs attention";
+
+function keeperStatusText(keeper: KeeperListEntry): string {
+  if (keeper.reachable) return "live";
+  if (keeper.liveness_status === "unverified") return CANNOT_VERIFY;
+  if (keeper.liveness_status === "process_mismatch") return PROCESS_MISMATCH;
+  return UNREACHABLE;
+}
+
+function deliveryIssuesSummary(keeper: KeeperListEntry): string | null {
+  const issues = keeper.delivery_issues;
+  if (!issues) return null;
+  const parts: string[] = [];
+  const totalFailed = issues.recoverable_failed + issues.manual_failed;
+  if (totalFailed > 0) {
+    const breakdown = [
+      ...(issues.recoverable_failed > 0 ? [`${issues.recoverable_failed} recoverable`] : []),
+      ...(issues.manual_failed > 0 ? [`${issues.manual_failed} manual`] : [])
+    ];
+    parts.push(`${totalFailed} failed${breakdown.length ? ` (${breakdown.join(", ")})` : ""}`);
+  }
+  if (issues.in_flight_unknown > 0) parts.push(`${issues.in_flight_unknown} in-flight`);
+  if (issues.pending > 0) parts.push(`${issues.pending} pending`);
+  return parts.length ? parts.join(", ") : null;
+}
 
 function lastAck(keeper: KeeperListEntry, now: Date): string {
   return keeper.last_acknowledged_at ? `last ack ${formatRelativeTime(keeper.last_acknowledged_at, now)}` : "no ack yet";
@@ -26,29 +52,58 @@ function keeps(keeper: KeeperListEntry): string {
 
 /** The stale-inbox hint, or null when every inbox is reachable. */
 export function keeperListHint(keepers: readonly KeeperListEntry[]): string | null {
-  const stale = keepers.filter((keeper) => !keeper.reachable);
-  if (!stale.length) return null;
-  const server = stale.filter(k => k.transport === "server_codex");
-  if (server.length) {
-    const other = keeperListHint(stale.filter(k => k.transport !== "server_codex"));
-    return [...server.map(k => `Unreachable: ${k.alias}. Check rooms keeper list and resume with rooms keeper restart ${k.alias}.`),
-      ...(other ? [other] : [])].join(" ");
+  const hints: string[] = [];
+  const stale = keepers.filter((keeper) => !keeper.reachable && !keeper.liveness_status);
+  const mismatched = keepers.filter((keeper) => !keeper.reachable && keeper.liveness_status === "process_mismatch");
+  const unverified = keepers.filter((keeper) => !keeper.reachable && keeper.liveness_status === "unverified");
+
+  if (stale.length) {
+    const server = stale.filter(k => k.transport === "server_codex");
+    const nonServer = stale.filter(k => k.transport !== "server_codex");
+    if (server.length) {
+      hints.push(...server.map(k => `Unreachable: ${k.alias}. Check rooms keeper list and resume with rooms keeper restart ${k.alias}.`));
+    }
+    if (nonServer.length) {
+      const aliases = nonServer.map((keeper) => keeper.alias).join(", ");
+      const codex = nonServer.some(keeper => keeper.transport === "codex_queue") ? ` ${codexRecovery("<alias>")}` : "";
+      if (nonServer.some((keeper) => keeper.transport === "claude_inbox")) {
+        hints.push(`Unreachable: ${aliases}.${codex} Resume a claude_inbox session and run rooms keeper register <alias> to reattach in place, or remove a stale inbox with rooms keeper unregister <alias> from the operator shell.`);
+      } else {
+        hints.push(`Unreachable: ${aliases}.${codex} To remove a stale inbox, run rooms keeper unregister <alias> from the operator shell.`);
+      }
+    }
   }
-  const aliases = stale.map((keeper) => keeper.alias).join(", ");
-  const codex = stale.some(keeper => keeper.transport === "codex_queue") ? ` ${codexRecovery("<alias>")}` : "";
-  if (stale.some((keeper) => keeper.transport === "claude_inbox")) {
-    return `Unreachable: ${aliases}.${codex} Resume a claude_inbox session and run rooms keeper register <alias> to reattach in place, or remove a stale inbox with rooms keeper unregister <alias> from the operator shell.`;
+
+  if (mismatched.length) {
+    const aliases = mismatched.map((keeper) => keeper.alias).join(", ");
+    hints.push(`Process mismatch (needs attention): ${aliases}. The recorded PID is live with a different start time; verify the session before re-registering with operator approval or unregistering.`);
   }
-  return `Unreachable: ${aliases}.${codex} To remove a stale inbox, run rooms keeper unregister <alias> from the operator shell.`;
+
+  if (unverified.length) {
+    const aliases = unverified.map((keeper) => keeper.alias).join(", ");
+    hints.push(`Cannot verify from here: ${aliases}. Run rooms keeper list from an unsandboxed shell on that host to check liveness.`);
+  }
+
+  return hints.length ? hints.join(" ") : null;
 }
 
-/** One line per inbox, then one hint when any is unreachable. */
+/** One line per inbox, then one hint when any is unreachable or unverified. */
 export function keeperListLines(keepers: readonly KeeperListEntry[], now = new Date()): string[] {
   if (!keepers.length) return ["No keeper inboxes are registered. From a harness session run rooms keeper register <alias>."];
   const hint = keeperListHint(keepers);
   return [
-    ...keepers.map((keeper) => [keeper.alias, sanitizeChatText(keeper.agent_id), `${sanitizeChatText(keeper.harness)}/${keeper.transport}`,
-      keeper.reachable ? "live" : UNREACHABLE, lastAck(keeper, now), keeps(keeper)].join(" · ")),
+    ...keepers.map((keeper) => {
+      const issues = deliveryIssuesSummary(keeper);
+      return [
+        keeper.alias,
+        sanitizeChatText(keeper.agent_id),
+        `${sanitizeChatText(keeper.harness)}/${keeper.transport}`,
+        keeperStatusText(keeper),
+        lastAck(keeper, now),
+        keeps(keeper),
+        ...(issues ? [issues] : [])
+      ].join(" · ");
+    }),
     ...(hint ? [hint] : [])
   ];
 }
@@ -282,7 +337,7 @@ export function renderKeeperPicker(picker: KeeperPicker, height: number, width: 
     // Text carries every state; color only reinforces it.
     // The state cues keep their place; a long alias gives way to them and is
     // spelled out in full under the selected row.
-    const cues = [...(current ? ["current keeper"] : []), keeper.reachable ? "live" : UNREACHABLE,
+    const cues = [...(current ? ["current keeper"] : []), keeperStatusText(keeper),
       ...(narrow ? [] : [sanitizeChatText(keeper.harness)])];
     const room = Math.max(4, width - 2 - cues.reduce((sum, cue) => sum + cue.length + 3, 0));
     const cut = keeper.alias.length > room;
@@ -299,18 +354,23 @@ export function renderKeeperPicker(picker: KeeperPicker, height: number, width: 
       row = bg + row.replace(/\u001b\[0m/g, `\u001b[0m${bg}`) + "\u001b[0m";
     }
     if (!selected) return [row];
+    const issues = deliveryIssuesSummary(keeper);
     return [row,
       ...(cut ? wrapPlain(keeper.alias, Math.max(1, width - 4)).map((line) => muted(`    ${line}`)) : []),
       // Details wrap when the terminal is narrow; nothing about the selected inbox is cut off.
       ...[
         `${sanitizeChatText(keeper.agent_id)} · ${keeper.transport} · ${lastAck(keeper, now)}`,
         keeps(keeper),
-        ...(!keeper.reachable && keeper.transport === "codex_queue"
+        ...(issues ? [`deliveries: ${issues}`] : []),
+        ...(keeper.liveness_status === "unverified"
+          ? ["cannot verify liveness from this process; check rooms keeper list from an unsandboxed shell"]
+          : keeper.liveness_status === "process_mismatch"
+          ? ["process start time mismatch (needs attention); verify session before re-registering"]
+          : !keeper.reachable && keeper.transport === "codex_queue"
           ? cut
             ? ["Same Codex thread, operator approval", "rooms keeper register <alias>", "Check rooms keeper inbox --json"]
             : [codexRecovery(keeper.alias)]
-          : []),
-        ...(!keeper.reachable && keeper.transport === "server_codex"
+          : !keeper.reachable && keeper.transport === "server_codex"
           ? [`server: check rooms keeper list and resume with rooms keeper restart ${keeper.alias}`]
           : !keeper.reachable && keeper.transport === "claude_inbox"
           ? [`reattach: resume session and run rooms keeper register ${keeper.alias}`]
