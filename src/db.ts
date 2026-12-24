@@ -1490,7 +1490,13 @@ export function withImmediateTransaction<T>(
     db.prepare("COMMIT").run();
     return result;
   } catch (error) {
-    db.prepare("ROLLBACK").run();
+    if (db.inTransaction) {
+      try {
+        db.prepare("ROLLBACK").run();
+      } catch {
+        // Preserve the original SQLite failure if rollback fails or SQLite auto-rolled back.
+      }
+    }
     throw error;
   }
 }

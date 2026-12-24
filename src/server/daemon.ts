@@ -21,6 +21,7 @@ import {
   type IdleRoomEndpointRef
 } from "../room-idle.js";
 import { TurnLog, removeWorkerTurnLog, workerTurnLogPath, type TurnLogEvent } from "./turn-log.js";
+import { isRemovableUnverifiedStartingGenerations } from "./worker-control.js";
 import { TurnObservation } from "./turn-activity.js";
 import type { HeldWorkerDigestEntry, HeldWorkerNotice, RoomBridge } from "./room-bridge.js";
 import { resolveBundledSkillPath } from "../skill-install.js";
@@ -147,6 +148,8 @@ export interface ServerOptions {
   bootDigest?: boolean;
   /** How long that digest may wait for boot starts; BOOT_DIGEST_MAX_WAIT_MS by default. */
   bootDigestMaxWaitMs?: number;
+  /** Optional logger for daemon reconciliation failures. */
+  log?: (line: string) => void;
 }
 
 function hashToken(token: string): string {
@@ -217,6 +220,9 @@ export class Server {
   private readonly reportedState = new Map<string, GenerationState>();
   private reconciled = false;
   private priorWorkers = new Map<string, PriorGenerationHold>();
+  /** Spawned children whose PID write failed; retained in memory so their fence is never downgraded to unknown and persistence is retried. */
+  private readonly unrecordedChildren = new Map<string, { generation: number; child: SpawnedProcess }>();
+  private readonly log: ((line: string) => void) | null;
   private readonly tickWaitMs: number;
   private readonly controlTimeoutMs: number;
   private readonly requestTick: (() => void) | null;
@@ -357,6 +363,7 @@ export class Server {
     this.roomIdleGraceMs = Math.max(1, options.roomIdleGraceMs ?? DEFAULT_ROOM_IDLE_GRACE_MS);
     this.bootDigestPending = options.bootDigest ?? false;
     this.bootDigestMaxWaitMs = Math.max(0, options.bootDigestMaxWaitMs ?? BOOT_DIGEST_MAX_WAIT_MS);
+    this.log = options.log ?? null;
   }
 
   private at(): string {
@@ -458,7 +465,17 @@ export class Server {
     // child write can never block reconciliation or restarts for other workers.
     this.startControlRequests();
     this.scheduleStarts();
-    await Promise.allSettled(this.store.workers().map((worker) => bounded(this.reconcileWorker(worker), this.tickWaitMs)));
+    const workers = this.store.workers();
+    const settled = await Promise.allSettled(workers.map((worker) => bounded(this.reconcileWorker(worker), this.tickWaitMs)));
+    if (this.log) {
+      for (let i = 0; i < settled.length; i++) {
+        const result = settled[i]!;
+        if (result.status === "rejected") {
+          const raw = result.reason instanceof Error ? result.reason.message : String(result.reason);
+          this.log(`reconcile failed (${workers[i]!.worker_id}): ${raw.replace(/[\r\n]+/g, " ")}`);
+        }
+      }
+    }
     if (!this.shuttingDown) this.reapGuards();
     this.ticksSinceStartup++;
     return this.nextStartDelay();
@@ -1779,30 +1796,81 @@ export class Server {
       this.handles.has(worker.worker_id));
   }
 
+  /**
+   * Ensures a spawned child's process identity is either persisted on its generation row
+   * or retained in memory for retry on subsequent ticks. Returns true when the row still
+   * lacks a persisted PID so callers keep the fence as prior_generation_alive (never unknown).
+   */
+  private preserveUnrecordedChild(workerId: string, generation: number, child: SpawnedProcess): boolean {
+    const existing = this.store.generation(workerId, generation);
+    if (!existing || existing.ended_at !== null || existing.pid !== null) {
+      this.unrecordedChildren.delete(workerId);
+      return false;
+    }
+    try {
+      this.store.updateGeneration(workerId, generation, {
+        pid: child.pid,
+        process_started_at: child.processStartedAt,
+        pgid: child.pgid
+      });
+      this.unrecordedChildren.delete(workerId);
+      return false;
+    } catch {
+      this.unrecordedChildren.set(workerId, { generation, child });
+      return true;
+    }
+  }
+
   /** Close unowned generations only after proving their exact process has exited. */
   private refreshPriorGenerations(reason: "gone_at_startup" | "prior_generation_gone"): void {
     const holds = new Map<string, PriorGenerationHold>();
+    const seenOpen = new Set<string>();
+    const pidlessOpenWorkers = new Set<string>();
     for (const row of this.store.liveGenerations()) {
+      seenOpen.add(`${row.worker_id}:${row.generation}`);
       if (this.starting.has(row.worker_id) || this.pendingStarts.has(row.worker_id) ||
           this.handles.get(row.worker_id)?.generation === row.generation ||
           this.startRetries.get(row.worker_id)?.generation === row.generation) continue;
+      const unrecorded = this.unrecordedChildren.get(row.worker_id);
+      const trackedChild = unrecorded && unrecorded.generation === row.generation ? unrecorded.child : null;
+      if (row.pid !== null && trackedChild !== null) {
+        this.unrecordedChildren.delete(row.worker_id);
+      }
       // A generation left in `retrying` with pid === null already proved its prior
       // child was gone before sleeping; close it cleanly instead of holding unknown.
-      const liveness = row.state === "retrying" && row.pid === null
-        ? "gone"
-        : row.pid === null || !row.process_started_at?.trim()
-          ? "unknown" : this.processLiveness(row.pid, row.process_started_at);
+      const liveness = trackedChild !== null
+        ? this.processLiveness(trackedChild.pid, trackedChild.processStartedAt)
+        : row.state === "retrying" && row.pid === null
+          ? "gone"
+          : row.pid === null || !row.process_started_at?.trim()
+            ? "unknown" : this.processLiveness(row.pid, row.process_started_at);
       if (liveness !== "gone") {
+        let stillUnrecorded = false;
+        if (trackedChild !== null && row.pid === null) {
+          stillUnrecorded = this.preserveUnrecordedChild(row.worker_id, row.generation, trackedChild);
+        }
+        if (row.pid === null && (trackedChild === null || stillUnrecorded)) {
+          pidlessOpenWorkers.add(row.worker_id);
+        }
+        const hold: PriorGenerationHold = (stillUnrecorded || liveness === "alive")
+          ? "prior_generation_alive"
+          : "prior_generation_unknown";
         if (holds.get(row.worker_id) !== "prior_generation_alive") {
-          holds.set(row.worker_id, liveness === "alive" ? "prior_generation_alive" : "prior_generation_unknown");
+          holds.set(row.worker_id, hold);
         }
         continue;
       }
       this.store.endGeneration(row.worker_id, row.generation, this.at(), { reason });
+      if (trackedChild !== null) this.unrecordedChildren.delete(row.worker_id);
       if (row.delivery_token_hash) {
         for (const sock of this.allSocketPaths()) {
           this.forgetRoomGeneration(`${sock}#${row.worker_id}@${row.generation}`, row.delivery_token_hash, row.worker_id);
         }
+      }
+    }
+    for (const [workerId, entry] of this.unrecordedChildren) {
+      if (!seenOpen.has(`${workerId}:${entry.generation}`)) {
+        this.unrecordedChildren.delete(workerId);
       }
     }
     this.priorWorkers = holds;
@@ -1812,6 +1880,10 @@ export class Server {
         const priorHold = previous === "prior_generation_alive" || previous === "prior_generation_unknown";
         const hold = holds.get(worker.worker_id);
         if (hold && (!previous || priorHold) && previous !== hold) {
+          if (previous === "prior_generation_alive" && hold === "prior_generation_unknown" && pidlessOpenWorkers.has(worker.worker_id)) {
+            this.priorWorkers.set(worker.worker_id, "prior_generation_alive");
+            continue;
+          }
           this.store.hold(worker.worker_id, hold, this.at());
         } else if (!hold && priorHold) {
           this.store.releaseHold(worker.worker_id, previous, this.at());
@@ -1971,7 +2043,8 @@ export class Server {
   private retireStoppedKeeper(workerId: string): void {
     const worker = this.store.worker(workerId);
     if (!worker || worker.desired !== "stopped" || this.handles.has(workerId) || this.starting.has(workerId) ||
-        this.pendingStarts.has(workerId) || this.stopping.has(workerId)) return;
+        this.pendingStarts.has(workerId) || this.stopping.has(workerId) ||
+        this.unrecordedChildren.has(workerId)) return;
     const keeper = this.keeperOf(workerId);
     if (!keeper) return;
     let retired = false;
@@ -1980,12 +2053,17 @@ export class Server {
       // start or restart accepted meanwhile is either seen here or finds the record already gone.
       retired = this.store.transaction(() => {
         const current = this.store.worker(workerId);
+        const liveForWorker = this.store.liveGenerations().filter(row => row.worker_id === workerId);
         if (!current || current.desired !== "stopped" || current.desired_version !== worker.desired_version ||
-            this.store.liveGenerations().some(row => row.worker_id === workerId)) return false;
+            !isRemovableUnverifiedStartingGenerations(current, liveForWorker, true)) return false;
         const processes = this.store.generationProcesses(workerId);
         if (processes.length) this.bridge?.unregisterKeeper?.({ alias: keeper.alias, processes });
         this.store.removeWorker(workerId);
-        this.store.audit(this.at(), "server", "keeper_retired", null, { worker_id: workerId, alias: keeper.alias });
+        this.store.audit(this.at(), "server", "keeper_retired", null, {
+          worker_id: workerId,
+          alias: keeper.alias,
+          ...(liveForWorker.length ? { unverified_starting_generations: liveForWorker.map(row => row.generation) } : {})
+        });
         return true;
       });
     } catch (error) {
@@ -2011,6 +2089,11 @@ export class Server {
     }
     if (worker.desired !== "running") {
       this.cancelPendingRetry(worker.worker_id, "stopped");
+      const pendingStart = this.pendingStarts.get(worker.worker_id);
+      if (pendingStart) {
+        if (!pendingStart.controller.signal.aborted) pendingStart.controller.abort();
+        await pendingStart.done.catch(() => {});
+      }
       if (handle && !this.stopping.has(worker.worker_id)) {
         this.noteOperatorDeparture(worker, handle);
         await this.stopHandle(worker.worker_id, handle);
@@ -2118,7 +2201,8 @@ export class Server {
     // The tick's snapshot can be stale: another worker's reconcile may have held or stopped this one.
     const current = this.store.worker(worker.worker_id);
     if (!current || current.desired !== "running" || current.hold_reason || this.starting.has(worker.worker_id) ||
-        this.stopping.has(worker.worker_id) || this.priorWorkers.has(worker.worker_id)) {
+        this.stopping.has(worker.worker_id) || this.priorWorkers.has(worker.worker_id) ||
+        this.unrecordedChildren.has(worker.worker_id)) {
       if (!current || current.desired !== "running" || current.hold_reason) {
         this.cancelPendingRetry(worker.worker_id, current?.hold_reason ?? "stopped");
       }
@@ -2272,12 +2356,19 @@ export class Server {
     let generation: number;
     let resume: string | undefined;
     let supervised: { token: string; address: string } | null;
+    let pendingModelChange: ReturnType<typeof parseWorkerModelChange>;
     if (reuseGeneration && pendingRetry) {
       generation = pendingRetry.generation;
       resume = pendingRetry.resume;
       supervised = pendingRetry.supervised;
-      this.store.updateGeneration(worker.worker_id, generation, {
-        state: "starting", pid: null, process_started_at: null, pgid: null
+      pendingModelChange = this.store.transaction(() => {
+        this.store.updateGeneration(worker.worker_id, generation, {
+          state: "starting", pid: null, process_started_at: null, pgid: null
+        });
+        const claimedStartupModel = this.claimModel(worker.worker_id, generation, "startup", null);
+        // A new generation must publish its own catalog, including on discovery failure.
+        this.store.db.prepare("UPDATE workers SET model_catalog_json = NULL WHERE worker_id = ?").run(worker.worker_id);
+        return claimedStartupModel ?? parseWorkerModelChange(this.store.worker(worker.worker_id)?.model_change_json);
       });
     } else {
       // The configured session seeds only the first start. After that the latest
@@ -2293,25 +2384,28 @@ export class Server {
       }
       // The intent is durable before the spawn, and the child the moment it
       // exists, so a crash at any point leaves evidence and never a duplicate.
-      // The intent carries the session it means to resume, so a failed attempt
-      // never loses the conversation for the next one.
+      // Keep the generation row, startup model claim, and catalog clear in one
+      // transaction so a SQLite failure (e.g. disk full) rolls back the intent
+      // instead of stranding a pid-less starting generation before spawn.
       generation = this.store.nextGenerationNumber(worker.worker_id);
       // Only a worker that can take a prompt gets a server endpoint.
       // A keeper is not a room worker: it registers its own harness inbox instead.
       supervised = this.bridge && this.socketPath && adapter.capabilities().prompt && !spec.keeper
         ? { token: randomBytes(24).toString("base64url"), address: `${this.socketPath}#${worker.worker_id}@${generation}` }
         : null;
-      this.store.recordGeneration({ worker_id: worker.worker_id, generation, pid: null, process_started_at: null,
-        pgid: null, session_id: resume ?? null, state: "starting", started_at: this.at(),
-        delivery_token_hash: supervised ? hashToken(supervised.token) : null });
+      pendingModelChange = this.store.transaction(() => {
+        this.store.recordGeneration({ worker_id: worker.worker_id, generation, pid: null, process_started_at: null,
+          pgid: null, session_id: resume ?? null, state: "starting", started_at: this.at(),
+          delivery_token_hash: supervised ? hashToken(supervised.token) : null });
+        const claimedStartupModel = this.claimModel(worker.worker_id, generation, "startup", null);
+        // A new generation must publish its own catalog, including on discovery failure.
+        this.store.db.prepare("UPDATE workers SET model_catalog_json = NULL WHERE worker_id = ?").run(worker.worker_id);
+        return claimedStartupModel ?? parseWorkerModelChange(this.store.worker(worker.worker_id)?.model_change_json);
+      });
     }
     this.starting.add(worker.worker_id);
     let spawned: SpawnedProcess | null = null;
     let handle: WorkerHandle;
-    const claimedStartupModel = this.claimModel(worker.worker_id, generation, "startup", null);
-    // A new generation must publish its own catalog, including on discovery failure.
-    this.store.db.prepare("UPDATE workers SET model_catalog_json = NULL WHERE worker_id = ?").run(worker.worker_id);
-    const pendingModelChange = claimedStartupModel ?? parseWorkerModelChange(this.store.worker(worker.worker_id)?.model_change_json);
     const isStartupModelChange = Boolean(
       pendingModelChange &&
       pendingModelChange.status === "applying" &&
@@ -2328,30 +2422,50 @@ export class Server {
       ? (pendingModelChange!.expected_resolved_model ?? pendingModelChange!.target_model ?? null)
       : undefined;
     try {
-      handle = await adapter.start({ ...spec, ...(resume ? { resume_session_id: resume } : { resume_session_id: undefined }),
-        ...(modelOverride ? { model_override: modelOverride } : {}),
-        ...(modelOverrideReset ? { model_override_reset: true } : {}),
-        ...(expectedResolvedModel !== undefined ? { expected_resolved_model: expectedResolvedModel } : {}),
-        ...(this.stateDir ? { state_dir: this.stateDir } : {}),
-        ...(supervised || this.dataDir ? { server_env: {
-          ...(this.dataDir ? { TALKING_STICK_DATA_DIR: this.dataDir } : {}),
-          // A keeper runs rooms commands on its own, so it needs a relocated server state root too.
-          ...(spec.keeper && process.env.TT_SERVER_STATE_DIR ? { TT_SERVER_STATE_DIR: process.env.TT_SERVER_STATE_DIR } : {}),
-          ...(supervised ? { TT_SERVER_ENDPOINT: supervised.address, TT_SERVER_TOKEN: supervised.token } : {}) } } : {}) },
-        generation, (child) => {
-          spawned = child;
-          this.store.updateGeneration(worker.worker_id, generation,
-            { pid: child.pid, process_started_at: child.processStartedAt, pgid: child.pgid });
-        }, signal);
+      try {
+        handle = await adapter.start({ ...spec, ...(resume ? { resume_session_id: resume } : { resume_session_id: undefined }),
+          ...(modelOverride ? { model_override: modelOverride } : {}),
+          ...(modelOverrideReset ? { model_override_reset: true } : {}),
+          ...(expectedResolvedModel !== undefined ? { expected_resolved_model: expectedResolvedModel } : {}),
+          ...(this.stateDir ? { state_dir: this.stateDir } : {}),
+          ...(supervised || this.dataDir ? { server_env: {
+            ...(this.dataDir ? { TALKING_STICK_DATA_DIR: this.dataDir } : {}),
+            // A keeper runs rooms commands on its own, so it needs a relocated server state root too.
+            ...(spec.keeper && process.env.TT_SERVER_STATE_DIR ? { TT_SERVER_STATE_DIR: process.env.TT_SERVER_STATE_DIR } : {}),
+            ...(supervised ? { TT_SERVER_ENDPOINT: supervised.address, TT_SERVER_TOKEN: supervised.token } : {}) } } : {}) },
+          generation, (child) => {
+            spawned = child;
+            this.store.updateGeneration(worker.worker_id, generation,
+              { pid: child.pid, process_started_at: child.processStartedAt, pgid: child.pgid });
+          }, signal);
+      } finally {
+        this.starting.delete(worker.worker_id);
+      }
     } catch (error) {
-      this.starting.delete(worker.worker_id);
-      const childStillPresent = (): boolean => {
-        if (spawned === null) return false;
-        const deadChild: SpawnedProcess = spawned;
-        return this.processLiveness(deadChild.pid, deadChild.processStartedAt) !== "gone";
-      };
+      const deadChild = spawned as SpawnedProcess | null;
+      const childLiveness = deadChild !== null ? this.processLiveness(deadChild.pid, deadChild.processStartedAt) : "gone";
+      const keepChildFence = childLiveness !== "gone";
+      const pidUnrecorded = keepChildFence && deadChild !== null
+        ? this.preserveUnrecordedChild(worker.worker_id, generation, deadChild)
+        : false;
+      const childHold: PriorGenerationHold = (pidUnrecorded || childLiveness === "alive")
+        ? "prior_generation_alive"
+        : "prior_generation_unknown";
+      if (keepChildFence) {
+        this.priorWorkers.set(worker.worker_id, childHold);
+      }
       if (this.shuttingDown || signal.aborted) {
-        if (childStillPresent()) return;
+        if (keepChildFence) {
+          try {
+            const current = this.store.worker(worker.worker_id);
+            if (current && (!current.hold_reason || current.hold_reason === "prior_generation_unknown")) {
+              this.store.hold(worker.worker_id, childHold, this.at());
+            }
+          } catch {
+            // Retried by refreshPriorGenerations while unrecordedChildren/priorWorkers stay armed.
+          }
+          return;
+        }
         this.store.endGeneration(worker.worker_id, generation, this.at(), { reason: "stopped", during: "start" });
         return;
       }
@@ -2362,18 +2476,12 @@ export class Server {
       // same generation after confirming any spawned child is definitively gone.
       if (error instanceof TransientStartError) {
         const rpc = sanitizeRpcFailure(error.rpc);
-        if (spawned !== null) {
-          const deadChild: SpawnedProcess = spawned;
-          const liveness = this.processLiveness(deadChild.pid, deadChild.processStartedAt);
-          if (liveness !== "gone") {
-            const hold: PriorGenerationHold = liveness === "alive" ? "prior_generation_alive" : "prior_generation_unknown";
-            this.priorWorkers.set(worker.worker_id, hold);
-            this.store.hold(worker.worker_id, hold, this.at());
-            this.store.audit(this.at(), "server", "start_retry_blocked", worker.worker_id, {
-              generation, pid: deadChild.pid, liveness, kind: error.kind, ...(rpc ? { rpc } : {})
-            });
-            return;
-          }
+        if (keepChildFence && deadChild !== null) {
+          this.store.hold(worker.worker_id, childHold, this.at());
+          this.store.audit(this.at(), "server", "start_retry_blocked", worker.worker_id, {
+            generation, pid: deadChild.pid, liveness: childLiveness, kind: error.kind, ...(rpc ? { rpc } : {})
+          });
+          return;
         }
         const liveWorker = this.store.worker(worker.worker_id);
         if (!isCurrentControl(liveWorker)) {
@@ -2411,7 +2519,6 @@ export class Server {
       }
       // Definite failure: preserve the live/unverified-child fence if a spawned child
       // was not confirmed gone, and never overwrite worker state for a newer control version.
-      const keepChildFence = childStillPresent();
       // Not on a subscription login: held for the operator, never retried as a crash.
       if (error instanceof AuthModeError) {
         this.store.transaction(() => {
@@ -2457,6 +2564,21 @@ export class Server {
         });
         return;
       }
+      if (keepChildFence && pidUnrecorded) {
+        try {
+          this.store.transaction(() => {
+            const current = this.store.worker(worker.worker_id);
+            if (current && (!current.hold_reason || current.hold_reason === "prior_generation_unknown")) {
+              this.store.hold(worker.worker_id, childHold, this.at());
+            }
+            this.failApplyingModelChange(worker.worker_id, error instanceof Error ? error.message : String(error));
+          });
+        } catch {
+          // Database is still unable to write; unrecordedChildren and priorWorkers keep the fence
+          // armed in memory while refreshPriorGenerations retries persistence on subsequent ticks.
+        }
+        return;
+      }
       this.store.transaction(() => {
         if (!keepChildFence) this.store.endGeneration(worker.worker_id, generation, this.at(), { reason: "start_failed", error: String(error) });
         if (isCurrentControl(this.store.worker(worker.worker_id))) {
@@ -2467,7 +2589,6 @@ export class Server {
       });
       return;
     }
-    this.starting.delete(worker.worker_id);
     const superseded = this.store.transaction(() => {
       this.store.updateGeneration(worker.worker_id, generation, { pid: handle.pid, process_started_at: handle.processStartedAt,
         pgid: handle.pgid, session_id: handle.sessionId() ?? resume ?? null, state: resume ? "starting" : "idle" });
