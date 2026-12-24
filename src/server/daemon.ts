@@ -21,6 +21,7 @@ import {
   type IdleRoomEndpointRef
 } from "../room-idle.js";
 import { TurnLog, removeWorkerTurnLog, workerTurnLogPath, type TurnLogEvent } from "./turn-log.js";
+import { isRemovableUnverifiedStartingGenerations } from "./worker-control.js";
 import { TurnObservation } from "./turn-activity.js";
 import type { HeldWorkerDigestEntry, HeldWorkerNotice, RoomBridge } from "./room-bridge.js";
 import { resolveBundledSkillPath } from "../skill-install.js";
@@ -1980,12 +1981,17 @@ export class Server {
       // start or restart accepted meanwhile is either seen here or finds the record already gone.
       retired = this.store.transaction(() => {
         const current = this.store.worker(workerId);
+        const liveForWorker = this.store.liveGenerations().filter(row => row.worker_id === workerId);
         if (!current || current.desired !== "stopped" || current.desired_version !== worker.desired_version ||
-            this.store.liveGenerations().some(row => row.worker_id === workerId)) return false;
+            !isRemovableUnverifiedStartingGenerations(current, liveForWorker, true)) return false;
         const processes = this.store.generationProcesses(workerId);
         if (processes.length) this.bridge?.unregisterKeeper?.({ alias: keeper.alias, processes });
         this.store.removeWorker(workerId);
-        this.store.audit(this.at(), "server", "keeper_retired", null, { worker_id: workerId, alias: keeper.alias });
+        this.store.audit(this.at(), "server", "keeper_retired", null, {
+          worker_id: workerId,
+          alias: keeper.alias,
+          ...(liveForWorker.length ? { unverified_starting_generations: liveForWorker.map(row => row.generation) } : {})
+        });
         return true;
       });
     } catch (error) {
@@ -2011,6 +2017,11 @@ export class Server {
     }
     if (worker.desired !== "running") {
       this.cancelPendingRetry(worker.worker_id, "stopped");
+      const pendingStart = this.pendingStarts.get(worker.worker_id);
+      if (pendingStart) {
+        if (!pendingStart.controller.signal.aborted) pendingStart.controller.abort();
+        await pendingStart.done.catch(() => {});
+      }
       if (handle && !this.stopping.has(worker.worker_id)) {
         this.noteOperatorDeparture(worker, handle);
         await this.stopHandle(worker.worker_id, handle);
@@ -2272,12 +2283,19 @@ export class Server {
     let generation: number;
     let resume: string | undefined;
     let supervised: { token: string; address: string } | null;
+    let pendingModelChange: ReturnType<typeof parseWorkerModelChange>;
     if (reuseGeneration && pendingRetry) {
       generation = pendingRetry.generation;
       resume = pendingRetry.resume;
       supervised = pendingRetry.supervised;
-      this.store.updateGeneration(worker.worker_id, generation, {
-        state: "starting", pid: null, process_started_at: null, pgid: null
+      pendingModelChange = this.store.transaction(() => {
+        this.store.updateGeneration(worker.worker_id, generation, {
+          state: "starting", pid: null, process_started_at: null, pgid: null
+        });
+        const claimedStartupModel = this.claimModel(worker.worker_id, generation, "startup", null);
+        // A new generation must publish its own catalog, including on discovery failure.
+        this.store.db.prepare("UPDATE workers SET model_catalog_json = NULL WHERE worker_id = ?").run(worker.worker_id);
+        return claimedStartupModel ?? parseWorkerModelChange(this.store.worker(worker.worker_id)?.model_change_json);
       });
     } else {
       // The configured session seeds only the first start. After that the latest
@@ -2293,25 +2311,28 @@ export class Server {
       }
       // The intent is durable before the spawn, and the child the moment it
       // exists, so a crash at any point leaves evidence and never a duplicate.
-      // The intent carries the session it means to resume, so a failed attempt
-      // never loses the conversation for the next one.
+      // Keep the generation row, startup model claim, and catalog clear in one
+      // transaction so a SQLite failure (e.g. disk full) rolls back the intent
+      // instead of stranding a pid-less starting generation before spawn.
       generation = this.store.nextGenerationNumber(worker.worker_id);
       // Only a worker that can take a prompt gets a server endpoint.
       // A keeper is not a room worker: it registers its own harness inbox instead.
       supervised = this.bridge && this.socketPath && adapter.capabilities().prompt && !spec.keeper
         ? { token: randomBytes(24).toString("base64url"), address: `${this.socketPath}#${worker.worker_id}@${generation}` }
         : null;
-      this.store.recordGeneration({ worker_id: worker.worker_id, generation, pid: null, process_started_at: null,
-        pgid: null, session_id: resume ?? null, state: "starting", started_at: this.at(),
-        delivery_token_hash: supervised ? hashToken(supervised.token) : null });
+      pendingModelChange = this.store.transaction(() => {
+        this.store.recordGeneration({ worker_id: worker.worker_id, generation, pid: null, process_started_at: null,
+          pgid: null, session_id: resume ?? null, state: "starting", started_at: this.at(),
+          delivery_token_hash: supervised ? hashToken(supervised.token) : null });
+        const claimedStartupModel = this.claimModel(worker.worker_id, generation, "startup", null);
+        // A new generation must publish its own catalog, including on discovery failure.
+        this.store.db.prepare("UPDATE workers SET model_catalog_json = NULL WHERE worker_id = ?").run(worker.worker_id);
+        return claimedStartupModel ?? parseWorkerModelChange(this.store.worker(worker.worker_id)?.model_change_json);
+      });
     }
     this.starting.add(worker.worker_id);
     let spawned: SpawnedProcess | null = null;
     let handle: WorkerHandle;
-    const claimedStartupModel = this.claimModel(worker.worker_id, generation, "startup", null);
-    // A new generation must publish its own catalog, including on discovery failure.
-    this.store.db.prepare("UPDATE workers SET model_catalog_json = NULL WHERE worker_id = ?").run(worker.worker_id);
-    const pendingModelChange = claimedStartupModel ?? parseWorkerModelChange(this.store.worker(worker.worker_id)?.model_change_json);
     const isStartupModelChange = Boolean(
       pendingModelChange &&
       pendingModelChange.status === "applying" &&
@@ -2328,23 +2349,26 @@ export class Server {
       ? (pendingModelChange!.expected_resolved_model ?? pendingModelChange!.target_model ?? null)
       : undefined;
     try {
-      handle = await adapter.start({ ...spec, ...(resume ? { resume_session_id: resume } : { resume_session_id: undefined }),
-        ...(modelOverride ? { model_override: modelOverride } : {}),
-        ...(modelOverrideReset ? { model_override_reset: true } : {}),
-        ...(expectedResolvedModel !== undefined ? { expected_resolved_model: expectedResolvedModel } : {}),
-        ...(this.stateDir ? { state_dir: this.stateDir } : {}),
-        ...(supervised || this.dataDir ? { server_env: {
-          ...(this.dataDir ? { TALKING_STICK_DATA_DIR: this.dataDir } : {}),
-          // A keeper runs rooms commands on its own, so it needs a relocated server state root too.
-          ...(spec.keeper && process.env.TT_SERVER_STATE_DIR ? { TT_SERVER_STATE_DIR: process.env.TT_SERVER_STATE_DIR } : {}),
-          ...(supervised ? { TT_SERVER_ENDPOINT: supervised.address, TT_SERVER_TOKEN: supervised.token } : {}) } } : {}) },
-        generation, (child) => {
-          spawned = child;
-          this.store.updateGeneration(worker.worker_id, generation,
-            { pid: child.pid, process_started_at: child.processStartedAt, pgid: child.pgid });
-        }, signal);
+      try {
+        handle = await adapter.start({ ...spec, ...(resume ? { resume_session_id: resume } : { resume_session_id: undefined }),
+          ...(modelOverride ? { model_override: modelOverride } : {}),
+          ...(modelOverrideReset ? { model_override_reset: true } : {}),
+          ...(expectedResolvedModel !== undefined ? { expected_resolved_model: expectedResolvedModel } : {}),
+          ...(this.stateDir ? { state_dir: this.stateDir } : {}),
+          ...(supervised || this.dataDir ? { server_env: {
+            ...(this.dataDir ? { TALKING_STICK_DATA_DIR: this.dataDir } : {}),
+            // A keeper runs rooms commands on its own, so it needs a relocated server state root too.
+            ...(spec.keeper && process.env.TT_SERVER_STATE_DIR ? { TT_SERVER_STATE_DIR: process.env.TT_SERVER_STATE_DIR } : {}),
+            ...(supervised ? { TT_SERVER_ENDPOINT: supervised.address, TT_SERVER_TOKEN: supervised.token } : {}) } } : {}) },
+          generation, (child) => {
+            spawned = child;
+            this.store.updateGeneration(worker.worker_id, generation,
+              { pid: child.pid, process_started_at: child.processStartedAt, pgid: child.pgid });
+          }, signal);
+      } finally {
+        this.starting.delete(worker.worker_id);
+      }
     } catch (error) {
-      this.starting.delete(worker.worker_id);
       const childStillPresent = (): boolean => {
         if (spawned === null) return false;
         const deadChild: SpawnedProcess = spawned;
@@ -2467,7 +2491,6 @@ export class Server {
       });
       return;
     }
-    this.starting.delete(worker.worker_id);
     const superseded = this.store.transaction(() => {
       this.store.updateGeneration(worker.worker_id, generation, { pid: handle.pid, process_started_at: handle.processStartedAt,
         pgid: handle.pgid, session_id: handle.sessionId() ?? resume ?? null, state: resume ? "starting" : "idle" });

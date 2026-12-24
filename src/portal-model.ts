@@ -97,7 +97,13 @@ function workerManagementMenu(roomId: string, worker: ServerWorkerStatus,
     return [menuItem("worker.stop", { worker_id: worker.worker_id, room_id: roomId, desired_version: worker.desired_version },
       "Stop", null, `Stop ${worker.worker_id}`)];
   }
-  const reason = worker.generation?.ended_at === null ? "Still stopping" : null;
+  const unverifiedPriorStart = Boolean(
+    worker.hold_reason === "prior_generation_unknown" &&
+    worker.generation?.ended_at === null &&
+    worker.generation.state === "starting" &&
+    worker.generation.pid === null
+  );
+  const reason = worker.generation?.ended_at === null && !unverifiedPriorStart ? "Still stopping" : null;
   // The request names this record and its last run, so it cannot start a worker added later under the same id.
   const exact = { worker_id: worker.worker_id, room_id: roomId, desired_version: worker.desired_version,
     record: workerStartFingerprint(worker, worker.generation) };

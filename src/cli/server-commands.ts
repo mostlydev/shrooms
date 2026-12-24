@@ -1392,7 +1392,14 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
     }
     if (action === "remove") {
       const workerId = workerArg(parsed);
-      removeStoppedWorker(store, workerStateDirectory(root), workerId, actor, now());
+      const owner = readServerOwnerLock(serverPaths(root.dir).lock);
+      const liveness = options.liveness ?? systemProcessLiveness();
+      const daemonRunning = owner === "missing"
+        ? false
+        : owner === "unknown"
+          ? true
+          : liveness(owner.pid, owner.process_started_at) !== "gone";
+      removeStoppedWorker(store, workerStateDirectory(root), workerId, actor, now(), undefined, { daemonRunning });
       printResult(parsed, { status: "removed", worker: workerId }, () => `Removed ${workerId}.`);
       return;
     }
