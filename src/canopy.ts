@@ -422,6 +422,7 @@ export class CanopyMailbox {
             .prepare("UPDATE canopy_mail SET state='received' WHERE seq=? AND inbox=? AND state='staged'")
             .run(seq, this.inbox).changes;
       });
+      return !cancelled;
     };
 
     const accept = async (mail: Mail, alreadyReceived: boolean) => {
@@ -543,8 +544,11 @@ export class CanopyMailbox {
         return seq;
       });
       if (staged !== null) {
-        await confirm(mail.id, staged, alreadyReceived);
-        if (priorRow?.state === "sent") {
+        // A pending page can predate completion by a concurrent sync.
+        // Confirm the current server state before inferring a rollback.
+        const sent = priorRow?.state === "sent";
+        const received = await confirm(mail.id, staged, alreadyReceived && !sent);
+        if (sent && received) {
           // Never re-run the work or submit a second answer automatically.
           result.failed += this.atomic(
             () =>

@@ -362,3 +362,26 @@ test("new local reply interrupts only the read and upload retries retain one key
   expect(keys[0]).toEqual(keys[1]);
   expect(box.replyFile(1, JSON.stringify(file)).state).toBe("sent");
 });
+
+test("a pending page that predates a concurrent completion cannot announce a false restore", async () => {
+  const { bridge, config, box, remote, hints } = fixture();
+  await bridge.sync(config, remote);
+  let rechecked = false;
+  const stats = await bridge.sync(config, async (op, input) => {
+    if (op === "pending") {
+      box.reply(1, "completed concurrently");
+      expect((await bridge.sync(config, remote)).sent).toBe(1);
+      return { items: [mail] };
+    }
+    if (op === "receive") {
+      rechecked = true;
+      return { id: String(input.id), state: "completed" };
+    }
+    return remote(op, input);
+  });
+  expect(rechecked).toBe(true);
+  expect(stats.failed).toBe(0);
+  expect(box.failures()).toEqual([]);
+  expect(box.reply(1, "completed concurrently").state).toBe("sent");
+  expect(hints).toHaveLength(1);
+});
