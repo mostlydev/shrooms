@@ -1109,7 +1109,7 @@ describe("keeper outage recovery and liveness handling", () => {
         svc.db.prepare(`UPDATE keeper_deliveries
           SET status = 'dispatching', delivery_mode = 'codex_queue_held', attempted_at = ?
           WHERE event_seq = ? AND status = 'pending'`).run(clock().toISOString(), postHeldSeq);
-        throw Object.assign(new Error("database or disk is full"), { code: "SQLITE_FULL" });
+        throw Object.assign(new Error("database or disk is full; Authorization: Bearer hunter2"), { code: "SQLITE_FULL" });
       }
       return origDispatchNotice(row, retryOnReattach);
     };
@@ -1153,6 +1153,7 @@ describe("keeper outage recovery and liveness handling", () => {
     expect(failureLog).toContain("<redacted>");
     expect(failureLog).not.toContain("/private/secret/rooms.sqlite");
     expect(failureLog).not.toContain("abc123");
+    expect(failureLog).not.toContain("hunter2");
     expect(failureLog).not.toContain("0123456789abcdef0123456789abcdef");
     expect(failureLog).not.toMatch(/[\r\n]/);
 
