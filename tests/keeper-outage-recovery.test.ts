@@ -1033,4 +1033,163 @@ describe("keeper outage recovery and liveness handling", () => {
     expect(logs.filter((l) => l.includes("keeper process mismatch needs attention: desk"))).toHaveLength(1);
     expect(logs.filter((l) => l.includes("keeper process mismatch cleared"))).toHaveLength(1);
   });
+
+  test("sweep reports sanitized rejected dispatches in the daemon while preserving sibling successes, retryability, and codex_queue_held ambiguity guards", async () => {
+    const dir = makeTempDir();
+    const dataDir = path.join(dir, "data");
+    const roomDir = path.join(dir, "room");
+    fs.mkdirSync(roomDir);
+
+    let nowMs = Date.now() - 60_000;
+    const clock = () => new Date(nowMs);
+    const procs = new Map<number, ProcessInspection | null | undefined>([
+      [4901, { pid: 4901, ppid: 1, startTime: START_1, command: "codex" }]
+    ]);
+    const delivered: string[] = [];
+    const svc = new TalkingStickService({
+      dataDir,
+      hostId: HOST,
+      now: clock,
+      processInspector: makeInspector(procs),
+      nativeWakeTransport: {
+        deliver(req) {
+          if (req.can_send && !req.can_send()) return { outcome: "failed", error: "native_wake_unavailable", local: true };
+          if (req.on_queue && !req.on_queue()) return { outcome: "failed", error: "native_wake_unavailable", local: true };
+          delivered.push(req.text);
+          return { outcome: "queued" };
+        }
+      }
+    });
+    cleanup.push(() => svc.close());
+
+    const roomId = svc.joinPath({ agent_id: MEMBER, context_path: roomDir }).room_id;
+    const ep = endpointFor(THREAD_A, 4901, START_1);
+    svc.registerKeeper({ alias: "desk", agent_id: KEEPER_A, endpoint: ep });
+    svc.setRoomKeeper({ room_id: roomId, agent_id: OPERATOR, alias: "desk" });
+
+    const ask = await svc.askRoom({
+      ...callerFor(KEEPER_A, THREAD_A, 4901, START_1),
+      room_id: roomId,
+      to: [MEMBER],
+      body: "Mixed sweep check",
+      return_address: ep
+    });
+
+    // Park 3 notices + 1 reply while liveness is unverifiable.
+    procs.set(4901, undefined);
+    svc.addBlocker({ room_id: roomId, agent_id: MEMBER, body: "Pre-claim rejected blocker" });
+    const preClaimSeq = svc.db.prepare<[], { seq: number }>("SELECT MAX(event_seq) AS seq FROM keeper_deliveries").get()!.seq;
+    svc.addBlocker({ room_id: roomId, agent_id: MEMBER, body: "Sibling ok blocker" });
+    const okSeq = svc.db.prepare<[], { seq: number }>("SELECT MAX(event_seq) AS seq FROM keeper_deliveries").get()!.seq;
+    svc.addBlocker({ room_id: roomId, agent_id: MEMBER, body: "Post-held rejected blocker" });
+    const postHeldSeq = svc.db.prepare<[], { seq: number }>("SELECT MAX(event_seq) AS seq FROM keeper_deliveries").get()!.seq;
+    await svc.flushWakes();
+    await svc.replyToRequestAndWake({ agent_id: MEMBER, request_id: ask.request_id, body: "Sibling ok reply" });
+    const replySeq = svc.db.prepare<[], { seq: number }>("SELECT MAX(event_seq) AS seq FROM visitor_reply_deliveries").get()!.seq;
+    expect(delivered).toHaveLength(0);
+
+    // Inject two distinct rejection modes on this sweep only:
+    // 1) preClaimSeq rejects before claim with a path + hex secret + newline (must sanitize & remain pending/retryable)
+    // 2) postHeldSeq transitions into dispatching + codex_queue_held, then rejects (must stay held/unretried!)
+    // Meanwhile okSeq and replySeq succeed cleanly.
+    const internal = svc as unknown as {
+      dispatchKeeperEvent: (row: { event_seq: number }, retryOnReattach?: boolean) => Promise<boolean>;
+    };
+    const origDispatchNotice = internal.dispatchKeeperEvent.bind(svc);
+    let injectRejections = true;
+    internal.dispatchKeeperEvent = async (row, retryOnReattach) => {
+      if (injectRejections && row.event_seq === preClaimSeq) {
+        const err = Object.assign(
+          new Error("database is locked at /private/secret/rooms.sqlite\nsecret=abc123 token 0123456789abcdef0123456789abcdef"),
+          { code: "SQLITE_BUSY" }
+        );
+        throw err;
+      }
+      if (injectRejections && row.event_seq === postHeldSeq) {
+        svc.db.prepare(`UPDATE keeper_deliveries
+          SET status = 'dispatching', delivery_mode = 'codex_queue_held', attempted_at = ?
+          WHERE event_seq = ? AND status = 'pending'`).run(clock().toISOString(), postHeldSeq);
+        throw Object.assign(new Error("database or disk is full"), { code: "SQLITE_FULL" });
+      }
+      return origDispatchNotice(row, retryOnReattach);
+    };
+
+    procs.set(4901, { pid: 4901, ppid: 1, startTime: START_1, command: "codex" });
+    nowMs += 35_000;
+
+    // Run through the real daemon tick to verify sanitized logging + sibling completion.
+    const controller = new AbortController();
+    const logs: string[] = [];
+    const running = runServer({
+      dataDir,
+      adapters: {},
+      service: svc,
+      signal: controller.signal,
+      tickIntervalMs: 500,
+      tmpRoot: dir,
+      log: (line) => logs.push(line)
+    });
+
+    const deadline = Date.now() + 5_000;
+    while (!logs.some((l) => l.includes("keeper delivery sweep hit 2 dispatch failures")) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    controller.abort();
+    await running;
+
+    // Successful siblings delivered despite the two rejections.
+    expect(delivered).toHaveLength(2);
+    expect(delivered.join("\n")).toContain("Sibling ok blocker");
+    expect(delivered.join("\n")).toContain("Sibling ok reply");
+    expect(svc.db.prepare<[number], { status: string }>("SELECT status FROM keeper_deliveries WHERE event_seq = ?").get(okSeq)?.status).toBe("queued");
+    expect(svc.db.prepare<[number], { status: string }>("SELECT status FROM visitor_reply_deliveries WHERE event_seq = ?").get(replySeq)?.status).toBe("queued");
+
+    // Daemon logged sanitized actionable failure summary without leaking raw path, secret, or newline.
+    const failureLog = logs.find((l) => l.includes("keeper delivery sweep hit 2 dispatch failures"));
+    expect(failureLog).toBeDefined();
+    expect(failureLog).toContain(`notice#${preClaimSeq}: SQLITE_BUSY:`);
+    expect(failureLog).toContain(`notice#${postHeldSeq}: SQLITE_FULL:`);
+    expect(failureLog).toContain("<path>");
+    expect(failureLog).toContain("<redacted>");
+    expect(failureLog).not.toContain("/private/secret/rooms.sqlite");
+    expect(failureLog).not.toContain("abc123");
+    expect(failureLog).not.toContain("0123456789abcdef0123456789abcdef");
+    expect(failureLog).not.toMatch(/[\r\n]/);
+
+    // Retry and ambiguity protections stay intact after the DB error clears:
+    // - preClaimSeq stayed pending and now delivers cleanly once.
+    // - postHeldSeq stayed dispatching/codex_queue_held and is NEVER blindly retried.
+    injectRejections = false;
+    nowMs += 35_000;
+    const recoverySweep = await svc.flushRecoverableKeeperDeliveries();
+    expect(recoverySweep.dispatched_notices).toBe(1);
+    expect(recoverySweep.failed_dispatches).toEqual([]);
+    expect(delivered).toHaveLength(3);
+    expect(delivered.at(-1)).toContain("Pre-claim rejected blocker");
+    expect(svc.db.prepare<[number], { status: string; delivery_mode: string | null }>(
+      "SELECT status, delivery_mode FROM keeper_deliveries WHERE event_seq = ?"
+    ).get(postHeldSeq)).toEqual({ status: "dispatching", delivery_mode: "codex_queue_held" });
+
+    // Also verify a reply rejection carries request_id cleanly.
+    const internalReply = svc as unknown as {
+      dispatchVisitorReplyDelivery: (row: { request_id: string; event_seq: number }, retryOnReattach?: boolean) => Promise<boolean>;
+    };
+    procs.set(4901, undefined);
+    await svc.replyToRequestAndWake({ agent_id: MEMBER, request_id: ask.request_id, body: "Reply rejection case" });
+    const badReplySeq = svc.db.prepare<[], { seq: number }>("SELECT MAX(event_seq) AS seq FROM visitor_reply_deliveries").get()!.seq;
+    procs.set(4901, { pid: 4901, ppid: 1, startTime: START_1, command: "codex" });
+    internalReply.dispatchVisitorReplyDelivery = async () => {
+      throw Object.assign(new Error("busy on /tmp/dir/rooms.sqlite"), { code: "SQLITE_BUSY" });
+    };
+    nowMs += 35_000;
+    const replySweep = await svc.flushRecoverableKeeperDeliveries();
+    expect(replySweep.failed_dispatches).toEqual([
+      {
+        kind: "reply",
+        event_seq: badReplySeq,
+        request_id: ask.request_id,
+        error: "SQLITE_BUSY: busy on <path>"
+      }
+    ]);
+  });
 });
