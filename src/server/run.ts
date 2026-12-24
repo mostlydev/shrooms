@@ -180,6 +180,7 @@ export async function runServer(options: RunServerOptions): Promise<void> {
     // launchd reopens its file at each spawn, so rotating it here applies from the next one.
     rotateLog(paths.launchdLog);
     const interval = options.tickIntervalMs ?? TICK_INTERVAL_MS;
+    let lastMismatchKey = "";
     const tick = async () => {
       if (stopping) return;
       ticking = true;
@@ -230,8 +231,14 @@ export async function runServer(options: RunServerOptions): Promise<void> {
         }
         try {
           const recovered = await service.flushRecoverableKeeperDeliveries();
-          if (recovered.mismatch_keepers.length) {
-            log(`keeper process mismatch needs attention: ${recovered.mismatch_keepers.join(", ")}`);
+          const mismatchKey = recovered.mismatch_keepers.join(",");
+          if (mismatchKey !== lastMismatchKey) {
+            if (mismatchKey) {
+              log(`keeper process mismatch needs attention: ${recovered.mismatch_keepers.join(", ")}`);
+            } else {
+              log("keeper process mismatch cleared");
+            }
+            lastMismatchKey = mismatchKey;
           }
         } catch (error) {
           log(`keeper delivery sweep failed: ${error instanceof Error ? error.message : String(error)}`);

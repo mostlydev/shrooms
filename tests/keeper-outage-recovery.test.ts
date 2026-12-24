@@ -870,30 +870,30 @@ describe("keeper outage recovery and liveness handling", () => {
     svc.registerKeeper({ alias: "desk", agent_id: KEEPER_A, endpoint: ep });
     svc.setRoomKeeper({ room_id: roomId, agent_id: OPERATOR, alias: "desk" });
 
-    // 1. Flapping alive -> unknown at canSend respects WORKER_HOLD_RETRY_MS across 30s ticks.
+    // 1. Flapping alive -> unknown at canSend respects the 30s pending liveness cutoff (not 5m).
     flapToUnknownOnCanSend = true;
     svc.addBlocker({ room_id: roomId, agent_id: MEMBER, body: "Flapping blocker" });
     await svc.flushWakes();
     expect(canSendCalls).toBe(1);
     procs.set(4701, { pid: 4701, ppid: 1, startTime: START_1, command: "codex" });
-    for (let i = 0; i < 9; i++) {
-      nowMs += 30_000;
+    for (let i = 0; i < 5; i++) {
+      nowMs += 5_000;
       await svc.flushRecoverableKeeperDeliveries();
       procs.set(4701, { pid: 4701, ppid: 1, startTime: START_1, command: "codex" });
     }
     expect(canSendCalls).toBe(1);
-    nowMs += 30_000;
+    nowMs += 5_000;
     await svc.flushRecoverableKeeperDeliveries();
     expect(canSendCalls).toBe(2);
     flapToUnknownOnCanSend = false;
 
-    // 2. Per-pass limit caps total dispatched rows.
+    // 2. Per-pass limit caps total dispatched rows (deferred pending rows become eligible after 30s).
     procs.set(4701, undefined);
     svc.addBlocker({ room_id: roomId, agent_id: MEMBER, body: "Cap blocker 2" });
     svc.addBlocker({ room_id: roomId, agent_id: MEMBER, body: "Cap blocker 3" });
     await svc.flushWakes();
     procs.set(4701, { pid: 4701, ppid: 1, startTime: START_1, command: "codex" });
-    nowMs += 6 * 60_000;
+    nowMs += 30_000;
     const capped = await svc.flushRecoverableKeeperDeliveries({ limit: 1 });
     expect(capped.dispatched_notices).toBe(1);
     expect(delivered).toHaveLength(1);
@@ -921,5 +921,116 @@ describe("keeper outage recovery and liveness handling", () => {
     const recovered = await svc.flushRecoverableKeeperDeliveries();
     expect(recovered.dispatched_replies).toBe(1);
     expect(delivered.at(-1)).toContain("Transient return_process_gone reply");
+  });
+
+  test("sweep dispatches selected rows concurrently without one failure hiding others, and daemon logs mismatch only on change", async () => {
+    const dir = makeTempDir();
+    const dataDir = path.join(dir, "data");
+    const roomDir = path.join(dir, "room");
+    fs.mkdirSync(roomDir);
+
+    let nowMs = Date.now() - 60_000;
+    const clock = () => new Date(nowMs);
+    const procs = new Map<number, ProcessInspection | null | undefined>([
+      [4801, { pid: 4801, ppid: 1, startTime: START_1, command: "codex" }]
+    ]);
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let calls = 0;
+    const delivered: string[] = [];
+    const svc = new TalkingStickService({
+      dataDir,
+      hostId: HOST,
+      now: clock,
+      processInspector: makeInspector(procs),
+      nativeWakeTransport: {
+        async deliver(req) {
+          if (req.can_send && !req.can_send()) return { outcome: "failed", error: "native_wake_unavailable", local: true };
+          if (req.on_queue && !req.on_queue()) return { outcome: "failed", error: "native_wake_unavailable", local: true };
+          const idx = ++calls;
+          inFlight += 1;
+          if (inFlight > maxInFlight) maxInFlight = inFlight;
+          try {
+            await new Promise((r) => setTimeout(r, 120));
+            if (idx === 1) {
+              throw new Error("simulated transport rejection");
+            }
+            delivered.push(req.text);
+            return { outcome: "queued" };
+          } finally {
+            inFlight -= 1;
+          }
+        }
+      }
+    });
+    cleanup.push(() => svc.close());
+
+    const roomId = svc.joinPath({ agent_id: MEMBER, context_path: roomDir }).room_id;
+    const ep = endpointFor(THREAD_A, 4801, START_1);
+    svc.registerKeeper({ alias: "desk", agent_id: KEEPER_A, endpoint: ep });
+    svc.setRoomKeeper({ room_id: roomId, agent_id: OPERATOR, alias: "desk" });
+
+    const ask = await svc.askRoom({
+      ...callerFor(KEEPER_A, THREAD_A, 4801, START_1),
+      room_id: roomId,
+      to: [MEMBER],
+      body: "Parallel check",
+      return_address: ep
+    });
+
+    // Park 2 notices + 3 replies (5 total rows) while liveness is unverifiable.
+    procs.set(4801, undefined);
+    svc.addBlocker({ room_id: roomId, agent_id: MEMBER, body: "Parallel blocker 1" });
+    svc.addBlocker({ room_id: roomId, agent_id: MEMBER, body: "Parallel blocker 2" });
+    await svc.flushWakes();
+    for (const label of ["Parallel reply 1", "Parallel reply 2", "Parallel reply 3"]) {
+      await svc.replyToRequestAndWake({ agent_id: MEMBER, request_id: ask.request_id, body: label });
+    }
+    expect(delivered).toHaveLength(0);
+
+    // After 30s cutoff, all 5 rows overlap in flight and the 1 throwing call does not hide the other 4.
+    procs.set(4801, { pid: 4801, ppid: 1, startTime: START_1, command: "codex" });
+    nowMs += 35_000;
+    const sweep = await svc.flushRecoverableKeeperDeliveries();
+    expect(sweep.dispatched_notices).toBe(2);
+    expect(sweep.dispatched_replies).toBe(3);
+    expect(maxInFlight).toBeGreaterThanOrEqual(4);
+    expect(delivered).toHaveLength(4);
+
+    // Daemon logs start-time mismatch once on transition, not on every tick, and logs once when cleared.
+    procs.set(4801, { pid: 4801, ppid: 1, startTime: START_REUSED, command: "other" });
+    const controller = new AbortController();
+    const logs: string[] = [];
+    const running = runServer({
+      dataDir,
+      adapters: {},
+      service: svc,
+      signal: controller.signal,
+      tickIntervalMs: 30,
+      tmpRoot: dir,
+      log: (line) => logs.push(line)
+    });
+
+    // Wait for multiple ticks while mismatch persists.
+    const mismatchDeadline = Date.now() + 2_000;
+    while (!logs.some((l) => l.includes("keeper process mismatch needs attention: desk")) && Date.now() < mismatchDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    await new Promise((r) => setTimeout(r, 150));
+    expect(logs.filter((l) => l.includes("keeper process mismatch needs attention: desk"))).toHaveLength(1);
+
+    // Restore start time -> clears mismatch and logs clearance once.
+    procs.set(4801, { pid: 4801, ppid: 1, startTime: START_1, command: "codex" });
+    const clearDeadline = Date.now() + 2_000;
+    while (!logs.some((l) => l.includes("keeper process mismatch cleared")) && Date.now() < clearDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    await new Promise((r) => setTimeout(r, 120));
+    controller.abort();
+    await running;
+
+    expect(logs.filter((l) => l.includes("keeper process mismatch needs attention: desk"))).toHaveLength(1);
+    expect(logs.filter((l) => l.includes("keeper process mismatch cleared"))).toHaveLength(1);
   });
 });

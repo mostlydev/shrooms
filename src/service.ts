@@ -809,6 +809,7 @@ const DEFAULT_EVENT_VIEW_LIMIT = 50;
 const WORKER_HOLD_ACTOR = "server";
 /** How long a held-worker notice waits before its keeper delivery is tried again. */
 const WORKER_HOLD_RETRY_MS = 5 * 60_000;
+const PENDING_LIVENESS_RETRY_MS = 30_000;
 const KNOWN_EVENT_TYPES: readonly EventType[] = [
   "join",
   "leave",
@@ -9507,6 +9508,7 @@ export class TalkingStickService {
    */
   async flushRecoverableKeeperDeliveries(options?: {
     backoffMs?: number;
+    pendingBackoffMs?: number;
     limit?: number;
   }): Promise<KeeperRecoverySweepResult> {
     const result: KeeperRecoverySweepResult = {
@@ -9525,11 +9527,16 @@ export class TalkingStickService {
       return result;
     }
 
-    const backoffMs = Math.max(0, options?.backoffMs ?? WORKER_HOLD_RETRY_MS);
+    const failedBackoffMs = Math.max(0, options?.backoffMs ?? WORKER_HOLD_RETRY_MS);
+    const pendingBackoffMs = Math.max(
+      0,
+      options?.pendingBackoffMs ?? (options?.backoffMs !== undefined ? options.backoffMs : PENDING_LIVENESS_RETRY_MS)
+    );
     const limit = Math.max(1, Math.min(100, options?.limit ?? 20));
     const now = this.now();
     const nowIso = now.toISOString();
-    const cutoff = new Date(now.getTime() - backoffMs).toISOString();
+    const failedCutoff = new Date(now.getTime() - failedBackoffMs).toISOString();
+    const pendingCutoff = new Date(now.getTime() - pendingBackoffMs).toISOString();
 
     const { selectedNotices, selectedReplies } = this.writeTransaction(() => {
       const localInboxes = this.db.prepare<[string], KeeperInboxRow>(
@@ -9600,17 +9607,19 @@ export class TalkingStickService {
         let remaining = limit - (notices.length + replies.length);
         if (remaining <= 0) break;
 
-        // 1. Eligible keeper_deliveries (pending or proven pre-write recoverable failed)
+        // 1. Eligible keeper_deliveries (pending after pendingCutoff, or proven pre-write recoverable failed after failedCutoff)
         const noticeCandidates = this.db.prepare<unknown[], KeeperDeliveryRow>(`SELECT d.*
           FROM keeper_deliveries d
           WHERE d.inbox_id = ? AND d.agent_id = ? AND d.harness_session_id = ?
             AND d.host_id = ? AND d.transport = ?
             AND d.acknowledged_at IS NULL
             AND (d.delivery_mode IS NULL OR d.delivery_mode != 'codex_queue_held')
-            AND (d.attempted_at IS NULL OR d.attempted_at <= ?)
             AND EXISTS (SELECT 1 FROM room_keepers k WHERE k.room_id = d.room_id AND k.inbox_id = d.inbox_id)
             AND EXISTS (SELECT 1 FROM path_rooms p WHERE p.room_id = d.room_id AND p.archived_at IS NULL)
-            AND (d.status = 'pending' OR ${keeperDeliveryRetryable("d")})
+            AND (
+              (d.status = 'pending' AND (d.attempted_at IS NULL OR d.attempted_at <= ?))
+              OR (${keeperDeliveryRetryable("d")} AND (d.attempted_at IS NULL OR d.attempted_at <= ?))
+            )
             AND ${keeperDeliverySendable("d")}
           ORDER BY COALESCE(d.attempted_at, '') ASC, d.event_seq ASC
           LIMIT ?`)
@@ -9620,7 +9629,8 @@ export class TalkingStickService {
             inbox.harness_session_id,
             inbox.host_id,
             inbox.transport,
-            cutoff,
+            pendingCutoff,
+            failedCutoff,
             remaining
           );
 
@@ -9645,7 +9655,7 @@ export class TalkingStickService {
                 AND (d.attempted_at IS NULL OR d.attempted_at <= ?)
                 AND EXISTS (SELECT 1 FROM room_keepers k WHERE k.room_id = d.room_id AND k.inbox_id = d.inbox_id)
                 AND EXISTS (SELECT 1 FROM keeper_inboxes i WHERE ${keeperDeliveryMatchesInbox("d", "i")} AND i.host_id = ?)`)
-              .run(row.event_seq, cutoff, this.hostId);
+              .run(row.event_seq, failedCutoff, this.hostId);
             if (rearmed.changes !== 1) continue;
             notices.push({ ...row, status: "pending", error: null, error_detail: null });
           } else {
@@ -9670,10 +9680,12 @@ export class TalkingStickService {
             AND r.return_address = ?
             AND v.acknowledged_at IS NULL
             AND (v.delivery_mode IS NULL OR v.delivery_mode != 'codex_queue_held')
-            AND (v.attempted_at IS NULL OR v.attempted_at <= ?)
             AND EXISTS (SELECT 1 FROM path_rooms p WHERE p.room_id = v.room_id AND p.archived_at IS NULL)
             AND NOT EXISTS (SELECT 1 FROM room_members m WHERE m.room_id = v.room_id AND m.agent_id = v.requester_agent_id)
-            AND (v.status = 'pending' OR (${visitorReplyDefinitelyUnsent("v")} AND v.auto_rearm_eligible = 1))
+            AND (
+              (v.status = 'pending' AND (v.attempted_at IS NULL OR v.attempted_at <= ?))
+              OR (${visitorReplyDefinitelyUnsent("v")} AND v.auto_rearm_eligible = 1 AND (v.attempted_at IS NULL OR v.attempted_at <= ?))
+            )
             AND (v.error IS NULL OR v.error != 'return_process_gone'
                  OR (r.return_pid = ? AND trim(COALESCE(r.return_process_started_at, '')) = ?))
           ORDER BY COALESCE(v.attempted_at, '') ASC, v.event_seq ASC
@@ -9685,7 +9697,8 @@ export class TalkingStickService {
             inbox.host_id,
             inbox.transport,
             inbox.address,
-            cutoff,
+            pendingCutoff,
+            failedCutoff,
             inbox.pid,
             inboxStartedAt,
             remaining
@@ -9736,7 +9749,7 @@ export class TalkingStickService {
               .run(
                 reply.request_id,
                 reply.event_seq,
-                cutoff,
+                failedCutoff,
                 inbox.address,
                 inbox.pid,
                 inboxStartedAt,
@@ -9757,15 +9770,22 @@ export class TalkingStickService {
       return { selectedNotices: notices, selectedReplies: replies };
     });
 
-    for (const notice of selectedNotices) {
-      if (await this.dispatchKeeperEvent(notice)) {
-        result.dispatched_notices += 1;
-      }
-    }
-    for (const reply of selectedReplies) {
-      if (await this.dispatchVisitorReplyDelivery(reply)) {
-        result.dispatched_replies += 1;
-      }
+    // Dispatch all selected rows concurrently so slow sockets do not serialize the
+    // server tick and Codex rows can share KeeperBatchQueue's coalescing window.
+    const outcomes = await Promise.allSettled([
+      ...selectedNotices.map(async (notice) => ({
+        kind: "notice" as const,
+        dispatched: await this.dispatchKeeperEvent(notice)
+      })),
+      ...selectedReplies.map(async (reply) => ({
+        kind: "reply" as const,
+        dispatched: await this.dispatchVisitorReplyDelivery(reply)
+      }))
+    ]);
+    for (const outcome of outcomes) {
+      if (outcome.status !== "fulfilled" || !outcome.value.dispatched) continue;
+      if (outcome.value.kind === "notice") result.dispatched_notices += 1;
+      else result.dispatched_replies += 1;
     }
     return result;
   }
