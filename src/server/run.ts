@@ -168,7 +168,7 @@ export async function runServer(options: RunServerOptions): Promise<void> {
         return typeof owner === "object" && owner.pid === ownerSelf.pid &&
           owner.process_started_at === selfStartedAt && owner.socket_path === resolvedSocket.socketPath;
       },
-      stateDir: workerStateDirectory(root), guardInspector: createSystemProcessInspector({ cacheTtlMs: 0 }) });
+      stateDir: workerStateDirectory(root), guardInspector: createSystemProcessInspector({ cacheTtlMs: 0 }), log });
     cleanups.push(() => server.shutdown());
     const intake = await startIntakeServer(resolvedSocket.socketPath, (message) => server.acceptIntake(message));
     cleanups.push(() => intake.close());

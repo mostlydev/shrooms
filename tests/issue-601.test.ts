@@ -121,19 +121,22 @@ describe("issue #601: rollback error preservation and safe pid-less starting rem
     `);
 
     const adapter = new ControlledAdapter();
+    const tickLogs: string[] = [];
     const server = new Server({
       store,
       adapters: { claude: adapter },
       processLiveness: () => "gone",
-      now: () => new Date("2026-12-24T00:01:00.000Z")
+      now: () => new Date("2026-12-24T00:01:00.000Z"),
+      log: (line) => tickLogs.push(line)
     });
     server.reconcileStartup();
     await server.tick();
 
-    // Adapter was never invoked, and the generation insert rolled back cleanly.
+    // Adapter was never invoked, generation rolled back cleanly, and original SQLite failure was logged.
     expect(adapter.startCalls).toBe(0);
     expect(store.liveGenerations()).toEqual([]);
     expect(store.latestGeneration("w-full")).toBeNull();
+    expect(tickLogs.some((line) => line.includes("reconcile failed (w-full)") && line.includes("simulated SQLITE_FULL during pre-spawn"))).toBe(true);
   });
 
   test("previously crashed pid-less starting generation stays fail-closed for running/resume (zero double-spawn) and allows safe stop + remove", async () => {
@@ -376,11 +379,19 @@ describe("issue #601: rollback error preservation and safe pid-less starting rem
         })
       ).rejects.toThrow(/Stop w-dead-daemon first/);
 
-      // Once the daemon PID is definitely gone, CLI `server remove` removes w-dead-daemon cleanly.
-      await handleServerCommand(parseCommand(["server", "remove", "w-dead-daemon", "--json"]), {
+      // Once the daemon PID is definitely gone, CLI `server remove` removes w-dead-daemon cleanly
+      // and prints a note warning that the removed generation never recorded a process ID.
+      let cliText = "";
+      process.stdout.write = ((chunk: string | Uint8Array) => {
+        cliText += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+        return true;
+      }) as typeof process.stdout.write;
+      await handleServerCommand(parseCommand(["server", "remove", "w-dead-daemon", "--text"]), {
         liveness: () => "gone"
       });
       expect(store.worker("w-dead-daemon")).toBeNull();
+      expect(cliText).toContain("Removed w-dead-daemon.");
+      expect(cliText).toContain("never recorded a process ID; check for any leftover process.");
     } finally {
       process.stdout.write = origWrite;
       if (prevDataDir === undefined) delete process.env.TALKING_STICK_DATA_DIR;
@@ -422,5 +433,104 @@ describe("issue #601: rollback error preservation and safe pid-less starting rem
 
     expect(store.worker("keeper-stuck")).toBeNull();
     expect(store.worker("keeper-pid")).not.toBeNull();
+  });
+
+  test("failed PID write with surviving child stays held prior_generation_alive, blocks remove and keeper retirement, retries PID persistence, and ends once child exits", async () => {
+    const dir = makeTempDir();
+    const stateDir = path.join(dir, "state");
+    const cwd = path.join(dir, "room");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(cwd, { recursive: true });
+    const store = new ServerStore(serverDatabasePath(dir));
+    cleanup.push(() => store.close());
+
+    // Simulate disk-full rejecting the PID write on generations (while allowing generation insert).
+    store.db.exec(`
+      CREATE TRIGGER fail_pid_write BEFORE UPDATE OF pid ON generations
+      WHEN NEW.pid IS NOT NULL
+      BEGIN
+        SELECT RAISE(ROLLBACK, 'simulated SQLITE_FULL on PID write');
+      END;
+    `);
+
+    const alivePids = new Set<number>([6101, 6102]);
+    const pidByWorker: Record<string, number> = {
+      "w-live-unrec": 6101,
+      "keeper-live-unrec": 6102
+    };
+    const adapter = new ControlledAdapter();
+    adapter.onStart = async (spec, _gen, onSpawn) => {
+      const pid = pidByWorker[spec.worker_id]!;
+      onSpawn({ pid, processStartedAt: `start-${pid}`, pgid: pid });
+      throw new Error("unreachable");
+    };
+
+    let nowMs = Date.parse("2026-12-24T05:00:00.000Z");
+    const server = new Server({
+      store,
+      adapters: { claude: adapter },
+      processLiveness: (pid) => (alivePids.has(pid) ? "alive" : "gone"),
+      now: () => new Date(nowMs)
+    });
+    server.reconcileStartup();
+
+    // 1. Ordinary worker: spawn succeeds, PID write throws, child 6101 survives.
+    store.addWorker(workerSpec("w-live-unrec", cwd), OP, "2026-12-24T05:00:00.000Z");
+    await server.tick();
+    await server.tick();
+
+    // Must be held as prior_generation_alive (NOT prior_generation_unknown!), blocking external removeStoppedWorker!
+    expect(store.worker("w-live-unrec")?.hold_reason).toBe("prior_generation_alive");
+    expect(store.latestGeneration("w-live-unrec")).toMatchObject({ state: "starting", pid: null, ended_at: null });
+    requestWorkerControl(store, "stop", "w-live-unrec", OP, "2026-12-24T05:00:05.000Z");
+    await server.tick();
+    expect(store.worker("w-live-unrec")?.hold_reason).toBe("prior_generation_alive");
+    expect(() => removeStoppedWorker(store, stateDir, "w-live-unrec", OP, "2026-12-24T05:00:06.000Z"))
+      .toThrow(/Stop w-live-unrec first/);
+
+    // 2. Keeper worker: spawn succeeds, PID write throws, child 6102 survives -> retireStoppedKeeper MUST NOT delete it!
+    nowMs = Date.parse("2026-12-24T05:01:00.000Z");
+    store.addWorker(workerSpec("keeper-live-unrec", cwd, { keeper: { alias: "live-k", remote_control: false } }), OP, "2026-12-24T05:01:00.000Z");
+    await server.tick();
+    await server.tick();
+    expect(store.worker("keeper-live-unrec")?.hold_reason).toBe("prior_generation_alive");
+    requestWorkerControl(store, "stop", "keeper-live-unrec", OP, "2026-12-24T05:01:05.000Z");
+    await server.tick();
+    expect(store.worker("keeper-live-unrec")).not.toBeNull();
+    expect(store.worker("keeper-live-unrec")?.hold_reason).toBe("prior_generation_alive");
+
+    // 2b. Even if a fresh Server instance restarts before disk space returns, it MUST NOT downgrade
+    //     prior_generation_alive to prior_generation_unknown or auto-retire the stopped keeper!
+    const restartedServer = new Server({
+      store,
+      adapters: { claude: new ControlledAdapter() },
+      processLiveness: () => "unknown",
+      now: () => new Date("2026-12-24T05:01:30.000Z")
+    });
+    restartedServer.reconcileStartup();
+    await restartedServer.tick();
+    expect(store.worker("w-live-unrec")?.hold_reason).toBe("prior_generation_alive");
+    expect(store.worker("keeper-live-unrec")).not.toBeNull();
+    expect(store.worker("keeper-live-unrec")?.hold_reason).toBe("prior_generation_alive");
+
+    // 3. Disk space returns (drop trigger): original daemon retries and persists real PIDs 6101 and 6102 into server.sqlite!
+    store.db.exec("DROP TRIGGER fail_pid_write;");
+    nowMs = Date.parse("2026-12-24T05:02:00.000Z");
+    await server.tick();
+    expect(store.latestGeneration("w-live-unrec")).toMatchObject({ pid: 6101, pgid: 6101, process_started_at: "start-6101", ended_at: null });
+    expect(store.latestGeneration("keeper-live-unrec")).toMatchObject({ pid: 6102, pgid: 6102, process_started_at: "start-6102", ended_at: null });
+    // Still alive -> removal and keeper retirement still refuse.
+    expect(() => removeStoppedWorker(store, stateDir, "w-live-unrec", OP, "2026-12-24T05:02:00.000Z"))
+      .toThrow(/Stop w-live-unrec first/);
+    expect(store.worker("keeper-live-unrec")).not.toBeNull();
+
+    // 4. Once both children exit, generations close cleanly, ordinary worker removes, and keeper retires!
+    alivePids.clear();
+    nowMs = Date.parse("2026-12-24T05:03:00.000Z");
+    await server.tick();
+    expect(store.latestGeneration("w-live-unrec")?.ended_at).not.toBeNull();
+    removeStoppedWorker(store, stateDir, "w-live-unrec", OP, "2026-12-24T05:03:00.000Z");
+    expect(store.worker("w-live-unrec")).toBeNull();
+    expect(store.worker("keeper-live-unrec")).toBeNull();
   });
 });

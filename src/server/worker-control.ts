@@ -27,6 +27,7 @@ export function isRemovableUnverifiedStartingGenerations(
   if (!liveRows.every((row) => row.state === "starting" && row.pid === null && row.pgid === null)) {
     return false;
   }
+  if (worker.hold_reason === "prior_generation_alive") return false;
   return worker.hold_reason === "prior_generation_unknown" || !daemonRunning;
 }
 
@@ -61,8 +62,8 @@ export function removeStoppedWorker(
   at: string,
   check?: (worker: WorkerRow) => void,
   options?: { daemonRunning?: boolean }
-): void {
-  store.transaction(() => {
+): { unverified_starting_generations: number[] } {
+  return store.transaction(() => {
     const worker = store.worker(workerId);
     if (!worker) throw new ProtocolError("unknown_target", `No worker named ${workerId}.`);
     check?.(worker);
@@ -73,11 +74,13 @@ export function removeStoppedWorker(
     ) {
       throw new ProtocolError("target_active", `Stop ${workerId} first; a worker is removed only when nothing of it runs.`);
     }
+    const unverifiedGenerations = liveRows.map((row) => row.generation);
     store.removeWorker(workerId);
     if (/^[a-z0-9][a-z0-9._-]{0,47}$/.test(workerId)) removeWorkerTurnLog(stateDir, workerId);
     store.audit(at, actor, "remove", null, {
       worker_id: workerId,
-      ...(liveRows.length ? { unverified_starting_generations: liveRows.map((row) => row.generation) } : {})
+      ...(unverifiedGenerations.length ? { unverified_starting_generations: unverifiedGenerations } : {})
     });
+    return { unverified_starting_generations: unverifiedGenerations };
   });
 }
