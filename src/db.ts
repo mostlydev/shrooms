@@ -1349,6 +1349,29 @@ const migrations: Migration[] = [
       kind TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL,
       PRIMARY KEY(dependency_id, room_id, request_key)
     );`
+  }, {
+    id: 70,
+    name: "canopy_mail",
+    up: `CREATE TABLE canopy_mail (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      origin TEXT NOT NULL, mailbox TEXT NOT NULL, remote_id TEXT NOT NULL,
+      inbox TEXT NOT NULL, payload BLOB NOT NULL, response BLOB,
+      state TEXT NOT NULL CHECK(state IN ('staged','received','answered','sent','cancelled','failed')),
+      failure TEXT, wake TEXT CHECK(wake IN ('held','sent')),
+      UNIQUE(origin, mailbox, remote_id)
+    );
+    CREATE INDEX canopy_inbox ON canopy_mail(inbox, state, seq);
+    CREATE TABLE canopy_files (
+      origin TEXT NOT NULL, mailbox TEXT NOT NULL, artifact TEXT NOT NULL, ciphertext BLOB NOT NULL,
+      PRIMARY KEY (origin, mailbox, artifact)
+    );
+    CREATE TABLE canopy_attachments (
+      seq INTEGER REFERENCES canopy_mail(seq) ON DELETE CASCADE,
+      origin TEXT NOT NULL, mailbox TEXT NOT NULL, artifact TEXT NOT NULL,
+      PRIMARY KEY (seq, artifact),
+      FOREIGN KEY(origin, mailbox, artifact) REFERENCES canopy_files(origin, mailbox, artifact)
+    );
+    CREATE INDEX canopy_refs ON canopy_attachments(origin,mailbox,artifact);`
   }
 ];
 
