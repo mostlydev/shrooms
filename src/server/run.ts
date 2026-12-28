@@ -5,7 +5,7 @@ import { readBuildInfo } from "../build-info.js";
 import { TalkingStickService } from "../service.js";
 import { createSystemWakeTransport } from "../wake.js";
 import { createSystemNativeWakeTransport } from "../native-wake.js";
-import { createSystemProcessInspector, currentHostBootId, getCurrentProcessStartedAt } from "../process-utils.js";
+import { createAsyncProcessSnapshotInspector, createSystemProcessInspector, currentHostBootId, getCurrentProcessStartedAt, type AsyncProcessSnapshotInspector, type ProcessInspector } from "../process-utils.js";
 import type { Harness, HarnessAdapter } from "./adapter.js";
 import { Server, SERVER_CONTROL_CAPABILITIES, acquireServerOwnerLock, readServerOwnerLock, type ProcessLivenessReader } from "./daemon.js";
 import { startIntakeServer } from "./intake.js";
@@ -20,6 +20,7 @@ import { resolveBindSocketPath } from "./socket-path.js";
 import { DEFAULT_QUEUE_NOTICE_MS, DEFAULT_TOOL_NOTICE_MS, noticeThreshold } from "./worker-attention.js";
 
 export const TICK_INTERVAL_MS = 30_000;
+export const MAINTENANCE_STEP_TIMEOUT_MS = 10_000;
 
 export const LOG_ROTATE_BYTES = 5 * 1024 * 1024;
 export const LOG_KEEP = 3;
@@ -41,9 +42,8 @@ export function serverPaths(stateDir: string) {
   };
 }
 
-/** Exact-process liveness: the pid runs and started when recorded. */
-export function systemProcessLiveness(): ProcessLivenessReader {
-  const inspector = createSystemProcessInspector();
+/** Exact-process liveness backed by any ProcessInspector (sync or async snapshot). */
+export function processLivenessFromInspector(inspector: ProcessInspector): ProcessLivenessReader {
   return (pid, startedAt) => {
     const inspection = inspector.inspect(pid);
     if (inspection === null) return "gone";
@@ -51,6 +51,11 @@ export function systemProcessLiveness(): ProcessLivenessReader {
     if (!inspection?.startTime || !startedAt.trim()) return "unknown";
     return inspection.startTime.trim() === startedAt.trim() ? "alive" : "gone";
   };
+}
+
+/** Exact-process liveness: the pid runs and started when recorded. */
+export function systemProcessLiveness(): ProcessLivenessReader {
+  return processLivenessFromInspector(createSystemProcessInspector());
 }
 
 /**
@@ -84,8 +89,11 @@ export interface RunServerOptions {
   adapters: Partial<Record<Harness, HarnessAdapter>>;
   signal?: AbortSignal;
   tickIntervalMs?: number;
+  tickWaitMs?: number;
+  maintenanceTimeoutMs?: number;
   log?: (line: string) => void;
   processLiveness?: ProcessLivenessReader;
+  asyncProcessInspector?: AsyncProcessSnapshotInspector;
   service?: TalkingStickService;
   env?: NodeJS.ProcessEnv;
   tmpRoot?: string;
@@ -103,7 +111,11 @@ export async function runServer(options: RunServerOptions): Promise<void> {
   const paths = serverPaths(root.dir);
   fs.mkdirSync(path.dirname(paths.log), { recursive: true, mode: 0o700 });
   const log = options.log ?? ((line: string) => process.stderr.write(`${new Date().toISOString()} ${line}\n`));
-  const liveness = options.processLiveness ?? systemProcessLiveness();
+  const asyncInspector = options.asyncProcessInspector ??
+    (process.platform !== "win32" ? createAsyncProcessSnapshotInspector() : null);
+  if (asyncInspector) await asyncInspector.refresh();
+  const liveness = options.processLiveness ??
+    (asyncInspector ? processLivenessFromInspector(asyncInspector) : systemProcessLiveness());
   // Ownership names this exact process; without its start time it can't be proven later.
   const selfStartedAt = getCurrentProcessStartedAt();
   if (!selfStartedAt?.trim()) throw new Error("The server can't read its own process start time, so it won't take ownership.");
@@ -129,7 +141,8 @@ export async function runServer(options: RunServerOptions): Promise<void> {
     const store = new ServerStore(paths.database);
     cleanups.push(() => store.close());
     const service = options.service ?? new TalkingStickService({ dataDir: options.dataDir,
-      wakeTransport: createSystemWakeTransport(), nativeWakeTransport: createSystemNativeWakeTransport() });
+      wakeTransport: createSystemWakeTransport(), nativeWakeTransport: createSystemNativeWakeTransport(),
+      ...(asyncInspector ? { processInspector: asyncInspector } : {}) });
     if (!options.service) cleanups.push(() => service.close());
     // An earlier version's control token is never left behind.
     fs.rmSync(path.join(root.dir, "control.token"), { force: true });
@@ -170,7 +183,10 @@ export async function runServer(options: RunServerOptions): Promise<void> {
         return typeof owner === "object" && owner.pid === ownerSelf.pid &&
           owner.process_started_at === selfStartedAt && owner.socket_path === resolvedSocket.socketPath;
       },
-      stateDir: workerStateDirectory(root), guardInspector: createSystemProcessInspector({ cacheTtlMs: 0 }), log });
+      stateDir: workerStateDirectory(root),
+      guardInspector: asyncInspector ?? createSystemProcessInspector({ cacheTtlMs: 0 }),
+      ...(options.tickWaitMs !== undefined ? { tickWaitMs: options.tickWaitMs } : {}),
+      log });
     cleanups.push(() => server.shutdown());
     const intake = await startIntakeServer(resolvedSocket.socketPath, (message) => server.acceptIntake(message));
     cleanups.push(() => intake.close());
@@ -182,6 +198,41 @@ export async function runServer(options: RunServerOptions): Promise<void> {
     // launchd reopens its file at each spawn, so rotating it here applies from the next one.
     rotateLog(paths.launchdLog);
     const interval = options.tickIntervalMs ?? TICK_INTERVAL_MS;
+    const maintenanceTimeoutMs = options.maintenanceTimeoutMs ?? MAINTENANCE_STEP_TIMEOUT_MS;
+    const inFlightMaintenance = new Set<string>();
+    const runBoundedMaintenance = async <T>(
+      name: string,
+      fn: () => Promise<T>
+    ): Promise<{ ok: true; value: T } | { ok: false; skipped?: true; timedOut?: true; error?: unknown }> => {
+      if (inFlightMaintenance.has(name)) {
+        return { ok: false, skipped: true };
+      }
+      inFlightMaintenance.add(name);
+      let timeoutId: NodeJS.Timeout | null = null;
+      let timedOut = false;
+      const work = Promise.resolve()
+        .then(fn)
+        .finally(() => { inFlightMaintenance.delete(name); });
+      const timeout = new Promise<never>((_, reject) => {
+        timeoutId = setTimeout(() => {
+          timedOut = true;
+          reject(new Error(`timed out after ${maintenanceTimeoutMs}ms`));
+        }, maintenanceTimeoutMs);
+      });
+      try {
+        const value = await Promise.race([work, timeout]);
+        return { ok: true, value };
+      } catch (error) {
+        if (timedOut) {
+          // Attach catch to the still-settling promise so a late rejection is never unhandled.
+          void work.catch(() => {});
+          return { ok: false, timedOut: true, error };
+        }
+        return { ok: false, error };
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+      }
+    };
     let lastMismatchKey = "";
     const tick = async () => {
       if (stopping) return;
@@ -196,6 +247,10 @@ export async function runServer(options: RunServerOptions): Promise<void> {
       } catch (error) {
         log(`intake socket check failed: ${error instanceof Error ? error.message : String(error)}`);
       }
+      if (asyncInspector && !stopping) {
+        await asyncInspector.refresh();
+      }
+      if (stopping) return;
       try {
         const sooner = await server.tick();
         if (sooner != null) startDeadline = performance.now() + sooner;
@@ -211,11 +266,11 @@ export async function runServer(options: RunServerOptions): Promise<void> {
         } catch (error) {
           log(`server history prune failed: ${error instanceof Error ? error.message : String(error)}`);
         }
-        try {
-          const announced = await server.noticeHolds();
-          if (announced) log(`announced ${announced} held worker${announced === 1 ? "" : "s"} to their rooms`);
-        } catch (error) {
-          log(`held-worker notice failed: ${error instanceof Error ? error.message : String(error)}`);
+        const holdsRes = await runBoundedMaintenance("noticeHolds", () => server.noticeHolds());
+        if (holdsRes.ok) {
+          if (holdsRes.value) log(`announced ${holdsRes.value} held worker${holdsRes.value === 1 ? "" : "s"} to their rooms`);
+        } else if (!holdsRes.skipped) {
+          log(`held-worker notice failed: ${holdsRes.error instanceof Error ? holdsRes.error.message : String(holdsRes.error)}`);
         }
         try {
           const reminded = server.remindHeldDeliveries();
@@ -223,18 +278,17 @@ export async function runServer(options: RunServerOptions): Promise<void> {
         } catch {
           log("unacknowledged deliveries could not be checked");
         }
-        try {
-          await server.noticeWorkerAttention();
-        } catch {
-          log("worker attention notice could not be checked");
+        const attnRes = await runBoundedMaintenance("noticeWorkerAttention", () => server.noticeWorkerAttention());
+        if (!attnRes.ok && !attnRes.skipped) {
+          log(attnRes.timedOut ? "worker attention notice timed out" : "worker attention notice could not be checked");
         }
-        try {
-          await server.checkIdleRooms();
-        } catch {
-          log("idle room progress check failed");
+        const idleRes = await runBoundedMaintenance("checkIdleRooms", () => server.checkIdleRooms());
+        if (!idleRes.ok && !idleRes.skipped) {
+          log(idleRes.timedOut ? "idle room progress check timed out" : "idle room progress check failed");
         }
-        try {
-          const recovered = await service.flushRecoverableKeeperDeliveries();
+        const keeperRes = await runBoundedMaintenance("flushRecoverableKeeperDeliveries", () => service.flushRecoverableKeeperDeliveries());
+        if (keeperRes.ok) {
+          const recovered = keeperRes.value;
           const mismatchKey = recovered.mismatch_keepers.join(",");
           if (mismatchKey !== lastMismatchKey) {
             if (mismatchKey) {
@@ -254,20 +308,18 @@ export async function runServer(options: RunServerOptions): Promise<void> {
               : "";
             log(`keeper delivery sweep hit ${recovered.failed_dispatches.length} dispatch failure${recovered.failed_dispatches.length === 1 ? "" : "s"}: ${preview}${extra}`);
           }
-        } catch (error) {
-          log(`keeper delivery sweep failed: ${error instanceof Error ? error.message : String(error)}`);
+        } else if (!keeperRes.skipped) {
+          log(`keeper delivery sweep failed: ${keeperRes.error instanceof Error ? keeperRes.error.message : String(keeperRes.error)}`);
         }
-        try {
-          await server.checkOverdueKeeperBlockers();
-        } catch {
-          log("overdue blocker check failed");
+        const blockerRes = await runBoundedMaintenance("checkOverdueKeeperBlockers", () => server.checkOverdueKeeperBlockers());
+        if (!blockerRes.ok && !blockerRes.skipped) {
+          log(blockerRes.timedOut ? "overdue blocker check timed out" : "overdue blocker check failed");
         }
       }
       if (intakeHealthy && !stopping) {
-        try {
-          await service.flushServerWakes(intake.socketPath);
-        } catch (error) {
-          log(`server wake retry failed: ${error instanceof Error ? error.message : String(error)}`);
+        const wakeRes = await runBoundedMaintenance("flushServerWakes", () => service.flushServerWakes(intake.socketPath));
+        if (!wakeRes.ok && !wakeRes.skipped) {
+          log(`server wake retry failed: ${wakeRes.error instanceof Error ? wakeRes.error.message : String(wakeRes.error)}`);
         }
       }
       if (priorSocketPaths.length && !stopping && !server.hasPriorGenerations()) {

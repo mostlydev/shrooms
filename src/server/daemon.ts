@@ -218,6 +218,7 @@ export class Server {
   private readonly newId: () => string;
   private readonly handles = new Map<string, WorkerHandle>();
   private readonly starting = new Set<string>();
+  private readonly probing = new Set<string>();
   private readonly stopping = new Set<string>();
   private readonly interrupting = new Set<string>();
   private readonly promptWriting = new Set<string>();
@@ -2149,7 +2150,14 @@ export class Server {
         }
         return;
       }
-      const liveness = await bounded(handle.probe(), PROBE_TIMEOUT_MS).catch(() => "unknown" as const) ?? "unknown";
+      if (this.probing.has(worker.worker_id)) return;
+      this.probing.add(worker.worker_id);
+      let liveness: "alive" | "gone" | "unknown" = "unknown";
+      try {
+        liveness = await bounded(handle.probe(), PROBE_TIMEOUT_MS).catch(() => "unknown" as const) ?? "unknown";
+      } finally {
+        this.probing.delete(worker.worker_id);
+      }
       if (liveness === "gone") {
         this.ended(worker.worker_id, handle, { reason: "probe_gone" });
         return;

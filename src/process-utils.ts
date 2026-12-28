@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile as execFileCallback, execFileSync } from "node:child_process";
 import fs from "node:fs";
 
 export interface ProcessSignaler {
@@ -14,6 +14,32 @@ export interface ProcessInspection {
 
 export interface ProcessInspector {
   inspect(pid: number): ProcessInspection | null | undefined;
+}
+
+export interface AsyncProcessSnapshotInspector extends ProcessInspector {
+  /** Asynchronously refreshes the process table snapshot without blocking the event loop. */
+  refresh(): Promise<boolean>;
+  /** True when the most recent refresh succeeded; false before first refresh or after timeout/error. */
+  lastRefreshOk(): boolean;
+}
+
+export type AsyncExecFile = (
+  file: string,
+  args: readonly string[],
+  options: {
+    encoding: "utf8";
+    env?: NodeJS.ProcessEnv;
+    timeout?: number;
+    maxBuffer?: number;
+    windowsHide?: boolean;
+  }
+) => Promise<string>;
+
+export interface AsyncProcessSnapshotOptions {
+  platform?: NodeJS.Platform;
+  timeoutMs?: number;
+  execFileAsync?: AsyncExecFile;
+  processExists?: (pid: number) => boolean;
 }
 
 export interface ExactProcessRef {
@@ -160,6 +186,124 @@ export function isFromEarlierBoot(recorded: string | null | undefined, current: 
   return from !== null && here !== null && from !== here;
 }
 
+export function parsePosixPsTable(output: string): Map<number, ProcessInspection> {
+  const found = new Map<number, ProcessInspection>();
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trimEnd();
+    if (!line.trim()) continue;
+    const match = line.trimStart().match(/^(\d+)\s+(\d+)\s+(.{24})\s+(.*)$/);
+    if (!match) continue;
+    const pid = parseInt(match[1], 10);
+    const ppid = parseInt(match[2], 10);
+    const startTime = match[3].trim();
+    const command = match[4].trim();
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    found.set(pid, {
+      pid,
+      ppid: Number.isNaN(ppid) ? null : ppid,
+      startTime: startTime || null,
+      command: command || null
+    });
+  }
+  return found;
+}
+
+function defaultExecFileAsync(
+  file: string,
+  args: readonly string[],
+  options: {
+    encoding: "utf8";
+    env?: NodeJS.ProcessEnv;
+    timeout?: number;
+    maxBuffer?: number;
+    windowsHide?: boolean;
+  }
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFileCallback(file, [...args], options, (error, stdout) => {
+      if (error) reject(error);
+      else resolve(String(stdout ?? ""));
+    });
+  });
+}
+
+/**
+ * Non-blocking POSIX process table snapshot inspector for long-lived daemons.
+ * Refreshes the entire process table in one asynchronous `ps` call outside SQLite locks.
+ * Never falls back to synchronous `execFileSync` during `inspect()`:
+ * - Dead PIDs (`kill(pid, 0)` -> ESRCH) immediately report `null` (gone).
+ * - Live PIDs absent from the snapshot (newly spawned) or when `ps` failed/timed out fail closed to `undefined` (unknown).
+ */
+export function createAsyncProcessSnapshotInspector(
+  options: AsyncProcessSnapshotOptions = {}
+): AsyncProcessSnapshotInspector {
+  const platform = options.platform ?? process.platform;
+  if (platform === "win32") {
+    const winInspector = createWindowsProcessInspector({});
+    return {
+      async refresh(): Promise<boolean> {
+        refreshWindowsProcessSnapshot();
+        return true;
+      },
+      lastRefreshOk(): boolean {
+        return true;
+      },
+      inspect(pid: number): ProcessInspection | null | undefined {
+        return winInspector.inspect(pid);
+      }
+    };
+  }
+
+  const execAsync = options.execFileAsync ?? defaultExecFileAsync;
+  const exists = options.processExists ?? processExistsViaSignal;
+  const timeoutMs = options.timeoutMs ?? 1_000;
+  let entries = new Map<number, ProcessInspection>();
+  let lastOk = false;
+  let inFlight: Promise<boolean> | null = null;
+
+  const refresh = (): Promise<boolean> => {
+    if (inFlight) return inFlight;
+    inFlight = (async () => {
+      try {
+        const output = await execAsync(
+          "ps",
+          ["-eo", "pid=,ppid=,lstart=,command="],
+          {
+            encoding: "utf8",
+            env: processTableEnv(),
+            timeout: timeoutMs,
+            maxBuffer: 8 * 1024 * 1024,
+            windowsHide: true
+          }
+        );
+        entries = parsePosixPsTable(output);
+        lastOk = true;
+        return true;
+      } catch {
+        entries = new Map();
+        lastOk = false;
+        return false;
+      } finally {
+        inFlight = null;
+      }
+    })();
+    return inFlight;
+  };
+
+  return {
+    refresh,
+    lastRefreshOk(): boolean {
+      return lastOk;
+    },
+    inspect(pid: number): ProcessInspection | null | undefined {
+      if (!Number.isInteger(pid) || pid <= 0) return undefined;
+      if (!exists(pid)) return null;
+      if (!lastOk) return undefined;
+      return entries.get(pid);
+    }
+  };
+}
+
 /**
  * Lazily preloads liveness & start-time metadata for a batch of PIDs in one POSIX `ps`
  * call on the first `inspect()` call (zero subprocess work if never queried, and falling
@@ -214,24 +358,7 @@ export function createBatchProcessInspector(
             env: processTableEnv()
           }
         );
-        const found = new Map<number, ProcessInspection>();
-        for (const rawLine of output.split(/\r?\n/)) {
-          const line = rawLine.trimEnd();
-          if (!line.trim()) continue;
-          const match = line.trimStart().match(/^(\d+)\s+(\d+)\s+(.{24})\s+(.*)$/);
-          if (!match) continue;
-          const pid = parseInt(match[1], 10);
-          const ppid = parseInt(match[2], 10);
-          const startTime = match[3].trim();
-          const command = match[4].trim();
-          if (!Number.isInteger(pid) || pid <= 0) continue;
-          found.set(pid, {
-            pid,
-            ppid: Number.isNaN(ppid) ? null : ppid,
-            startTime: startTime || null,
-            command: command || null
-          });
-        }
+        const found = parsePosixPsTable(output);
         for (const pid of chunk) {
           const entry = found.get(pid);
           if (entry) {

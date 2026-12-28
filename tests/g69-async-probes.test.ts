@@ -1,0 +1,278 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, expect, test } from "vitest";
+import { createAsyncProcessSnapshotInspector } from "../src/process-utils.js";
+import { Server } from "../src/server/daemon.js";
+import { sendIntakePoke } from "../src/server/intake.js";
+import { prepareServerRoot } from "../src/server/root.js";
+import { processLivenessFromInspector, runServer, serverPaths } from "../src/server/run.js";
+import { ServerStore } from "../src/server/state.js";
+import { TalkingStickService } from "../src/service.js";
+import { FakeAdapter } from "./fixtures/server-fake.js";
+
+const cleanup: Array<() => void> = [];
+afterEach(() => {
+  for (const fn of cleanup.splice(0).reverse()) fn();
+});
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test("createAsyncProcessSnapshotInspector parses POSIX table, fails closed on timeout/newly-spawned PIDs, detects dead PIDs immediately, and coalesces concurrent refreshes", async () => {
+  let execCalls = 0;
+  let releaseRefresh!: (out: string) => void;
+  let mode: "deferred" | "fail" = "deferred";
+  const alivePids = new Set([101, 202, 303]);
+
+  const inspector = createAsyncProcessSnapshotInspector({
+    platform: "darwin",
+    processExists: pid => alivePids.has(pid),
+    execFileAsync: () => {
+      execCalls++;
+      if (mode === "fail") return Promise.reject(new Error("ps timed out"));
+      return new Promise<string>(resolve => { releaseRefresh = resolve; });
+    }
+  });
+
+  // Before first refresh: live PID fails closed to undefined (unknown), dead PID is null (gone).
+  expect(inspector.lastRefreshOk()).toBe(false);
+  expect(inspector.inspect(101)).toBeUndefined();
+  expect(inspector.inspect(999)).toBeNull();
+
+  // Concurrent refresh() calls coalesce into a single async ps invocation.
+  const r1 = inspector.refresh();
+  const r2 = inspector.refresh();
+  expect(execCalls).toBe(1);
+  releaseRefresh([
+    "  101     1 Mon Dec 28 15:30:00 2026 /usr/bin/node worker-a",
+    "  202   101 Mon Dec 28 15:31:00 2026 /usr/bin/node worker-b --flag"
+  ].join("\n"));
+  expect(await Promise.all([r1, r2])).toEqual([true, true]);
+  expect(inspector.lastRefreshOk()).toBe(true);
+
+  const liveness = processLivenessFromInspector(inspector);
+  expect(inspector.inspect(101)).toEqual({
+    pid: 101, ppid: 1, startTime: "Mon Dec 28 15:30:00 2026", command: "/usr/bin/node worker-a"
+  });
+  expect(liveness(101, "Mon Dec 28 15:30:00 2026")).toBe("alive");
+  expect(liveness(101, "Mon Dec 28 14:00:00 2026")).toBe("gone");
+
+  // Newly spawned PID (alive right now, absent from snapshot) fails closed to undefined -> "unknown", NEVER "gone".
+  expect(inspector.inspect(303)).toBeUndefined();
+  expect(liveness(303, "Mon Dec 28 15:32:00 2026")).toBe("unknown");
+
+  // Process that exited after refresh is immediately detected as gone via exists(pid) === false.
+  alivePids.delete(202);
+  expect(inspector.inspect(202)).toBeNull();
+  expect(liveness(202, "Mon Dec 28 15:31:00 2026")).toBe("gone");
+
+  // A failed/timed-out refresh fails closed to unknown for live PIDs without throwing.
+  mode = "fail";
+  expect(await inspector.refresh()).toBe(false);
+  expect(inspector.lastRefreshOk()).toBe(false);
+  expect(inspector.inspect(101)).toBeUndefined();
+  expect(liveness(101, "Mon Dec 28 15:30:00 2026")).toBe("unknown");
+  expect(liveness(202, "Mon Dec 28 15:31:00 2026")).toBe("gone");
+});
+
+test("hung async ps probe does not stall intake admission (<250 ms p99) during real runServer tick", async () => {
+  const dir = makeTempDir("tt-g69-intake-");
+  const dataDir = path.join(dir, "data");
+  const serverDir = path.join(dir, "server");
+  const prevServerDir = process.env.TT_SERVER_STATE_DIR;
+  process.env.TT_SERVER_STATE_DIR = serverDir;
+  cleanup.push(() => {
+    if (prevServerDir === undefined) delete process.env.TT_SERVER_STATE_DIR;
+    else process.env.TT_SERVER_STATE_DIR = prevServerDir;
+  });
+
+  let refreshCount = 0;
+  let releaseSecondRefresh!: () => void;
+  let secondRefreshStarted!: () => void;
+  const secondRefreshReady = new Promise<void>(resolve => { secondRefreshStarted = resolve; });
+
+  const asyncInspector = createAsyncProcessSnapshotInspector({
+    platform: "darwin",
+    processExists: pid => pid === process.pid,
+    execFileAsync: async () => {
+      refreshCount++;
+      // Refresh #1 is startup before lock; Refresh #2 is inside tick() after intake is listening!
+      if (refreshCount === 2) {
+        secondRefreshStarted();
+        await new Promise<void>(resolve => { releaseSecondRefresh = resolve; });
+      }
+      return `${process.pid} 1 Mon Dec 28 15:30:00 2026 node daemon\n`;
+    }
+  });
+
+  const abort = new AbortController();
+  const logs: string[] = [];
+  const serverPromise = runServer({
+    dataDir,
+    adapters: { claude: new FakeAdapter() },
+    signal: abort.signal,
+    tickIntervalMs: 60_000,
+    asyncProcessInspector: asyncInspector,
+    env: { ...process.env, TT_SERVER_STATE_DIR: serverDir },
+    tmpRoot: path.join(dir, "tmp"),
+    log: line => logs.push(line)
+  });
+
+  try {
+    await secondRefreshReady;
+    const lock = JSON.parse(fs.readFileSync(serverPaths(prepareServerRoot(dataDir, { ...process.env, TT_SERVER_STATE_DIR: serverDir }).dir).lock, "utf8")) as { socket_path: string };
+    expect(lock.socket_path).toBeTruthy();
+
+    // While tick()'s async ps probe is completely hung, send 10 concurrent intake pokes over the real Unix socket.
+    const latencies: number[] = [];
+    await Promise.all(Array.from({ length: 10 }, async () => {
+      const start = performance.now();
+      const ok = await sendIntakePoke(lock.socket_path, 1_500);
+      latencies.push(performance.now() - start);
+      expect(ok).toBe(true);
+    }));
+    expect(Math.max(...latencies)).toBeLessThan(250);
+  } finally {
+    releaseSecondRefresh?.();
+    abort.abort();
+    await serverPromise;
+  }
+});
+
+test("a wedged worker probe does not block sibling reconciliation or stack overlapping reconciles on later ticks", async () => {
+  const dir = makeTempDir("tt-g69-contain-");
+  const project = path.join(dir, "project");
+  fs.mkdirSync(project);
+  const store = new ServerStore(path.join(dir, "server.sqlite"));
+  cleanup.push(() => store.close());
+
+  let probeCallsA = 0;
+  let releaseProbeA!: () => void;
+  const probeAGate = new Promise<void>(resolve => { releaseProbeA = resolve; });
+
+  const adapter = new FakeAdapter();
+  const origStart = adapter.start.bind(adapter);
+  adapter.start = async (...args: Parameters<typeof origStart>) => {
+    const handle = await origStart(...args);
+    if (args[0].worker_id === "w-a-wedged") {
+      handle.probe = async () => {
+        probeCallsA++;
+        await probeAGate;
+        return "alive";
+      };
+    }
+    return handle;
+  };
+
+  let clock = Date.parse("2026-12-28T21:00:00.000Z");
+  const server = new Server({
+    store,
+    adapters: { claude: adapter },
+    processLiveness: () => "gone",
+    now: () => new Date(clock),
+    tickWaitMs: 40
+  });
+  store.addWorker({ worker_id: "w-a-wedged", harness: "claude", cwd: project, permissions: { harness: "claude", mode: "default" }, env: [] }, "human:op", new Date(clock).toISOString());
+  store.addWorker({ worker_id: "w-b-healthy", harness: "claude", cwd: project, permissions: { harness: "claude", mode: "default" }, env: [] }, "human:op", new Date(clock).toISOString());
+  server.reconcileStartup();
+
+  // Tick 1 starts w-a-wedged.
+  await server.tick();
+  expect(store.latestGeneration("w-a-wedged")?.state).toBe("idle");
+
+  // Tick 2: w-a-wedged's probe hangs past tickWaitMs (40 ms), while w-b-healthy STILL starts!
+  clock += 3_500;
+  await server.tick();
+  expect(probeCallsA).toBe(1);
+  expect(store.latestGeneration("w-b-healthy")?.state).toBe("idle");
+
+  // Tick 3 while w-a-wedged's first probe is STILL hung: MUST NOT start a second overlapping probe on w-a-wedged!
+  clock += 3_500;
+  const t3Start = performance.now();
+  await server.tick();
+  expect(performance.now() - t3Start).toBeLessThan(200);
+  expect(probeCallsA).toBe(1);
+
+  // Once the hung probe finally settles, Tick 4 reconciles w-a-wedged cleanly again.
+  releaseProbeA();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  clock += 3_500;
+  await server.tick();
+  expect(probeCallsA).toBe(2);
+
+  await server.shutdown();
+});
+
+test("a wedged maintenance sweep times out cleanly without stalling subsequent ticks or piling up overlapping runs", async () => {
+  const dir = makeTempDir("tt-g69-maint-");
+  const dataDir = path.join(dir, "data");
+  const serverDir = path.join(dir, "server");
+  const service = new TalkingStickService({ dataDir, hostId: "test-host" });
+  cleanup.push(() => service.close());
+
+  let keeperSweepCalls = 0;
+  let releaseKeeperSweep!: () => void;
+  const keeperSweepGate = new Promise<void>(resolve => { releaseKeeperSweep = resolve; });
+  service.flushRecoverableKeeperDeliveries = async () => {
+    keeperSweepCalls++;
+    await keeperSweepGate;
+    return {
+      dispatched_notices: 0,
+      dispatched_replies: 0,
+      superseded_notices: 0,
+      superseded_replies: 0,
+      deferred_settled: 0,
+      mismatch_keepers: [],
+      failed_dispatches: []
+    };
+  };
+
+  let wakeFlushCalls = 0;
+  service.flushServerWakes = async () => {
+    wakeFlushCalls++;
+    return 0;
+  };
+
+  const asyncInspector = createAsyncProcessSnapshotInspector({
+    platform: "darwin",
+    processExists: pid => pid === process.pid,
+    execFileAsync: async () => `${process.pid} 1 Mon Dec 28 15:30:00 2026 node daemon\n`
+  });
+
+  const abort = new AbortController();
+  const logs: string[] = [];
+  const serverPromise = runServer({
+    dataDir,
+    service,
+    adapters: { claude: new FakeAdapter() },
+    signal: abort.signal,
+    tickIntervalMs: 60,
+    maintenanceTimeoutMs: 40,
+    asyncProcessInspector: asyncInspector,
+    env: { ...process.env, TT_SERVER_STATE_DIR: serverDir },
+    tmpRoot: path.join(dir, "tmp"),
+    log: line => logs.push(line)
+  });
+
+  try {
+    // Wait long enough for at least 3 ticks while flushRecoverableKeeperDeliveries stays wedged.
+    const deadline = Date.now() + 2_000;
+    while (wakeFlushCalls < 2 && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    // Sibling maintenance step (flushServerWakes) kept running on subsequent ticks!
+    expect(wakeFlushCalls).toBeGreaterThanOrEqual(2);
+    // The wedged sweep was NOT launched a second time while still in flight!
+    expect(keeperSweepCalls).toBe(1);
+    expect(logs.some(line => line.includes("keeper delivery sweep failed") && line.includes("timed out"))).toBe(true);
+  } finally {
+    releaseKeeperSweep?.();
+    abort.abort();
+    await serverPromise;
+  }
+});
