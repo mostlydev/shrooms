@@ -187,7 +187,7 @@ export async function runServer(options: RunServerOptions): Promise<void> {
       if (stopping) return;
       ticking = true;
       tickRequested = false;
-      let delay = interval;
+      let startDeadline: number | null = null;
       let intakeHealthy = false;
       try {
         const rebound = await intake.ensureListening();
@@ -198,7 +198,7 @@ export async function runServer(options: RunServerOptions): Promise<void> {
       }
       try {
         const sooner = await server.tick();
-        if (sooner != null && sooner < delay) delay = Math.max(0, sooner);
+        if (sooner != null) startDeadline = performance.now() + sooner;
       } catch (error) {
         log(`tick failed: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -279,7 +279,9 @@ export async function runServer(options: RunServerOptions): Promise<void> {
         }
       }
       ticking = false;
-      if (tickRequested) delay = 0;
+      // Maintenance after reconciliation consumes part (or all) of the stagger.
+      const delay = tickRequested ? 0 : startDeadline === null ? interval :
+        Math.min(interval, Math.max(0, startDeadline - performance.now()));
       if (!stopping) timer = setTimeout(() => { void tick(); }, delay);
     };
     runTick = tick;
