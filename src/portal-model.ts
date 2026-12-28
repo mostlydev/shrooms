@@ -794,6 +794,7 @@ function buildRoomData(
         ambiguousRecoveryAgents: new Set<string>()
       };
     const shownWorkers = new Set<string>();
+    const matchedRecoveringWorkerIds = new Set<string>();
     const members = new Map(read.members.map(member => [member.agent_id, member]));
     const lostMembersById = new Map((read.lost_members ?? []).map(lost => [lost.agent_id, lost]));
     const agentsWithMenus = agents.map(agent => {
@@ -845,7 +846,7 @@ function buildRoomData(
       }
       const recovering = recoveringByAgent.get(agent.id);
       if (recovering) {
-        shownWorkers.add(recovering.worker.worker_id);
+        matchedRecoveringWorkerIds.add(recovering.worker.worker_id);
         return {
           ...agent,
           state: recovering.recovery.overdue ? ("lost" as const) : ("recovering" as const),
@@ -891,8 +892,14 @@ function buildRoomData(
     });
     const managementWorkers = records.filter(worker => !shownWorkers.has(worker.worker_id)).map(worker => {
       const isAmbiguousWorker = ambiguousWorkerIds.has(worker.worker_id);
-      const recovery = isAmbiguousWorker ? null : workerSeatRecovery(worker, daemonRunning, now);
-      const category = isAmbiguousWorker ? "unlinked" as const : managementWorkerCategory(worker, recovery, daemonRunning);
+      const isMatchedRecovering = matchedRecoveringWorkerIds.has(worker.worker_id);
+      const rawRecovery = isAmbiguousWorker ? null : workerSeatRecovery(worker, daemonRunning, now);
+      // An unmatched worker whose rejoining window expired is a genuine orphan, never "recovering" forever.
+      const unmatchedOverdueRejoin = !isMatchedRecovering && rawRecovery?.phase === "rejoining" && rawRecovery.overdue === true;
+      const recovery = unmatchedOverdueRejoin ? null : rawRecovery;
+      const category = (isAmbiguousWorker || unmatchedOverdueRejoin)
+        ? "unlinked" as const
+        : managementWorkerCategory(worker, recovery, daemonRunning);
       return {
         id: worker.worker_id, harness: worker.harness, desired: worker.desired,
         ...unlinkedWorkerStatus(worker, daemonRunning),
@@ -926,6 +933,8 @@ function buildRoomData(
       if (agent.pairing === "recovering" && "recovery" in agent) tallyRecovery(agent.recovery);
     }
     for (const worker of managementWorkers) {
+      // Matched recovering workers are already counted via their seat row; do not double-count.
+      if (matchedRecoveringWorkerIds.has(worker.id)) continue;
       if (worker.category === "recovering" && "recovery" in worker) tallyRecovery(worker.recovery);
     }
     const goals = service.listGoals({ room_id: room.room_id, all: true }).map(goalView);

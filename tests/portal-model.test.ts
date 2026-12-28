@@ -2219,7 +2219,8 @@ test("G66 staggered recovery classifies verified recovering seats (active + lost
   const room1 = snap1.rooms.find(r => r.id === roomId)!;
   const byId1 = new Map(room1.agents.map(a => [a.id, a]));
 
-  // Verified recovering seats: read-only (worker_id: null, menu: []), state: "recovering", NOT duplicated in management_workers!
+  // Verified recovering seats: read-only (worker_id: null, menu: []), state: "recovering".
+  // Their underlying workers remain reachable in management_workers with authorized controls, counted ONCE in room.recovery!
   expect(byId1.get("codex:rec1")).toMatchObject({
     state: "recovering",
     pairing: "recovering",
@@ -2235,9 +2236,12 @@ test("G66 staggered recovery classifies verified recovering seats (active + lost
     menu: [],
     recovery: { phase: "starting", ahead: 0, conversation: "same" }
   });
-  expect(room1.management_workers.map(w => w.id)).not.toContain("w-codex-rec");
-  expect(room1.management_workers.map(w => w.id)).not.toContain("w-claude-rec");
-  // Room recovery summary covers the two recovering seats plus the unmatched starting worker w-claude-other.
+  const mgmt1 = new Map(room1.management_workers.map(w => [w.id, w]));
+  expect(mgmt1.get("w-codex-rec")).toMatchObject({ category: "recovering", recovery: { phase: "queued" } });
+  expect(mgmt1.get("w-codex-rec")!.menu.some(m => m.action === "worker.stop")).toBe(true);
+  expect(mgmt1.get("w-claude-rec")).toMatchObject({ category: "recovering", recovery: { phase: "starting" } });
+  expect(mgmt1.get("w-claude-rec")!.menu.some(m => m.action === "worker.stop")).toBe(true);
+  // Room recovery summary counts each recovering worker exactly ONCE (2 matched seats + 1 unmatched starting worker = 3).
   expect(room1.recovery).toMatchObject({ total: 3, queued: 1, starting: 2, rejoining: 0, overdue: 0, next_at: nextAt });
   // Recovering seats do NOT produce alarming lost_agent needs while normal.
   expect(snap1.needs.some(n => n.kind === "lost_agent" && (n.subject_id === "codex:rec1" || n.subject_id === "claude:rec2"))).toBe(false);
@@ -2247,7 +2251,6 @@ test("G66 staggered recovery classifies verified recovering seats (active + lost
   expect(byId1.get("codex:held1")).toMatchObject({ pairing: "unlinked", unlinked_reason: "blocked", worker_id: null, menu: [] });
   expect(byId1.get("claude:orphan1")).toMatchObject({ pairing: "unlinked", unlinked_reason: "orphan", worker_id: null, menu: [] });
   // Independently authorized management controls stay intact on management_workers with truthful categories!
-  const mgmt1 = new Map(room1.management_workers.map(w => [w.id, w]));
   expect(mgmt1.get("w-grok-stop")).toMatchObject({ category: "stopped" });
   expect(mgmt1.get("w-grok-stop")!.menu.some(m => m.action === "worker.resume")).toBe(true);
   expect(mgmt1.get("w-codex-held")).toMatchObject({ category: "blocked" });
@@ -2273,7 +2276,10 @@ test("G66 staggered recovery classifies verified recovering seats (active + lost
   });
   expect(roomRejoin.recovery).toMatchObject({ rejoining: 1, overdue: 0 });
 
-  // Stage 4: Bounded rejoining — past RESTART_RECOVERY_MS (180s), claude:rec2 becomes overdue -> state "lost" + needs attention!
+  // Stage 4: Bounded rejoining — past RESTART_RECOVERY_MS (180s), claude:rec2 becomes overdue -> state "lost" + needs attention,
+  // while w-claude-rec STILL retains its authorized Stop control in management_workers (and is counted ONCE in room.recovery)!
+  // Meanwhile, an unmatched idle worker (w-claude-other) past RESTART_RECOVERY_MS becomes genuine "unlinked" and is NOT counted as recovering!
+  store.updateGeneration("w-claude-other", 1, { state: "idle" });
   const overdueNow = AT_MS + 185_000;
   const snapOverdue = buildPortalSnapshot(service, { kind: "ready", daemon: "running", workers: readServerWorkers(store.db, overdueNow) }, OPERATOR, new Date(overdueNow));
   const roomOverdue = snapOverdue.rooms.find(r => r.id === roomId)!;
@@ -2281,12 +2287,20 @@ test("G66 staggered recovery classifies verified recovering seats (active + lost
     state: "lost",
     pairing: "recovering",
     worker_id: null,
+    menu: [],
     recovery: { phase: "rejoining", overdue: true }
   });
-  expect(roomOverdue.recovery?.overdue).toBe(1);
+  const stalledWorker = roomOverdue.management_workers.find(w => w.id === "w-claude-rec")!;
+  expect(stalledWorker).toMatchObject({ category: "recovering", recovery: { phase: "rejoining", overdue: true } });
+  expect(stalledWorker.menu.some(m => m.action === "worker.stop")).toBe(true);
+  const orphanWorker = roomOverdue.management_workers.find(w => w.id === "w-claude-other")!;
+  expect(orphanWorker.category).toBe("unlinked");
+  expect("recovery" in orphanWorker ? orphanWorker.recovery : undefined).toBeUndefined();
+  // Only codex:rec1 (queued) and claude:rec2 (rejoining overdue) are counted — w-claude-other is NOT counted, and matched workers are NOT double-counted!
+  expect(roomOverdue.recovery).toMatchObject({ total: 2, queued: 1, starting: 0, rejoining: 1, overdue: 1 });
   expect(snapOverdue.needs.some(n => n.kind === "lost_agent" && n.subject_id === "claude:rec2")).toBe(true);
 
-  // Stage 5: claude:rec2 reports SessionStart and rejoins with generation 2's live PID (502 -> alive) -> transitions cleanly to paired with live controls!
+  // Stage 5: claude:rec2 reports SessionStart and rejoins with generation 2's live PID (502 -> alive) -> transitions cleanly to paired with live controls, and leaves management_workers!
   service.recordSessionLifecycle({
     harness: "claude", sessionId: "sess-claude-rec", pid: 502, processStartedAt: AT, event: "SessionStart"
   });
@@ -2304,4 +2318,5 @@ test("G66 staggered recovery classifies verified recovering seats (active + lost
     worker_id: "w-claude-rec"
   });
   expect(roomPaired.agents.find(a => a.id === "claude:rec2")!.menu.some(m => m.action === "worker.stop")).toBe(true);
+  expect(roomPaired.management_workers.map(w => w.id)).not.toContain("w-claude-rec");
 });
