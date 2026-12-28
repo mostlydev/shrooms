@@ -116,6 +116,12 @@ export function createSystemProcessInspector(
 
 let hostBootId: string | null | undefined;
 
+/** A well-formed boot id, or null: a damaged record is unknown, never another boot. */
+export function parseHostBootId(value: unknown): string | null {
+  const id = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id) ? id : null;
+}
+
 /**
  * An id the operating system gives each boot, or null where it names none. No
  * process outlives its boot, so a different id proves a recorded process is
@@ -136,8 +142,7 @@ export function readHostBootId(options: {
         ? (options.execFile ?? defaultExecFile)("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"],
           { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
         : "";
-    const id = raw.trim().toLowerCase();
-    return /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id) ? id : null;
+    return parseHostBootId(raw);
   } catch {
     return null;
   }
@@ -150,7 +155,9 @@ export function currentHostBootId(): string | null {
 
 /** True only when both boots are known and differ. */
 export function isFromEarlierBoot(recorded: string | null | undefined, current: string | null | undefined): boolean {
-  return Boolean(recorded && current && recorded !== current);
+  const from = parseHostBootId(recorded);
+  const here = parseHostBootId(current);
+  return from !== null && here !== null && from !== here;
 }
 
 export function getCurrentProcessStartedAt(

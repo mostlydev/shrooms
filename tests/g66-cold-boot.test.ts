@@ -13,8 +13,8 @@ import { FakeAdapter } from "./fixtures/server-fake.js";
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
 
-const BEFORE = "boot-before";
-const AFTER = "boot-after";
+const BEFORE = "11111111-1111-4111-8111-111111111111";
+const AFTER = "22222222-2222-4222-8222-222222222222";
 
 function setup() {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tt-g66-")));
@@ -122,12 +122,52 @@ describe("the server's own lock after a reboot", () => {
     acquireOwnerLock(lock, owner(2, AFTER), () => "alive")();
   });
 
-  test("a takeover the power loss interrupted does not block the next boot", () => {
+  test.each([
+    ["recorded by an earlier boot", (reap: string) => fs.writeFileSync(path.join(reap, "boot"), BEFORE)],
+    ["that names no boot but is older than this one", (reap: string) => fs.utimesSync(reap, longAgo, longAgo)]
+  ])("a takeover %s does not block this boot", (_name, leave) => {
     const lock = path.join(setup().dir, "owner.lock");
     fs.writeFileSync(lock, JSON.stringify(owner(1, BEFORE)));
     fs.mkdirSync(`${lock}.reap`);
-    fs.utimesSync(`${lock}.reap`, longAgo, longAgo);
+    leave(`${lock}.reap`);
     acquireOwnerLock(lock, owner(2, AFTER), () => "gone")();
+    expect(fs.readdirSync(path.dirname(lock)).filter((name) => name.includes("owner.lock"))).toEqual([]);
+  });
+
+  test.each([
+    ["from this boot", AFTER, AFTER],
+    ["that is recent and names no boot", null, AFTER],
+    ["with a damaged boot id", "not-a-boot", AFTER],
+    ["seen by a host that cannot name its boot", BEFORE, undefined]
+  ])("a takeover %s still refuses", (_name, recorded, current) => {
+    const lock = path.join(setup().dir, "owner.lock");
+    fs.writeFileSync(lock, JSON.stringify(owner(1, BEFORE)));
+    fs.mkdirSync(`${lock}.reap`);
+    if (recorded) fs.writeFileSync(path.join(`${lock}.reap`, "boot"), recorded);
+    expect(() => acquireOwnerLock(lock, owner(2, current), () => "gone")).toThrow("taking over");
+    expect(fs.existsSync(`${lock}.reap`)).toBe(true);
+  });
+
+  test("an owner whose recorded boot id is damaged is checked by its process", () => {
+    const lock = path.join(setup().dir, "owner.lock");
+    fs.writeFileSync(lock, JSON.stringify(owner(1, "not-a-boot")));
+    expect(() => acquireOwnerLock(lock, owner(2, AFTER), () => "alive")).toThrow("Another server owns");
+  });
+
+  test.each([
+    ["only one can name its boot", AFTER, undefined],
+    ["only the other can name its boot", undefined, AFTER],
+    ["both can", AFTER, AFTER]
+  ])("two contenders for one dead owner never both win when %s", (_name, first, second) => {
+    const lock = path.join(setup().dir, "owner.lock");
+    fs.writeFileSync(lock, JSON.stringify(owner(1)));
+    const won: number[] = [];
+    const attempt = (pid: number, boot: string | undefined, during: () => void) => {
+      try { acquireOwnerLock(lock, owner(pid, boot), () => { during(); return "gone"; }); won.push(pid); } catch { /* lost */ }
+    };
+    attempt(2, first, () => attempt(3, second, () => {}));
+    expect(won).toEqual([2]);
+    expect(JSON.parse(fs.readFileSync(lock, "utf8")).pid).toBe(2);
   });
 });
 
