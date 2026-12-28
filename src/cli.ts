@@ -12,7 +12,7 @@ import { createRuntime } from "./cli/runtime.js";
 import { followHostEvents, isHostEventFollow } from "./cli/portal-commands.js";
 import { runStartupMaintenance } from "./cli/startup-maintenance.js";
 import { isStandalone, standaloneRoot } from "./standalone-mode.js";
-import { holdRunningBuild } from "./installed-build.js";
+import { holdRunningBuild, installedPath } from "./installed-build.js";
 import { detectInstallSource, isPackageManager, resolveCurrentBinaryPath, STANDALONE_MIGRATION_NOTICE } from "./self-update.js";
 import { runStartupUpdate } from "./cli/startup-update.js";
 import { profileNoticeAllowed } from "./profile-notices.js";
@@ -182,9 +182,11 @@ function isDirectExecution(): boolean {
   }
 
   try {
-    return fs.realpathSync(argvPath) === fs.realpathSync(fileURLToPath(import.meta.url));
+    // The current build can change between Node resolving this file and this line, so
+    // the two paths may name different builds. It is still the program that was run.
+    return installedPath(fs.realpathSync(argvPath)) === installedPath(fs.realpathSync(fileURLToPath(import.meta.url)));
   } catch {
-    return path.resolve(argvPath) === fileURLToPath(import.meta.url);
+    return installedPath(path.resolve(argvPath)) === installedPath(fileURLToPath(import.meta.url));
   }
 }
 

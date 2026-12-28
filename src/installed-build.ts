@@ -24,10 +24,15 @@ export function installRoot(packageRoot = runningRoot()): string {
   return path.basename(parent) === BUILDS ? path.dirname(parent) : packageRoot;
 }
 
-/** The same file by the path that keeps naming the current build, for anything written down and run later. */
-export function installedPath(file: string, packageRoot = runningRoot()): string {
-  const relative = path.relative(packageRoot, file);
-  return relative.startsWith("..") || path.isAbsolute(relative) ? file : path.join(installRoot(packageRoot), relative);
+/**
+ * The same file by the path that keeps naming the current build, for anything
+ * written down and run later. Works on the path alone, so it also gives the
+ * same answer for one file in two builds.
+ */
+export function installedPath(file: string): string {
+  const parts = file.split(path.sep);
+  const at = parts.lastIndexOf(BUILDS);
+  return at > 0 && parts[at + 2] === "dist" ? [...parts.slice(0, at), ...parts.slice(at + 2)].join(path.sep) : file;
 }
 
 export function usesVersionedBuilds(root: string): boolean {

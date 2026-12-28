@@ -214,13 +214,41 @@ describe.skipIf(process.platform === "win32")("building a checkout", () => {
   });
 });
 
+// Needs `npm run build`, like the other tests that run the real command.
+test.skipIf(process.platform === "win32")("the real command still runs when the current build changes as it starts", () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tt-g69-swap-")));
+  cleanup.push(root);
+  for (const id of ["a", "b"]) {
+    fs.cpSync(fs.realpathSync("dist"), path.join(root, ".builds", id, "dist"), { recursive: true });
+    fs.copyFileSync("package.json", path.join(root, ".builds", id, "package.json"));
+  }
+  fs.symlinkSync(fs.realpathSync("node_modules"), path.join(root, "node_modules"), "dir");
+  fs.symlinkSync(path.join(".builds", "a", "dist"), path.join(root, "dist"), "dir");
+  // Node has loaded build a by the time the command looks up its own path; the switch lands right there.
+  const swap = path.join(root, "swap.cjs");
+  fs.writeFileSync(swap, `const fs = require("node:fs"); const real = fs.realpathSync; let done = false;
+    fs.realpathSync = Object.assign((file, ...rest) => {
+      if (!done && file === process.argv[1] && new Error().stack.includes("isDirectExecution")) {
+        done = true;
+        fs.symlinkSync(".builds/b/dist", ${JSON.stringify(path.join(root, "next"))}, "dir");
+        fs.renameSync(${JSON.stringify(path.join(root, "next"))}, ${JSON.stringify(path.join(root, "dist"))});
+      }
+      return real(file, ...rest);
+    }, real);`);
+  const result = spawnSync(process.execPath, ["--require", swap, path.join(root, "dist", "cli.js"), "--version"], { encoding: "utf8",
+    env: { ...process.env, HOME: root, TALKING_STICK_DATA_DIR: path.join(root, "data") } });
+  expect(fs.readlinkSync(path.join(root, "dist"))).toBe(".builds/b/dist");
+  expect(result.status).toBe(0);
+  expect(result.stdout).toContain(JSON.parse(fs.readFileSync("package.json", "utf8")).version);
+});
+
 test("a path written down for later names the current build, not the one that wrote it", () => {
   const build = path.join("/repo", ".builds", "1.0.0-abc");
   expect(installRoot(build)).toBe("/repo");
-  expect(installedPath(path.join(build, "dist", "cli.js"), build)).toBe(path.join("/repo", "dist", "cli.js"));
+  expect(installedPath(path.join(build, "dist", "cli.js"))).toBe(path.join("/repo", "dist", "cli.js"));
   expect(installRoot("/repo")).toBe("/repo");
-  expect(installedPath("/repo/dist/cli.js", "/repo")).toBe("/repo/dist/cli.js");
-  expect(installedPath("/elsewhere/tt", build)).toBe("/elsewhere/tt");
+  expect(installedPath("/repo/dist/cli.js")).toBe("/repo/dist/cli.js");
+  expect(installedPath("/elsewhere/tt")).toBe("/elsewhere/tt");
 });
 
 test.skipIf(process.platform === "win32")("an update from the portal adds a build and undoes it by moving the link back", async () => {
