@@ -203,6 +203,8 @@ export async function runServer(options: RunServerOptions): Promise<void> {
         log(`tick failed: ${error instanceof Error ? error.message : String(error)}`);
       }
       if (!stopping) {
+        const confirmed = server.confirmIntake();
+        if (confirmed) log(`confirmed ${confirmed} late deliver${confirmed === 1 ? "y" : "ies"} from the journal`);
         try {
           const pruned = server.pruneHistory();
           if (pruned) log(`pruned ${pruned} old server history row${pruned === 1 ? "" : "s"}`);

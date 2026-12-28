@@ -29,6 +29,7 @@ import { resolveBundledSkillPath } from "../skill-install.js";
 import { keeperRemoteTitle, keeperServerLine } from "../keeper-open.js";
 import { checkWorkerExecutable, executableFailure } from "./executable.js";
 import { compareStartOrder, startRank } from "./start-order.js";
+import { parseServerAddress } from "../native-wake.js";
 import { isFromEarlierBoot, parseHostBootId, terminateKnownProcess, type ProcessInspector, type ProcessSignaler } from "../process-utils.js";
 import { displayText, safeDetail } from "./approval-detail.js";
 import { ENROLMENT_TURN_MS, MEMBERSHIP_RECOVERY_MS, sharedHostBlocks, sharingGenerations } from "./membership-gc.js";
@@ -98,6 +99,9 @@ function catalogJitterMs(workerId: string, maxMs: number): number {
   }
   return (hash >>> 0) % maxMs;
 }
+
+/** Journal states that prove an envelope arrived; `uncertain` and `rejected` do not say it can still be read. */
+const RECEIVED_INPUT_STATES: ReadonlySet<string> = new Set(["journalled", "dispatching", "written", "queued", "accepted", "completed"]);
 
 type PriorGenerationHold = "prior_generation_alive" | "prior_generation_unknown";
 
@@ -3565,7 +3569,32 @@ export class Server {
       source: "tt_envelope", batch_token: message.batch_token, created_at: this.at() });
     this.intakeText.set(inputId, message.text);
     this.drain(message.worker_id);
+    // A late intake may already read as uncertain; the tick settles one whose sender gives up after this.
+    setImmediate(() => this.confirmIntake());
     return { outcome: "queued" };
+  }
+
+  /**
+   * A sender that gave up waiting recorded its delivery as uncertain, though
+   * this server may hold it. The journal settles that: the same batch, for the
+   * same live generation, under the token that generation was given. Without
+   * such a row the delivery stays uncertain, and nothing is ever sent again.
+   */
+  confirmIntake(): number {
+    if (this.shuttingDown || !this.socketPath || !this.bridge?.unconfirmedBatches || !this.bridge.confirmBatch) return 0;
+    let settled = 0;
+    try {
+      for (const batch of this.bridge.unconfirmedBatches(this.socketPath)) {
+        const target = parseServerAddress(batch.address);
+        const input = this.store.inputForBatch(batch.batch_id);
+        if (!target || !input || input.worker_id !== target.worker_id || input.generation !== target.generation ||
+            input.source !== "tt_envelope" || !RECEIVED_INPUT_STATES.has(input.state)) continue;
+        const generation = this.store.generation(target.worker_id, target.generation);
+        if (!generation || generation.ended_at !== null || generation.delivery_token_hash !== hashToken(batch.secret)) continue;
+        if (this.bridge.confirmBatch(batch)) settled += 1;
+      }
+    } catch { /* a busy room database: the next tick looks again */ }
+    return settled;
   }
 
   /** Writes journalled envelopes in order, one at a time per worker. */
