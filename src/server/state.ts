@@ -615,6 +615,10 @@ const MIGRATIONS: Array<{ id: number; up: string }> = [{
   // The host boot each generation started in: nothing it ran survives a later boot.
   id: 22,
   up: "ALTER TABLE generations ADD COLUMN host_boot_id TEXT;"
+}, {
+  // Status reads look up each held or retrying worker's latest hold or retry.
+  id: 23,
+  up: "CREATE INDEX audit_worker_action ON audit (worker_id, action, id);"
 }];
 
 export function serverDatabasePath(dataDir: string): string {

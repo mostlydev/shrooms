@@ -11,6 +11,10 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+### Added
+
+- Server status and the portal snapshot say where each returning worker is: waiting its turn and how many start before it, starting, trying again and why, or blocked with the fix, and whether it reopens the same conversation.
+
 ### Fixed
 
 - After a host reboot or power loss on macOS or Linux, a worker whose start was interrupted resumes its saved conversation instead of staying held, and an emptied, half-replaced or unverifiable server lock from the earlier boot no longer stops the server from starting. Stopped and paused workers stay as they were.

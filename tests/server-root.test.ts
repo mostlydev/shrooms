@@ -390,6 +390,8 @@ describe("read-only server snapshots", () => {
         generation_process_started_at: "process start", queued_inputs: 0, waiting_steers: 0, oldest_queued_at: null, uncertain_inputs: 1, denied_requests: 1,
         // This fixture never creates the worker's folder.
         folder_missing: true, hold_boot_count: 0, stale: true, stale_reason: "folder_missing",
+        recovery: { phase: "blocked", since: "time", next_at: null, ahead: 0, conversation: "same", cause: "deny_undelivered",
+          action: "tt server resume w1" },
         model: {
           worker_id: "w1", configured: null, thread: null, thread_source: "unknown",
           last_turn: null, last_turn_source: null, default_model: null, choices: [], catalog_fetched_at: null,

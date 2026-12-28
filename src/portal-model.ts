@@ -1115,15 +1115,19 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
       return !id || !archived.has(id);
     }).map(worker => {
       const routedWorker = routedById.get(worker.worker_id);
+      const remedy = !worker.folder_missing && worker.hold_reason && rooms.some(room => room.id === routedWorker?.room_id && room.state === "down")
+        ? routedWorker?.can_bring_room_up
+          ? `${DOWN_ROOM_WORKER_REASON} Bring room up: ${downRoomRecoveryCommand(worker.worker_id)}`
+          : DOWN_ROOM_WORKER_REASON
+        : routedWorker?.remedy ?? worker.start_remedy ?? null;
       return {
         id: worker.worker_id, harness: worker.harness, room_id: routedWorker?.room_id ?? null,
         agent_id: routedWorker?.agent_id ?? null, desired: worker.desired, hold_reason: worker.hold_reason,
         hold: holdView(routedWorker),
-        remedy: !worker.folder_missing && worker.hold_reason && rooms.some(room => room.id === routedWorker?.room_id && room.state === "down")
-          ? routedWorker?.can_bring_room_up
-            ? `${DOWN_ROOM_WORKER_REASON} Bring room up: ${downRoomRecoveryCommand(worker.worker_id)}`
-            : DOWN_ROOM_WORKER_REASON
-          : routedWorker?.remedy ?? worker.start_remedy ?? null,
+        remedy,
+        // Its way out is the one shown for the worker, so the two never disagree.
+        recovery: worker.recovery ? { ...worker.recovery,
+          action: worker.recovery.phase === "blocked" ? remedy ?? worker.recovery.action : null } : null,
         generation_state: worker.generation?.state ?? null, queued_inputs: worker.queued_inputs,
         ...(worker.last_turn_outcome ? { last_turn_outcome: worker.last_turn_outcome } : {}),
         ...(worker.last_turn_error ? { last_turn_error: worker.last_turn_error } : {}),

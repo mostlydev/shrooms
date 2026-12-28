@@ -7,12 +7,14 @@ import path from "node:path";
 import { outstandingWork } from "../managed-work.js";
 import { openSqlite, type SqliteDatabase } from "../sqlite.js";
 import { resolveDatabasePath } from "../db.js";
+import { currentHostBootId } from "../process-utils.js";
 import { resolveContextPath, roomCandidatePaths } from "../path-resolution.js";
 import { parseExitRpc, type TurnPhase, type WorkerPermissions, type WorkerSpec } from "./adapter.js";
 import { readLiveServerCapabilities, readServerOwnerLock, type ProcessLivenessReader } from "./daemon.js";
 import { executableFailure } from "./executable.js";
 import { holdKind, holdRemedy, staleReason, type StaleReason } from "./hold-remedy.js";
 import { holdsSeat, LATEST_PANE_HANDOFF_SQL, parsePaneHandoff } from "./pane-handoff.js";
+import { workerRecoveries, type WorkerRecovery } from "./recovery.js";
 import { inspectServerState } from "./root.js";
 import { serverPaths, systemProcessLiveness } from "./run.js";
 import { DEFAULT_MODEL_SILENCE_NOTICE_MS, longToolOverdue, modelSilenceOverdue, queuedInputOverdue } from "./worker-attention.js";
@@ -35,6 +37,8 @@ interface WorkerStatusRow {
   generation_restart_requested_at: string | null;
   next_start_at: string | null;
   restart_next: number;
+  fresh_next: number;
+  host_boot_id: string | null;
   hold_boot_count: number;
   model_revision: number;
   model_change_json: string | null;
@@ -125,7 +129,8 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?:
   // One statement keeps worker, generation and request counts from the same
   // committed view, even while the server is changing them.
   const rows = db.prepare<[], WorkerStatusRow>(`
-    SELECT w.worker_id, w.spec_json, w.created_at, w.desired, w.desired_version, w.hold_reason, w.next_start_at, w.restart_next,
+    SELECT w.worker_id, w.spec_json, w.created_at, w.desired, w.desired_version, w.hold_reason, w.next_start_at, w.restart_next, w.fresh_next,
+           ${columns.has("host_boot_id") ? "g.host_boot_id" : "NULL AS host_boot_id"},
            ${bootCount} AS hold_boot_count, ${workerModelColumns},
            g.generation, g.state AS generation_state, g.pid, g.process_started_at, g.session_id,
            g.started_at, g.ended_at, g.last_model_activity_at, ${turnColumns}, ${attentionColumns}, ${genModelColumns}, ${columns.has("thread_effort") ? "g.thread_effort" : "NULL AS thread_effort"}, ${genTurnErrorColumns},
@@ -154,7 +159,9 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?:
       ON a.worker_id = w.worker_id
     ORDER BY w.worker_id
   `).all();
-  return rows.map((row) => {
+  const latestAudit = db.prepare<[string, string], { at: string; detail: string | null }>(
+    "SELECT at, detail FROM audit WHERE worker_id = ? AND action = ? ORDER BY id DESC LIMIT 1");
+  const workers = rows.map((row) => {
     const spec = JSON.parse(row.spec_json) as WorkerSpec;
     const projection: Partial<ReturnType<typeof outstandingWork>> = row.queued_inputs ? outstandingWork(roomDb, row) : {};
     const oldest = projection.oldest_outstanding_at === undefined ? row.oldest_queued_at : projection.oldest_outstanding_at;
@@ -304,9 +311,39 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?:
       })
     };
   });
+  const recoveries = workerRecoveries(rows.map((row, index) => {
+    const worker = workers[index]!;
+    const spec = JSON.parse(row.spec_json) as WorkerSpec;
+    const retrying = row.ended_at === null && row.generation_state === "retrying";
+    return {
+      worker_id: row.worker_id, desired: row.desired, hold_reason: worker.hold_reason, folder_missing: worker.folder_missing,
+      next_start_at: row.next_start_at, fresh_next: row.fresh_next, configured_session: spec.resume_session_id ?? null,
+      created_at: row.created_at,
+      generation: row.generation === null ? null : { state: row.generation_state!, session_id: row.session_id,
+        started_at: row.started_at!, ended_at: row.ended_at, host_boot_id: row.host_boot_id, exit_reason: jsonText(row.exit_json, "reason") },
+      held_at: worker.hold_reason ? latestAudit.get(row.worker_id, "hold")?.at ?? null : null,
+      retry_cause: retrying ? jsonText(latestAudit.get(row.worker_id, "start_retry")?.detail, "kind") : null,
+      remedy: worker.start_remedy ?? (worker.hold_reason ? holdRemedy(row.worker_id, worker.hold_reason, spec.harness)
+        : worker.folder_missing ? holdRemedy(row.worker_id, "folder_missing", spec.harness) : null)
+    };
+  }), currentHostBootId(), now);
+  return workers.map((worker): typeof worker & { recovery: WorkerRecovery | null } =>
+    ({ ...worker, recovery: recoveries.get(worker.worker_id) ?? null }));
 }
 
-export type ServerWorkerStatus = Omit<ReturnType<typeof readServerWorkers>[number], "model"> & {
+/** One text field of a recorded JSON object, or null when it is absent or unreadable. */
+function jsonText(json: string | null | undefined, key: string): string | null {
+  try {
+    const value = (JSON.parse(json ?? "null") as Record<string, unknown> | null)?.[key];
+    return typeof value === "string" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+export type ServerWorkerStatus = Omit<ReturnType<typeof readServerWorkers>[number], "model" | "recovery"> & {
+  /** Null once a live conversation is up, and for a worker that should not run. */
+  recovery?: WorkerRecovery | null;
   model?: ReturnType<typeof buildWorkerModelSnapshot>;
   down_room_id?: string; can_bring_room_up?: true;
   /** An idle worker's delivery that it never acknowledged, with unread work held behind it. */
