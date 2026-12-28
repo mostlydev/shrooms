@@ -33,8 +33,9 @@ async function setup() {
   cleanup.push(() => store.close());
   const socketPath = path.join(dataDir, "sv", "c.sock");
   const adapter = new FakeAdapter("claude");
-  const server = new Server({ store, adapters: { claude: adapter }, processLiveness: () => "gone",
-    bridge: createRoomBridge(service, { dataDir, hostId: HOST }), socketPath });
+  const daemon = (processLiveness: "gone" | "unknown") => new Server({ store, adapters: { claude: adapter },
+    processLiveness: () => processLiveness, bridge: createRoomBridge(service, { dataDir, hostId: HOST }), socketPath });
+  const server = daemon("gone");
   // How the server treats the next envelope; the default answers at once.
   const intake = { accept: async (message: IntakeMessage): Promise<IntakeAnswer> => server.acceptIntake(message) };
   const listener = await startIntakeServer(socketPath, (message) => intake.accept(message));
@@ -61,7 +62,8 @@ async function setup() {
   const shown = () => service.db.prepare(
     "SELECT last_status, last_error, last_error_detail, awaiting_wait FROM member_wake_endpoints WHERE agent_id = 'claude:wk'").get();
   const envelopes = () => store.db.prepare("SELECT state FROM inputs WHERE source = 'tt_envelope'").all();
-  return { service, store, server, adapter, intake, start, send, shown, envelopes, root };
+  const restarted = () => { const next = daemon("unknown"); next.reconcileStartup(); return next; };
+  return { restarted, service, store, server, adapter, intake, start, send, shown, envelopes, root };
 }
 
 const UNCERTAIN = { last_status: "ambiguous", last_error_detail: "write:timeout", awaiting_wait: 1 };
@@ -96,6 +98,38 @@ describe("an envelope journalled after its sender gave up", () => {
     expect(t.shown()).toEqual(QUEUED);
     expect(t.server.confirmIntake()).toBe(0);
     expect(t.envelopes()).toHaveLength(1);
+  });
+
+  test("no longer leaves the member showing a failed wake", async () => {
+    const t = await setup();
+    await t.start();
+    t.intake.accept = (message) => { t.server.acceptIntake(message); return new Promise(() => {}); };
+    await t.send("status please");
+    const error = () => (t.service.db.prepare("SELECT standby_last_error FROM room_members WHERE agent_id = 'claude:wk'")
+      .get() as { standby_last_error: string | null }).standby_last_error;
+    expect(error()).toBe("wake_delivery_failed");
+    // Another route's own failure is not this batch's to clear.
+    t.service.db.prepare(`INSERT INTO member_wake_endpoints (room_id, agent_id, transport, address, harness_session_id, host_id,
+      generation, recorded_at, last_status) SELECT room_id, agent_id, 'cmux', 'other', harness_session_id, host_id, 1, recorded_at, 'failed'
+      FROM member_wake_endpoints WHERE agent_id = 'claude:wk'`).run();
+    const other = t.service.db.prepare("DELETE FROM member_wake_endpoints WHERE transport = 'cmux'");
+    const again = t.service.db.prepare("UPDATE member_wake_endpoints SET last_status = 'ambiguous' WHERE transport = 'server'");
+    expect(t.server.confirmIntake()).toBe(1);
+    expect(error()).toBe("wake_delivery_failed");
+    other.run();
+    again.run();
+    expect(t.server.confirmIntake()).toBe(1);
+    expect(error()).toBeNull();
+  });
+
+  test("stays uncertain on a restarted server that does not hold the worker", async () => {
+    const t = await setup();
+    await t.start();
+    t.intake.accept = (message) => { t.server.acceptIntake(message); return new Promise(() => {}); };
+    await t.send("status please");
+    const replacement = t.restarted();
+    expect(replacement.confirmIntake()).toBe(0);
+    expect(t.shown()).toMatchObject(UNCERTAIN);
   });
 
   test("stays uncertain when the server has no record of it, and is not sent again", async () => {

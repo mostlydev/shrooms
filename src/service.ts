@@ -5386,7 +5386,15 @@ export class TalkingStickService {
         WHERE room_id = ? AND agent_id = ? AND transport = 'server' AND address = ? AND secret = ? AND generation = ?
           AND batch_id = ? AND awaiting_wait = 1 AND last_status = 'ambiguous'`)
         .run(batch.room_id, batch.agent_id, batch.address, batch.secret, batch.generation, batch.batch_id);
-      return settled.changes === 1;
+      if (settled.changes !== 1) return false;
+      // The member shows the same failure. A new standby clears it, so what is
+      // left is this batch's unless another route also failed.
+      this.db.prepare(`UPDATE room_members SET standby_last_error = NULL
+        WHERE room_id = ? AND agent_id = ? AND standby_last_error = 'wake_delivery_failed' AND standby_wake_pending = 0
+          AND NOT EXISTS (SELECT 1 FROM member_wake_endpoints w WHERE w.room_id = room_members.room_id
+            AND w.agent_id = room_members.agent_id AND w.last_status IN ('ambiguous', 'failed'))`)
+        .run(batch.room_id, batch.agent_id);
+      return true;
     });
   }
 
@@ -12356,15 +12364,19 @@ export class TalkingStickService {
             AND harness_session_id = ? AND host_id = ? AND generation = ? AND batch_id = ?`
         ).run(this.now().toISOString(), effectiveOutcome, effectiveError, detail,
           roomId, agentId, endpoint.transport, endpoint.harness_session_id, endpoint.host_id, endpoint.generation, batchId);
-        return { changes: updated.changes, error: effectiveError };
+        // With the endpoint, so a later settlement of this batch cannot land
+        // between the two and leave the member showing a failure.
+        if (updated.changes === 1 && result.outcome !== "failed") {
+          this.db.prepare(`UPDATE room_members SET standby_wake_pending = 0,
+            standby_delivered_at = ?, standby_last_error = ?
+            WHERE room_id = ? AND agent_id = ? AND standby_generation = ?`
+          ).run(this.now().toISOString(), effectiveError, roomId, agentId, standbyGeneration);
+        }
+        return { changes: updated.changes };
       });
       if (recorded.changes !== 1) return { dispatched: true, outcome: "skipped", includesTarget };
       if (result.outcome === "failed" && result.local) anyLocal = true;
       if (result.outcome !== "failed") {
-        this.db.prepare(`UPDATE room_members SET standby_wake_pending = 0,
-          standby_delivered_at = ?, standby_last_error = ?
-          WHERE room_id = ? AND agent_id = ? AND standby_generation = ?`
-        ).run(this.now().toISOString(), recorded.error, roomId, agentId, standbyGeneration);
         return {
           dispatched: true,
           outcome: result.outcome === "ambiguous" ? "ambiguous" : "delivered",

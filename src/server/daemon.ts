@@ -3589,6 +3589,8 @@ export class Server {
         const input = this.store.inputForBatch(batch.batch_id);
         if (!target || !input || input.worker_id !== target.worker_id || input.generation !== target.generation ||
             input.source !== "tt_envelope" || !RECEIVED_INPUT_STATES.has(input.state)) continue;
+        // Only a worker this server holds can still be sent what is journalled.
+        if (this.handles.get(target.worker_id)?.generation !== target.generation) continue;
         const generation = this.store.generation(target.worker_id, target.generation);
         if (!generation || generation.ended_at !== null || generation.delivery_token_hash !== hashToken(batch.secret)) continue;
         if (this.bridge.confirmBatch(batch)) settled += 1;
