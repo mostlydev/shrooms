@@ -96,6 +96,7 @@ export interface HeadlessWorker {
   held_delivery?: NonNullable<ServerWorkerStatus["held_delivery"]>;
   denied_requests: number;
   uncertain_inputs: number;
+  received_unfinished_inputs?: number;
   last_turn_outcome?: TurnOutcome;
   last_turn_error?: SanitizedTurnError;
 }
@@ -472,6 +473,7 @@ export function routeHeadlessWorkers(snapshot: ServerSnapshot, lookups: Headless
       ...(worker.held_delivery ? { held_delivery: worker.held_delivery } : {}),
       denied_requests: worker.denied_requests,
       uncertain_inputs: worker.uncertain_inputs,
+      received_unfinished_inputs: worker.received_unfinished_inputs,
       ...(worker.last_turn_outcome ? { last_turn_outcome: worker.last_turn_outcome } : {}),
       ...(worker.last_turn_error ? { last_turn_error: worker.last_turn_error } : {})
     };
@@ -576,6 +578,7 @@ export function headlessWhoLines(
       worker.held_delivery ? `${heldDeliveryLabel(worker.held_delivery)} (${heldDeliveryRemedy(worker.worker_id, worker.held_delivery.token)})` : "",
       worker.denied_requests ? `${worker.denied_requests} denied (tt server approvals)` : "",
       worker.uncertain_inputs ? `${worker.uncertain_inputs} uncertain` : "",
+      worker.received_unfinished_inputs ? `${worker.received_unfinished_inputs} received, turn cut short` : "",
       !worker.held && worker.last_turn_outcome === "error" && worker.last_turn_error
         ? `last turn failed: ${formatTurnErrorLabel(worker.last_turn_error)}`
         : ""

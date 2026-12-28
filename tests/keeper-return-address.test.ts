@@ -351,6 +351,19 @@ describe("keeper return address (#286 S1)", () => {
     expect(r2.return_delivery).toMatchObject({ status: "ambiguous", error: "codex_queue_timeout", error_detail: "signal:SIGKILL", received_at: null });
     expect(r3.return_delivery).toMatchObject({ status: "woken", received_at: null });
 
+    // Once the keeper acknowledges a reply, what its sender could not see no longer shows as an error.
+    const acknowledge = (seq: number) => service.acknowledgeNativeDelivery({ agent_id: "codex:manager", harness_session_id: `harness:${threadId}`,
+      host_id: HOST, token: (service.db.prepare("SELECT token FROM visitor_reply_deliveries WHERE event_seq = ?").get(seq) as { token: string }).token });
+    acknowledge(r1.event_seq);
+    acknowledge(r2.event_seq);
+    const settled = service.getRequestReplies({ request_id: asked.request_id }).return_deliveries!;
+    for (const seq of [r1.event_seq, r2.event_seq]) {
+      const delivery = settled.find(row => row.event_seq === seq)!;
+      expect(delivery).toMatchObject({ status: "queued", received_at: expect.any(String) });
+      expect(delivery).not.toHaveProperty("error");
+      expect(delivery).not.toHaveProperty("error_detail");
+    }
+
     // Re-flushing must never retry queued, ambiguous, or woken replies.
     const codexCallsBefore = requests.filter((r) => r.transport === "codex_queue").length;
     await service.flushWakes();

@@ -474,6 +474,7 @@ export class Server {
     // Control requests run per-worker off the global tick so one unresponsive
     // child write can never block reconciliation or restarts for other workers.
     this.startControlRequests();
+    this.noteReceipts();
     const starts = this.scheduleStarts();
     const workers = this.store.workers();
     const settled = await Promise.allSettled(workers.map((worker) => bounded(this.reconcileWorker(worker, starts.has(worker.worker_id)), this.tickWaitMs)));
@@ -3609,6 +3610,19 @@ export class Server {
       }
     } catch { /* a busy room database: the next tick looks again */ }
     return settled;
+  }
+
+  /**
+   * A restart or crash leaves the turns it cut short uncertain. A message its
+   * worker acknowledged did arrive, so note that; the turn's outcome stays unknown.
+   */
+  private noteReceipts(): void {
+    if (!this.bridge?.acknowledgedBatches) return;
+    try {
+      const tokens = this.store.uncertainBatchTokens();
+      if (!tokens.length) return;
+      for (const batch of this.bridge.acknowledgedBatches(tokens)) this.store.noteReceived(batch.token, batch.acknowledged_at);
+    } catch { /* a busy room database: the next tick looks again */ }
   }
 
   /** Writes journalled envelopes in order, one at a time per worker. */

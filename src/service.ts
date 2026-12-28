@@ -5490,6 +5490,13 @@ export class TalkingStickService {
     `).all(this.hostId, socketPath, socketPath);
   }
 
+  /** Which of these deliveries their worker acknowledged, and when. */
+  acknowledgedBatches(tokens: readonly string[]): Array<{ token: string; acknowledged_at: string }> {
+    return this.db.prepare<[string], { token: string; acknowledged_at: string }>(`SELECT token, acknowledged_at
+      FROM native_delivery_batches WHERE token IN (SELECT value FROM json_each(?)) AND acknowledged_at IS NOT NULL`)
+      .all(JSON.stringify(tokens));
+  }
+
   /**
    * Records that the server does hold this exact batch. It only corrects what
    * is shown: the batch stays reserved, unread and unacknowledged, and nothing
@@ -11755,19 +11762,20 @@ export class TalkingStickService {
     } else if (
       row.status === "queued" &&
       row.delivery_mode === "codex_queue_held" &&
-      row.error &&
+      row.error && !row.acknowledged_at &&
       row.error !== "codex_turn_start_unconfirmed"
     ) {
       status = "ambiguous";
     } else {
-      status = row.status;
+      status = row.status === "ambiguous" && row.acknowledged_at ? "queued" : row.status;
     }
     return {
       event_seq: row.event_seq,
       transport: row.transport,
       status,
-      ...(row.error ? { error: row.error } : {}),
-      ...(row.error_detail ? { error_detail: row.error_detail } : {}),
+      // Receipt settles whether a queued reply arrived, whatever its sender could see.
+      ...(row.error && (status === "failed" || !row.acknowledged_at) ? { error: row.error } : {}),
+      ...(row.error_detail && (status === "failed" || !row.acknowledged_at) ? { error_detail: row.error_detail } : {}),
       attempted_at: row.attempted_at,
       received_at: status === "failed" ? null : row.acknowledged_at
     };

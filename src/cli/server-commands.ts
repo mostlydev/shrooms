@@ -1227,6 +1227,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
           `${w.waiting_steers ? ` · ${w.waiting_steers} steer waiting` : ""}` +
           `${w.held_delivery ? ` · ${heldDeliveryLabel(w.held_delivery)}` : ""}` +
           `${w.uncertain_inputs ? `  ${w.uncertain_inputs} uncertain` : ""}` +
+          `${w.received_unfinished_inputs ? `  ${w.received_unfinished_inputs} received, turn cut short` : ""}` +
           `${w.denied_requests ? `  ${w.denied_requests} denied` : ""}`,
           // A stale worker's choices, removal included.
           ...(w.down_room_id ? [`  ${DOWN_ROOM_WORKER_REASON}${w.can_bring_room_up ? ` Bring room up: ${downRoomRecoveryCommand(w.worker_id)}` : ""}`] :

@@ -387,7 +387,7 @@ describe("read-only server snapshots", () => {
         worker_id: "w1", harness: "claude", cwd, created_at: "created", desired: "running", desired_version: 1, hold_reason: "deny_undelivered",
         hold_kind: "operator", next_start_at: null, generation: { generation: 2, state: "busy", pid: 11, session_id: "latest",
           started_at: "generation start", ended_at: null, last_model_activity_at: null },
-        generation_process_started_at: "process start", queued_inputs: 0, waiting_steers: 0, oldest_queued_at: null, uncertain_inputs: 1, denied_requests: 1,
+        generation_process_started_at: "process start", queued_inputs: 0, waiting_steers: 0, oldest_queued_at: null, uncertain_inputs: 1, received_unfinished_inputs: 0, denied_requests: 1,
         // This fixture never creates the worker's folder.
         folder_missing: true, hold_boot_count: 0, stale: true, stale_reason: "folder_missing",
         recovery: { phase: "blocked", since: "time", next_at: null, ahead: 0, conversation: "same", cause: "deny_undelivered",
