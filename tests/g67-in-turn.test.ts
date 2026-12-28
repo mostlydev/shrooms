@@ -144,6 +144,13 @@ describe("a supervised Antigravity worker in a long turn", () => {
     expect(await t.step()).toContain("private");
   });
 
+  test("shows nothing when the server's route still belongs to an earlier conversation", async () => {
+    const t = await setup();
+    await t.send("for the earlier one");
+    t.service.db.prepare("UPDATE room_members SET harness_session_id = 'harness:native-2' WHERE agent_id = ?").run(WORKER);
+    expect(await t.step("PreInvocation", "native-2")).toBeNull();
+  });
+
   test("names the command that reads messages too large for a hook", async () => {
     const t = await setup();
     // One batch: both arrived before the server was offered either.

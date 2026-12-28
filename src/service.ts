@@ -12973,7 +12973,9 @@ export class TalkingStickService {
       // hook may show what is waiting there.
       const supervised = this.getNativeWakeEndpoint(room.room_id, member.agent_id, "server");
       if (supervised) {
-        return input.mid_turn && input.harness === "antigravity" ? this.showWaitingServerBatches(room, member, supervised) : null;
+        const bound = supervised.harness_session_id === member.harness_session_id && supervised.host_id === this.hostId;
+        return bound && input.mid_turn && input.harness === "antigravity"
+          ? this.showWaitingServerBatches(room, member, supervised) : null;
       }
       // A failed hook write must not strand events forever. Retrying can
       // create another token for the same IDs; model event-ID dedup and exact
