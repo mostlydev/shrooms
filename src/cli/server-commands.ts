@@ -33,6 +33,7 @@ import {
   type ParsedLaunchAgentPlist
 } from "../server/launchd.js";
 import { isStandalone, isInstalledRelease, standaloneRoot } from "../standalone-mode.js";
+import { installedPath } from "../installed-build.js";
 import { createFileLog, runServer, serverPaths, systemProcessLiveness, TICK_INTERVAL_MS } from "../server/run.js";
 import { acquireOwnerLock, readServerOwnerLock, resolveLiveServerSocket, type ProcessLivenessReader } from "../server/daemon.js";
 import { createSystemProcessInspector, getCurrentProcessStartedAt, type ProcessInspector } from "../process-utils.js";
@@ -580,7 +581,7 @@ export function workerTotalsLine(totals: WorkerTotals): string {
 }
 
 function cliEntry(): string {
-  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "cli.js");
+  return installedPath(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "cli.js"));
 }
 
 function currentServerProgram(): string[] {

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { installedPath } from "./installed-build.js";
 
 export const STANDALONE_INSTALL_COMMAND =
   "curl -fsSL https://raw.githubusercontent.com/mostlydev/shrooms/master/scripts/install.sh | sh";
@@ -87,7 +88,7 @@ export function planSelfUpdate(source: InstallSource): UpdateCommand | null {
 export function resolveCurrentBinaryPath(metaUrl: string): string {
   const target = fileURLToPath(metaUrl);
   try {
-    return fs.realpathSync(target);
+    return installedPath(fs.realpathSync(target));
   } catch {
     return path.resolve(target);
   }

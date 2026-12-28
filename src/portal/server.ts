@@ -5,6 +5,7 @@ import path from "node:path";
 import { isProtocolError } from "../errors.js";
 import { PORTAL_ACTIONS, PortalActions, actionFailure, type PortalActionReply, type PortalRuntime } from "./actions.js";
 import { readBuildInfo, type BuildInfo } from "../build-info.js";
+import { installRoot } from "../installed-build.js";
 import { isPlainCheckout } from "../checkout-update.js";
 import { PortalUpdater } from "./update.js";
 import { listPortalFolders } from "./folders.js";
@@ -270,12 +271,12 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
   const resumed = options.resumed === true && options.token !== undefined;
   const runtime: PortalRuntime = {
     build: options.build ?? readBuildInfo(),
-    diskBuild: options.readDiskBuild ?? (() => readBuildInfo()),
+    diskBuild: options.readDiskBuild ?? (() => readBuildInfo(installRoot())),
     ...(options.restart ? { restart: options.restart } : {})
   };
   const updater = options.updater !== undefined ? options.updater
-    : options.restart && isPlainCheckout(resolvePackageRoot())
-      ? new PortalUpdater({ root: resolvePackageRoot(), dataDir: options.dataDir,
+    : options.restart && isPlainCheckout(installRoot())
+      ? new PortalUpdater({ root: installRoot(), dataDir: options.dataDir,
         restartPortal: () => options.restart!(runtime.diskBuild().id) }) : null;
   if (updater) runtime.update = updater;
   const buildView = (build: BuildInfo) => ({ id: build.id, label: build.label, version: build.version, commit: build.commit });

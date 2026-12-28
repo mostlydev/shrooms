@@ -185,7 +185,9 @@ npm test
 npm run test:bun
 ```
 
-A source checkout runs `dist/cli.js`. Run the build again after source changes.
+A source checkout runs `dist/cli.js`. Run the build again after source or theme
+changes. A build never interrupts the commands already in use; see
+[builds in a checkout](docs/server.md#builds-in-a-checkout).
 See the [release checklist](docs/releasing.md),
 [receive consumer contract](docs/receive-consumer-contract.md), and
 [design records](docs/plans/). The [room skill](skills/rooms/SKILL.md) and

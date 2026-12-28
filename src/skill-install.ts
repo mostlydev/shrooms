@@ -10,6 +10,7 @@ import {
 import type { AuditLog, AuditReason } from "./install-audit.js";
 import type { CleanupResult } from "./install-audit.js";
 import { isStandalone, standaloneInstallDir, standaloneLinkRoot } from "./standalone-mode.js";
+import { installRoot } from "./installed-build.js";
 import {
   digestDirectory,
   getManagedContent,
@@ -644,7 +645,7 @@ function dedupeSyncTargets(options: SkillInstallOptions): HarnessId[] {
 
 function currentPackageDir(): string {
   if (isStandalone()) return standaloneLinkRoot();
-  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  return installRoot(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
 }
 
 function ensureSkillSourceExists(sourcePath: string): void {
