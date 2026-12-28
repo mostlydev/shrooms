@@ -1627,3 +1627,54 @@ test("G54 Portal.reserveAction enables first-send durable batch_apply through lo
   expect(f.posts[1]!.body.request_id).toBe(opId);
   f.portal.stop();
 });
+
+test("G65/G66 Portal session state helpers and formatRecoverySummary handle persistence, size caps, quota errors, and recovery phases", async () => {
+  const storage = new Map<string, string>();
+  const sandbox: Record<string, unknown> = {
+    sessionStorage: {
+      get length() { return storage.size; },
+      key: (i: number) => Array.from(storage.keys())[i] ?? null,
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => { storage.set(key, value); },
+      removeItem: (key: string) => { storage.delete(key); }
+    },
+    Date: { now: () => 1_000_000 }
+  };
+  vm.runInNewContext(fs.readFileSync(path.resolve("themes/portal.js"), "utf8"), sandbox);
+  const client = sandbox.RoomsPortal as {
+    saveState: (key: string, value: unknown) => boolean;
+    loadState: (key: string) => unknown;
+    clearState: (key: string) => void;
+    listState: (prefix: string) => Record<string, unknown>;
+    formatRecoverySummary: (recovery: Record<string, unknown> | null, daemonRunning?: boolean) => string;
+  };
+
+  expect(client.saveState("orrery:draft:r1", "hello draft")).toBe(true);
+  expect(client.saveState("orrery:draft:r2", "second draft")).toBe(true);
+  expect(client.saveState("other:k", { n: 1 })).toBe(true);
+  expect(client.loadState("orrery:draft:r1")).toBe("hello draft");
+  expect(client.listState("orrery:draft:")).toEqual({ r1: "hello draft", r2: "second draft" });
+
+  // Oversized payloads (> 128 KiB) are rejected cleanly without throwing.
+  expect(client.saveState("orrery:huge", "x".repeat(140_000))).toBe(false);
+  expect(client.loadState("orrery:huge")).toBeNull();
+
+  client.clearState("orrery:draft:r1");
+  expect(client.loadState("orrery:draft:r1")).toBeNull();
+  expect(client.listState("orrery:draft:")).toEqual({ r2: "second draft" });
+
+  // formatRecoverySummary distinguishes queued, starting, retrying, blocked, and stopped server.
+  expect(client.formatRecoverySummary(null, true)).toBe("");
+  expect(client.formatRecoverySummary({ phase: "queued", ahead: 3, conversation: "same" }, true))
+    .toBe("Waiting to start (3 ahead) · same chat");
+  expect(client.formatRecoverySummary({ phase: "starting", ahead: 0, conversation: "new" }, true))
+    .toBe("Starting (new chat)");
+  expect(client.formatRecoverySummary({ phase: "retrying", ahead: 1, cause: "start_timeout", next_at: new Date(1_015_000).toISOString() }, true))
+    .toBe("Retrying start (start_timeout) · 1 ahead");
+  expect(client.formatRecoverySummary({ phase: "blocked", cause: "resume_failed", action: "Start fresh" }, true))
+    .toBe("Blocked: resume_failed — Start fresh");
+  expect(client.formatRecoverySummary({ phase: "queued", ahead: 0, conversation: "same" }, false))
+    .toBe("Server stopped — waiting to start (same chat)");
+  expect(client.formatRecoverySummary({ phase: "starting", ahead: 0, conversation: "same" }, false))
+    .toBe("Server stopped — waiting to start (same chat)");
+});

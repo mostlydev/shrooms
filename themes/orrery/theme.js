@@ -1301,6 +1301,28 @@
     var dpr = Math.min(2, Math.max(1, Number(root.devicePixelRatio) || 1));
     var targetW = Math.round(vw * dpr);
     var targetH = Math.round(vh * dpr);
+
+    var isWorld = Boolean(ui && ui.camera && ui.camera.initialized && isWorldMode());
+    var cam = isWorld ? (typeof activeRenderCamera === "function" ? activeRenderCamera() : ui.camera) : null;
+    var scale = isWorld ? effectivePoseScale(cam) : 1;
+    var focusDim = isWorld ? (typeof activeFocusDim === "function" ? activeFocusDim() : 0) : 0;
+    var focusRoomId = isWorld ? (typeof activeFocusRoomId === "function" ? activeFocusRoomId() : null) : null;
+    var regionGroupsList = (ui && ui.regionGroups && ui.regionGroups.length) ? ui.regionGroups : [];
+    var terrainSeed = (data && data.world && data.world.terrain_seed) || "shrooms-terrain";
+    var hasTraffic = Boolean(ui && (!ui.roomId || ui.showMap) && !ui.focusTransition && ui.trafficPackets && ui.trafficPackets.length > 0);
+    var canvasSig = (!isWorld || hasTraffic) ? "" : [
+      vw, vh, dpr,
+      Math.round(cam.x * 100), Math.round(cam.y * 100), Math.round(scale * 10000),
+      Math.round(focusDim * 1000), focusRoomId || "", terrainSeed,
+      regionGroupsList.length,
+      regionGroupsList.map(function (g) {
+        return g.key + ":" + Math.round(g.cx || 0) + "," + Math.round(g.cy || 0) + "," + Math.round(g.r || 0) + "," + (g.rooms ? g.rooms.length : 0);
+      }).join(";")
+    ].join("|");
+    if (canvasSig && canvas._orreryLastSig === canvasSig && canvas.width === targetW && canvas.height === targetH) {
+      return;
+    }
+
     if (canvas.width !== targetW || canvas.height !== targetH) {
       canvas.width = targetW;
       canvas.height = targetH;
@@ -1312,15 +1334,12 @@
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
 
-    if (!ui || !ui.camera || !ui.camera.initialized || !isWorldMode()) {
+    if (!isWorld) {
+      canvas._orreryLastSig = "";
       ctx.restore();
       return;
     }
-
-    var cam = typeof activeRenderCamera === "function" ? activeRenderCamera() : ui.camera;
-    var scale = effectivePoseScale(cam);
-    var focusDim = typeof activeFocusDim === "function" ? activeFocusDim() : 0;
-    var focusRoomId = typeof activeFocusRoomId === "function" ? activeFocusRoomId() : null;
+    canvas._orreryLastSig = canvasSig;
     var invScale = 1 / Math.max(0.25, scale);
     var topLeft = unprojectScreenPoint(0, 0, cam, vw, vh);
     var botRight = unprojectScreenPoint(vw, vh, cam, vw, vh);
@@ -1331,7 +1350,6 @@
     ctx.translate(-cam.x, -cam.y);
 
     // 1. Fine stable world-space topographic contours (cached per tile, camera-independent).
-    var terrainSeed = (data && data.world && data.world.terrain_seed) || "shrooms-terrain";
     var phase = hashSeedNumber(terrainSeed);
     var txMin = Math.floor(topLeft.x / REGION_TERRAIN_TILE);
     var txMax = Math.floor(botRight.x / REGION_TERRAIN_TILE);
@@ -1340,9 +1358,32 @@
     ctx.strokeStyle = "#769aba";
     ctx.globalAlpha = lerpNum(0.285, 0.24, focusDim);
     ctx.lineWidth = Math.max(0.65, 0.84 * invScale);
+    var terrainNow = function () {
+      return (typeof root.performance !== "undefined" && typeof root.performance.now === "function")
+        ? root.performance.now() : Date.now();
+    };
+    var terrainBudgetStart = terrainNow();
+    var terrainDeferred = false;
     for (var tx = txMin; tx <= txMax; tx++) {
       for (var ty = tyMin; ty <= tyMax; ty++) {
+        var tileKey = terrainSeed + ":" + tx + ":" + ty;
+        if (!terrainTileCache.has(tileKey) && typeof root.requestAnimationFrame === "function" &&
+            (terrainNow() - terrainBudgetStart) > 12) {
+          terrainDeferred = true;
+          continue;
+        }
         strokeSegments(ctx, getTerrainTilePath(tx, ty, terrainSeed));
+      }
+    }
+    if (terrainDeferred) {
+      canvas._orreryLastSig = "";
+      if (!ui.terrainFillRaf) {
+        ui.terrainFillRaf = root.requestAnimationFrame(function () {
+          ui.terrainFillRaf = null;
+          if (!ui.settingsOpen && !ui.focusTransition) {
+            try { drawRegionsCanvas(clearingCanvas); } catch (_ignored) {}
+          }
+        });
       }
     }
 
@@ -1594,6 +1635,8 @@
     settingsOpen: false,
     settingsState: null,
     settingsPopover: null,
+    lastSettingsGridSig: "",
+    settingsGridKeyed: new Map(),
     settingsBatches: new Map(),
     settingsBatchExpanded: false,
     settingsBatchDismissed: new Set(),
@@ -1648,6 +1691,10 @@
     viewNotes: new Map(),
     // Intents in flight or waiting to be tried again, and the last word about each, by intent key.
     intents: new Map(),
+    // Recently accepted worker lifecycle actions awaiting live snapshot verification.
+    acceptedWorkers: new Map(),
+    // Single-worker model confirmations restored from tab session state after reload.
+    persistedModelPending: new Map(),
     notes: new Map(),
     // Notes that only report what a finished send did; typing or sending again clears them.
     passing: new Set(),
@@ -1721,6 +1768,374 @@
     sessionsOpen: false,
     sessionsOpenerKey: null
   };
+
+  // Hydrate persisted compose drafts and uncertain batch reconciliation state from session state.
+  var ORRERY_DRAFT_PREFIX = "orrery:draft:";
+  var ORRERY_SETTINGS_DRAFTS_KEY = "orrery:settings:drafts";
+  var ORRERY_SETTINGS_UNCERTAIN_KEY = "orrery:settings:uncertain";
+  var ORRERY_MODEL_PENDING_PREFIX = "orrery:model:pending:";
+  var lastSavedSettingsDraftJson = "";
+
+  function persistComposeDraft(key, value) {
+    if (!key || typeof Portal.saveState !== "function") return;
+    var textVal = typeof value === "string" ? value : "";
+    if (textVal.length > 0) Portal.saveState(ORRERY_DRAFT_PREFIX + key, textVal);
+    else if (typeof Portal.clearState === "function") Portal.clearState(ORRERY_DRAFT_PREFIX + key);
+  }
+
+  function restorePersistedState() {
+    if (typeof Portal.listState === "function") {
+      var savedDrafts = Portal.listState(ORRERY_DRAFT_PREFIX);
+      Object.keys(savedDrafts).forEach(function (k) {
+        if (typeof savedDrafts[k] === "string" && savedDrafts[k].length > 0) {
+          ui.drafts.set(k, savedDrafts[k]);
+        }
+      });
+      var savedPendingModels = Portal.listState(ORRERY_MODEL_PENDING_PREFIX);
+      Object.keys(savedPendingModels).forEach(function (wId) {
+        var rec = savedPendingModels[wId];
+        if (rec && typeof rec === "object" && typeof rec.confirmation === "string" && rec.confirmation) {
+          ui.persistedModelPending.set(wId, rec);
+        }
+      });
+    }
+    if (typeof Portal.loadState === "function") {
+      var savedUncertain = Portal.loadState(ORRERY_SETTINGS_UNCERTAIN_KEY);
+      if (savedUncertain && typeof savedUncertain.operationId === "string" && savedUncertain.operationId && savedUncertain.payload) {
+        ui.settingsBatchUncertain = {
+          operationId: savedUncertain.operationId,
+          payload: savedUncertain.payload,
+          modelPlans: [],
+          roleBatch: [],
+          reloaded: true,
+          notReceived: Boolean(savedUncertain.notReceived),
+          error: typeof savedUncertain.error === "string" ? savedUncertain.error : "Batch submission status uncertain after reload — reconcile without duplicating."
+        };
+      }
+    }
+  }
+
+  function persistSettingsBatchUncertain() {
+    if (typeof Portal.saveState !== "function") return;
+    var ub = ui.settingsBatchUncertain;
+    if (!ub || !ub.operationId || !ub.payload) {
+      if (typeof Portal.clearState === "function") Portal.clearState(ORRERY_SETTINGS_UNCERTAIN_KEY);
+      return;
+    }
+    Portal.saveState(ORRERY_SETTINGS_UNCERTAIN_KEY, {
+      operationId: ub.operationId,
+      payload: ub.payload,
+      notReceived: Boolean(ub.notReceived),
+      error: ub.error || ""
+    });
+  }
+
+  function suppressedBatchTargets(st) {
+    var workers = new Set();
+    var roleAgents = new Set();
+    var roleDefaults = new Set();
+    var roleRooms = new Set();
+    var addPayload = function (payload) {
+      if (!payload || typeof payload !== "object") return;
+      list(payload.items).forEach(function (it) {
+        if (it && it.worker_id) workers.add(str(it.worker_id));
+      });
+      list(payload.role_batches).forEach(function (rb) {
+        if (!rb || !rb.room_id) return;
+        var rid = str(rb.room_id);
+        var changes = list(rb.changes);
+        if (!changes.length) { roleRooms.add(rid); return; }
+        changes.forEach(function (ch) {
+          var subj = str(ch && ch.subject);
+          if (subj.indexOf("agent:") === 0) roleAgents.add(rid + "|" + subj.slice(6));
+          else if (subj.indexOf("harness:") === 0) roleDefaults.add(rid + "|" + subj.slice(8));
+        });
+      });
+    };
+    if (ui.settingsActiveSubmission) addPayload(ui.settingsActiveSubmission.payload);
+    if (ui.settingsBatchUncertain) addPayload(ui.settingsBatchUncertain.payload);
+    if (st && st.inFlightBatchWorkers instanceof Set) {
+      st.inFlightBatchWorkers.forEach(function (wId) { if (wId) workers.add(str(wId)); });
+    }
+    if (st && st.inFlightRoleRooms instanceof Set) {
+      st.inFlightRoleRooms.forEach(function (rid) { if (rid) roleRooms.add(str(rid)); });
+    }
+    return { workers: workers, roleAgents: roleAgents, roleDefaults: roleDefaults, roleRooms: roleRooms };
+  }
+
+  function serializeSettingsDrafts(st) {
+    if (!st || !st.drafts) return null;
+    var sup = suppressedBatchTargets(st);
+    var out = {};
+    var count = 0;
+    st.drafts.forEach(function (d, rowId) {
+      var skipModel = Boolean(d.baseWorkerId && sup.workers.has(str(d.baseWorkerId)));
+      var rid = str(d.roomId);
+      var skipRole = Boolean(rid && (sup.roleRooms.has(rid) || (d.agentId && sup.roleAgents.has(rid + "|" + str(d.agentId)))));
+      var skipRoomDefault = Boolean(rid && (sup.roleRooms.has(rid) || (d.harness && sup.roleDefaults.has(rid + "|" + str(d.harness)))));
+      var modelVal = skipModel ? undefined : d.model;
+      var effortVal = skipModel ? undefined : d.effort;
+      var rolesTouched = skipRole ? false : Boolean(d.rolesTouched);
+      var roomDefaultTouched = skipRoomDefault ? false : Boolean(d.roomDefaultTouched);
+      if (modelVal === undefined && effortVal === undefined && !rolesTouched && !roomDefaultTouched) return;
+      count += 1;
+      out[rowId] = {
+        baseWorkerId: d.baseWorkerId || null,
+        baseKeeperInbox: str(d.baseKeeperInbox),
+        model: modelVal === undefined ? "__unset__" : modelVal,
+        effort: effortVal === undefined ? "__unset__" : effortVal,
+        rolesTouched: rolesTouched,
+        roles: rolesTouched ? (d.roles === null ? null : (Array.isArray(d.roles) ? d.roles.slice() : null)) : null,
+        roomDefaultTouched: roomDefaultTouched,
+        roomDefault: roomDefaultTouched ? (d.roomDefault === null ? null : (Array.isArray(d.roomDefault) ? d.roomDefault.slice() : null)) : null
+      };
+    });
+    return count > 0 ? out : null;
+  }
+
+  function persistSettingsDrafts(st) {
+    if (typeof Portal.saveState !== "function") return;
+    var serialized = serializeSettingsDrafts(st);
+    var encoded = serialized ? JSON.stringify(serialized) : "";
+    if (encoded === lastSavedSettingsDraftJson) return;
+    lastSavedSettingsDraftJson = encoded;
+    if (serialized) Portal.saveState(ORRERY_SETTINGS_DRAFTS_KEY, serialized);
+    else if (typeof Portal.clearState === "function") Portal.clearState(ORRERY_SETTINGS_DRAFTS_KEY);
+  }
+
+  function clearPersistedSettingsDrafts() {
+    lastSavedSettingsDraftJson = "";
+    if (typeof Portal.clearState === "function") Portal.clearState(ORRERY_SETTINGS_DRAFTS_KEY);
+  }
+
+  function restorePersistedSettingsDrafts(groups, st) {
+    if (!st || typeof Portal.loadState !== "function") return false;
+    var saved = Portal.loadState(ORRERY_SETTINGS_DRAFTS_KEY);
+    if (!saved || typeof saved !== "object") return false;
+    var sup = suppressedBatchTargets(st);
+    var restoredAny = false;
+    groups.forEach(function (g) {
+      g.rows.forEach(function (r) {
+        var entry = saved[r.rowId];
+        var d = st.drafts.get(r.rowId);
+        if (!entry || !d) return;
+        var sameWorker = (!entry.baseWorkerId && !r.workerId) ||
+          (entry.baseWorkerId && r.workerId && entry.baseWorkerId === r.workerId && str(entry.baseKeeperInbox) === str(r.keeperInbox));
+        if (!sameWorker) {
+          if (entry.model !== "__unset__" || entry.effort !== "__unset__") {
+            d.replaced = true;
+            d.modelDrifted = true;
+            d.modelDriftReason = "Worker changed while page reloaded — review before applying.";
+          }
+          return;
+        }
+        var skipModel = Boolean(r.workerId && sup.workers.has(str(r.workerId)));
+        var rid = str(r.roomId);
+        var skipRole = Boolean(rid && (sup.roleRooms.has(rid) || (r.agentId && sup.roleAgents.has(rid + "|" + str(r.agentId)))));
+        var skipRoomDefault = Boolean(rid && (sup.roleRooms.has(rid) || (r.harness && sup.roleDefaults.has(rid + "|" + str(r.harness)))));
+        if (!skipModel && entry.model !== "__unset__") { d.model = entry.model; restoredAny = true; }
+        if (!skipModel && entry.effort !== "__unset__") { d.effort = entry.effort; restoredAny = true; }
+        if (!skipRole && entry.rolesTouched) {
+          d.rolesTouched = true;
+          d.roles = entry.roles === null ? null : (Array.isArray(entry.roles) ? entry.roles.slice() : d.roles);
+          restoredAny = true;
+        }
+        if (!skipRoomDefault && entry.roomDefaultTouched) {
+          d.roomDefaultTouched = true;
+          d.roomDefault = entry.roomDefault === null ? null : (Array.isArray(entry.roomDefault) ? entry.roomDefault.slice() : d.roomDefault);
+          restoredAny = true;
+        }
+      });
+    });
+    return restoredAny;
+  }
+
+  function persistModelPending(workerId, record) {
+    if (!workerId) return;
+    if (record) ui.persistedModelPending.set(workerId, record);
+    else ui.persistedModelPending.delete(workerId);
+    if (typeof Portal.saveState !== "function") return;
+    var key = ORRERY_MODEL_PENDING_PREFIX + workerId;
+    if (record) Portal.saveState(key, record);
+    else if (typeof Portal.clearState === "function") Portal.clearState(key);
+  }
+
+  function attachPersistedUnknownAdmission(state, saved, workerId) {
+    var settled = false;
+    var confirmation = str(saved.confirmation);
+    var activeTimer = null;
+    var activeAbort = null;
+    var clearLookup = function () {
+      if (activeTimer !== null) {
+        if (typeof root.clearTimeout === "function") root.clearTimeout(activeTimer);
+        activeTimer = null;
+      }
+      if (activeAbort && typeof activeAbort.abort === "function") {
+        try { activeAbort.abort(); } catch (_ignored) {}
+      }
+      activeAbort = null;
+    };
+    var settleAdmitted = function (receipt, skipRender) {
+      if (settled) return;
+      settled = true;
+      clearLookup();
+      persistModelPending(workerId, null);
+      state.unknownAdmission = null;
+      state.phase = null;
+      state.pending = false;
+      state.error = "";
+      state.requestedModel = undefined;
+      state.requestedEffort = undefined;
+      state.note = receipt && receipt.status === "applied" ? "Applied." : "Queued.";
+      if (!skipRender) render();
+    };
+    var settleFailed = function (message, skipRender) {
+      if (settled) return;
+      settled = true;
+      clearLookup();
+      persistModelPending(workerId, null);
+      state.unknownAdmission = null;
+      state.phase = null;
+      state.pending = false;
+      state.note = "";
+      state.requestedModel = undefined;
+      state.requestedEffort = undefined;
+      state.error = message || "Model change did not apply.";
+      if (!skipRender) render();
+    };
+    var dismiss = function () {
+      if (settled || state.pending) return;
+      settled = true;
+      clearLookup();
+      persistModelPending(workerId, null);
+      state.unknownAdmission = null;
+      state.phase = null;
+      state.pending = false;
+      state.note = "";
+      state.error = "";
+      state.requestedModel = undefined;
+      state.requestedEffort = undefined;
+      render();
+    };
+    var checkStatus = function () {
+      if (settled || state.pending) return;
+      if (!confirmation || !actionAvailable("models.result")) {
+        state.phase = "unknown";
+        state.error = "Submission status could not be confirmed — models.result is unavailable. Dismiss once verified.";
+        render();
+        return;
+      }
+      clearLookup();
+      state.phase = "reconciling";
+      state.pending = true;
+      state.error = "";
+      state.note = "Checking model status…";
+      render();
+      var lookupDone = false;
+      activeAbort = typeof root.AbortController === "function" ? new root.AbortController() : null;
+      if (typeof root.setTimeout === "function") {
+        activeTimer = root.setTimeout(function () {
+          activeTimer = null;
+          if (lookupDone || settled) return;
+          lookupDone = true;
+          if (activeAbort && typeof activeAbort.abort === "function") {
+            try { activeAbort.abort(); } catch (_ignored) {}
+          }
+          activeAbort = null;
+          state.phase = "unknown";
+          state.pending = false;
+          state.note = "";
+          state.error = "Status check timed out — check status or dismiss once verified.";
+          render();
+        }, MODEL_INLINE_RESULT_TIMEOUT_MS);
+      }
+      var actOpts = activeAbort ? { signal: activeAbort.signal, dismissOnAbort: true } : undefined;
+      Promise.resolve(Portal.act("models.result", { confirmation: confirmation }, actOpts)).then(function (reconciled) {
+        clearLookup();
+        if (lookupDone || settled) return;
+        lookupDone = true;
+        var recReceipt = extractWorkerModelReceipt(reconciled, workerId);
+        if (isExactAdmittedReceipt(recReceipt, confirmation, workerId)) {
+          settleAdmitted(recReceipt);
+          return;
+        }
+        if (isExactTerminalFailureReceipt(recReceipt, confirmation, workerId)) {
+          settleFailed(recReceipt.error || (recReceipt.status === "superseded" ? "Model change was superseded." : "Could not apply model change."));
+          return;
+        }
+        state.phase = "unknown";
+        state.pending = false;
+        state.note = "";
+        state.error = "Submission status could not be confirmed — check status or dismiss before making another change.";
+        render();
+      }, function () {
+        clearLookup();
+        if (lookupDone || settled) return;
+        lookupDone = true;
+        state.phase = "unknown";
+        state.pending = false;
+        state.note = "";
+        state.error = "Connection lost while checking status — check status or dismiss once verified.";
+        render();
+      });
+    };
+    state.phase = "unknown";
+    state.pending = false;
+    state.note = "";
+    state.requestedModel = saved.requestedModel === "__unset__" ? undefined : saved.requestedModel;
+    state.requestedEffort = saved.requestedEffort === "__unset__" ? undefined : saved.requestedEffort;
+    state.error = "Previous model change status is uncertain after reload — check status before making another change.";
+    state.unknownAdmission = {
+      confirmation: confirmation,
+      workerId: workerId,
+      persisted: true,
+      settleAdmitted: settleAdmitted,
+      settleFailed: settleFailed,
+      checkStatus: checkStatus,
+      dismiss: dismiss
+    };
+  }
+
+  function workerRecoveryOf(workerId) {
+    if (!workerId || !data || !data.workers || typeof data.workers.get !== "function") return null;
+    var w = data.workers.get(workerId);
+    return w && w.recovery && typeof w.recovery === "object" ? w.recovery : null;
+  }
+
+  function isServerRunningForRecovery() {
+    if (!data || !data.workers_problem) return true;
+    return !/stopped|unavailable/i.test(str(data.workers_problem));
+  }
+
+  function applyRecoveryAttrs(node, recovery) {
+    if (!node || !recovery || typeof recovery !== "object") return;
+    if (recovery.phase) node.setAttribute("data-recovery-phase", str(recovery.phase));
+    if (recovery.cause) node.setAttribute("data-recovery-cause", str(recovery.cause));
+    if (recovery.conversation) node.setAttribute("data-recovery-conversation", str(recovery.conversation));
+    if (typeof recovery.ahead === "number") node.setAttribute("data-recovery-ahead", String(recovery.ahead));
+  }
+
+  function applySettingsAttrs(node, modelSnap, requestedModel, requestedEffort) {
+    if (!node) return;
+    var currentModel = modelSnap && (modelSnap.thread || modelSnap.configured || modelSnap.default_model || modelSnap.observed_model || modelSnap.configured_model);
+    var currentEffort = modelSnap && (modelSnap.thread_effort || modelSnap.configured_effort || modelSnap.observed_effort);
+    if (currentModel) node.setAttribute("data-current-model", str(currentModel));
+    if (currentEffort) node.setAttribute("data-current-effort", str(currentEffort));
+    if (requestedModel !== undefined) node.setAttribute("data-requested-model", requestedModel === null ? "default" : str(requestedModel));
+    if (requestedEffort !== undefined) node.setAttribute("data-requested-effort", requestedEffort === null ? "default" : str(requestedEffort));
+  }
+
+  function canonicalBatchItemState(item) {
+    if (!item) return "unknown";
+    var st = str(item.status);
+    if (st === "applied" || st === "already_applied") return "verified";
+    if (st === "waiting_busy" || (st === "queued" && str(item.worker_state) === "busy")) return "waiting_for_turn";
+    if (st === "applying") return "running";
+    if (st === "queued") return "accepted";
+    if (st === "uncertain") return "uncertain";
+    if (st === "blocked") return "blocked";
+    return "failed";
+  }
 
   // ── Small helpers ─────────────────────────────────────────────────────
   function el(tag, className, text) {
@@ -2115,11 +2530,39 @@
    * message is never echoed here: it arrives on the stream. onSent runs only
    * when the action took effect, with the arguments that were sent.
    */
+  var REQUEST_ACTION_TIMEOUT_MS = 8000;
+  var WORKER_LIFECYCLE_ACTIONS = {
+    "worker.restart": true,
+    "worker.resume": true,
+    "worker.stop": true,
+    "worker.pause": true
+  };
+
+  function acceptedWorkerActive(name, args) {
+    if (!WORKER_LIFECYCLE_ACTIONS[name] || !args || !args.worker_id) return null;
+    var key = intentKey(name, args);
+    var rec = ui.acceptedWorkers.get(key);
+    if (!rec) return null;
+    var w = data && data.workers && typeof data.workers.get === "function" ? data.workers.get(args.worker_id) : null;
+    var observed = Boolean(w && (
+      (name === "worker.resume" && !w.hold_reason && w.desired === "running") ||
+      (name === "worker.stop" && w.desired === "stopped") ||
+      (name === "worker.pause" && w.desired === "paused") ||
+      (name === "worker.restart" && Boolean(w.recovery && (w.recovery.phase === "starting" || w.recovery.phase === "queued")))
+    ));
+    if (observed || (Date.now() - rec.at) > 2500) {
+      ui.acceptedWorkers.delete(key);
+      return null;
+    }
+    return rec;
+  }
+
   function requestAction(name, args, onSent, actionOptions) {
     if (!actionAvailable(name) || !args) return;
     var key = intentKey(name, args);
     var stored = ui.intents.get(key) || null;
     if (stored && stored.pending) return;
+    if (acceptedWorkerActive(name, args)) return;
     var retrying = Boolean(retryFor(name, args));
     var sendArgs = args;
     var confirmed = retrying ? stored.confirmed : false;
@@ -2131,19 +2574,52 @@
         confirmed = true;
       }
     }
-    var intent = { pending: true, args: sendArgs, confirmed: confirmed, requestId: retrying ? stored.requestId : null };
+    var intent = {
+      pending: true,
+      state: "submitting",
+      args: sendArgs,
+      confirmed: confirmed,
+      requestId: retrying ? stored.requestId : null
+    };
     ui.intents.set(key, intent);
     setNote(key, "");
     render();
+    var abortCtrl = typeof root.AbortController === "function" ? new root.AbortController() : null;
+    var timedOut = false;
+    var timeoutId = typeof root.setTimeout === "function" ? root.setTimeout(function () {
+      timedOut = true;
+      if (abortCtrl && typeof abortCtrl.abort === "function") {
+        try { abortCtrl.abort(); } catch (_ignored) {}
+      }
+      var cur = ui.intents.get(key);
+      if (cur === intent && cur.pending) {
+        if (intent.requestId) {
+          ui.intents.set(key, { pending: false, state: "uncertain", args: sendArgs, confirmed: confirmed, requestId: intent.requestId });
+          setNote(key, "Timed out waiting for portal response — status uncertain. " + UNKNOWN_OUTCOME);
+        } else {
+          // Wait for the aborted Portal.act call to return its exact request_id; never unlock as a fresh duplicate send.
+          setNote(key, "Timed out waiting for portal response — status uncertain.");
+        }
+        render();
+      }
+    }, REQUEST_ACTION_TIMEOUT_MS) : null;
+    var clearTimer = function () {
+      if (timeoutId !== null && typeof root.clearTimeout === "function") {
+        root.clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+    };
     var options = { confirmed: confirmed };
-    if (intent.requestId) options.requestId = intent.requestId;
+    if (retrying && stored && stored.requestId) options.requestId = stored.requestId;
+    if (abortCtrl) options.signal = abortCtrl.signal;
     var keepForRetry = function (requestId, text) {
-      ui.intents.set(key, { pending: false, args: sendArgs, confirmed: confirmed, requestId: requestId });
+      ui.intents.set(key, { pending: false, state: "uncertain", args: sendArgs, confirmed: confirmed, requestId: requestId });
       setNote(key, text);
     };
     Promise.resolve()
       .then(function () { return Portal.act(name, sendArgs, options); })
       .then(function (answer) {
+        clearTimer();
         answer = answer || {};
         var why = str(answer.message) || str(answer.code) || "no answer";
         if (answer.code === "theme_changed") {
@@ -2151,8 +2627,24 @@
           return;
         }
         if (answer.ok === true) {
-          // A definite answer ends the intent: nothing about it is offered again.
           ui.intents.delete(key);
+          if (WORKER_LIFECYCLE_ACTIONS[name] && sendArgs && sendArgs.worker_id &&
+              answer.result && typeof answer.result.desired_version === "number") {
+            var acceptedRec = {
+              requestId: str(answer.request_id || intent.requestId),
+              desiredVersion: answer.result.desired_version,
+              at: Date.now()
+            };
+            ui.acceptedWorkers.set(key, acceptedRec);
+            if (typeof root.setTimeout === "function") {
+              root.setTimeout(function () {
+                if (ui.acceptedWorkers.get(key) === acceptedRec) {
+                  ui.acceptedWorkers.delete(key);
+                  render();
+                }
+              }, 2600);
+            }
+          }
           var outcome = acceptedOutcome(name, sendArgs, answer.result);
           if (outcome.passing) setPassingNote(key, outcome.note);
           else setNote(key, outcome.note);
@@ -2160,6 +2652,10 @@
           return;
         }
         var requestId = str(answer.request_id) || intent.requestId;
+        if (timedOut && answer.code === "aborted" && requestId) {
+          keepForRetry(requestId, "Timed out waiting for portal response — status uncertain. " + UNKNOWN_OUTCOME);
+          return;
+        }
         if (answer.retry === true && requestId) {
           keepForRetry(requestId, "It is not known whether this went through (" + why + "). " + UNKNOWN_OUTCOME);
           return;
@@ -2169,8 +2665,8 @@
         if (actionOptions && typeof actionOptions.onFailure === "function") actionOptions.onFailure(answer, why);
       })
       .catch(function (error) {
+        clearTimer();
         var why = str(error && error.message) || "unknown error";
-        // Whether it was sent is unknown; a known request id may still be tried again.
         if (intent.requestId) keepForRetry(intent.requestId, "It is not known whether this went through (" + why + "). " + UNKNOWN_OUTCOME);
         else {
           ui.intents.delete(key);
@@ -2183,18 +2679,38 @@
   /** Shows an intent's state on its control: disabled while in flight, "Try again" when it may be retried. */
   function showIntent(button, name, args, idleLabel) {
     var intent = intentOf(name, args);
+    var accepted = acceptedWorkerActive(name, args);
     button.textContent = idleLabel;
     button.removeAttribute("aria-busy");
+    button.removeAttribute("data-action-state");
+    button.removeAttribute("data-action-id");
+    button.setAttribute("data-action-name", name);
+    if (args && args.worker_id) button.setAttribute("data-action-target", str(args.worker_id));
     if (intent && intent.pending) {
       button.disabled = true;
       button.textContent = "Sending…";
       button.setAttribute("aria-busy", "true");
+      button.setAttribute("data-action-state", "submitting");
+      if (intent.requestId) button.setAttribute("data-action-id", str(intent.requestId));
+    } else if (accepted) {
+      button.disabled = true;
+      button.textContent = "Accepted…";
+      button.setAttribute("aria-busy", "true");
+      button.setAttribute("data-action-state", "accepted");
+      if (accepted.requestId) button.setAttribute("data-action-id", str(accepted.requestId));
     } else if (retryFor(name, args)) {
       button.disabled = false;
       button.textContent = "Try again";
+      button.setAttribute("data-action-state", "uncertain");
+      if (intent && intent.requestId) button.setAttribute("data-action-id", str(intent.requestId));
     }
     var note = noteFor(name, args);
-    if (note) button.title = note;
+    if (note) {
+      button.title = note;
+      if (!button.getAttribute("data-action-state") && /failed:/i.test(note)) {
+        button.setAttribute("data-action-state", "failed");
+      }
+    }
     return button;
   }
 
@@ -3063,7 +3579,7 @@
         roomId: roomId,
         fromWorldPt: fromWorldPt || { x: slot.x, y: slot.y },
         worldPt: { x: slot.x, y: slot.y },
-        duration: mode === "switch" ? 280 : 320,
+        duration: mode === "switch" ? 150 : 200,
         from: {
           x: startDisk.x,
           y: startDisk.y,
@@ -3081,7 +3597,7 @@
         fromCam: startDisk.cam,
         targetCam: targetCam,
         animateSheet: !wasSheetOpen,
-        fromSheetHiddenFrac: !wasSheetOpen ? prevSheetHiddenFrac : 0,
+        fromSheetHiddenFrac: !wasSheetOpen ? Math.min(prevSheetHiddenFrac, 0.2) : 0,
         toSheetHiddenFrac: 0,
         sheetSettled: settledSheetRect(false),
         returnFocusKey: "back",
@@ -5589,7 +6105,7 @@
     if (ui.focusTransition && !ui.inPreRender) {
       // External data, slot move, dock change, or resize arrived mid-flight: retarget smoothly from current pose.
       retargetActiveTransition();
-    } else if (!ui.focusTransition) {
+    } else if (!ui.focusTransition && !ui.settingsOpen) {
       try { drawRegionsCanvas(clearingCanvas); } catch (error) { /* ignore */ }
     }
     renderPlacePatchBar();
@@ -8854,7 +9370,9 @@
     state.phase = "previewing";
     state.pending = true;
     state.error = "";
-    state.note = "Previewing change…";
+    state.note = "Submitting change…";
+    state.requestedModel = edit.model;
+    state.requestedEffort = edit.effort;
     if (state.previewTimer !== null && state.previewTimer !== undefined) {
       if (typeof root.clearTimeout === "function") root.clearTimeout(state.previewTimer);
       state.previewTimer = null;
@@ -8901,7 +9419,7 @@
         if (state.previewTimer === expiredTimer) state.previewTimer = null;
         if (state.previewAbort === myPreviewAbort) state.previewAbort = null;
         safeAbort(myPreviewAbort);
-        if (state.submitToken !== myToken || state.phase !== "previewing") return;
+        if (state.submitToken !== myToken || (state.phase !== "previewing" && state.phase !== "submitting")) return;
         state.submitToken = myToken + 1;
         state.phase = null;
         state.pending = false;
@@ -8913,11 +9431,14 @@
     }
 
     var finalizeAdmitted = function (receipt, row, appliedConfirmation, appliedGeneration, appliedSession, skipRender) {
+      persistModelPending(target.workerId, null);
       state.pendingApply = null;
       state.unknownAdmission = null;
       state.phase = null;
       state.pending = false;
       state.error = "";
+      state.requestedModel = undefined;
+      state.requestedEffort = undefined;
       var timingLabel = row && row.timing === "when_idle" ? "when idle" : "next turn";
       var isApplied = receipt.status === "applied";
       state.note = isApplied ? "Applied." : ("Queued (" + timingLabel + ").");
@@ -9008,12 +9529,16 @@
         state.phase = null;
         state.pending = false;
         state.note = "";
+        state.requestedModel = undefined;
+        state.requestedEffort = undefined;
         return;
       }
       if (!prev || !prev.ok) {
         state.phase = null;
         state.pending = false;
         state.note = "";
+        state.requestedModel = undefined;
+        state.requestedEffort = undefined;
         state.error = str(prev && prev.message) || "Could not preview model change.";
         render();
         return;
@@ -9024,6 +9549,8 @@
         state.phase = null;
         state.pending = false;
         state.note = "";
+        state.requestedModel = undefined;
+        state.requestedEffort = undefined;
         state.error = (row && row.reason) ? actionableModelPlanReason(row.reason) : "No eligible change to apply.";
         render();
         return;
@@ -9034,6 +9561,18 @@
       var appliedConfirmation = str(plan.confirmation);
       var appliedGeneration = row && typeof row.generation === "number" ? row.generation : null;
       var appliedSession = row && row.session ? str(row.session) : null;
+      persistModelPending(target.workerId, {
+        confirmation: appliedConfirmation,
+        workerId: target.workerId,
+        fence: str(target.model.fence),
+        session: appliedSession,
+        generation: appliedGeneration,
+        roomId: target.roomId || null,
+        keeperInbox: target.inbox || null,
+        requestedModel: edit.model === undefined ? "__unset__" : edit.model,
+        requestedEffort: edit.effort === undefined ? "__unset__" : edit.effort,
+        at: Date.now()
+      });
       var applySettled = false;
       var myApplyTimer = null;
       var myApplyAbort = createAbort();
@@ -9063,11 +9602,14 @@
         if (applySettled) return;
         applySettled = true;
         cleanupAllInFlight();
+        persistModelPending(target.workerId, null);
         state.pendingApply = null;
         state.unknownAdmission = null;
         state.phase = null;
         state.pending = false;
         state.note = "";
+        state.requestedModel = undefined;
+        state.requestedEffort = undefined;
         state.error = message || "Could not apply model change.";
         if (!skipRender) render();
       };
@@ -9314,6 +9856,7 @@
     modelPopoverState.errorEl = null;
     modelPopoverState.feedbackSig = "";
     modelPopoverState.checkStatusBtn = null;
+    modelPopoverState.dismissUnknownBtn = null;
     if (modelPopoverEl) modelPopoverEl.textContent = "";
   }
 
@@ -9440,9 +9983,9 @@
       var initKeeper = data.keepers.get(opts.alias) || null;
       initialInbox = initKeeper ? str(initKeeper.inbox) : "";
     }
-    // An error or settled note from an earlier visit is stale; an in-flight or unsettled queued request keeps its own.
+    // An error or settled note from an earlier visit is stale; an in-flight, uncertain, or unsettled queued request keeps its own.
     var openState = ui.modelViews.get("worker:" + opts.workerId);
-    if (openState && !openState.pending) {
+    if (openState && !openState.pending && !openState.unknownAdmission) {
       openState.error = "";
       if (!openState.noteChangeStatus) openState.note = "";
     }
@@ -10304,6 +10847,25 @@
       keep(modelPopoverState.checkStatusBtn, "model-pop:" + workerId + ":check-status");
       feedbackNodes.push(modelPopoverState.checkStatusBtn);
     }
+    if (state.unknownAdmission && typeof state.unknownAdmission.dismiss === "function") {
+      if (!modelPopoverState.dismissUnknownBtn) {
+        var disBtn = el("button", "pill-btn model-inline-btn", "Dismiss");
+        disBtn.type = "button";
+        disBtn.addEventListener("click", function (ev) {
+          if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+          var live = resolveModelPopoverTarget();
+          if (!live) return;
+          var liveState = modelViewState("worker:" + live.workerId, live.model, live.workerId);
+          if (liveState.unknownAdmission && typeof liveState.unknownAdmission.dismiss === "function") {
+            liveState.unknownAdmission.dismiss();
+          }
+        });
+        modelPopoverState.dismissUnknownBtn = disBtn;
+      }
+      modelPopoverState.dismissUnknownBtn.disabled = Boolean(state.pending);
+      keep(modelPopoverState.dismissUnknownBtn, "model-pop:" + workerId + ":dismiss-unknown");
+      feedbackNodes.push(modelPopoverState.dismissUnknownBtn);
+    }
     if (confirmNode) feedbackNodes.push(confirmNode);
     desiredChildren.splice.apply(desiredChildren, [feedbackAt, 0].concat(feedbackNodes));
 
@@ -10971,6 +11533,9 @@
 
   function makeSettingsDraftRow(r) {
     return {
+      roomId: r.roomId || null,
+      agentId: r.agentId || null,
+      harness: str(r.harness),
       baseWorkerId: r.workerId || null,
       baseKeeperInbox: str(r.keeperInbox),
       baseCatalogDigest: r.catalogDigest,
@@ -11105,10 +11670,14 @@
     var groups = buildLiveSettingsSnapshot();
     ui.settingsOpen = true;
     ui.settingsState = initSettingsDraft(groups);
+    ui.lastSettingsGridSig = "";
+    ui.settingsGridKeyed.clear();
+    var restoredDrafts = !ui.settingsActiveSubmission && restorePersistedSettingsDrafts(groups, ui.settingsState);
     ui.settingsPopover = null;
     if (settingsGearBtn) setNodeAttrIfChanged(settingsGearBtn, "aria-expanded", "true");
     setSettingsBackgroundInert(true);
     renderSettingsGrid();
+    if (restoredDrafts) refreshSettingsPreviews(false);
     focusKey("settings:close");
   }
 
@@ -11124,11 +11693,14 @@
     }
   }
 
-  function closeSettingsGrid() {
+  function closeSettingsGrid(clearSavedDrafts) {
     closeSettingsPopover(false);
     abortAllSettingsPreviews(ui.settingsState);
+    if (clearSavedDrafts) clearPersistedSettingsDrafts();
     ui.settingsOpen = false;
     ui.settingsState = null;
+    ui.lastSettingsGridSig = "";
+    ui.settingsGridKeyed.clear();
     if (settingsShadeEl) settingsShadeEl.hidden = true;
     if (settingsGearBtn) setNodeAttrIfChanged(settingsGearBtn, "aria-expanded", "false");
     setSettingsBackgroundInert(false);
@@ -11145,7 +11717,7 @@
       renderSettingsGrid();
       return;
     }
-    closeSettingsGrid();
+    closeSettingsGrid(hasDirty);
   }
 
   function syncSettingsDrift(groups, st) {
@@ -12835,6 +13407,7 @@
     if (ui.settingsBatchUncertain && ui.settingsBatchUncertain.operationId === receipt.operation_id) {
       ui.settingsBatchUncertain = null;
     }
+    persistSettingsBatchUncertain();
 
     var planByWorker = new Map();
     list(modelPlans).forEach(function (p) { planByWorker.set(p.workerId, p); });
@@ -13065,6 +13638,7 @@
     var settled = false;
     var sub = {
       operationId: operationId,
+      payload: payload,
       modelPlans: modelPlans,
       roleBatch: roleBatch,
       total: modelPlans.length + roleBatch.length,
@@ -13072,12 +13646,23 @@
       timerId: null
     };
     ui.settingsActiveSubmission = sub;
+    if (typeof Portal.saveState === "function") {
+      Portal.saveState(ORRERY_SETTINGS_UNCERTAIN_KEY, {
+        operationId: operationId,
+        payload: payload,
+        error: "Batch submission was in progress during reload — reconcile without duplicating."
+      });
+    }
     if (st && ui.settingsState === st) {
       st.applying = true;
       st.inFlightBatchWorkers = new Set(modelPlans.map(function (p) { return p.workerId; }));
+      st.inFlightRoleRooms = new Set(roleBatch.map(function (r) { return r.room_id; }));
       st.activeBatchSubmission = sub;
       st.applyError = "";
+      persistSettingsDrafts(st);
       renderSettingsGrid();
+    } else {
+      clearPersistedSettingsDrafts();
     }
 
     var markBatchUncertain = function (msg) {
@@ -13090,6 +13675,7 @@
         roleBatch: roleBatch,
         error: msg
       };
+      persistSettingsBatchUncertain();
       if (st && ui.settingsState === st) {
         if (st.activeBatchSubmission === sub) st.activeBatchSubmission = null;
         st.applying = false;
@@ -13151,9 +13737,11 @@
         if (ui.settingsBatchUncertain && ui.settingsBatchUncertain.operationId === operationId) {
           ui.settingsBatchUncertain = null;
         }
+        persistSettingsBatchUncertain();
         if (st && ui.settingsState === st) {
           st.applying = false;
           st.inFlightBatchWorkers = null;
+          st.inFlightRoleRooms = null;
           st.applyProgress = { done: 0, total: 0 };
           st.applyError = str(ans.message) || "Batch apply rejected.";
           renderSettingsGrid();
@@ -13192,6 +13780,7 @@
       if (st && ui.settingsState === st) {
         st.applying = false;
         st.inFlightBatchWorkers = null;
+        st.inFlightRoleRooms = null;
         st.applyError = msg;
         renderSettingsGrid();
       }
@@ -13204,20 +13793,92 @@
         return;
       }
       // 3. Replay with the EXACT SAME operationId + payload ONLY when server confirmed unknown (or transport retry).
-      if (statusAns && statusAns.code !== "operation_not_found" && statusAns.code !== "invalid_input" &&
-          statusAns.code !== "not_found" && statusAns.code !== "unreachable" && !statusAns.retry) {
+      var confirmedNotFound = Boolean(statusAns && !statusAns.ok &&
+        (statusAns.code === "operation_not_found" || statusAns.code === "not_found"));
+      if (statusAns && !confirmedNotFound && statusAns.code !== "invalid_input" &&
+          statusAns.code !== "unreachable" && !statusAns.retry) {
         finishErr(str(statusAns.message) || "Batch status still uncertain — check again.");
         return;
       }
       if (statusAns && (statusAns.code === "aborted" || statusAns.code === "unreachable" || statusAns.retry) &&
-          statusAns.code !== "operation_not_found") {
+          !confirmedNotFound) {
         finishErr(str(statusAns.message) || "Could not verify batch status — reconcile again before retrying.");
+        return;
+      }
+      if (confirmedNotFound && ub.reloaded) {
+        // After a tab reload the browser no longer holds the original reservation; server proved the batch was never received.
+        ub.notReceived = true;
+        ub.error = "This batch was never received by the server — discard and return your edits to apply cleanly.";
+        persistSettingsBatchUncertain();
+        if (st && ui.settingsState === st) {
+          st.applying = false;
+          st.inFlightBatchWorkers = null;
+          st.inFlightRoleRooms = null;
+          st.applyError = ub.error;
+          renderSettingsGrid();
+        }
         return;
       }
       sendDurableBatchApply(st, ub.operationId, ub.payload, ub.modelPlans, ub.roleBatch);
     }, function (err) {
       finishErr(str(err && err.message) || "Batch status still uncertain — reconcile again.");
     });
+  }
+
+  function discardUnreceivedSettingsBatch() {
+    var st = ui.settingsState;
+    var ub = ui.settingsBatchUncertain;
+    if (!ub || !ub.notReceived || (st && st.applying)) return;
+    var payload = ub.payload;
+    ui.settingsBatchUncertain = null;
+    persistSettingsBatchUncertain();
+    if (st && ui.settingsState === st && payload && typeof payload === "object") {
+      var groups = buildLiveSettingsSnapshot();
+      var itemByWorker = new Map();
+      list(payload.items).forEach(function (it) {
+        if (it && it.worker_id && it.edit) itemByWorker.set(str(it.worker_id), it.edit);
+      });
+      var roleByAgent = new Map();
+      var roleByDefault = new Map();
+      list(payload.role_batches).forEach(function (rb) {
+        if (!rb || !rb.room_id) return;
+        var rid = str(rb.room_id);
+        list(rb.changes).forEach(function (ch) {
+          var subj = str(ch && ch.subject);
+          if (subj.indexOf("agent:") === 0) roleByAgent.set(rid + "|" + subj.slice(6), ch.roles === null ? null : list(ch.roles).slice());
+          else if (subj.indexOf("harness:") === 0) roleByDefault.set(rid + "|" + subj.slice(8), ch.roles === null ? null : list(ch.roles).slice());
+        });
+      });
+      var restored = false;
+      groups.forEach(function (g) {
+        g.rows.forEach(function (r) {
+          var d = st.drafts.get(r.rowId);
+          if (!d) return;
+          if (r.workerId && itemByWorker.has(str(r.workerId))) {
+            var ed = itemByWorker.get(str(r.workerId));
+            if (d.model === undefined && Object.prototype.hasOwnProperty.call(ed, "model")) { d.model = ed.model; restored = true; }
+            if (d.effort === undefined && Object.prototype.hasOwnProperty.call(ed, "effort")) { d.effort = ed.effort; restored = true; }
+          }
+          var rid = str(r.roomId);
+          if (rid && r.agentId && !d.rolesTouched && roleByAgent.has(rid + "|" + str(r.agentId))) {
+            d.roles = roleByAgent.get(rid + "|" + str(r.agentId));
+            d.rolesTouched = true;
+            restored = true;
+          }
+          if (rid && r.harness && !d.roomDefaultTouched && roleByDefault.has(rid + "|" + str(r.harness))) {
+            d.roomDefault = roleByDefault.get(rid + "|" + str(r.harness));
+            d.roomDefaultTouched = true;
+            restored = true;
+          }
+        });
+      });
+      st.applyError = "";
+      persistSettingsDrafts(st);
+      renderSettingsGrid();
+      if (restored) refreshSettingsPreviews(false);
+    } else if (ui.settingsOpen) {
+      renderSettingsGrid();
+    }
   }
 
   function applySettingsGrid(forceRestartsOnly) {
@@ -13671,6 +14332,7 @@
       return;
     }
     if (reconcileUncertainBatchFromStream(st)) return;
+    persistSettingsDrafts(st);
     var restoreKey = !ui.settingsPopover ? settingsActiveFocusKey() : null;
     var groups = buildLiveSettingsSnapshot();
     syncSettingsDrift(groups, st);
@@ -13680,6 +14342,59 @@
     } else if (st.confirmRestart && analysis.readyRestartPlans.length === 0) {
       st.confirmRestart = null;
     }
+
+    var batches = allSettingsBatches();
+    var uncertainBatch = ui.settingsBatchUncertain;
+    var activeSub = ui.settingsActiveSubmission;
+    var gridSig = JSON.stringify([
+      groups.map(function (g) {
+        return [g.harness, g.rows.map(function (r) {
+          var w = r.workerId ? data.workers.get(r.workerId) : null;
+          return [
+            r.rowId, r.workerId, r.roomId, r.roomName, r.agentLabel, r.stateText, r.keeperAlias,
+            r.isExternal, r.isKeeper, r.liveState, r.foreignHost, r.hostedByRoomName,
+            r.observedModel, r.configuredModel,
+            r.modelSnapshot ? [r.modelSnapshot.fence, r.modelSnapshot.configured, r.modelSnapshot.observed, r.modelSnapshot.thread, r.modelSnapshot.thread_source, r.modelSnapshot.thread_effort, r.modelSnapshot.configured_effort, r.modelSnapshot.default_model, r.modelSnapshot.catalog, r.modelSnapshot.change, r.modelSnapshot.unsupported_reason] : null,
+            r.effectiveRoles, r.selectedRoles, r.inheritedRoles, r.inheritedSource, r.rolesVersion, r.roleFence,
+            w ? [w.desired, w.hold_reason, w.generation_state, w.recovery] : null
+          ];
+        })];
+      }),
+      Array.from(st.drafts.entries()),
+      Array.from(st.workerPreviews.entries()).map(function (e) {
+        var p = e[1];
+        return [e[0], p && p.status, p && p.key, p && p.error, Boolean(p && p.uncertainWrite),
+          p && p.preview ? [p.preview.confirmation, p.preview.timing, p.preview.reason, p.preview.drifted, p.preview.alreadyApplied] : null];
+      }),
+      Array.from(st.folded.values()).sort(),
+      Boolean(st.issuesExpanded),
+      Boolean(st.applying),
+      st.applyProgress,
+      st.applyError,
+      st.lastApplySummary,
+      Boolean(st.driftDetected),
+      st.driftReason,
+      Boolean(st.confirmExit),
+      st.confirmRestart,
+      Boolean(ui.settingsBatchExpanded),
+      activeSub ? [activeSub.operationId, activeSub.total] : null,
+      uncertainBatch ? [uncertainBatch.operationId, uncertainBatch.error, Boolean(uncertainBatch.notReceived)] : null,
+      batches,
+      ui.settingsPopover ? ui.settingsPopover.openerKey : null,
+      actionAvailable("models.batch_apply"),
+      actionAvailable("models.apply"),
+      actionAvailable("models.refresh"),
+      actionAvailable("room.set_roles")
+    ]);
+    var gridKids = settingsGridEl.children || settingsGridEl.childNodes || [];
+    if (!settingsShadeEl.hidden && ui.lastSettingsGridSig === gridSig && gridKids.length > 0) {
+      ui.settingsGridKeyed.forEach(function (node, k) { keyed.set(k, node); });
+      return;
+    }
+    ui.lastSettingsGridSig = gridSig;
+    ui.settingsGridKeyed.clear();
+    var prevKeepCount = keyed.size;
+    var keysBeforeGrid = new Set(keyed.keys());
 
     settingsShadeEl.hidden = false;
     settingsGridEl.textContent = "";
@@ -13723,9 +14438,6 @@
     settingsGridEl.appendChild(driftEl);
 
     // Persistent durable batch progress bar (survives closing/reopening Settings and full reload).
-    var batches = allSettingsBatches();
-    var uncertainBatch = ui.settingsBatchUncertain;
-    var activeSub = ui.settingsActiveSubmission;
     var showActiveSub = Boolean(activeSub && !batches.some(function (b) { return b.operation_id === activeSub.operationId; }));
     var showBatchBar = Boolean(uncertainBatch || showActiveSub || batches.length > 0);
     var batchEl = el("div", "settings-batch-bar" + (uncertainBatch ? " is-warn" : ""));
@@ -13734,11 +14446,26 @@
     keep(batchEl, "settings:batch-bar");
     if (showBatchBar) {
       if (showActiveSub) {
+        batchEl.setAttribute("data-batch-op", str(activeSub.operationId));
+        batchEl.setAttribute("data-batch-state", "submitting");
+        batchEl.setAttribute("data-batch-total", String(activeSub.total || 0));
+        batchEl.setAttribute("data-batch-verified", "0");
+        batchEl.setAttribute("data-batch-failed", "0");
+        batchEl.setAttribute("data-batch-uncertain", "0");
+        batchEl.setAttribute("data-batch-remaining", String(activeSub.total || 0));
+        batchEl.setAttribute("data-action-state", "submitting");
+        batchEl.setAttribute("data-action-name", "models.batch_apply");
+        batchEl.setAttribute("data-action-id", str(activeSub.operationId));
         var sHead = el("div", "settings-batch-head");
         sHead.appendChild(el("span", "grow", "Submitting settings batch (" + activeSub.total + ")…"));
         batchEl.appendChild(sHead);
       }
       if (uncertainBatch) {
+        batchEl.setAttribute("data-batch-op", str(uncertainBatch.operationId));
+        batchEl.setAttribute("data-batch-state", "uncertain");
+        batchEl.setAttribute("data-action-state", "uncertain");
+        batchEl.setAttribute("data-action-name", "models.batch_apply");
+        batchEl.setAttribute("data-action-id", str(uncertainBatch.operationId));
         var uHead = el("div", "settings-batch-head");
         uHead.appendChild(el("span", "grow", "Submission uncertain (" + uncertainBatch.operationId + "): " + (uncertainBatch.error || "check status before retrying.")));
         var recBatchBtn = el("button", "pill-btn", "Reconcile batch");
@@ -13747,10 +14474,33 @@
         keep(recBatchBtn, "settings:reconcile-batch");
         recBatchBtn.addEventListener("click", reconcileUncertainSettingsBatch);
         uHead.appendChild(recBatchBtn);
+        if (uncertainBatch.notReceived) {
+          var discardBatchBtn = el("button", "pill-btn", "Discard and return my edits");
+          discardBatchBtn.type = "button";
+          discardBatchBtn.disabled = st.applying;
+          keep(discardBatchBtn, "settings:discard-unreceived-batch");
+          discardBatchBtn.addEventListener("click", discardUnreceivedSettingsBatch);
+          uHead.appendChild(discardBatchBtn);
+        }
         batchEl.appendChild(uHead);
       }
       if (batches.length > 0) {
         var latest = batches[0];
+        var lc = latest.counts || {};
+        var lVerified = lc.applied || 0;
+        var lUncertain = lc.uncertain || 0;
+        var lFailed = (lc.failed || 0) + (lc.drifted || 0) + (lc.blocked || 0) + (lc.conflict || 0) + (lc.superseded || 0);
+        var lRemaining = (lc.queued || 0) + (lc.waiting_busy || 0) + (lc.applying || 0);
+        batchEl.setAttribute("data-batch-op", str(latest.operation_id));
+        batchEl.setAttribute("data-batch-state", lRemaining > 0 ? "active" : (lUncertain > 0 ? "uncertain" : (lFailed > 0 ? "failed" : "complete")));
+        batchEl.setAttribute("data-batch-total", String(lc.total || 0));
+        batchEl.setAttribute("data-batch-verified", String(lVerified));
+        batchEl.setAttribute("data-batch-failed", String(lFailed));
+        batchEl.setAttribute("data-batch-uncertain", String(lUncertain));
+        batchEl.setAttribute("data-batch-remaining", String(lRemaining));
+        batchEl.setAttribute("data-action-state", lRemaining > 0 ? "running" : (lUncertain > 0 ? "uncertain" : (lFailed > 0 ? "failed" : "verified")));
+        batchEl.setAttribute("data-action-name", "models.batch_apply");
+        batchEl.setAttribute("data-action-id", str(latest.operation_id));
         var bHead = el("div", "settings-batch-head");
         bHead.appendChild(el("span", "grow", formatSettingsBatchSummary(latest)));
         if (actionAvailable("models.batch_status")) {
@@ -13794,7 +14544,10 @@
                 ? "uncertain (check before retrying)"
                 : str(it.status);
             var line = label + " — " + stLabel + (it.target_model ? " (" + it.target_model + ")" : "") + (it.error ? ": " + it.error : "");
-            bList.appendChild(el("li", null, line));
+            var li = el("li", null, line);
+            if (it.worker_id) li.setAttribute("data-batch-item-worker", str(it.worker_id));
+            li.setAttribute("data-action-state", canonicalBatchItemState(it));
+            bList.appendChild(li);
           });
           batchEl.appendChild(bList);
         }
@@ -13945,6 +14698,11 @@
           var wp = !r.isExternal && r.workerId ? analysis.workerPlanById.get(r.workerId) || null : null;
           var sharedCount = !r.isExternal && r.workerId ? (analysis.workerRowsAll.get(r.workerId)?.length || 1) : 1;
           var tr = el("tr");
+          if (r.workerId) tr.setAttribute("data-worker-id", str(r.workerId));
+          if (r.roomId) tr.setAttribute("data-room-id", str(r.roomId));
+          applySettingsAttrs(tr, r.modelSnapshot, d ? d.model : undefined, d ? d.effort : undefined);
+          var rowRecovery = r.workerId ? workerRecoveryOf(r.workerId) : null;
+          if (rowRecovery) applyRecoveryAttrs(tr, rowRecovery);
           var tdRoom = el("td");
           tdRoom.appendChild(el("span", null, r.roomName));
           if (sharedCount > 1) {
@@ -14052,6 +14810,8 @@
               : "Catalog stale")
             : "";
           var pendingSummary = settingsPendingChangeSummary(r);
+          var recoverySummary = rowRecovery && typeof Portal.formatRecoverySummary === "function"
+            ? Portal.formatRecoverySummary(rowRecovery, isServerRunningForRecovery()) : "";
           var statusLabel = rCatalogBlocked
             ? (hasModelDraft
               ? (catalogBlockedText + " · Draft kept (refresh to apply)")
@@ -14068,7 +14828,9 @@
                 ? info
                 : pendingSummary
                   ? pendingSummary
-                  : r.stateText;
+                  : recoverySummary
+                    ? recoverySummary
+                    : r.stateText;
           var tdStatus = el("td", "settings-status" + (hasErr ? " is-error" : (info || pendingSummary) ? " is-changed" : ""));
           tdStatus.appendChild(el("span", null, statusLabel));
           if (rCatalogMeta && rCatalogMeta.refresh_mode === "live" &&
@@ -14229,6 +14991,7 @@
         return;
       }
       abortAllSettingsPreviews(st);
+      clearPersistedSettingsDrafts();
       ui.settingsState = initSettingsDraft(buildLiveSettingsSnapshot());
       closeSettingsPopover(false);
       renderSettingsGrid();
@@ -14275,6 +15038,11 @@
     }
     bottom.appendChild(applyBtn);
     settingsGridEl.appendChild(bottom);
+
+    void prevKeepCount;
+    keyed.forEach(function (node, k) {
+      if (!keysBeforeGrid.has(k) || k.indexOf("settings:") === 0) ui.settingsGridKeyed.set(k, node);
+    });
 
     if (restoreKey) {
       var targetNode = keyed.get(restoreKey);
@@ -14491,13 +15259,60 @@
 
       var seatWorkerId = workerIdOfAgent(agent);
       if (seatWorkerId) {
+        seat.setAttribute("data-worker-id", str(seatWorkerId));
+        seat.setAttribute("data-room-id", str(room.id));
+        var seatModelState = ui.modelViews ? ui.modelViews.get("worker:" + seatWorkerId) : null;
+        var seatChange = agent.model && agent.model.change ? agent.model.change : null;
+        var seatReqModel = seatModelState && seatModelState.requestedModel !== undefined
+          ? seatModelState.requestedModel
+          : (seatChange && (seatChange.status === "queued" || seatChange.status === "applying") ? seatChange.requested_model : undefined);
+        var seatReqEffort = seatModelState && seatModelState.requestedEffort !== undefined
+          ? seatModelState.requestedEffort
+          : (seatChange && (seatChange.status === "queued" || seatChange.status === "applying") ? seatChange.requested_effort : undefined);
+        applySettingsAttrs(seat, agent.model || null, seatReqModel, seatReqEffort);
+        if (seatModelState && seatModelState.phase === "submitting") {
+          seat.setAttribute("data-action-state", "submitting");
+          seat.setAttribute("data-action-name", "models.apply");
+          seat.setAttribute("data-action-target", str(seatWorkerId));
+        } else if (seatModelState && (seatModelState.phase === "unknown" || seatModelState.phase === "reconciling")) {
+          seat.setAttribute("data-action-state", "uncertain");
+          seat.setAttribute("data-action-name", "models.apply");
+          seat.setAttribute("data-action-target", str(seatWorkerId));
+        } else if (seatChange) {
+          var seatState = seatChange.status === "applied" ? "verified"
+            : seatChange.status === "applying" ? "running"
+            : seatChange.status === "queued" ? (state === "working" ? "waiting_for_turn" : "accepted")
+            : seatChange.status === "failed" || seatChange.status === "superseded" ? "failed"
+            : "";
+          if (seatState) {
+            seat.setAttribute("data-action-state", seatState);
+            seat.setAttribute("data-action-name", "models.apply");
+            seat.setAttribute("data-action-target", str(seatWorkerId));
+            if (seatChange.request_id) seat.setAttribute("data-action-id", str(seatChange.request_id));
+            if (seatState === "verified" && seatChange.plan && typeof seatChange.plan.generation === "number") {
+              seat.setAttribute("data-verified-generation", String(seatChange.plan.generation));
+            }
+          }
+        }
+        var seatRecovery = workerRecoveryOf(seatWorkerId);
+        if (seatRecovery) {
+          applyRecoveryAttrs(seat, seatRecovery);
+          var seatRecText = typeof Portal.formatRecoverySummary === "function"
+            ? Portal.formatRecoverySummary(seatRecovery, isServerRunningForRecovery()) : "";
+          if (seatRecText) {
+            var recEl = el("span", "member-recovery-status", seatRecText);
+            applyRecoveryAttrs(recEl, seatRecovery);
+            seat.appendChild(recEl);
+          }
+        }
         var modelInfo = compactModelSummary(agent.model || null, label, seatWorkerId);
         var modelKey = "focus-model:worker:" + seatWorkerId;
         var modelStatus = el("span", "member-model-status" +
           (modelInfo.isPending ? " is-pending" : "") +
           (modelInfo.isFailed ? " is-failed" : "") +
           (modelInfo.isUnknown ? " is-unknown" : "") +
-          (modelInfo.isUnsupported ? " is-unsupported" : ""), modelInfo.text);
+          (modelInfo.isUnsupported ? " is-unsupported" : ""),
+          (seatModelState && seatModelState.phase === "submitting") ? "Submitting…" : modelInfo.text);
         modelStatus.title = modelInfo.title;
         modelStatus.setAttribute("aria-label", modelInfo.ariaLabel);
         keep(modelStatus, modelKey);
@@ -14586,6 +15401,7 @@
   function clearDraftIfSent(draftKey, sentText) {
     if (str(ui.drafts.get(draftKey)).trim() !== sentText) return false;
     ui.drafts.delete(draftKey);
+    persistComposeDraft(draftKey, "");
     return true;
   }
 
@@ -14964,6 +15780,20 @@
         error: ""
       };
       ui.modelViews.set(key, current);
+    }
+    if (workerId && !current.pending && !current.unknownAdmission && ui.persistedModelPending.has(workerId)) {
+      var savedPending = ui.persistedModelPending.get(workerId);
+      var liveChange = model && model.change ? model.change : null;
+      var alreadySettled = Boolean(
+        liveChange && str(liveChange.request_id) === str(savedPending.confirmation) &&
+        (isKnownAdmittedStatus(liveChange.status) || liveChange.status === "failed" || liveChange.status === "superseded")
+      );
+      var fenceChanged = Boolean(savedPending.fence && model && model.fence && str(savedPending.fence) !== str(model.fence));
+      if (alreadySettled || fenceChanged) {
+        persistModelPending(workerId, null);
+      } else if (model && model.supported) {
+        attachPersistedUnknownAdmission(current, savedPending, workerId);
+      }
     }
     reconcileModelStateWithSnapshot(current, model, true);
     return current;
@@ -17149,7 +17979,10 @@
     var view = composeView();
     var draftKey = view ? composeDraftKey(view) : null;
     composeBody.value = item.draft.line;
-    if (draftKey) ui.drafts.set(draftKey, item.draft.line);
+    if (draftKey) {
+      ui.drafts.set(draftKey, item.draft.line);
+      persistComposeDraft(draftKey, item.draft.line);
+    }
     var room = roomById(ui.roomId);
     if (room) syncRoomKeeperBinding(room, item.draft.line, true);
     ui.composeNote = "";
@@ -18675,7 +19508,10 @@
     ui.composeMoved = false;
     ui.composeNote = "";
     ui.completionDismissed = false;
-    if (ui.composeShown) ui.drafts.set(ui.composeShown, composeBody.value);
+    if (ui.composeShown) {
+      ui.drafts.set(ui.composeShown, composeBody.value);
+      persistComposeDraft(ui.composeShown, composeBody.value);
+    }
     var activeRoom = roomById(ui.roomId);
     if (activeRoom) {
       syncRoomKeeperBinding(activeRoom, composeBody.value, false);
@@ -18720,6 +19556,7 @@
     var draftKey = composeDraftKey(view);
     var rawText = str(composeBody.value);
     ui.drafts.set(draftKey, rawText);
+    persistComposeDraft(draftKey, rawText);
     var planned = planCompose(rawText);
     if (planned.kind === "empty") return;
     if (planned.kind === "error") {
@@ -20183,6 +21020,8 @@
       applyCameraChange(true);
     }
   });
+
+  restorePersistedState();
 
   var portal = Portal.connect({
     pagedHistory: true,

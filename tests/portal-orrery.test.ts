@@ -583,6 +583,8 @@ async function loadTheme(options: {
   const sandbox: Record<string, unknown> = {
     document: dom.document,
     sessionStorage: {
+      get length() { return storage.size; },
+      key: (i: number) => Array.from(storage.keys())[i] ?? null,
       getItem: (key: string) => storage.get(key) ?? null,
       setItem: (key: string, value: string) => { storage.set(key, value); },
       removeItem: (key: string) => { storage.delete(key); }
@@ -15883,4 +15885,467 @@ test("G14 keeper remote_control status and confirmed toggle in Orrery and shared
     ?? findAll(view.roots(), n => n.tag === "button" && (n._text === "Confirm" || n._text.includes("Turn remote control off")))[0]!;
   await view.click(confirmBtn);
   expect(requests).toEqual([["keeper.remote_control", fencedArgs, { confirmed: true }]]);
+});
+
+test("G65/G66 Orrery keeps focused Settings controls connected during message bursts, persists drafts across reload, and exposes worker.recovery hooks", async () => {
+  const baseSnap = fixtureSnapshot();
+  const modelInfo = {
+    worker_id: "w-1",
+    supported: true,
+    unsupported_reason: null,
+    fence: "111111111111111111111111",
+    thread: "m1",
+    thread_source: "observed",
+    thread_effort: null,
+    configured: "m1",
+    configured_effort: null,
+    default_model: "m1",
+    choices: [
+      { id: "m1", label: "First", applies_live: true, settings: [] },
+      { id: "m2", label: "Second", applies_live: true, settings: [] }
+    ],
+    catalog: { version: 1, digest: "d1", fetched_at: "2026-12-28T18:00:00Z", refresh_status: "fresh", refresh_error: null, refresh_mode: "live", timing: "next_turn", reset_model: true, reset_effort: false, settings: [] },
+    change: null
+  };
+  const snapWithRecovery = Object.assign({}, baseSnap, {
+    rooms: baseSnap.rooms.map((r, i) => i !== 0 ? r : {
+      ...r,
+      agents: [{
+        id: "claude:w1", display_name: "w1", harness: "claude", state: "idle",
+        worker_id: "w-1", model: modelInfo
+      }]
+    }),
+    workers: [{
+      id: "w-1", harness: "claude", room_id: baseSnap.rooms[0]!.id, agent_id: "claude:w1",
+      desired: "running", hold_reason: null, generation_state: "starting", queued_inputs: 0,
+      model: modelInfo,
+      recovery: { phase: "queued", ahead: 2, conversation: "same", cause: null, action: null, since: "2026-12-28T18:00:00Z", next_at: null }
+    }]
+  });
+
+  const view = await loadTheme({
+    snapshot: snapWithRecovery,
+    actions: () => [
+      { name: "room.message", confirm: false },
+      { name: "models.preview", confirm: false },
+      { name: "models.batch_preview", confirm: false },
+      { name: "models.apply", confirm: false },
+      { name: "models.batch_apply", confirm: false }
+    ],
+    act: async (name: unknown) => {
+      if (name === "models.batch_preview") {
+        return { ok: true, result: { targets: [{ worker: "w-1", confirmation: "c-1", timing: "next_turn", reason: null }] } };
+      }
+      return { ok: true, result: {} };
+    }
+  });
+
+  // 1. Type a compose draft in room 0 and stage a Settings Grid model edit.
+  const roomId = snapWithRecovery.rooms[0]!.id;
+  await view.click(view.byKey(`room:${roomId}`)!);
+  const compose = view.dom.byId.get("compose-body")!;
+  compose.value = "survives reload";
+  for (const fn of compose.listeners.input ?? []) fn({});
+  await sleep(10);
+
+  await view.click(view.byKey("settings-gear")!);
+  await sleep(15);
+  await view.click(view.byKey("settings:cell:claude:group:model")!);
+  await view.click(view.byKey("settings-pop:model:m2")!);
+  await sleep(25);
+
+  // 2. Focus settings:close and push 12 room messages: the EXACT original DOM node stays connected & focused!
+  const origClose = view.byKey("settings:close")!;
+  expect(origClose).toBeDefined();
+  origClose.focus();
+  expect(view.dom.document.activeElement).toBe(origClose);
+  for (let i = 1; i <= 12; i++) {
+    await view.pushFrame("message", {
+      room_id: roomId,
+      event_seq: 100 + i,
+      from: "claude:w1",
+      body: `burst ${i}`,
+      at: `2026-12-28T18:01:${String(i).padStart(2, "0")}Z`
+    });
+  }
+  expect(view.byKey("settings:close")).toBe(origClose);
+  expect(view.dom.document.activeElement).toBe(origClose);
+
+  // 3. Reload with persisted session storage: compose draft AND staged Settings model edit survive,
+  //    and worker.recovery hooks render on the returning worker!
+  const savedStorage = Object.fromEntries(view.storage.entries());
+  const reloaded = await loadTheme({
+    snapshot: snapWithRecovery,
+    storage: savedStorage,
+    actions: () => [
+      { name: "room.message", confirm: false },
+      { name: "models.preview", confirm: false },
+      { name: "models.batch_preview", confirm: false },
+      { name: "models.apply", confirm: false },
+      { name: "models.batch_apply", confirm: false }
+    ],
+    act: async (name: unknown) => {
+      if (name === "models.batch_preview") {
+        return { ok: true, result: { targets: [{ worker: "w-1", confirmation: "c-2", timing: "next_turn", reason: null }] } };
+      }
+      return { ok: true, result: {} };
+    }
+  });
+  await reloaded.click(reloaded.byKey(`room:${roomId}`)!);
+  expect(reloaded.dom.byId.get("compose-body")!.value).toBe("survives reload");
+
+  await reloaded.click(reloaded.byKey("settings-gear")!);
+  await sleep(25);
+  expect(reloaded.byKey("settings:cell:claude:group:model")!.textContent).toContain("Second");
+  const recNodes = findAll(reloaded.roots(), n => n.getAttribute("data-recovery-phase") === "queued");
+  expect(recNodes.length).toBeGreaterThan(0);
+  expect(recNodes[0]!.getAttribute("data-recovery-ahead")).toBe("2");
+  expect(recNodes[0]!.getAttribute("data-recovery-conversation")).toBe("same");
+
+  // 4. Direct live thread model update with identical fence still refreshes open Settings Grid & data-current-model.
+  await reloaded.click(reloaded.byKey("settings:discard")!);
+  await sleep(15);
+  expect(reloaded.byKey("settings:cell:claude:group:model")!.textContent).toContain("First");
+  const updatedRoom = {
+    ...snapWithRecovery.rooms[0]!,
+    agents: [{
+      id: "claude:w1", display_name: "w1", harness: "claude", state: "idle",
+      worker_id: "w-1", model: { ...modelInfo, thread: "m2", configured: "m1" }
+    }]
+  };
+  await reloaded.pushFrame("room", updatedRoom);
+  expect(reloaded.byKey("settings:cell:claude:group:model")!.textContent).toContain("Second");
+  const workerRow = findAll(reloaded.roots(), n => n.getAttribute("data-worker-id") === "w-1" && n.getAttribute("data-current-model") === "m2");
+  expect(workerRow.length).toBeGreaterThan(0);
+
+  // 5. Stalled single-worker models.apply -> reload restores uncertain confirmation scoped by worker+fence,
+  //    disables model choices, reconciles via models.result without auto-reposting, and supports Dismiss.
+  let applyMode: "hang" | "ok" = "hang";
+  const singleCalls: Array<{ name: string; args: unknown }> = [];
+  const beforeReload = await loadTheme({
+    snapshot: snapWithRecovery,
+    actions: () => [
+      { name: "models.preview", confirm: false },
+      { name: "models.apply", confirm: false },
+      { name: "models.result", confirm: false }
+    ],
+    act: async (name: unknown, args: unknown) => {
+      singleCalls.push({ name: String(name), args });
+      if (name === "models.preview") {
+        return { ok: true, result: { confirmation: "conf-single-1", targets: [{ worker: "w-1", timing: "next_turn", reason: null, generation: 1, session: "s-1" }] } };
+      }
+      if (name === "models.apply" && applyMode === "hang") {
+        return new Promise(() => {});
+      }
+      return { ok: true, result: {} };
+    }
+  });
+  await beforeReload.click(beforeReload.byKey(`room:${roomId}`)!);
+  await beforeReload.click(beforeReload.byKey("tab-members")!);
+  await beforeReload.click(beforeReload.byKey("row-model:worker:w-1")!);
+  await beforeReload.click(beforeReload.byKey("model-pop:w-1:choice:m2")!);
+  await sleep(25);
+  expect(singleCalls.map(c => c.name)).toEqual(["models.preview", "models.apply"]);
+  const singleStorage = Object.fromEntries(beforeReload.storage.entries());
+  expect(Object.keys(singleStorage).some(k => k.includes("orrery:model:pending:w-1"))).toBe(true);
+
+  let resultOutcome: "not_found" | "applied" = "not_found";
+  const afterReloadCalls: Array<{ name: string; args: unknown }> = [];
+  const afterReload = await loadTheme({
+    snapshot: snapWithRecovery,
+    storage: singleStorage,
+    actions: () => [
+      { name: "models.preview", confirm: false },
+      { name: "models.apply", confirm: false },
+      { name: "models.result", confirm: false }
+    ],
+    act: async (name: unknown, args: unknown) => {
+      afterReloadCalls.push({ name: String(name), args });
+      if (name === "models.result") {
+        if (resultOutcome === "not_found") return { ok: false, code: "not_found", message: "Unknown confirmation" };
+        return { ok: true, result: { id: "conf-single-1", results: [{ worker: "w-1", status: "applied" }] } };
+      }
+      return { ok: true, result: {} };
+    }
+  });
+  await afterReload.click(afterReload.byKey(`room:${roomId}`)!);
+  await afterReload.click(afterReload.byKey("tab-members")!);
+  await afterReload.click(afterReload.byKey("row-model:worker:w-1")!);
+  await sleep(20);
+  // Choices are disabled, uncertainty + Check status + Dismiss are visible, and zero models.apply was auto-reposted.
+  expect(afterReloadCalls.filter(c => c.name === "models.apply")).toHaveLength(0);
+  expect(afterReload.byKey("model-pop:w-1:choice:m2")!.disabled).toBe(true);
+  expect(afterReload.byKey("model-pop:w-1:check-status")).toBeDefined();
+  expect(afterReload.byKey("model-pop:w-1:dismiss-unknown")).toBeDefined();
+  expect(findAll(afterReload.roots(), hasClass("model-popover"))[0]!.textContent).toContain("uncertain after reload");
+
+  // Clicking Check status when server returns 400/not_found keeps uncertainty visible and never reposts models.apply.
+  await afterReload.click(afterReload.byKey("model-pop:w-1:check-status")!);
+  await sleep(20);
+  expect(afterReloadCalls).toEqual([{ name: "models.result", args: { confirmation: "conf-single-1" } }]);
+  expect(afterReload.byKey("model-pop:w-1:choice:m2")!.disabled).toBe(true);
+  expect(afterReload.byKey("model-pop:w-1:check-status")).toBeDefined();
+
+  // Clicking Check status when server confirms applied settles cleanly and clears persisted pending state.
+  resultOutcome = "applied";
+  await afterReload.click(afterReload.byKey("model-pop:w-1:check-status")!);
+  await sleep(20);
+  expect(afterReload.byKey("model-pop:w-1:check-status")).toBeUndefined();
+  expect(afterReload.byKey("model-pop:w-1:choice:m2")!.disabled).toBe(false);
+  expect(Array.from(afterReload.storage.keys()).some(k => k.includes("orrery:model:pending:w-1"))).toBe(false);
+
+  // If the worker's fence changed across reload, stale pending state is discarded instead of locking the new session.
+  const replacedSnap = Object.assign({}, snapWithRecovery, {
+    rooms: snapWithRecovery.rooms.map((r, i) => i !== 0 ? r : {
+      ...r,
+      agents: [{
+        id: "claude:w1", display_name: "w1", harness: "claude", state: "idle",
+        worker_id: "w-1", model: { ...modelInfo, fence: "999999999999999999999999" }
+      }]
+    })
+  });
+  const afterReplace = await loadTheme({
+    snapshot: replacedSnap,
+    storage: singleStorage,
+    actions: () => [
+      { name: "models.preview", confirm: false },
+      { name: "models.apply", confirm: false },
+      { name: "models.result", confirm: false }
+    ]
+  });
+  await afterReplace.click(afterReplace.byKey(`room:${roomId}`)!);
+  await afterReplace.click(afterReplace.byKey("tab-members")!);
+  await afterReplace.click(afterReplace.byKey("row-model:worker:w-1")!);
+  await sleep(20);
+  expect(afterReplace.byKey("model-pop:w-1:check-status")).toBeUndefined();
+  expect(afterReplace.byKey("model-pop:w-1:choice:m2")!.disabled).toBe(false);
+  expect(Array.from(afterReplace.storage.keys()).some(k => k.includes("orrery:model:pending:w-1"))).toBe(false);
+});
+
+test("G65/G66 requestAction timeout preserves exact request_id for idempotent retry and mid-flight batch reload reconciles without re-showing unsent drafts", async () => {
+  // 1. requestAction 8s timeout aborts fetch via real Portal.act, keeps exact request_id for Try again (no duplicate), and late ok settles.
+  let timerSeq = 0;
+  const timers = new Map<number, { cb: () => void; ms: number }>();
+  const postedIds: string[] = [];
+  let postMode: "hang" | "ok" = "hang";
+  const snap = Object.assign(fixtureSnapshot(), {
+    needs: [{
+      id: "need-res-1", kind: "held_worker", room_id: fixtureSnapshot().rooms[0]!.id, subject_id: "w-held",
+      summary: "w-held is held: crash_loop", actions: ["worker.resume"], informational: false
+    }]
+  });
+  const t = await loadTheme({
+    snapshot: snap,
+    metaActions: [{ name: "worker.resume", confirm: false }],
+    onActionPost: async (_name, body, init) => {
+      postedIds.push(body.request_id);
+      if (postMode === "hang") {
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => {
+            const err = new Error("Aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        });
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, result: { worker_id: "w-held", desired: "running", desired_version: 2 } }) };
+    },
+    globals: {
+      AbortController,
+      crypto: { getRandomValues: (b: Uint8Array) => { for (let i = 0; i < b.length; i++) b[i] = 0xab; return b; } },
+      setTimeout: (cb: () => void, ms: number) => {
+        const id = ++timerSeq;
+        timers.set(id, { cb, ms });
+        return id;
+      },
+      clearTimeout: (id: number) => { timers.delete(id); }
+    }
+  });
+  const resumeBtn = () => findAll(t.roots(), n => n.tag === "button" && n.getAttribute("data-action") === "worker.resume")[0]!;
+  await t.click(resumeBtn());
+  await sleep(15);
+  expect(postedIds).toHaveLength(1);
+  expect(resumeBtn().disabled).toBe(true);
+
+  // Fire the 8000ms timeout -> aborts fetch, Portal.act returns aborted with the exact request_id, button becomes Try again!
+  for (const [id, entry] of [...timers.entries()]) {
+    if (entry.ms === 8000) { timers.delete(id); entry.cb(); }
+  }
+  await sleep(25);
+  expect(resumeBtn().disabled).toBe(false);
+  expect(resumeBtn()._text).toBe("Try again");
+  expect(resumeBtn().getAttribute("data-action-state")).toBe("uncertain");
+
+  // Second click reuses the EXACT same request_id (zero duplicate send!).
+  postMode = "ok";
+  await t.click(resumeBtn());
+  await sleep(25);
+  expect(postedIds).toHaveLength(2);
+  expect(postedIds[1]).toBe(postedIds[0]);
+  // Accepted state activates with 2600ms cleanup timer that re-enables cleanly.
+  expect(resumeBtn().getAttribute("data-action-state")).toBe("accepted");
+  for (const [id, entry] of [...timers.entries()]) {
+    if (entry.ms === 2600) { timers.delete(id); entry.cb(); }
+  }
+  await sleep(15);
+  expect(resumeBtn().disabled).toBe(false);
+
+  // 2. Reload while Settings batch (model + role) is in flight preserves operationId, suppresses BOTH model & role
+  //    edits from settings:drafts across abort/reload, still saves edits to an UNRELATED worker outside that batch,
+  //    refuses discard on transport error, and offers "Discard and return my edits" ONLY after confirmed not_found (404).
+  const modelInfoB1 = {
+    worker_id: "w-b1", supported: true, unsupported_reason: null, fence: "111111111111111111111111",
+    thread: "m1", thread_source: "observed", thread_effort: null, configured: "m1", configured_effort: null, default_model: "m1",
+    choices: [{ id: "m1", label: "First", applies_live: true, settings: [] }, { id: "m2", label: "Second", applies_live: true, settings: [] }],
+    catalog: { version: 1, digest: "d1", fetched_at: "2026-12-28T18:00:00Z", refresh_status: "fresh", refresh_error: null, refresh_mode: "live", timing: "next_turn", reset_model: true, reset_effort: false, settings: [] },
+    change: null
+  };
+  const modelInfoB2 = {
+    ...modelInfoB1, worker_id: "w-b2", fence: "222222222222222222222222"
+  };
+  const baseSnap = fixtureSnapshot();
+  const r0Id = baseSnap.rooms[0]!.id;
+  const batchSnap = Object.assign({}, baseSnap, {
+    rooms: baseSnap.rooms.map((r, i) => i !== 0 ? r : {
+      ...r,
+      roles: {
+        version: 1,
+        palette: [{ id: "implementer", label: "Implementer", description: "" }, { id: "reviewer", label: "Reviewer", description: "" }],
+        room_defaults: {},
+        user_defaults: {},
+        bundled_defaults: {},
+        members: {
+          "claude:wb1": { assigned: null, effective: [], source: "none", joined_at: "2026-12-28T18:00:00Z" },
+          "codex:wb2": { assigned: null, effective: [], source: "none", joined_at: "2026-12-28T18:00:00Z" }
+        }
+      },
+      agents: [
+        { id: "claude:wb1", display_name: "wb1", harness: "claude", state: "idle", worker_id: "w-b1", model: modelInfoB1 },
+        { id: "codex:wb2", display_name: "wb2", harness: "codex", state: "idle", worker_id: "w-b2", model: modelInfoB2 }
+      ]
+    }),
+    workers: [
+      { id: "w-b1", harness: "claude", room_id: r0Id, agent_id: "claude:wb1", desired: "running", hold_reason: null, generation_state: "idle", queued_inputs: 0, model: modelInfoB1 },
+      { id: "w-b2", harness: "codex", room_id: r0Id, agent_id: "codex:wb2", desired: "running", hold_reason: null, generation_state: "idle", queued_inputs: 0, model: modelInfoB2 }
+    ]
+  });
+  let submittedOpId = "";
+  let rejectBatchApply!: (err: Error) => void;
+  const pre = await loadTheme({
+    snapshot: batchSnap,
+    metaActions: [
+      { name: "models.batch_preview", confirm: false },
+      { name: "models.batch_apply", confirm: false },
+      { name: "models.batch_status", confirm: false },
+      { name: "room.set_roles", confirm: false }
+    ],
+    onActionPost: async (name, body) => {
+      if (name === "models.batch_preview") {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            ok: true,
+            result: { items: [{ worker_id: "w-b1", status: "ready", state: "idle", timing: "next_turn", confirmation: "cb-1", reason: null, restart_required: false }] }
+          })
+        };
+      }
+      if (name === "models.batch_apply") {
+        submittedOpId = body.request_id;
+        return new Promise((_res, rej) => { rejectBatchApply = rej; });
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, result: {} }) };
+    },
+    globals: {
+      AbortController,
+      crypto: { getRandomValues: (b: Uint8Array) => { for (let i = 0; i < b.length; i++) b[i] = (0xcd + i + postedIds.length) & 0xff; return b; } }
+    }
+  });
+  await pre.click(pre.byKey("settings-gear")!);
+  await pre.click(pre.byKey("settings:cell:claude:group:model")!);
+  await pre.click(pre.byKey("settings-pop:model:m2")!);
+  await pre.click(pre.byKey(`settings:cell:room:${r0Id}:agent:claude:wb1:roles`)!);
+  await pre.click(pre.byKey("settings-pop:role:implementer")!);
+  await pre.click(pre.byKey("settings-pop:done")!);
+  await sleep(25);
+  await pre.click(pre.byKey("settings:apply")!);
+  await sleep(25);
+  expect(submittedOpId).toBeTruthy();
+
+  // Even when reload aborts the old fetch (triggering markBatchUncertain), neither w-b1's model nor role leaks into settings:drafts!
+  rejectBatchApply(new Error("page reload aborted fetch"));
+  await sleep(25);
+  expect(Array.from(pre.storage.keys()).some(k => k.includes("orrery:settings:drafts"))).toBe(false);
+
+  const midFlightStorage = Object.fromEntries(pre.storage.entries());
+  let batchStatusMode: "unreachable" | "not_found" = "unreachable";
+  let postApplyCalls = 0;
+  let postPreviewCalls = 0;
+  const post = await loadTheme({
+    snapshot: batchSnap,
+    storage: midFlightStorage,
+    metaActions: [
+      { name: "models.batch_preview", confirm: false },
+      { name: "models.batch_apply", confirm: false },
+      { name: "models.batch_status", confirm: false },
+      { name: "room.set_roles", confirm: false }
+    ],
+    onActionPost: async (name) => {
+      if (name === "models.batch_apply") { postApplyCalls++; return { ok: false, status: 400, json: async () => ({ ok: false, code: "retry_expired" }) }; }
+      if (name === "models.batch_preview") {
+        postPreviewCalls++;
+        return { ok: true, status: 200, json: async () => ({ ok: true, result: { items: [
+          { worker_id: "w-b1", status: "ready", state: "idle", timing: "next_turn", confirmation: "cb-2", reason: null, restart_required: false },
+          { worker_id: "w-b2", status: "ready", state: "idle", timing: "next_turn", confirmation: "cb-3", reason: null, restart_required: false }
+        ] } }) };
+      }
+      if (name === "models.batch_status") {
+        if (batchStatusMode === "unreachable") throw new Error("network blip");
+        return { ok: false, status: 404, json: async () => ({ ok: false, code: "operation_not_found", message: "Unknown operation" }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, result: {} }) };
+    },
+    globals: {
+      AbortController,
+      crypto: { getRandomValues: (b: Uint8Array) => { for (let i = 0; i < b.length; i++) b[i] = (0xef + i + postPreviewCalls) & 0xff; return b; } }
+    }
+  });
+  await post.click(post.byKey("settings-gear")!);
+  await sleep(25);
+  expect(post.byKey("settings:reconcile-batch")).toBeDefined();
+  expect(post.byKey("settings:batch-bar")!.getAttribute("data-batch-op")).toBe(submittedOpId);
+  expect(post.byKey("settings:cell:claude:group:model")!.textContent).toContain("First");
+  expect(post.byKey("settings:discard-unreceived-batch")).toBeUndefined();
+
+  // Edit an UNRELATED worker (codex w-b2, outside the uncertain batch) -> MUST be saved to settings:drafts!
+  await post.click(post.byKey("settings:cell:codex:group:model")!);
+  await post.click(post.byKey("settings-pop:model:m2")!);
+  await sleep(25);
+  const rawSavedDrafts = Array.from(post.storage.entries()).find(([k]) => k.includes("orrery:settings:drafts"))?.[1] ?? "";
+  expect(rawSavedDrafts).toContain("w-b2");
+  expect(rawSavedDrafts).not.toContain("w-b1");
+
+  // Reconcile under transport error -> MUST NOT offer "Discard and return my edits" and MUST NOT call models.batch_apply!
+  await post.click(post.byKey("settings:reconcile-batch")!);
+  await sleep(25);
+  expect(postApplyCalls).toBe(0);
+  expect(post.byKey("settings:discard-unreceived-batch")).toBeUndefined();
+
+  // Reconcile when server definitively answers 404 operation_not_found -> says never received and offers "Discard and return my edits"!
+  batchStatusMode = "not_found";
+  await post.click(post.byKey("settings:reconcile-batch")!);
+  await sleep(25);
+  expect(postApplyCalls).toBe(0);
+  expect(post.byKey("settings:batch-bar")!.textContent).toContain("never received");
+  expect(post.byKey("settings:discard-unreceived-batch")).toBeDefined();
+
+  // Clicking "Discard and return my edits" clears uncertain state, returns BOTH w-b1 model & role edits (keeping w-b2's edit too!), and triggers preview!
+  const previewsBeforeDiscard = postPreviewCalls;
+  await post.click(post.byKey("settings:discard-unreceived-batch")!);
+  await sleep(25);
+  expect(post.byKey("settings:reconcile-batch")).toBeUndefined();
+  expect(post.byKey("settings:discard-unreceived-batch")).toBeUndefined();
+  expect(post.byKey("settings:cell:claude:group:model")!.textContent).toContain("Second");
+  expect(post.byKey("settings:cell:codex:group:model")!.textContent).toContain("Second");
+  expect(post.byKey(`settings:cell:room:${r0Id}:agent:claude:wb1:roles`)!.textContent).toContain("Implementer");
+  expect(postPreviewCalls).toBeGreaterThan(previewsBeforeDiscard);
 });
