@@ -745,6 +745,25 @@ an old table or flushes wakes, even after printing its wait result. The previous
 lease guardian's heartbeat was tested across the rename. It can renew its lease
 and the new CLI can release that lease normally.
 
+### Builds in a checkout
+
+On macOS and Linux, `npm run build` puts each build in `.builds/<id>`, with the
+themes it was built with, and checks that it starts. Only then does it point
+`dist` at the new build, in one step. `dist/cli.js` works throughout, and a build
+that fails or is interrupted leaves the current one in place. A server, portal
+or chat that is already running keeps its own build until it restarts.
+
+`npm run build -- --rollback` goes back to the build used before this one, and
+`--rollback <id>` to a named one. A wrong id lists those kept: the newest ten,
+the previous one and any a running process still uses. Restart the server and
+portal afterwards. Only the build moves back, not the source, `node_modules` or
+the databases. Changes a newer build made to a database stay, and an older build
+does not check for them.
+
+The first build in an existing checkout replaces its `dist` folder with the link,
+in two quick renames. After that there is no gap. Changing dependencies with
+`npm install` still changes them in place, for running processes too.
+
 ### Source checkout cutover
 
 Use a terminal independent of the installed worker service. An old managed

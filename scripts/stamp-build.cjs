@@ -7,6 +7,7 @@ const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 
 const root = path.resolve(__dirname, "..");
+const dist = process.argv[2] ? path.resolve(process.argv[2]) : path.join(root, "dist");
 // git is asked about this folder only, whatever repository the caller's environment points at.
 const env = { ...process.env };
 for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
@@ -30,7 +31,7 @@ const commit = own ? git(["rev-parse", "HEAD"]) : named;
 const changes = own && commit ? git(["status", "--porcelain", "--untracked-files=no"]) : null;
 
 try {
-  fs.writeFileSync(path.join(root, "dist", "build.json"), `${JSON.stringify({
+  fs.writeFileSync(path.join(dist, "build.json"), `${JSON.stringify({
     version, commit, modified: Boolean(changes), built_at: new Date().toISOString()
   }, null, 2)}\n`);
 } catch { /* a build without a stamp still runs */ }

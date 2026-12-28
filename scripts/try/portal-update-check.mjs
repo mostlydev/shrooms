@@ -48,7 +48,7 @@ git(source, "push", "-q", "-u", "origin", "master");
 git(base, "clone", "-q", remote, checkout);
 // The dependencies and the build are this tree's own: the same files a fresh install and build would make.
 fs.symlinkSync(path.join(clone, "node_modules"), path.join(checkout, "node_modules"), "dir");
-fs.cpSync(path.join(clone, "dist"), path.join(checkout, "dist"), { recursive: true });
+fs.cpSync(fs.realpathSync(path.join(clone, "dist")), path.join(checkout, "dist"), { recursive: true });
 execFileSync(process.execPath, ["scripts/stamp-build.cjs"], { cwd: checkout, stdio: "ignore" });
 const head = () => git(checkout, "rev-parse", "HEAD");
 const publish = (subject, change) => {

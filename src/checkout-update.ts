@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { readBuildInfo } from "./build-info.js";
+import { adoptBuild, usesVersionedBuilds } from "./installed-build.js";
 
 /**
  * Updating a development checkout in place: fetch, build the new commit
@@ -290,6 +291,8 @@ export async function installCandidate(root: string, plan: UpdatePlan, run: Comm
 
   const merged = await git(run, root, ["merge", "--ff-only", plan.to]);
   if (merged.code !== 0) throw new UpdateFailed("The checkout could not move forward to the new commit.", tail(merged.output));
+  const versioned = usesVersionedBuilds(root);
+  let restoreBuild: (() => void) | null = null;
   const moved: Array<[from: string, to: string]> = [];
   const move = (from: string, to: string) => { fs.renameSync(from, to); moved.push([from, to]); };
   const undo = async () => {
@@ -303,11 +306,26 @@ export async function installCandidate(root: string, plan: UpdatePlan, run: Comm
       move(path.join(root, "node_modules"), path.join(previous, "node_modules"));
       move(candidateModules, path.join(root, "node_modules"));
     }
-    move(path.join(root, "dist"), path.join(previous, "dist"));
-    move(path.join(candidate, "dist"), path.join(root, "dist"));
+    if (versioned) {
+      restoreBuild = adoptBuild(root, candidate, `update-${plan.to.slice(0, 12)}-${Date.now().toString(36)}`);
+    } else {
+      move(path.join(root, "dist"), path.join(previous, "dist"));
+      move(path.join(candidate, "dist"), path.join(root, "dist"));
+    }
   } catch (error) {
     await undo();
     throw new UpdateFailed(`The new build could not be moved into place: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (versioned) {
+    return async () => {
+      // Dependencies first: the earlier build must find its own the moment the link names it again.
+      if (freshModules) {
+        for (const [from, to] of moved.splice(0).reverse()) fs.renameSync(to, from);
+      }
+      restoreBuild?.();
+      await undo();
+      discardCandidate(root);
+    };
   }
   return async () => {
     // The failed build goes back beside the candidate, so the previous one can return to its place.

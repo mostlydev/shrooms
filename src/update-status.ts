@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { readBuildInfo, type BuildInfo } from "./build-info.js";
 import { candidateCommit, isPlainCheckout } from "./checkout-update.js";
-import { resolvePackageRoot } from "./portal/theme.js";
+import { installRoot } from "./installed-build.js";
 import type { ProcessLivenessReader } from "./server/daemon.js";
 import { inspectServerState } from "./server/root.js";
 import { readServerBuild, readServerDaemonStatus, type ServerBuild } from "./server/snapshot.js";
@@ -57,7 +57,7 @@ export interface UpdateStatus {
 }
 
 export function readUpdateStatus(dataDir: string, options: { packageRoot?: string; liveness?: ProcessLivenessReader } = {}): UpdateStatus {
-  const packageRoot = options.packageRoot ?? resolvePackageRoot();
+  const packageRoot = options.packageRoot ?? installRoot();
   const installed = readBuildInfo(packageRoot);
   const server = readRunningServerBuild(dataDir, options.liveness)?.build ?? null;
   let prepared: string | null = null;

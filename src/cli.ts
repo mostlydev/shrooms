@@ -12,6 +12,7 @@ import { createRuntime } from "./cli/runtime.js";
 import { followHostEvents, isHostEventFollow } from "./cli/portal-commands.js";
 import { runStartupMaintenance } from "./cli/startup-maintenance.js";
 import { isStandalone, standaloneRoot } from "./standalone-mode.js";
+import { holdRunningBuild } from "./installed-build.js";
 import { detectInstallSource, isPackageManager, resolveCurrentBinaryPath, STANDALONE_MIGRATION_NOTICE } from "./self-update.js";
 import { runStartupUpdate } from "./cli/startup-update.js";
 import { profileNoticeAllowed } from "./profile-notices.js";
@@ -76,6 +77,7 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
     return;
   }
 
+  holdRunningBuild();
   const command = getCommand(parsed.name);
   if (!command) {
     throw new Error(`Unknown command: ${parsed.name}. Run ${invokedCommandName()} --help for the commands.`);

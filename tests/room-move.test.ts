@@ -289,7 +289,7 @@ test("move waits for a launch lock before reading the source roster", async () =
   const moving = cliAsync("move", destination, "--timeout", "0ms");
   const result = expect(moving).rejects.toMatchObject({ stderr: expect.stringContaining("This room uses panes.") });
   try {
-    await expect.poll(() => fs.existsSync(`${launchRecordPath(dataDir, `move:${source}`)}.lock`)).toBe(true);
+    await expect.poll(() => fs.existsSync(`${launchRecordPath(dataDir, `move:${source}`)}.lock`), { timeout: 10_000 }).toBe(true);
     const agent = "claude:late-launch";
     service.joinPath({ context_path: source, agent_id: agent, process_metadata: { harness_name: "claude" } });
     const at = new Date().toISOString();

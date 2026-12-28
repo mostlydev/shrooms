@@ -21,6 +21,7 @@ changes will be called out under **Breaking changes**.
 
 ### Fixed
 
+- Building a source checkout no longer takes `tt` away while it compiles, which broke commands and hooks for several seconds. Each build is made separately, with its themes, checked, and switched to in one step. Running processes keep the build they started with, and `npm run build -- --rollback` goes back to the previous one.
 - A slow worker start no longer leaves the next worker waiting for the regular server poll or lets two starts share one recovery slot.
 
 - The rooms server no longer runs `git` for every worker in every room when it checks for idle rooms. On a busy machine that kept senders waiting past their limit, so messages that had arrived were shown as uncertain.

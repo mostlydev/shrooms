@@ -3,6 +3,7 @@
 // nothing and exits 0. Only `init`, run by hand, reports errors.
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { installedPath } from "../installed-build.js";
 import { isInstalledRelease, isStandalone, standaloneInstallDir } from "../standalone-mode.js";
 import { DEFAULT_PROMPT_FORMAT, formatPrompt } from "./format.js";
 import { PROMPT_SHELLS, promptInitScript, shellQuote, type PromptShell } from "./init.js";
@@ -52,6 +53,6 @@ function promptCommandWords(): string {
       : process.execPath;
     return `${shellQuote(binary)} prompt`;
   }
-  const entry = path.join(path.dirname(fileURLToPath(import.meta.url)), "entry.js");
+  const entry = installedPath(path.join(path.dirname(fileURLToPath(import.meta.url)), "entry.js"));
   return `${shellQuote(process.execPath)} ${shellQuote(entry)}`;
 }
