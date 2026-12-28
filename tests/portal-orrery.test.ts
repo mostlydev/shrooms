@@ -16478,3 +16478,55 @@ test("G66 Orrery renders staggered recovery summary, queue position, rejoining, 
   expect(afterNodes.find(n => n.attributes.get("data-room-recovery-summary") === "true")).toBeUndefined();
   expect(t.byKey("row-model:worker:w-codex-rec")).toBeDefined();
 });
+
+test("Orrery room switching reuses per-render layout metrics, skips unchanged root var writes, and refreshes stage on returning to Map", async () => {
+  const base = fixtureSnapshot();
+  const snap = { ...base, needs: [] };
+  const t = await loadTheme({ snapshot: snap });
+
+  // Open room A first so both Focus and stage layout are initialized.
+  await t.click(t.byKey("room:room-a")!);
+
+  const dockEl = t.dom.byId.get("needs")! as unknown as { getBoundingClientRect?: () => { top: number; bottom: number; height: number } };
+  let dockReads = 0;
+  let dockHeight = 48;
+  dockEl.getBoundingClientRect = () => { dockReads++; return { top: 720, bottom: 720 + dockHeight, height: dockHeight }; };
+
+  const bodyStyle = t.dom.document.body.style as unknown as { setProperty: (k: string, v: string) => void };
+  const origSetProperty = bodyStyle.setProperty.bind(bodyStyle);
+  const rootVarWrites: string[] = [];
+  bodyStyle.setProperty = (k: string, v: string) => {
+    if (k === "--top-bar-h" || k === "--focus-band-h" || k === "--sheet-w" || k === "--traffic-top" || k === "--traffic-bottom") {
+      rootVarWrites.push(`${k}=${v}`);
+    }
+    origSetProperty(k, v);
+  };
+
+  // Prime one room switch to settle all initial root vars, then measure the next room switch.
+  const finder = t.byKey("room-find")!;
+  finder.value = "room-b";
+  for (const fn of finder.listeners.change ?? []) fn({});
+  dockReads = 0;
+  rootVarWrites.length = 0;
+
+  finder.value = "room-a";
+  for (const fn of finder.listeners.change ?? []) fn({});
+
+  // Single clean measurement pass per openRoom, zero redundant root CSS custom property writes.
+  expect(dockReads).toBeLessThanOrEqual(1);
+  expect(rootVarWrites).toEqual([]);
+
+  // While focused on room-a, a live update to room-b does not tear down the hidden stage,
+  // and returning to Map immediately reflects the updated room name on the stage.
+  const roomB = base.rooms.find(r => r.id === "room-b")!;
+  await t.pushFrame("room", { ...roomB, name: "Beta Renamed" });
+  await sleep(60);
+  await t.click(t.byKey("back")!);
+  expect(t.dom.byId.get("stage")!.textContent).toContain("Beta Renamed");
+
+  // A dock height change on a later render still updates --traffic-bottom.
+  dockHeight = 160;
+  dockEl.getBoundingClientRect = () => { dockReads++; return { top: 600, bottom: 760, height: dockHeight }; };
+  await t.resize();
+  expect(rootVarWrites.some(w => w.startsWith("--traffic-bottom="))).toBe(true);
+});
