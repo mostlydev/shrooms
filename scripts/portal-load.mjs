@@ -1,11 +1,14 @@
 // Run with node --import tsx scripts/portal-load.mjs. Requires Playwright and Chrome.
+import { fork } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 const { chromium } = createRequire(import.meta.url)("playwright");
-const paired = process.argv.includes("--paired");
+const seconds = Number(process.argv.find(arg => arg.startsWith("--seconds="))?.split("=")[1] ?? 0);
+if (!Number.isInteger(seconds) || seconds < 0 || seconds > 600) throw Error("Expected 0–600 seconds");
+const paired = seconds > 0 || process.argv.includes("--paired");
 function sample(kind, fields) {
   if (paired) console.log(JSON.stringify({ kind, theme, at: Date.now(), load: os.loadavg()[0], ...fields }));
 }
@@ -32,10 +35,13 @@ const { ServerStore } = await import("../src/server/state.ts");
 const { prepareServerRoot } = await import("../src/server/root.ts");
 const { Server, acquireOwnerLock, SERVER_CONTROL_CAPABILITIES } = await import("../src/server/daemon.ts");
 const { serverPaths } = await import("../src/server/run.ts");
-const { createPortalServer } = await import("../src/portal/server.ts");
-const { resolveBuiltinThemeByName } = await import("../src/portal/theme.ts");
 const { getCurrentProcessStartedAt } = await import("../src/process-utils.ts");
-const service = new TalkingStickService({ dataDir, processLivenessChecker: () => "alive" });
+const { createSystemNativeWakeTransport, TalkingStickCommands } = await import("../src/index.ts");
+const { startIntakeServer } = await import("../src/server/intake.ts");
+const { createRoomBridge } = await import("../src/server/room-bridge.ts");
+const hostId = os.hostname();
+const service = new TalkingStickService({ dataDir, hostId, processLivenessChecker: () => "alive",
+  nativeWakeTransport: createSystemNativeWakeTransport({ timeout_ms: 5000 }) });
 const srv = prepareServerRoot(dataDir);
 const paths = serverPaths(srv.dir);
 const store = new ServerStore(path.join(srv.dir, "server.sqlite"));
@@ -59,14 +65,23 @@ const release = acquireOwnerLock(
 );
 const at = new Date().toISOString();
 const { FakeAdapter } = await import("../tests/fixtures/server-fake.ts");
-const { readServerSnapshot } = await import("../src/server/snapshot.ts");
-const { buildPortalSnapshot } = await import("../src/portal-model.ts");
 const attempts = [];
 const adapters = { claude: new FakeAdapter(), codex: new FakeAdapter("codex") };
-const daemon = new Server({ store, dataDir, adapters, processLiveness: () => "alive", log: console.warn });
+const socketPath = path.join(root, "i.sock");
+const daemon = new Server({ store, dataDir, adapters, processLiveness: () => "alive", log: console.warn,
+  ...(seconds ? { socketPath, bridge: createRoomBridge(service, { dataDir, hostId }) } : {}) });
 daemon.reconcileStartup();
-let portal, browser, storm;
+let portal, browser, storm, listener, traffic;
+let stopTraffic = false;
 try {
+  let intake;
+  const depth = () => store.db.prepare("SELECT count(*) n FROM inputs WHERE state='journalled'").get().n;
+  if (seconds) listener = await startIntakeServer(socketPath, async message => {
+    const entered = performance.now();
+    const result = await daemon.acceptIntake(message);
+    if (message.type === "deliver") intake = { entered, handler: performance.now() - entered, depth: depth() };
+    return result;
+  });
   const rooms = Array.from({ length: 20 }, (_, i) => {
     const cwd = path.join(root, "project-" + String(i).padStart(2, "0"));
     fs.mkdirSync(cwd);
@@ -111,43 +126,33 @@ try {
       capabilities: { timing: "when_idle", refresh_mode: "live", effort: "unsupported", reset: "native" },
       fetched_at: at,
     });
-    service.joinPath({
-      agent_id: harness + ":" + id,
-      context_path: cwd,
-      process_metadata: {
-        host_id: os.hostname(),
-        pid: process.pid,
-        process_started_at: started,
-        harness_host_id: os.hostname(),
-        harness_pid: handle.pid,
-        harness_process_started_at: handle.processStartedAt,
-        session_kind: "harness_cli",
-        display_name: id,
-        harness_name: harness,
-        harness_session_id: "harness:" + session,
-      },
-    });
+    const process_metadata = {
+      host_id: os.hostname(),
+      pid: process.pid,
+      process_started_at: started,
+      harness_host_id: os.hostname(),
+      harness_pid: handle.pid,
+      harness_process_started_at: handle.processStartedAt,
+      session_kind: "harness_cli",
+      display_name: id,
+      harness_name: harness,
+      harness_session_id: "harness:" + session,
+    };
+    const agent_id = harness + ":" + id;
+    const { room_id } = service.joinPath({ agent_id, context_path: cwd, process_metadata });
+    if (seconds && i === 69) {
+      new TalkingStickCommands(service).registerNativeWakeEndpoints({ agent_id, process_metadata },
+        { room_id, env: handle.spec.server_env, host_id: hostId });
+    }
   }
   // The room store, snapshot projection, HTTP actions, SSE and daemon are real.
   // The fake adapters supply catalogs, model outcomes and liveness without
   // spawning or querying any provider.
-  const readSnapshot = () =>
-    buildPortalSnapshot(
-      service,
-      readServerSnapshot(dataDir, { liveness: () => "alive" }),
-      "human:operator",
-      new Date(),
-    );
-  portal = await createPortalServer({
-    dataDir,
-    theme: resolveBuiltinThemeByName(theme),
-    updater: null,
-    streamOptions: {
-      readSnapshot,
-      modelPollMs: 4000,
-      readEventCursor: () => service.getHostEventCursor(),
-      readRoomEvents: (after_event_seq, limit) => service.getHostEvents({ after_event_seq, limit }),
-    },
+  portal = fork(new URL("./portal-load-child.mjs", import.meta.url), [dataDir, theme], { env });
+  const launchFile = await new Promise((resolve, reject) => {
+    portal.once("message", resolve);
+    portal.once("error", reject);
+    portal.once("exit", code => reject(Error("Portal exited " + code)));
   });
   browser = await chromium.launch({
     ...(chrome ? { executablePath: chrome } : { channel: "chrome" }),
@@ -193,6 +198,45 @@ try {
     console.log(label, value);
     if (!value) errors.push(label);
   };
+  // Keep one real intake route busy alongside the browser. Never infer receipt
+  // from the socket response or completion from the receipt.
+  async function requests() {
+    const worker = adapters.codex.last;
+    const room_id = rooms[9].id;
+    const recipient = "codex:worker-69";
+    let n = 0;
+    const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+    while (!stopTraffic) {
+      const body = "sample-" + (++n) + "-end";
+      const request = { room_id, agent_id: "agy:visitor", to: [recipient], body, request_key: body };
+      const start = performance.now();
+      intake = undefined;
+      const asked = await service.askRoom(request);
+      const roundtrip = performance.now() - start;
+      if (!intake) throw Error("missing intake");
+      const retry = await service.askRoom(request);
+      if (!retry.deduplicated || retry.request_id !== asked.request_id) throw Error("request replay changed ID");
+      while (worker.submitted.length < n && performance.now() - start < 5000) await pause(10);
+      const input = worker.submitted[n - 1];
+      if (!input?.text.includes(body) || worker.submitted.length !== n) throw Error("missing or duplicate prompt " + n);
+      const native_turn_id = "sample-" + n;
+      worker.emit({ type: "turn_started", native_turn_id, input_id: input.input_id });
+      const status = () => service.getRequestReplies({ request_id: asked.request_id }).recipient_status[0];
+      if (status().received_at) throw Error("premature receipt");
+      service.acknowledgeNativeDelivery({ agent_id: recipient, token: /tt ack (\S+)/.exec(input.text)[1],
+        harness_session_id: "harness:fixture-69", host_id: hostId });
+      const receipt = performance.now() - start;
+      if (!status().received_at || status().replied) throw Error("receipt and answer conflated");
+      worker.emit({ type: "turn_completed", native_turn_id, outcome: "success" });
+      if (store.input(input.input_id).state !== "completed") throw Error("missing completion");
+      sample("intake", { n, roundtrip, beforeIntake: intake.entered - start, handler: intake.handler,
+        receipt, rss: process.memoryUsage().rss, atIntake: intake.depth,
+        queued: depth() });
+      await pause(250);
+    }
+    if (!n || worker.submitted.length !== n || depth() !== 0) throw Error("intake did not drain");
+  }
+  if (seconds) traffic = requests().catch(error => { console.error(error); errors.push("intake: " + error.message); });
   const key = (k) => page.locator('[data-key="' + k + '"]');
   const group = key("settings:cell:claude:group:model");
   const apply = key("settings:apply");
@@ -290,7 +334,7 @@ try {
     await time("edit", () => choice.press("Enter"), '[data-key="settings:cell:claude:group:model"]', "Second");
     await page.locator('[data-key="settings:apply"]:enabled').waitFor();
   };
-  await page.goto(pathToFileURL(portal.launchFilePath).href);
+  await page.goto(pathToFileURL(launchFile).href);
   console.log(browser.version());
   if (theme === "lens") {
     const openLens = async () => {
@@ -358,13 +402,15 @@ try {
     await page.locator('[data-key="settings:apply"]:enabled').waitFor();
     let count = 0;
     const rect = await apply.boundingBox();
+    const until = performance.now() + seconds * 1000;
     storm = setInterval(() => {
-      if (count >= 120) {
+      if (count >= 120 && performance.now() >= until) {
         clearInterval(storm);
         return;
       }
       for (let i = 0; i < 4; i++) {
         const n = count++ % 20;
+        if (seconds && n === 9) continue;
         service.sendMessage({
           room_id: rooms[n].id,
           agent_id: "claude:worker-" + String(n).padStart(2, "0"),
@@ -391,6 +437,11 @@ try {
     await page.context().setOffline(true);
     await page.waitForTimeout(350);
     await page.context().setOffline(false);
+    let nextRoom = 4;
+    while (performance.now() < until) {
+      await visit(nextRoom++ % 20);
+      await page.waitForTimeout(500);
+    }
     clearInterval(storm);
     await page.reload();
     await open();
@@ -413,7 +464,7 @@ try {
     );
     adapters.claude.handles[0].emit({ type: "turn_completed", native_turn_id: "busy", outcome: "success" });
     for (let i = 0; i < 4; i++) await daemon.tick();
-    portal.stream.syncNow();
+    portal.send("sync");
     await page.waitForTimeout(2000);
     console.log("terminal", states(), attempts.length);
     const summary = await page.locator("#settings-grid").innerText();
@@ -436,6 +487,8 @@ try {
     check("49 applied", states().find((s) => s.status === "applied")?.n === 49);
     check("one failed", states().find((s) => s.status === "failed")?.n === 1);
   }
+  stopTraffic = true;
+  await traffic;
   const ms = records
     .map((r) => r.ms)
     .filter((n) => n >= 0)
@@ -457,8 +510,16 @@ try {
   if (errors.length) throw Error(errors.join(", "));
 } finally {
   clearInterval(storm);
+  stopTraffic = true;
+  await traffic;
+  await listener?.close();
   await browser?.close();
-  await portal?.close();
+  if (portal?.connected) {
+    await new Promise(resolve => {
+      portal.once("exit", resolve);
+      portal.disconnect();
+    });
+  }
   release();
   store.close();
   service.close();

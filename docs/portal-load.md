@@ -68,3 +68,51 @@ the time before the capture listener and `ms` includes that delay. The portal
 process RSS is in bytes. The `http` records time the intercepted model action
 through its response before the artificial delay or drop. A successful apply
 response measures admission, leaving verification to the worker assertions.
+
+## Sustained traffic and interruptions
+
+From the same isolated checkout, run two cycles with a 30-second minimum
+message burst per Orrery cycle. Keep the raw log, including any failures.
+
+```sh
+NODE_PATH="$driver/node_modules" node scripts/runtime-drill.mjs 2 30 >runtime.log 2>&1
+```
+
+The POSIX runner bounds each child to the burst duration plus four minutes.
+It pairs Orrery with the [recovery drill](recovery-drill.md), then Lens with
+the in-turn, keeper replacement, outage, start-order and late-intake tests.
+These use separate temporary profiles on the same host. Kill points are in
+the recovery fixture only. An earlier failure keeps the runner's exit
+status nonzero even if a later cycle passes. Check each test count against
+the candidate under test. The blocked liaison case needs the request wait
+age change. The 43-minute age is simulated, while hook and ack delays are
+timed on the host.
+
+To run just the sustained browser leg, append `--seconds=30` to the Orrery
+command. This implies `--paired`. The loopback portal runs in a child
+process and reads the same SQLite stores. The parent hosts the synthetic
+sender, real Unix socket intake, daemon and fake workers. It sends to a
+dedicated worker, repeats each request key, checks for one prompt, records
+a receipt, checks that this did not imply an answer, and verifies completion.
+One request is outstanding at a time, with 250 ms between requests.
+A separate stream of room broadcasts runs during the settings batch.
+This measures contention with a paced sender. It cannot establish the
+maximum sustainable open-loop arrival rate.
+
+* `intake.handler` measures the daemon handler only. `beforeIntake` includes
+  sender work and the wait to enter that handler. `roundtrip` ends when
+  the room request returns. `receipt` also includes the idempotency check
+  and fake worker acknowledgment. All times are milliseconds.
+* `atIntake` and `queued` sample journalled input depth after intake and
+  after completion. A zero sample cannot rule out a queue between samples.
+* `snapshot` reports the portal's projection time and process RSS.
+  `paint` and `intake` report the parent RSS. Compare first, peak and final
+  RSS within a cycle. Each new cycle starts fresh processes.
+* Separately, on a commit with staged checkout builds, run
+  `node scripts/install-interruption.mjs`. This clones the committed tree
+  into a private directory, uses the checkout's installed dependencies,
+  kills only the fixture compiler before emission, and checks CLI startup
+  and theme coherence through an upgrade and rollback. A fixture import
+  switches builds after Node resolves the CLI entry but before the CLI runs.
+  A silent exit with status zero fails the check. The drill tests
+  neither database downgrade nor live service restart.
