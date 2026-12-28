@@ -174,7 +174,8 @@ test("a wedged worker probe does not block sibling reconciliation or stack overl
     adapters: { claude: adapter },
     processLiveness: () => "gone",
     now: () => new Date(clock),
-    tickWaitMs: 40
+    tickWaitMs: 40,
+    probeTimeoutMs: 25
   });
   store.addWorker({ worker_id: "w-a-wedged", harness: "claude", cwd: project, permissions: { harness: "claude", mode: "default" }, env: [] }, "human:op", new Date(clock).toISOString());
   store.addWorker({ worker_id: "w-b-healthy", harness: "claude", cwd: project, permissions: { harness: "claude", mode: "default" }, env: [] }, "human:op", new Date(clock).toISOString());
@@ -184,26 +185,98 @@ test("a wedged worker probe does not block sibling reconciliation or stack overl
   await server.tick();
   expect(store.latestGeneration("w-a-wedged")?.state).toBe("idle");
 
-  // Tick 2: w-a-wedged's probe hangs past tickWaitMs (40 ms), while w-b-healthy STILL starts!
+  // Tick 2: w-a-wedged's probe hangs past BOTH probeTimeoutMs (25 ms) and tickWaitMs (40 ms), while w-b-healthy STILL starts!
   clock += 3_500;
   await server.tick();
   expect(probeCallsA).toBe(1);
   expect(store.latestGeneration("w-b-healthy")?.state).toBe("idle");
 
-  // Tick 3 while w-a-wedged's first probe is STILL hung: MUST NOT start a second overlapping probe on w-a-wedged!
+  // Wait past probeTimeoutMs so bounded() has already timed out while underlying handle.probe() is STILL wedged!
+  await new Promise(resolve => setTimeout(resolve, 60));
+
+  // Tick 3 while w-a-wedged's first probe is STILL wedged past probeTimeoutMs: MUST NOT overlap!
   clock += 3_500;
   const t3Start = performance.now();
   await server.tick();
   expect(performance.now() - t3Start).toBeLessThan(200);
   expect(probeCallsA).toBe(1);
 
-  // Once the hung probe finally settles, Tick 4 reconciles w-a-wedged cleanly again.
+  // Replacement handle on restart CAN probe immediately even while the old wedged handle has not settled yet.
+  let replacementProbes = 0;
+  adapter.start = async (...args: Parameters<typeof origStart>) => {
+    const handle = await origStart(...args);
+    if (args[0].worker_id === "w-a-wedged") {
+      handle.probe = async () => {
+        replacementProbes++;
+        return "alive";
+      };
+    }
+    return handle;
+  };
+  store.requestRestart("w-a-wedged", false, "human:op", new Date(clock).toISOString());
+  await server.tick(); // stops old wedged handle
+  clock += 3_500;
+  await server.tick(); // starts replacement handle
+  clock += 3_500;
+  await server.tick(); // probes replacement handle immediately!
+  expect(replacementProbes).toBeGreaterThanOrEqual(1);
+  expect(probeCallsA).toBe(1);
+
+  // Clean up old wedged promise.
   releaseProbeA();
   await new Promise(resolve => setImmediate(resolve));
-  await new Promise(resolve => setImmediate(resolve));
-  clock += 3_500;
+
+  await server.shutdown();
+});
+
+test("reapGuards verifies fresh uncached identity before signaling SIGTERM and refuses reused PIDs", async () => {
+  const dir = makeTempDir("tt-g69-guard-");
+  const store = new ServerStore(path.join(dir, "server.sqlite"));
+  cleanup.push(() => store.close());
+
+  const signals: Array<{ pid: number; signal: string }> = [];
+  let freshChecks = 0;
+  let freshStartTime = "Mon Dec 28 16:00:00 2026"; // PID reused with a NEW start time!
+  const staleSnapshotInspector = {
+    inspect: (pid: number) => pid === 4242
+      ? { pid: 4242, ppid: 1, startTime: "Mon Dec 28 15:00:00 2026", command: "node guard" }
+      : null
+  };
+  const freshSignalInspector = {
+    inspect: (pid: number) => {
+      freshChecks++;
+      return pid === 4242
+        ? { pid: 4242, ppid: 1, startTime: freshStartTime, command: "node unrelated-reused" }
+        : null;
+    }
+  };
+
+  const server = new Server({
+    store,
+    adapters: { claude: new FakeAdapter() },
+    processLiveness: () => "gone",
+    socketPath: path.join(dir, "intake.sock"),
+    guardInspector: staleSnapshotInspector,
+    guardSignalInspector: freshSignalInspector,
+    guardSignaler: { kill: (pid, signal) => { signals.push({ pid, signal }); } },
+    bridge: {
+      releasedGuards: () => [{
+        room_id: "r1", agent_id: "claude:1", pid: 4242, process_started_at: "Mon Dec 28 15:00:00 2026"
+      }]
+    } as unknown as ConstructorParameters<typeof Server>[0]["bridge"]
+  });
+  server.reconcileStartup();
+
+  // Stale snapshot claims old startTime + ppid=1, but fresh uncached check sees reused PID -> MUST NOT signal!
   await server.tick();
-  expect(probeCallsA).toBe(2);
+  expect(freshChecks).toBe(1);
+  expect(signals).toHaveLength(0);
+
+  // When fresh uncached check confirms the exact recorded startTime, SIGTERM is authorized.
+  freshStartTime = "Mon Dec 28 15:00:00 2026";
+  await server.tick();
+  expect(freshChecks).toBe(2);
+  expect(signals).toEqual([{ pid: 4242, signal: "SIGTERM" }]);
 
   await server.shutdown();
 });

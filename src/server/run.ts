@@ -94,6 +94,7 @@ export interface RunServerOptions {
   log?: (line: string) => void;
   processLiveness?: ProcessLivenessReader;
   asyncProcessInspector?: AsyncProcessSnapshotInspector;
+  guardSignalInspector?: ProcessInspector;
   service?: TalkingStickService;
   env?: NodeJS.ProcessEnv;
   tmpRoot?: string;
@@ -185,6 +186,7 @@ export async function runServer(options: RunServerOptions): Promise<void> {
       },
       stateDir: workerStateDirectory(root),
       guardInspector: asyncInspector ?? createSystemProcessInspector({ cacheTtlMs: 0 }),
+      guardSignalInspector: options.guardSignalInspector ?? createSystemProcessInspector({ cacheTtlMs: 0 }),
       ...(options.tickWaitMs !== undefined ? { tickWaitMs: options.tickWaitMs } : {}),
       log });
     cleanups.push(() => server.shutdown());

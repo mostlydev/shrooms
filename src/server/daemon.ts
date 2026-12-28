@@ -115,10 +115,14 @@ export interface ServerOptions {
   hostBootId?: string | null;
   now?: () => Date;
   guardInspector?: ProcessInspector;
+  /** Uncached fresh inspector used strictly before signaling a process; never authorize SIGTERM from a cached snapshot. */
+  guardSignalInspector?: ProcessInspector;
   guardSignaler?: ProcessSignaler;
   newId?: () => string;
   /** How long one worker may hold up a tick; TICK_WAIT_MS by default. */
   tickWaitMs?: number;
+  /** How long a single handle.probe() waits before the tick moves on; PROBE_TIMEOUT_MS by default. */
+  probeTimeoutMs?: number;
   /** How long a live interrupt or post-interrupt reason write may wait before timing out as uncertain. */
   controlTimeoutMs?: number;
   /** Asks the owner of the tick loop for a tick now, without waiting out the interval. */
@@ -213,12 +217,13 @@ export class Server {
   private readonly processLiveness: ProcessLivenessReader;
   private readonly hostBootId: string | null;
   private readonly guardInspector: ProcessInspector | undefined;
+  private readonly guardSignalInspector: ProcessInspector | undefined;
   private readonly guardSignaler: ProcessSignaler | undefined;
   private readonly now: () => Date;
   private readonly newId: () => string;
   private readonly handles = new Map<string, WorkerHandle>();
   private readonly starting = new Set<string>();
-  private readonly probing = new Set<string>();
+  private readonly probingHandles = new WeakSet<WorkerHandle>();
   private readonly stopping = new Set<string>();
   private readonly interrupting = new Set<string>();
   private readonly promptWriting = new Set<string>();
@@ -234,6 +239,7 @@ export class Server {
   private readonly unrecordedChildren = new Map<string, { generation: number; child: SpawnedProcess }>();
   private readonly log: ((line: string) => void) | null;
   private readonly tickWaitMs: number;
+  private readonly probeTimeoutMs: number;
   private readonly controlTimeoutMs: number;
   private readonly requestTick: (() => void) | null;
   private readonly bridge: RoomBridge | null;
@@ -350,10 +356,12 @@ export class Server {
     this.processLiveness = options.processLiveness;
     this.hostBootId = options.hostBootId ?? null;
     this.guardInspector = options.guardInspector;
+    this.guardSignalInspector = options.guardSignalInspector ?? options.guardInspector;
     this.guardSignaler = options.guardSignaler;
     this.now = options.now ?? (() => new Date());
     this.newId = options.newId ?? randomUUID;
     this.tickWaitMs = options.tickWaitMs ?? TICK_WAIT_MS;
+    this.probeTimeoutMs = options.probeTimeoutMs ?? PROBE_TIMEOUT_MS;
     this.controlTimeoutMs = options.controlTimeoutMs ?? CONTROL_TIMEOUT_MS;
     this.requestTick = options.requestTick ?? null;
     this.bridge = options.bridge ?? null;
@@ -2016,7 +2024,10 @@ export class Server {
         const current = this.guardInspector.inspect(guard.pid);
         if (current === null || (current?.startTime && current.startTime.trim() !== guard.process_started_at)) {
           this.bridge.forgetGuard?.(guard);
-        } else if (current?.ppid === 1 && terminateKnownProcess(guard, { inspector: this.guardInspector, signaler: this.guardSignaler })) {
+        } else if (current?.ppid === 1 && terminateKnownProcess(guard, {
+          inspector: this.guardSignalInspector ?? this.guardInspector,
+          signaler: this.guardSignaler
+        })) {
           this.store.audit(this.at(), "server", "orphan_guard_term_sent", null, guard);
         }
       }
@@ -2150,14 +2161,13 @@ export class Server {
         }
         return;
       }
-      if (this.probing.has(worker.worker_id)) return;
-      this.probing.add(worker.worker_id);
-      let liveness: "alive" | "gone" | "unknown" = "unknown";
-      try {
-        liveness = await bounded(handle.probe(), PROBE_TIMEOUT_MS).catch(() => "unknown" as const) ?? "unknown";
-      } finally {
-        this.probing.delete(worker.worker_id);
-      }
+      if (this.probingHandles.has(handle)) return;
+      this.probingHandles.add(handle);
+      const rawProbe = Promise.resolve()
+        .then(() => handle.probe())
+        .catch(() => "unknown" as const)
+        .finally(() => { this.probingHandles.delete(handle); });
+      const liveness = await bounded(rawProbe, this.probeTimeoutMs) ?? "unknown";
       if (liveness === "gone") {
         this.ended(worker.worker_id, handle, { reason: "probe_gone" });
         return;
