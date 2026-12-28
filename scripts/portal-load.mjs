@@ -5,6 +5,10 @@ import os from "node:os";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 const { chromium } = createRequire(import.meta.url)("playwright");
+const paired = process.argv.includes("--paired");
+function sample(kind, fields) {
+  if (paired) console.log(JSON.stringify({ kind, theme, at: Date.now(), load: os.loadavg()[0], ...fields }));
+}
 const theme = process.argv[2] || "orrery";
 if (!["orrery", "lens"].includes(theme)) throw Error("Expected orrery or lens");
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "portal-load-")));
@@ -151,6 +155,12 @@ try {
     headless: true,
   });
   const page = await browser.newPage({ viewport: { width: 1550, height: 970 } });
+  sample("browser", { version: browser.version() });
+  const control = paired ? await browser.newPage() : null;
+  if (control) {
+    await control.setContent(`<button onclick="document.querySelector('output').textContent='Ready'">Change</button>
+      <select id="pick" oninput="document.querySelector('output').textContent='Ready'"><option>One</option><option>Two</option></select><output></output>`);
+  }
   page.setDefaultTimeout(25000);
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message.slice(0, 100)));
@@ -163,7 +173,9 @@ try {
     if (["batch_apply", "apply"].includes(action)) submits++;
     if (action === "refresh") refreshes++;
     try {
+      const started = performance.now();
       const res = await route.fetch({ timeout: 60000 });
+      sample("http", { action, status: res.status(), ms: Math.ceil(performance.now() - started) });
       console.log(action, res.status());
       if (action === "batch_apply") admitted = res.status() === 200;
       await new Promise((r) => setTimeout(r, 650));
@@ -200,7 +212,7 @@ try {
       }, 32);
     }, value);
   }
-  async function time(label, trigger, selector, pattern) {
+  async function measure(page, trigger, selector, pattern) {
     await page.evaluate(
       ({ selector, pattern }) => {
         const match = new RegExp(pattern, "i");
@@ -228,6 +240,7 @@ try {
           for (const type of ["pointerdown", "keydown", "input"])
             window.removeEventListener(type, observe, true);
           const start = e.isTrusted ? e.timeStamp : (window.selectDue ?? e.timeStamp);
+          window.inputDelay = performance.now() - start;
           function read() {
             const seen = visible();
             // The next frame includes a paint opportunity for the frame we observed.
@@ -246,7 +259,23 @@ try {
     );
     await trigger();
     await page.waitForFunction(() => window.sample !== null, undefined, { timeout: 8000 });
-    const ms = Math.ceil(await page.evaluate(() => window.sample));
+    return page.evaluate(() => ({ ms: Math.ceil(window.sample), inputDelay: Math.ceil(window.inputDelay) }));
+  }
+  async function time(label, trigger, selector, pattern) {
+    const result = await measure(page, trigger, selector, pattern);
+    const { ms } = result;
+    sample("paint", { label, ...result, rss: process.memoryUsage().rss });
+    if (control) {
+      await control.evaluate(() => { document.querySelector("output").textContent = ""; });
+      const button = control.locator("button");
+      const baseline = await measure(control, () => {
+        if (label.startsWith("room-") || label === "stage") return selectOnFrame(control.locator("select"), "Two");
+        if (label === "edit") return button.press("Enter");
+        return label === "apply" ? button.dblclick() : button.click();
+      }, "output", "Ready");
+      sample("control", { label, ...baseline });
+      check("control responded", baseline.ms >= 0);
+    }
     records.push({ label, ms });
     console.log(label, ms);
   }

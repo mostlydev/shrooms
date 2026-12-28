@@ -53,3 +53,18 @@ paint opportunity. This is a browser timing estimate. It does not measure
 physical display latency. Record browser version, host load and the exact
 revision alongside the output. A passing run covers the named interactions
 only.
+
+## Paired host control
+
+Append `--paired` after the theme. Each measured action is followed by a similar
+input on a minimal page in the same Chrome process. Both use the same two-frame
+visibility check. The paired run changes the spacing between interactions.
+Compare both distributions and retain every miss, even when the control is slow.
+Do not subtract one sample from the other.
+
+Lines beginning with `{"kind":` are JSON. Each includes the host's one-minute
+load average and wall-clock time. For `paint` and `control`, `inputDelay` is
+the time before the capture listener and `ms` includes that delay. The portal
+process RSS is in bytes. The `http` records time the intercepted model action
+through its response before the artificial delay or drop. A successful apply
+response measures admission, leaving verification to the worker assertions.
