@@ -1807,6 +1807,8 @@
           payload: savedUncertain.payload,
           modelPlans: [],
           roleBatch: [],
+          reloaded: true,
+          notReceived: Boolean(savedUncertain.notReceived),
           error: typeof savedUncertain.error === "string" ? savedUncertain.error : "Batch submission status uncertain after reload — reconcile without duplicating."
         };
       }
@@ -1823,23 +1825,58 @@
     Portal.saveState(ORRERY_SETTINGS_UNCERTAIN_KEY, {
       operationId: ub.operationId,
       payload: ub.payload,
+      notReceived: Boolean(ub.notReceived),
       error: ub.error || ""
     });
   }
 
+  function suppressedBatchTargets(st) {
+    var workers = new Set();
+    var roleAgents = new Set();
+    var roleDefaults = new Set();
+    var roleRooms = new Set();
+    var addPayload = function (payload) {
+      if (!payload || typeof payload !== "object") return;
+      list(payload.items).forEach(function (it) {
+        if (it && it.worker_id) workers.add(str(it.worker_id));
+      });
+      list(payload.role_batches).forEach(function (rb) {
+        if (!rb || !rb.room_id) return;
+        var rid = str(rb.room_id);
+        var changes = list(rb.changes);
+        if (!changes.length) { roleRooms.add(rid); return; }
+        changes.forEach(function (ch) {
+          var subj = str(ch && ch.subject);
+          if (subj.indexOf("agent:") === 0) roleAgents.add(rid + "|" + subj.slice(6));
+          else if (subj.indexOf("harness:") === 0) roleDefaults.add(rid + "|" + subj.slice(8));
+        });
+      });
+    };
+    if (ui.settingsActiveSubmission) addPayload(ui.settingsActiveSubmission.payload);
+    if (ui.settingsBatchUncertain) addPayload(ui.settingsBatchUncertain.payload);
+    if (st && st.inFlightBatchWorkers instanceof Set) {
+      st.inFlightBatchWorkers.forEach(function (wId) { if (wId) workers.add(str(wId)); });
+    }
+    if (st && st.inFlightRoleRooms instanceof Set) {
+      st.inFlightRoleRooms.forEach(function (rid) { if (rid) roleRooms.add(str(rid)); });
+    }
+    return { workers: workers, roleAgents: roleAgents, roleDefaults: roleDefaults, roleRooms: roleRooms };
+  }
+
   function serializeSettingsDrafts(st) {
     if (!st || !st.drafts) return null;
-    var inFlightWorkers = st.inFlightBatchWorkers instanceof Set ? st.inFlightBatchWorkers : null;
-    var inFlightRoleRooms = st.inFlightRoleRooms instanceof Set ? st.inFlightRoleRooms : null;
+    var sup = suppressedBatchTargets(st);
     var out = {};
     var count = 0;
     st.drafts.forEach(function (d, rowId) {
-      var skipModel = Boolean(inFlightWorkers && d.baseWorkerId && inFlightWorkers.has(d.baseWorkerId));
-      var skipRole = Boolean(inFlightRoleRooms && d.roomId && inFlightRoleRooms.has(d.roomId));
+      var skipModel = Boolean(d.baseWorkerId && sup.workers.has(str(d.baseWorkerId)));
+      var rid = str(d.roomId);
+      var skipRole = Boolean(rid && (sup.roleRooms.has(rid) || (d.agentId && sup.roleAgents.has(rid + "|" + str(d.agentId)))));
+      var skipRoomDefault = Boolean(rid && (sup.roleRooms.has(rid) || (d.harness && sup.roleDefaults.has(rid + "|" + str(d.harness)))));
       var modelVal = skipModel ? undefined : d.model;
       var effortVal = skipModel ? undefined : d.effort;
       var rolesTouched = skipRole ? false : Boolean(d.rolesTouched);
-      var roomDefaultTouched = skipRole ? false : Boolean(d.roomDefaultTouched);
+      var roomDefaultTouched = skipRoomDefault ? false : Boolean(d.roomDefaultTouched);
       if (modelVal === undefined && effortVal === undefined && !rolesTouched && !roomDefaultTouched) return;
       count += 1;
       out[rowId] = {
@@ -1875,6 +1912,7 @@
     if (!st || typeof Portal.loadState !== "function") return false;
     var saved = Portal.loadState(ORRERY_SETTINGS_DRAFTS_KEY);
     if (!saved || typeof saved !== "object") return false;
+    var sup = suppressedBatchTargets(st);
     var restoredAny = false;
     groups.forEach(function (g) {
       g.rows.forEach(function (r) {
@@ -1891,14 +1929,18 @@
           }
           return;
         }
-        if (entry.model !== "__unset__") { d.model = entry.model; restoredAny = true; }
-        if (entry.effort !== "__unset__") { d.effort = entry.effort; restoredAny = true; }
-        if (entry.rolesTouched) {
+        var skipModel = Boolean(r.workerId && sup.workers.has(str(r.workerId)));
+        var rid = str(r.roomId);
+        var skipRole = Boolean(rid && (sup.roleRooms.has(rid) || (r.agentId && sup.roleAgents.has(rid + "|" + str(r.agentId)))));
+        var skipRoomDefault = Boolean(rid && (sup.roleRooms.has(rid) || (r.harness && sup.roleDefaults.has(rid + "|" + str(r.harness)))));
+        if (!skipModel && entry.model !== "__unset__") { d.model = entry.model; restoredAny = true; }
+        if (!skipModel && entry.effort !== "__unset__") { d.effort = entry.effort; restoredAny = true; }
+        if (!skipRole && entry.rolesTouched) {
           d.rolesTouched = true;
           d.roles = entry.roles === null ? null : (Array.isArray(entry.roles) ? entry.roles.slice() : d.roles);
           restoredAny = true;
         }
-        if (entry.roomDefaultTouched) {
+        if (!skipRoomDefault && entry.roomDefaultTouched) {
           d.roomDefaultTouched = true;
           d.roomDefault = entry.roomDefault === null ? null : (Array.isArray(entry.roomDefault) ? entry.roomDefault.slice() : d.roomDefault);
           restoredAny = true;
@@ -11491,6 +11533,9 @@
 
   function makeSettingsDraftRow(r) {
     return {
+      roomId: r.roomId || null,
+      agentId: r.agentId || null,
+      harness: str(r.harness),
       baseWorkerId: r.workerId || null,
       baseKeeperInbox: str(r.keeperInbox),
       baseCatalogDigest: r.catalogDigest,
@@ -13593,6 +13638,7 @@
     var settled = false;
     var sub = {
       operationId: operationId,
+      payload: payload,
       modelPlans: modelPlans,
       roleBatch: roleBatch,
       total: modelPlans.length + roleBatch.length,
@@ -13747,20 +13793,92 @@
         return;
       }
       // 3. Replay with the EXACT SAME operationId + payload ONLY when server confirmed unknown (or transport retry).
-      if (statusAns && statusAns.code !== "operation_not_found" && statusAns.code !== "invalid_input" &&
-          statusAns.code !== "not_found" && statusAns.code !== "unreachable" && !statusAns.retry) {
+      var confirmedNotFound = Boolean(statusAns && !statusAns.ok &&
+        (statusAns.code === "operation_not_found" || statusAns.code === "not_found"));
+      if (statusAns && !confirmedNotFound && statusAns.code !== "invalid_input" &&
+          statusAns.code !== "unreachable" && !statusAns.retry) {
         finishErr(str(statusAns.message) || "Batch status still uncertain — check again.");
         return;
       }
       if (statusAns && (statusAns.code === "aborted" || statusAns.code === "unreachable" || statusAns.retry) &&
-          statusAns.code !== "operation_not_found") {
+          !confirmedNotFound) {
         finishErr(str(statusAns.message) || "Could not verify batch status — reconcile again before retrying.");
+        return;
+      }
+      if (confirmedNotFound && ub.reloaded) {
+        // After a tab reload the browser no longer holds the original reservation; server proved the batch was never received.
+        ub.notReceived = true;
+        ub.error = "This batch was never received by the server — discard and return your edits to apply cleanly.";
+        persistSettingsBatchUncertain();
+        if (st && ui.settingsState === st) {
+          st.applying = false;
+          st.inFlightBatchWorkers = null;
+          st.inFlightRoleRooms = null;
+          st.applyError = ub.error;
+          renderSettingsGrid();
+        }
         return;
       }
       sendDurableBatchApply(st, ub.operationId, ub.payload, ub.modelPlans, ub.roleBatch);
     }, function (err) {
       finishErr(str(err && err.message) || "Batch status still uncertain — reconcile again.");
     });
+  }
+
+  function discardUnreceivedSettingsBatch() {
+    var st = ui.settingsState;
+    var ub = ui.settingsBatchUncertain;
+    if (!ub || !ub.notReceived || (st && st.applying)) return;
+    var payload = ub.payload;
+    ui.settingsBatchUncertain = null;
+    persistSettingsBatchUncertain();
+    if (st && ui.settingsState === st && payload && typeof payload === "object") {
+      var groups = buildLiveSettingsSnapshot();
+      var itemByWorker = new Map();
+      list(payload.items).forEach(function (it) {
+        if (it && it.worker_id && it.edit) itemByWorker.set(str(it.worker_id), it.edit);
+      });
+      var roleByAgent = new Map();
+      var roleByDefault = new Map();
+      list(payload.role_batches).forEach(function (rb) {
+        if (!rb || !rb.room_id) return;
+        var rid = str(rb.room_id);
+        list(rb.changes).forEach(function (ch) {
+          var subj = str(ch && ch.subject);
+          if (subj.indexOf("agent:") === 0) roleByAgent.set(rid + "|" + subj.slice(6), ch.roles === null ? null : list(ch.roles).slice());
+          else if (subj.indexOf("harness:") === 0) roleByDefault.set(rid + "|" + subj.slice(8), ch.roles === null ? null : list(ch.roles).slice());
+        });
+      });
+      var restored = false;
+      groups.forEach(function (g) {
+        g.rows.forEach(function (r) {
+          var d = st.drafts.get(r.rowId);
+          if (!d) return;
+          if (r.workerId && itemByWorker.has(str(r.workerId))) {
+            var ed = itemByWorker.get(str(r.workerId));
+            if (d.model === undefined && Object.prototype.hasOwnProperty.call(ed, "model")) { d.model = ed.model; restored = true; }
+            if (d.effort === undefined && Object.prototype.hasOwnProperty.call(ed, "effort")) { d.effort = ed.effort; restored = true; }
+          }
+          var rid = str(r.roomId);
+          if (rid && r.agentId && !d.rolesTouched && roleByAgent.has(rid + "|" + str(r.agentId))) {
+            d.roles = roleByAgent.get(rid + "|" + str(r.agentId));
+            d.rolesTouched = true;
+            restored = true;
+          }
+          if (rid && r.harness && !d.roomDefaultTouched && roleByDefault.has(rid + "|" + str(r.harness))) {
+            d.roomDefault = roleByDefault.get(rid + "|" + str(r.harness));
+            d.roomDefaultTouched = true;
+            restored = true;
+          }
+        });
+      });
+      st.applyError = "";
+      persistSettingsDrafts(st);
+      renderSettingsGrid();
+      if (restored) refreshSettingsPreviews(false);
+    } else if (ui.settingsOpen) {
+      renderSettingsGrid();
+    }
   }
 
   function applySettingsGrid(forceRestartsOnly) {
@@ -14260,13 +14378,13 @@
       st.confirmRestart,
       Boolean(ui.settingsBatchExpanded),
       activeSub ? [activeSub.operationId, activeSub.total] : null,
-      uncertainBatch ? [uncertainBatch.operationId, uncertainBatch.error] : null,
+      uncertainBatch ? [uncertainBatch.operationId, uncertainBatch.error, Boolean(uncertainBatch.notReceived)] : null,
       batches,
       ui.settingsPopover ? ui.settingsPopover.openerKey : null,
       actionAvailable("models.batch_apply"),
       actionAvailable("models.apply"),
       actionAvailable("models.refresh"),
-      actionAvailable("roles.set")
+      actionAvailable("room.set_roles")
     ]);
     var gridKids = settingsGridEl.children || settingsGridEl.childNodes || [];
     if (!settingsShadeEl.hidden && ui.lastSettingsGridSig === gridSig && gridKids.length > 0) {
@@ -14356,6 +14474,14 @@
         keep(recBatchBtn, "settings:reconcile-batch");
         recBatchBtn.addEventListener("click", reconcileUncertainSettingsBatch);
         uHead.appendChild(recBatchBtn);
+        if (uncertainBatch.notReceived) {
+          var discardBatchBtn = el("button", "pill-btn", "Discard and return my edits");
+          discardBatchBtn.type = "button";
+          discardBatchBtn.disabled = st.applying;
+          keep(discardBatchBtn, "settings:discard-unreceived-batch");
+          discardBatchBtn.addEventListener("click", discardUnreceivedSettingsBatch);
+          uHead.appendChild(discardBatchBtn);
+        }
         batchEl.appendChild(uHead);
       }
       if (batches.length > 0) {

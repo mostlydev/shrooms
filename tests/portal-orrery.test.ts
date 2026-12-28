@@ -16190,29 +16190,54 @@ test("G65/G66 requestAction timeout preserves exact request_id for idempotent re
   await sleep(15);
   expect(resumeBtn().disabled).toBe(false);
 
-  // 2. Reload while Settings batch models.batch_apply is still in flight preserves operationId in session state
-  //    and does NOT re-persist in-flight workers as unsent drafts.
-  const modelInfo = {
+  // 2. Reload while Settings batch (model + role) is in flight preserves operationId, suppresses BOTH model & role
+  //    edits from settings:drafts across abort/reload, still saves edits to an UNRELATED worker outside that batch,
+  //    refuses discard on transport error, and offers "Discard and return my edits" ONLY after confirmed not_found (404).
+  const modelInfoB1 = {
     worker_id: "w-b1", supported: true, unsupported_reason: null, fence: "111111111111111111111111",
     thread: "m1", thread_source: "observed", thread_effort: null, configured: "m1", configured_effort: null, default_model: "m1",
     choices: [{ id: "m1", label: "First", applies_live: true, settings: [] }, { id: "m2", label: "Second", applies_live: true, settings: [] }],
     catalog: { version: 1, digest: "d1", fetched_at: "2026-12-28T18:00:00Z", refresh_status: "fresh", refresh_error: null, refresh_mode: "live", timing: "next_turn", reset_model: true, reset_effort: false, settings: [] },
     change: null
   };
+  const modelInfoB2 = {
+    ...modelInfoB1, worker_id: "w-b2", fence: "222222222222222222222222"
+  };
   const baseSnap = fixtureSnapshot();
+  const r0Id = baseSnap.rooms[0]!.id;
   const batchSnap = Object.assign({}, baseSnap, {
     rooms: baseSnap.rooms.map((r, i) => i !== 0 ? r : {
-      ...r, agents: [{ id: "claude:wb1", display_name: "wb1", harness: "claude", state: "idle", worker_id: "w-b1", model: modelInfo }]
+      ...r,
+      roles: {
+        version: 1,
+        palette: [{ id: "implementer", label: "Implementer", description: "" }, { id: "reviewer", label: "Reviewer", description: "" }],
+        room_defaults: {},
+        user_defaults: {},
+        bundled_defaults: {},
+        members: {
+          "claude:wb1": { assigned: null, effective: [], source: "none", joined_at: "2026-12-28T18:00:00Z" },
+          "codex:wb2": { assigned: null, effective: [], source: "none", joined_at: "2026-12-28T18:00:00Z" }
+        }
+      },
+      agents: [
+        { id: "claude:wb1", display_name: "wb1", harness: "claude", state: "idle", worker_id: "w-b1", model: modelInfoB1 },
+        { id: "codex:wb2", display_name: "wb2", harness: "codex", state: "idle", worker_id: "w-b2", model: modelInfoB2 }
+      ]
     }),
-    workers: [{ id: "w-b1", harness: "claude", room_id: baseSnap.rooms[0]!.id, agent_id: "claude:wb1", desired: "running", hold_reason: null, generation_state: "idle", queued_inputs: 0, model: modelInfo }]
+    workers: [
+      { id: "w-b1", harness: "claude", room_id: r0Id, agent_id: "claude:wb1", desired: "running", hold_reason: null, generation_state: "idle", queued_inputs: 0, model: modelInfoB1 },
+      { id: "w-b2", harness: "codex", room_id: r0Id, agent_id: "codex:wb2", desired: "running", hold_reason: null, generation_state: "idle", queued_inputs: 0, model: modelInfoB2 }
+    ]
   });
   let submittedOpId = "";
+  let rejectBatchApply!: (err: Error) => void;
   const pre = await loadTheme({
     snapshot: batchSnap,
     metaActions: [
       { name: "models.batch_preview", confirm: false },
       { name: "models.batch_apply", confirm: false },
-      { name: "models.batch_status", confirm: false }
+      { name: "models.batch_status", confirm: false },
+      { name: "room.set_roles", confirm: false }
     ],
     onActionPost: async (name, body) => {
       if (name === "models.batch_preview") {
@@ -16226,7 +16251,7 @@ test("G65/G66 requestAction timeout preserves exact request_id for idempotent re
       }
       if (name === "models.batch_apply") {
         submittedOpId = body.request_id;
-        return new Promise(() => {}); // stays in flight when user reloads!
+        return new Promise((_res, rej) => { rejectBatchApply = rej; });
       }
       return { ok: true, status: 200, json: async () => ({ ok: true, result: {} }) };
     },
@@ -16238,26 +16263,89 @@ test("G65/G66 requestAction timeout preserves exact request_id for idempotent re
   await pre.click(pre.byKey("settings-gear")!);
   await pre.click(pre.byKey("settings:cell:claude:group:model")!);
   await pre.click(pre.byKey("settings-pop:model:m2")!);
+  await pre.click(pre.byKey(`settings:cell:room:${r0Id}:agent:claude:wb1:roles`)!);
+  await pre.click(pre.byKey("settings-pop:role:implementer")!);
+  await pre.click(pre.byKey("settings-pop:done")!);
   await sleep(25);
   await pre.click(pre.byKey("settings:apply")!);
   await sleep(25);
   expect(submittedOpId).toBeTruthy();
 
+  // Even when reload aborts the old fetch (triggering markBatchUncertain), neither w-b1's model nor role leaks into settings:drafts!
+  rejectBatchApply(new Error("page reload aborted fetch"));
+  await sleep(25);
+  expect(Array.from(pre.storage.keys()).some(k => k.includes("orrery:settings:drafts"))).toBe(false);
+
   const midFlightStorage = Object.fromEntries(pre.storage.entries());
+  let batchStatusMode: "unreachable" | "not_found" = "unreachable";
+  let postApplyCalls = 0;
+  let postPreviewCalls = 0;
   const post = await loadTheme({
     snapshot: batchSnap,
     storage: midFlightStorage,
     metaActions: [
       { name: "models.batch_preview", confirm: false },
       { name: "models.batch_apply", confirm: false },
-      { name: "models.batch_status", confirm: false }
+      { name: "models.batch_status", confirm: false },
+      { name: "room.set_roles", confirm: false }
     ],
-    onActionPost: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, result: {} }) })
+    onActionPost: async (name) => {
+      if (name === "models.batch_apply") { postApplyCalls++; return { ok: false, status: 400, json: async () => ({ ok: false, code: "retry_expired" }) }; }
+      if (name === "models.batch_preview") {
+        postPreviewCalls++;
+        return { ok: true, status: 200, json: async () => ({ ok: true, result: { items: [
+          { worker_id: "w-b1", status: "ready", state: "idle", timing: "next_turn", confirmation: "cb-2", reason: null, restart_required: false },
+          { worker_id: "w-b2", status: "ready", state: "idle", timing: "next_turn", confirmation: "cb-3", reason: null, restart_required: false }
+        ] } }) };
+      }
+      if (name === "models.batch_status") {
+        if (batchStatusMode === "unreachable") throw new Error("network blip");
+        return { ok: false, status: 404, json: async () => ({ ok: false, code: "operation_not_found", message: "Unknown operation" }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, result: {} }) };
+    },
+    globals: {
+      AbortController,
+      crypto: { getRandomValues: (b: Uint8Array) => { for (let i = 0; i < b.length; i++) b[i] = (0xef + i + postPreviewCalls) & 0xff; return b; } }
+    }
   });
   await post.click(post.byKey("settings-gear")!);
   await sleep(25);
-  // Uncertain batch reconciliation bar is shown with exact operationId, and in-flight edit is NOT re-shown as an unsent draft!
   expect(post.byKey("settings:reconcile-batch")).toBeDefined();
   expect(post.byKey("settings:batch-bar")!.getAttribute("data-batch-op")).toBe(submittedOpId);
   expect(post.byKey("settings:cell:claude:group:model")!.textContent).toContain("First");
+  expect(post.byKey("settings:discard-unreceived-batch")).toBeUndefined();
+
+  // Edit an UNRELATED worker (codex w-b2, outside the uncertain batch) -> MUST be saved to settings:drafts!
+  await post.click(post.byKey("settings:cell:codex:group:model")!);
+  await post.click(post.byKey("settings-pop:model:m2")!);
+  await sleep(25);
+  const rawSavedDrafts = Array.from(post.storage.entries()).find(([k]) => k.includes("orrery:settings:drafts"))?.[1] ?? "";
+  expect(rawSavedDrafts).toContain("w-b2");
+  expect(rawSavedDrafts).not.toContain("w-b1");
+
+  // Reconcile under transport error -> MUST NOT offer "Discard and return my edits" and MUST NOT call models.batch_apply!
+  await post.click(post.byKey("settings:reconcile-batch")!);
+  await sleep(25);
+  expect(postApplyCalls).toBe(0);
+  expect(post.byKey("settings:discard-unreceived-batch")).toBeUndefined();
+
+  // Reconcile when server definitively answers 404 operation_not_found -> says never received and offers "Discard and return my edits"!
+  batchStatusMode = "not_found";
+  await post.click(post.byKey("settings:reconcile-batch")!);
+  await sleep(25);
+  expect(postApplyCalls).toBe(0);
+  expect(post.byKey("settings:batch-bar")!.textContent).toContain("never received");
+  expect(post.byKey("settings:discard-unreceived-batch")).toBeDefined();
+
+  // Clicking "Discard and return my edits" clears uncertain state, returns BOTH w-b1 model & role edits (keeping w-b2's edit too!), and triggers preview!
+  const previewsBeforeDiscard = postPreviewCalls;
+  await post.click(post.byKey("settings:discard-unreceived-batch")!);
+  await sleep(25);
+  expect(post.byKey("settings:reconcile-batch")).toBeUndefined();
+  expect(post.byKey("settings:discard-unreceived-batch")).toBeUndefined();
+  expect(post.byKey("settings:cell:claude:group:model")!.textContent).toContain("Second");
+  expect(post.byKey("settings:cell:codex:group:model")!.textContent).toContain("Second");
+  expect(post.byKey(`settings:cell:room:${r0Id}:agent:claude:wb1:roles`)!.textContent).toContain("Implementer");
+  expect(postPreviewCalls).toBeGreaterThan(previewsBeforeDiscard);
 });
