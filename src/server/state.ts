@@ -277,6 +277,7 @@ export interface InputRow {
   native_turn_id: string | null;
   turn_outcome: "success" | "error" | "interrupted" | null;
   batch_token: string | null;
+  received_at: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -619,6 +620,11 @@ const MIGRATIONS: Array<{ id: number; up: string }> = [{
   // Status reads look up each held or retrying worker's latest hold or retry.
   id: 23,
   up: "CREATE INDEX audit_worker_action ON audit (worker_id, action, id);"
+}, {
+  // When the worker acknowledged a room message whose turn then ended unseen:
+  // it arrived, though what came of it is still unknown.
+  id: 24,
+  up: "ALTER TABLE inputs ADD COLUMN received_at TEXT;"
 }];
 
 export function serverDatabasePath(dataDir: string): string {
@@ -1309,7 +1315,7 @@ export class ServerStore {
       "SELECT COUNT(*) AS count FROM crashes WHERE worker_id = ? AND at >= ?").get(workerId, since)?.count ?? 0;
   }
 
-  journalInput(row: Omit<InputRow, "state" | "native_turn_id" | "turn_outcome" | "updated_at" | "batch_token">
+  journalInput(row: Omit<InputRow, "state" | "native_turn_id" | "turn_outcome" | "updated_at" | "batch_token" | "received_at">
     & { batch_token?: string | null }): void {
     this.db.prepare(`INSERT INTO inputs (input_id, worker_id, generation, mode, source, state, created_at, updated_at, batch_token)
       VALUES (?, ?, ?, ?, ?, 'journalled', ?, ?, ?)`).run(row.input_id, row.worker_id, row.generation, row.mode,
@@ -1334,6 +1340,18 @@ export class ServerStore {
   }
 
   /** The next tt envelope this generation journalled but has not dispatched. */
+  /** Room messages written to a worker whose turn end was never seen, and with no receipt noted yet. */
+  uncertainBatchTokens(since: string): string[] {
+    return this.db.prepare<[string], { batch_token: string }>(`SELECT batch_token FROM inputs WHERE state = 'uncertain'
+      AND source = 'tt_envelope' AND batch_token IS NOT NULL AND received_at IS NULL AND updated_at >= ?`)
+      .all(since).map(row => row.batch_token);
+  }
+
+  /** Notes that the worker acknowledged this message. The outcome of its turn stays uncertain. */
+  noteReceived(batchToken: string, at: string): void {
+    this.db.prepare("UPDATE inputs SET received_at = ? WHERE batch_token = ? AND state = 'uncertain' AND received_at IS NULL").run(at, batchToken);
+  }
+
   nextIntake(workerId: string, generation: number): InputRow | null {
     return this.db.prepare<[string, number], InputRow>(`SELECT * FROM inputs WHERE worker_id = ? AND generation = ?
       AND source = 'tt_envelope' AND state = 'journalled' ORDER BY created_at, rowid LIMIT 1`).get(workerId, generation) ?? null;

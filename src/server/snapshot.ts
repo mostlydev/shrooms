@@ -73,7 +73,10 @@ interface WorkerStatusRow {
   delivery_token_hash: string | null;
   queued_inputs: number;
   waiting_steers: number;
+  /** Written, but neither acknowledged nor seen to finish: the worker may not have it. */
   uncertain_inputs: number;
+  /** Acknowledged, but the turn was cut short: the worker had it, and what came of it is unknown. */
+  received_unfinished_inputs: number;
   denied_requests: number;
 }
 
@@ -127,6 +130,13 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?:
          AND c.authorized_desired_version = w.desired_version AND g.ended_at IS NULL AND w.desired = 'running'
          AND w.hold_reason IS NULL AND w.restart_next = 0)`
     : "0";
+  // Once a worker finishes a later turn, its cut-short one is history.
+  const uncertainInputs = db.prepare("SELECT 1 FROM pragma_table_info('inputs') WHERE name='received_at'").get()
+    ? `SELECT u.worker_id, COUNT(*) FILTER (WHERE u.received_at IS NULL) AS count,
+         COUNT(*) FILTER (WHERE u.received_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM inputs later
+           WHERE later.worker_id = u.worker_id AND later.state = 'completed' AND later.created_at > u.updated_at)) AS received
+       FROM inputs u WHERE u.state = 'uncertain' GROUP BY u.worker_id`
+    : "SELECT worker_id, COUNT(*) AS count, 0 AS received FROM inputs WHERE state = 'uncertain' GROUP BY worker_id";
   // One statement keeps worker, generation and request counts from the same
   // committed view, even while the server is changing them.
   const rows = db.prepare<[], WorkerStatusRow>(`
@@ -142,7 +152,7 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?:
            CASE WHEN w.desired != 'running' THEN ${LATEST_PANE_HANDOFF_SQL} END AS pane_handoff_json,
            COALESCE(q.count, 0) AS queued_inputs, q.oldest_at AS oldest_queued_at,
            ${steerCount} AS waiting_steers,
-           COALESCE(i.count, 0) AS uncertain_inputs, COALESCE(a.count, 0) AS denied_requests
+           COALESCE(i.count, 0) AS uncertain_inputs, COALESCE(i.received, 0) AS received_unfinished_inputs, COALESCE(a.count, 0) AS denied_requests
     FROM workers w
     LEFT JOIN generations g ON g.worker_id = w.worker_id AND g.generation = (
       SELECT MAX(latest.generation) FROM generations latest WHERE latest.worker_id = w.worker_id
@@ -154,7 +164,7 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?:
       WHERE ${WAITING_INPUT_FILTER}
       GROUP BY worker_id, generation
     ) q ON q.worker_id = g.worker_id AND q.generation = g.generation AND g.ended_at IS NULL
-    LEFT JOIN (SELECT worker_id, COUNT(*) AS count FROM inputs WHERE state = 'uncertain' GROUP BY worker_id) i
+    LEFT JOIN (${uncertainInputs}) i
       ON i.worker_id = w.worker_id
     LEFT JOIN (SELECT worker_id, COUNT(*) AS count FROM approvals WHERE status = 'denied' GROUP BY worker_id) a
       ON a.worker_id = w.worker_id
@@ -282,6 +292,7 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?:
       ...(turn && queuedInputOverdue(oldest, row.last_progress_at ?? row.last_model_activity_at, row.queue_notice_ms, now)
         ? { overdue_queue_at: oldest! } : {}),
       uncertain_inputs: row.uncertain_inputs,
+      received_unfinished_inputs: row.received_unfinished_inputs,
       denied_requests: row.denied_requests,
       ...(lastTurnOutcome ? { last_turn_outcome: lastTurnOutcome } : {}),
       ...(lastTurnError ? { last_turn_error: lastTurnError } : {}),

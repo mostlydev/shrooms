@@ -188,6 +188,12 @@ Status JSON includes `oldest_queued_at` alongside `queued_inputs`. Written but
 unconfirmed input is not counted as waiting. Uncertain inputs are reported
 separately and are not replayed automatically.
 
+When a restart or crash cuts a turn short, `uncertain` counts only messages the
+worker never acknowledged. One it did acknowledge shows as `received, turn cut
+short` (`received_unfinished_inputs` in JSON) until the worker finishes a later
+turn. The message arrived, but check what was done about it: receipt does not
+mean the work was finished.
+
 A worker acknowledges each delivery with the `tt ack <token>` its envelope names.
 Until it does, the server sends it nothing newer. When a worker goes idle with a
 delivery still unacknowledged and unread room work behind it, the server writes

@@ -6,6 +6,7 @@ import { TalkingStickCommands, TalkingStickService, createSystemNativeWakeTransp
 import { Server } from "../src/server/daemon.js";
 import { startIntakeServer, type IntakeAnswer, type IntakeMessage } from "../src/server/intake.js";
 import { createRoomBridge } from "../src/server/room-bridge.js";
+import { readServerWorkers } from "../src/server/snapshot.js";
 import { ServerStore, serverDatabasePath } from "../src/server/state.js";
 import { FakeAdapter } from "./fixtures/server-fake.js";
 
@@ -188,4 +189,55 @@ test.skipIf(process.platform === "win32")("the idle-room check starts no process
   process.env.PATH = `${bin}:${PATH}`;
   try { await t.server.checkIdleRooms(); } finally { process.env.PATH = PATH; }
   expect(fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n").length - 1 : 0).toBe(0);
+});
+
+describe("a message whose turn was cut short", () => {
+  const counts = (t: Awaited<ReturnType<typeof setup>>) => {
+    const [{ uncertain_inputs, received_unfinished_inputs }] = readServerWorkers(t.store.db);
+    return [uncertain_inputs, received_unfinished_inputs];
+  };
+  // The envelope starts a turn; the worker's process then dies before the turn ends.
+  const interrupted = async (acknowledge: boolean) => {
+    const t = await setup();
+    t.intake.accept = async (message) => t.server.acceptIntake(message);
+    const handle = await t.start();
+    handle.emit({ type: "turn_completed", native_turn_id: "long", outcome: "success" });
+    await t.send("deploy please");
+    await expect.poll(() => handle.submitted.length).toBe(1);
+    const ack = () => t.service.acknowledgeNativeDelivery({ agent_id: "claude:wk", harness_session_id: "harness:native-1", host_id: HOST,
+      token: /ack: tt ack (\S+)/.exec(handle.submitted[0]!.text)![1]! });
+    if (acknowledge) ack();
+    handle.emit({ type: "exited", code: 1, signal: null });
+    await expect.poll(t.envelopes).toEqual([{ state: "uncertain" }]);
+    return { t, handle, ack };
+  };
+
+  test("reads as received, not uncertain, once the worker had acknowledged it, and keeps its unknown outcome", async () => {
+    const { t, handle } = await interrupted(true);
+    expect(counts(t)).toEqual([1, 0]);
+    await t.server.tick();
+    expect(counts(t)).toEqual([0, 1]);
+    expect(t.envelopes()).toEqual([{ state: "uncertain" }]);
+    expect(handle.submitted).toHaveLength(1);
+  });
+
+  test("stays uncertain without an acknowledgement, and settles on a late one", async () => {
+    const { t, ack } = await interrupted(false);
+    await t.server.tick();
+    expect(counts(t)).toEqual([1, 0]);
+    ack();
+    await t.server.tick();
+    expect(counts(t)).toEqual([0, 1]);
+  });
+
+  test("is no longer listed after the worker finishes a later turn", async () => {
+    const { t } = await interrupted(true);
+    await t.server.tick();
+    const later = new Date(Date.now() + 60_000).toISOString();
+    t.store.journalInput({ input_id: "later", worker_id: "w1", generation: 1, mode: "start_turn", source: "steer", batch_token: null, created_at: later });
+    t.store.updateInput("later", "w1", 1, "accepted", later);
+    expect(counts(t)).toEqual([0, 1]);
+    t.store.updateInput("later", "w1", 1, "completed", later);
+    expect(counts(t)).toEqual([0, 0]);
+  });
 });

@@ -38,6 +38,8 @@ export interface RoomBridge {
   /** fenceManagedDelivery for one batch, proven by this generation's endpoint and token. */
   fence(input: { endpoint_address: string; delivery_secret: string; batch_token: string;
     rebuild?: boolean; transition: "writing" | "written" | "unsent" }): void | { text?: string; status?: string };
+  /** Which of these deliveries their worker acknowledged, and when. */
+  acknowledgedBatches?(tokens: readonly string[]): Array<{ token: string; acknowledged_at: string }>;
   /** Batches whose sender timed out waiting for this server's answer. */
   unconfirmedBatches?(socketPath: string): UnconfirmedServerBatch[];
   /** Settles one of them as queued, on the server's own journal; it sends nothing. */
@@ -285,6 +287,7 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
     sessionsWithUnread: () => sessionsWithUnread(service.db),
     acceptWorkerView: (read, ctx) => service.acceptWorkerView(read, ctx),
     fence: (input) => service.fenceManagedBatch(input),
+    acknowledgedBatches: (tokens) => service.acknowledgedBatches(tokens),
     unconfirmedBatches: (socketPath) => service.unconfirmedServerBatches(socketPath),
     confirmBatch: (batch) => service.confirmServerBatch(batch),
     flushServerEndpointWake: (input) => service.flushServerEndpointWakes(input),
