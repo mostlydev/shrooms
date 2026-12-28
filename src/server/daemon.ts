@@ -30,6 +30,7 @@ import { keeperRemoteTitle, keeperServerLine } from "../keeper-open.js";
 import { checkWorkerExecutable, executableFailure } from "./executable.js";
 import { compareStartOrder, startRank } from "./start-order.js";
 import { parseServerAddress } from "../native-wake.js";
+import { raiseMessageFlag } from "../interrupt-flags.js";
 import { isFromEarlierBoot, parseHostBootId, terminateKnownProcess, type ProcessInspector, type ProcessSignaler } from "../process-utils.js";
 import { displayText, safeDetail } from "./approval-detail.js";
 import { ENROLMENT_TURN_MS, MEMBERSHIP_RECOVERY_MS, sharedHostBlocks, sharingGenerations } from "./membership-gc.js";
@@ -475,6 +476,7 @@ export class Server {
     // child write can never block reconciliation or restarts for other workers.
     this.startControlRequests();
     this.noteReceipts();
+    for (const workerId of this.handles.keys()) this.offerDuringTurn(workerId);
     const starts = this.scheduleStarts();
     const workers = this.store.workers();
     const settled = await Promise.allSettled(workers.map((worker) => bounded(this.reconcileWorker(worker, starts.has(worker.worker_id)), this.tickWaitMs)));
@@ -3582,6 +3584,7 @@ export class Server {
       source: "tt_envelope", batch_token: message.batch_token, created_at: this.at() });
     this.intakeText.set(inputId, message.text);
     this.drain(message.worker_id);
+    void this.draining.get(message.worker_id)?.then(() => this.offerDuringTurn(message.worker_id));
     // A late intake may already read as uncertain; the tick settles one whose sender gives up after this.
     setImmediate(() => this.confirmIntake());
     return { outcome: "queued" };
@@ -3623,6 +3626,24 @@ export class Server {
       if (!tokens.length) return;
       for (const batch of this.bridge.acknowledgedBatches(tokens)) this.store.noteReceived(batch.token, batch.acknowledged_at);
     } catch { /* a busy room database: the next tick looks again */ }
+  }
+
+  /**
+   * Claude takes no message into a running turn. What is still queued after a
+   * drain is flagged for the worker's own tool hook, which shows it at the next
+   * tool call. The message stays queued here until it is read.
+   */
+  private offerDuringTurn(workerId: string): void {
+    try {
+      const handle = this.handles.get(workerId);
+      const worker = handle && this.store.worker(workerId);
+      if (!worker || !this.dataDir || !this.bridge?.hasBatchToShow || this.reportedState.get(workerId) !== "busy" ||
+          (JSON.parse(worker.spec_json) as WorkerSpec).harness !== "claude") return;
+      const tokens = this.store.waitingBatchTokens(workerId, handle.generation);
+      if (!tokens.length || !this.bridge.hasBatchToShow(tokens)) return;
+      const session = this.store.generation(workerId, handle.generation)?.session_id;
+      if (session) raiseMessageFlag("claude", session, this.dataDir);
+    } catch { /* the message is still sent when the turn ends */ }
   }
 
   /** Writes journalled envelopes in order, one at a time per worker. */
@@ -3671,7 +3692,8 @@ export class Server {
         return;
       }
       const fence = (transition: "writing" | "written" | "unsent") => this.bridge!.fence({ endpoint_address: token.address,
-        delivery_secret: token.token, batch_token: input.batch_token!, rebuild: spec.harness === "antigravity" || spec.harness === "grok", transition });
+        delivery_secret: token.token, batch_token: input.batch_token!, transition,
+        rebuild: spec.harness === "antigravity" || spec.harness === "grok" ? true : spec.harness === "claude" ? "shown" : false });
       // Fenced before any byte is written; a refused fence means nothing was.
       try {
         if (!text) throw new ServerError("The envelope's text is gone.");

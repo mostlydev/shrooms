@@ -1949,7 +1949,7 @@ export class TalkingStickService {
    */
   fenceManagedDelivery(input: {
     room_id: string; agent_id: AgentId; endpoint_address: string; delivery_secret: string;
-    batch_token: string; rebuild?: boolean; transition: "writing" | "written" | "unsent";
+    batch_token: string; rebuild?: boolean | "shown"; transition: "writing" | "written" | "unsent";
   }): { text?: string; status: "managed_writing" | "managed_written" | "unsent" } {
     const result = this.writeTransaction((): { text?: string; status: "managed_writing" | "managed_written" | "unsent" } | { stale: string } => {
       const endpoint = this.getNativeWakeEndpoint(input.room_id, input.agent_id, "server");
@@ -1973,6 +1973,8 @@ export class TalkingStickService {
       // envelope. Release it unless the ACP caller can take a rebuilt message
       // in its original slot. A denial notice is pre-consumed
       // only to keep it out of the wake queue, not because the member read it.
+      // "shown": only a message its own hook already showed mid-turn is rebuilt.
+      const rebuild = input.rebuild === "shown" ? !!batch.created_at : input.rebuild;
       if (input.transition === "writing") {
         const batchSeqs = JSON.parse(batch.event_seqs_json) as number[];
         this.retireStaleIdleCheckReceipts(input.room_id, input.agent_id, this.now(), batchSeqs);
@@ -1981,7 +1983,7 @@ export class TalkingStickService {
         if (remaining.length !== batchSeqs.length) {
           // Keep the original FIFO position and ACK token only for a provable
           // read of ordinary messages. The daemon discards its cached text.
-          if (input.rebuild && remaining.length && states.every(row => row.ordinary)) {
+          if (rebuild && remaining.length && states.every(row => row.ordinary)) {
             const rows = remaining.map(seq => this.getEventBySeq(seq)!);
             const text = rows.every(row => this.isEventInWakeRecipientScope(row, input.agent_id))
               ? formatNativeEventText({ token: input.batch_token, room_id: input.room_id,
@@ -1998,7 +2000,7 @@ export class TalkingStickService {
         }
         // Shown during the last turn but never acknowledged: whether the model
         // took it is unknown, so say so instead of presenting it as new work.
-        if (batch.created_at && input.rebuild) {
+        if (batch.created_at && rebuild) {
           const text = formatNativeEventText({ token: input.batch_token, room_id: input.room_id,
             path: this.requireRoom(input.room_id).canonical_path, recipient: input.agent_id,
             events: batchSeqs.map(seq => this.mapEvent(this.getEventBySeq(seq)!)) });
@@ -2122,7 +2124,7 @@ export class TalkingStickService {
   }
 
   /** fenceManagedDelivery for a server that knows only the batch token, not the room or member. */
-  fenceManagedBatch(input: { endpoint_address: string; delivery_secret: string; batch_token: string; rebuild?: boolean;
+  fenceManagedBatch(input: { endpoint_address: string; delivery_secret: string; batch_token: string; rebuild?: boolean | "shown";
     transition: "writing" | "written" | "unsent" }): { text?: string; status: "managed_writing" | "managed_written" | "unsent" } {
     const batch = this.db.prepare<[string], { room_id: string; agent_id: string }>(
       "SELECT room_id, agent_id FROM native_delivery_batches WHERE token = ?").get(input.batch_token);
@@ -13144,20 +13146,21 @@ export class TalkingStickService {
     /** The hook runs before another model step of a turn already under way, not as the turn ends. */
     mid_turn?: boolean;
     diagnostic?: (text: string) => void } & ({ harness: "grok" } |
-    { harness: "antigravity" | "opencode"; pid: number; processStartedAt: string })): string | null {
+    { harness: "antigravity" | "claude" | "opencode"; pid: number; processStartedAt: string })): string | null {
     const resolved = resolveContextPath(input.context_path);
     const contextRoom = this.findDeepestRoom(roomCandidatePaths(resolved));
-    // An OpenCode server can run the tool in a different cwd from a pinned room.
+    // An OpenCode server can run the tool in a different cwd from a pinned room,
+    // and a Claude worker's shell can have moved to another folder.
     // The exact conversation identifies its room when it is enrolled in only one.
     const roomForSession = () => {
-      if (input.harness !== "opencode") return contextRoom;
+      if (input.harness !== "opencode" && input.harness !== "claude") return contextRoom;
       const matches = this.db.prepare<Array<string | number>, PathRoomRow>(`
         SELECT r.* FROM room_members m JOIN path_rooms r ON r.room_id = m.room_id
-        WHERE r.state != 'closed' AND m.harness_name = 'opencode' AND m.harness_session_id = ?
+        WHERE r.state != 'closed' AND m.harness_name = ? AND m.harness_session_id = ?
           AND COALESCE(m.harness_host_id, m.host_id) = ? AND m.harness_pid = ?
           AND trim(m.harness_process_started_at) = ?
         ORDER BY CASE WHEN r.room_id = ? THEN 0 ELSE 1 END LIMIT 2
-      `).all(input.harness_session_id, this.hostId, input.pid, input.processStartedAt.trim(), contextRoom?.room_id ?? "");
+      `).all(input.harness, input.harness_session_id, this.hostId, input.pid, input.processStartedAt.trim(), contextRoom?.room_id ?? "");
       if (matches[0]?.room_id === contextRoom?.room_id || matches.length === 1) return matches[0];
       return undefined;
     };
@@ -13174,7 +13177,7 @@ export class TalkingStickService {
       .get(room.room_id, input.harness_session_id, input.harness, this.hostId);
     if (!pendingForSession) return null;
     return this.writeTransaction(() => {
-      if (input.harness === "opencode" && roomForSession()?.room_id !== room.room_id) return null;
+      if (roomForSession()?.room_id !== room.room_id) return null;
       const source = `${input.harness}_hook`;
       const processFilter = input.harness === "grok"
         ? "" : "AND harness_pid = ? AND trim(harness_process_started_at) = ?";
@@ -13194,9 +13197,11 @@ export class TalkingStickService {
       const supervised = this.getNativeWakeEndpoint(room.room_id, member.agent_id, "server");
       if (supervised) {
         const bound = supervised.harness_session_id === member.harness_session_id && supervised.host_id === this.hostId;
-        return bound && input.mid_turn && input.harness === "antigravity"
+        return bound && input.mid_turn && (input.harness === "antigravity" || input.harness === "claude")
           ? this.showWaitingServerBatches(room, member, supervised) : null;
       }
+      // An interactive Claude session has its own inbox and needs no hook.
+      if (input.harness === "claude") return null;
       // A failed hook write must not strand events forever. Retrying can
       // create another token for the same IDs; model event-ID dedup and exact
       // acknowledgements intentionally make either token safe to accept.
@@ -13291,6 +13296,14 @@ export class TalkingStickService {
     if (!shown.length) return null;
     this.touchKnownMember(room.room_id, member.agent_id, now.toISOString());
     return shown.join("\n\n");
+  }
+
+  /** Whether a hook could show one of these server batches now: unread, and not shown in the last minute. */
+  hasServerBatchToShow(tokens: readonly string[]): boolean {
+    const retryBefore = new Date(this.now().getTime() - HOOK_RETRY_MS).toISOString();
+    return !!this.db.prepare(`SELECT 1 FROM native_delivery_batches WHERE token IN (SELECT value FROM json_each(?))
+      AND source = 'native' AND delivery_mode IS NULL AND acknowledged_at IS NULL
+      AND (created_at IS NULL OR created_at <= ?) LIMIT 1`).get(JSON.stringify(tokens), retryBefore);
   }
 
   private markServerBatchShown(token: string, at: Date): void {

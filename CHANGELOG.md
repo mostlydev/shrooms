@@ -28,6 +28,7 @@ changes will be called out under **Breaking changes**.
 - After a host reboot or power loss on macOS or Linux, a worker whose start was interrupted resumes its saved conversation instead of staying held, and an emptied, half-replaced or unverifiable server lock from the earlier boot no longer stops the server from starting. Stopped and paused workers stay as they were.
 - After a restart, a message its worker had acknowledged shows as "received, turn cut short" instead of "uncertain". A Codex keeper's reply stops showing `codex_turn_start_unconfirmed` once the keeper acknowledges it.
 - A busy Antigravity worker sees waiting room messages between the steps of its current turn instead of only after the turn ends, so a liaison in a long turn no longer leaves requests unread for an hour. It works through the installed Antigravity hook. Each message keeps its original delivery token, and one the worker acknowledges is not sent again at the end of the turn.
+- A busy Claude worker sees waiting room messages after its next tool call instead of only after the turn ends. It uses the interrupt hook that is already installed, and follows the same token, repeat and acknowledgement rules.
 
 ### Changed
 

@@ -1353,6 +1353,13 @@ export class ServerStore {
   }
 
   /** The next tt envelope this generation journalled but has not dispatched. */
+  /** Batches journalled for this generation and not yet written to it. */
+  waitingBatchTokens(workerId: string, generation: number): string[] {
+    return this.db.prepare<[string, number], { batch_token: string }>(`SELECT batch_token FROM inputs WHERE worker_id = ?
+      AND generation = ? AND source = 'tt_envelope' AND state = 'journalled' AND batch_token IS NOT NULL`)
+      .all(workerId, generation).map(row => row.batch_token);
+  }
+
   nextIntake(workerId: string, generation: number): InputRow | null {
     return this.db.prepare<[string, number], InputRow>(`SELECT * FROM inputs WHERE worker_id = ? AND generation = ?
       AND source = 'tt_envelope' AND state = 'journalled' ORDER BY created_at, rowid LIMIT 1`).get(workerId, generation) ?? null;

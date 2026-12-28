@@ -1166,6 +1166,10 @@ and Antigravity wake only through cmux.
   acknowledged, the hook can show it again after 60 seconds. The acknowledgement must come before the
   server reserves the message for the next turn. If the server is first, it sends the message once
   more, marked as a possible repeat. This needs the hooks `tt install antigravity` adds.
+- A Claude worker run by `tt server` is shown waiting messages the same way, after a tool call, through
+  the interrupt hook `tt install claude` adds. The server raises a flag for that session only while an
+  unread message waits, so other tool calls do not start `tt`. Subagents are shown nothing. Interactive
+  Claude sessions keep their own inbox.
 - `tt health` shows a `Wake:` line with the last delivery status and a fixed error code.
   `last_error_detail` and `delivery_error_detail` add where it failed and the system's code, such as
   `connect:EPERM`, `write:EPIPE`, `spawn:ENOENT`, or `exit:1 rpc:-32603`; only known codes are

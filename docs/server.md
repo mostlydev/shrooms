@@ -172,8 +172,9 @@ held:
 ### Messages during a long turn
 
 Codex can take room messages into a running turn. An Antigravity worker is shown
-them by its installed hook before each model step. Claude, Grok and OpenCode
-workers get them only when the turn ends. If one of those is busy and a visitor or
+them by its installed hook before each model step, and a Claude worker after its
+next tool call. A single long tool call still delays a Claude worker. Grok and
+OpenCode workers get them only when the turn ends. If one of those is busy and a visitor or
 keeper request cannot wait, move it with `tt msg handoff <request-id> --to <agent>`.
 That works only while the busy worker cannot have received it. For any other
 message, ask another member and say that the first one is still queued.
