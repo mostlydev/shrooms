@@ -624,7 +624,8 @@ const MIGRATIONS: Array<{ id: number; up: string }> = [{
   // When the worker acknowledged a room message whose turn then ended unseen:
   // it arrived, though what came of it is still unknown.
   id: 24,
-  up: "ALTER TABLE inputs ADD COLUMN received_at TEXT;"
+  up: `ALTER TABLE inputs ADD COLUMN received_at TEXT;
+  CREATE INDEX inputs_uncertain ON inputs (worker_id) WHERE state = 'uncertain';`
 }];
 
 export function serverDatabasePath(dataDir: string): string {
@@ -1339,12 +1340,11 @@ export class ServerStore {
       .get(workerId, generation)!;
   }
 
-  /** The next tt envelope this generation journalled but has not dispatched. */
-  /** Room messages written to a worker whose turn end was never seen, and with no receipt noted yet. */
-  uncertainBatchTokens(since: string): string[] {
-    return this.db.prepare<[string], { batch_token: string }>(`SELECT batch_token FROM inputs WHERE state = 'uncertain'
-      AND source = 'tt_envelope' AND batch_token IS NOT NULL AND received_at IS NULL AND updated_at >= ?`)
-      .all(since).map(row => row.batch_token);
+  /** Room messages of any age written to a worker whose turn end was never seen, and with no receipt noted yet. */
+  uncertainBatchTokens(): string[] {
+    return this.db.prepare<[], { batch_token: string }>(`SELECT batch_token FROM inputs WHERE state = 'uncertain'
+      AND source = 'tt_envelope' AND batch_token IS NOT NULL AND received_at IS NULL`)
+      .all().map(row => row.batch_token);
   }
 
   /** Notes that the worker acknowledged this message. The outcome of its turn stays uncertain. */
@@ -1352,6 +1352,7 @@ export class ServerStore {
     this.db.prepare("UPDATE inputs SET received_at = ? WHERE batch_token = ? AND state = 'uncertain' AND received_at IS NULL").run(at, batchToken);
   }
 
+  /** The next tt envelope this generation journalled but has not dispatched. */
   nextIntake(workerId: string, generation: number): InputRow | null {
     return this.db.prepare<[string, number], InputRow>(`SELECT * FROM inputs WHERE worker_id = ? AND generation = ?
       AND source = 'tt_envelope' AND state = 'journalled' ORDER BY created_at, rowid LIMIT 1`).get(workerId, generation) ?? null;

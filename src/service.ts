@@ -5401,17 +5401,18 @@ export class TalkingStickService {
     `).all(this.hostId, socketPath, socketPath);
   }
 
-  /**
-   * Records that the server does hold this exact batch. It only corrects what
-   * is shown: the batch stays reserved, unread and unacknowledged, and nothing
-   * is sent again. A batch that has moved on since is left alone.
-   */
+  /** Which of these deliveries their worker acknowledged, and when. */
   acknowledgedBatches(tokens: readonly string[]): Array<{ token: string; acknowledged_at: string }> {
     return this.db.prepare<[string], { token: string; acknowledged_at: string }>(`SELECT token, acknowledged_at
       FROM native_delivery_batches WHERE token IN (SELECT value FROM json_each(?)) AND acknowledged_at IS NOT NULL`)
       .all(JSON.stringify(tokens));
   }
 
+  /**
+   * Records that the server does hold this exact batch. It only corrects what
+   * is shown: the batch stays reserved, unread and unacknowledged, and nothing
+   * is sent again. A batch that has moved on since is left alone.
+   */
   confirmServerBatch(batch: UnconfirmedServerBatch): boolean {
     return this.writeTransaction(() => {
       const settled = this.db.prepare(`UPDATE member_wake_endpoints SET last_status = 'queued', last_error = NULL, last_error_detail = NULL

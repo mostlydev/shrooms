@@ -230,14 +230,28 @@ describe("a message whose turn was cut short", () => {
     expect(counts(t)).toEqual([0, 1]);
   });
 
-  test("is no longer listed after the worker finishes a later turn", async () => {
+  test("settles on a receipt however old the message is", async () => {
+    const { t, ack } = await interrupted(false);
+    t.store.db.prepare("UPDATE inputs SET updated_at = '2026-01-01T00:00:00.000Z' WHERE state = 'uncertain'").run();
+    ack();
+    await t.server.tick();
+    expect(counts(t)).toEqual([0, 1]);
+  });
+
+  test("stays listed until a later turn of real work succeeds", async () => {
     const { t } = await interrupted(true);
     await t.server.tick();
     const later = new Date(Date.now() + 60_000).toISOString();
-    t.store.journalInput({ input_id: "later", worker_id: "w1", generation: 1, mode: "start_turn", source: "steer", batch_token: null, created_at: later });
-    t.store.updateInput("later", "w1", 1, "accepted", later);
-    expect(counts(t)).toEqual([0, 1]);
-    t.store.updateInput("later", "w1", 1, "completed", later);
-    expect(counts(t)).toEqual([0, 0]);
+    const turn = (id: string, source: string, outcome: "success" | "error" | "interrupted") => {
+      t.store.journalInput({ input_id: id, worker_id: "w1", generation: 1, mode: "start_turn", source, batch_token: null, created_at: later });
+      t.store.updateInput(id, "w1", 1, "accepted", later, id);
+      t.store.completeTurn("w1", 1, id, outcome, later);
+      return counts(t);
+    };
+    expect(turn("startup", "bootstrap", "success")).toEqual([0, 1]);
+    expect(turn("reminder", "ack_reminder", "success")).toEqual([0, 1]);
+    expect(turn("stopped", "steer", "interrupted")).toEqual([0, 1]);
+    expect(turn("failed", "steer", "error")).toEqual([0, 1]);
+    expect(turn("worked", "steer", "success")).toEqual([0, 0]);
   });
 });

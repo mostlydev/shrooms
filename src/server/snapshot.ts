@@ -130,11 +130,13 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?:
          AND c.authorized_desired_version = w.desired_version AND g.ended_at IS NULL AND w.desired = 'running'
          AND w.hold_reason IS NULL AND w.restart_next = 0)`
     : "0";
-  // Once a worker finishes a later turn, its cut-short one is history.
+  // Only a later turn that succeeded makes a cut-short one history. The server's own
+  // prompts (startup, acknowledgement reminder) do not count: they say nothing about the earlier work.
   const uncertainInputs = db.prepare("SELECT 1 FROM pragma_table_info('inputs') WHERE name='received_at'").get()
     ? `SELECT u.worker_id, COUNT(*) FILTER (WHERE u.received_at IS NULL) AS count,
          COUNT(*) FILTER (WHERE u.received_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM inputs later
-           WHERE later.worker_id = u.worker_id AND later.state = 'completed' AND later.created_at > u.updated_at)) AS received
+           WHERE later.worker_id = u.worker_id AND later.state = 'completed' AND later.turn_outcome = 'success'
+             AND later.source NOT IN ('bootstrap', 'ack_reminder') AND later.created_at > u.updated_at)) AS received
        FROM inputs u WHERE u.state = 'uncertain' GROUP BY u.worker_id`
     : "SELECT worker_id, COUNT(*) AS count, 0 AS received FROM inputs WHERE state = 'uncertain' GROUP BY worker_id";
   // One statement keeps worker, generation and request counts from the same

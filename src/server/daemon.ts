@@ -100,9 +100,6 @@ function catalogJitterMs(workerId: string, maxMs: number): number {
   return (hash >>> 0) % maxMs;
 }
 
-/** How far back an uncertain message is still checked for a receipt. */
-const RECEIPT_LOOKBACK_MS = 7 * 24 * 60 * 60_000;
-
 /** Journal states that prove an envelope arrived; `uncertain` and `rejected` do not say it can still be read. */
 const RECEIVED_INPUT_STATES: ReadonlySet<string> = new Set(["journalled", "dispatching", "written", "queued", "accepted", "completed"]);
 
@@ -3622,7 +3619,7 @@ export class Server {
   private noteReceipts(): void {
     if (!this.bridge?.acknowledgedBatches) return;
     try {
-      const tokens = this.store.uncertainBatchTokens(new Date(this.now().getTime() - RECEIPT_LOOKBACK_MS).toISOString());
+      const tokens = this.store.uncertainBatchTokens();
       if (!tokens.length) return;
       for (const batch of this.bridge.acknowledgedBatches(tokens)) this.store.noteReceived(batch.token, batch.acknowledged_at);
     } catch { /* a busy room database: the next tick looks again */ }
