@@ -1,0 +1,175 @@
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, test } from "vitest";
+import { TalkingStickCommands, TalkingStickService, createSystemNativeWakeTransport, type ProcessMetadata } from "../src/index.js";
+import { runAntigravityHookCommand } from "../src/cli/antigravity-hook.js";
+import { Server } from "../src/server/daemon.js";
+import { startIntakeServer } from "../src/server/intake.js";
+import { createRoomBridge } from "../src/server/room-bridge.js";
+import { ServerStore, serverDatabasePath } from "../src/server/state.js";
+import { FakeAdapter } from "./fixtures/server-fake.js";
+
+// A server cannot write to an Antigravity worker mid-turn. Its hook runs
+// before every model step, so that is where a long turn can still be reached.
+
+const cleanup: Array<() => void | Promise<void>> = [];
+afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
+
+const HOST = "test-host";
+const OP = "human:op:chat:1";
+const WORKER = "agy:wk";
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function setup() {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tt-g67-turn-")));
+  cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dataDir = path.join(root, "data");
+  const project = path.join(root, "project");
+  fs.mkdirSync(project);
+  let now = Date.now();
+  const service = new TalkingStickService({ dataDir, hostId: HOST, now: () => new Date(now), processLivenessChecker: () => "alive",
+    receiverLivenessChecker: () => "gone", nativeWakeTransport: createSystemNativeWakeTransport({ timeout_ms: 2_000 }) });
+  cleanup.push(() => service.close());
+  const store = new ServerStore(serverDatabasePath(dataDir));
+  cleanup.push(() => store.close());
+  const socketPath = path.join(dataDir, "sv", "c.sock");
+  const adapter = new FakeAdapter("antigravity");
+  const bridge = createRoomBridge(service, { dataDir, hostId: HOST });
+  const server = new Server({ store, adapters: { antigravity: adapter }, processLiveness: () => "gone", bridge, socketPath });
+  const listener = await startIntakeServer(socketPath, async (message) => server.acceptIntake(message));
+  cleanup.push(() => listener.close());
+  server.reconcileStartup();
+  const roomId = service.joinPath({ agent_id: OP, context_path: project,
+    process_metadata: { host_id: HOST, pid: 10, process_started_at: "t", session_kind: "human_chat", display_name: "op" } }).room_id;
+  store.addWorker({ worker_id: "w1", harness: "antigravity", cwd: project,
+    permissions: { harness: "antigravity", mode: "default" }, env: [] }, OP, "t");
+  await server.tick();
+  const handle = adapter.last;
+  handle.emit({ type: "session", session_id: "native-1" });
+  const metadata: ProcessMetadata = { host_id: HOST, pid: handle.pid, process_started_at: handle.processStartedAt,
+    session_kind: "harness_cli", display_name: "agy", harness_name: "antigravity", harness_session_id: "harness:native-1",
+    harness_host_id: HOST, harness_pid: handle.pid, harness_process_started_at: handle.processStartedAt };
+  service.joinPath({ agent_id: WORKER, context_path: project, process_metadata: metadata, recover: true });
+  new TalkingStickCommands(service).registerNativeWakeEndpoints({ agent_id: WORKER, process_metadata: metadata },
+    { room_id: roomId, env: handle.spec.server_env ?? {}, host_id: HOST });
+  handle.emit({ type: "turn_started", native_turn_id: "long" });
+  const step = async (event = "PreInvocation", conversationId = "native-1", startTime = handle.processStartedAt) => {
+    let out = "";
+    await runAntigravityHookCommand(event, { service, parentPid: handle.pid, stdout: (text) => { out += text; },
+      inspector: { inspect: () => ({ pid: handle.pid, ppid: 1, command: "agy", startTime }) },
+      stdin: JSON.stringify({ conversationId, cwd: project, fullyIdle: true, terminationReason: "NO_TOOL_CALL" }) });
+    return out ? JSON.parse(out).injectSteps?.[0].systemMessage.systemMessage as string ?? out : null;
+  };
+  return { roomId, service, store, server, handle, step, bridge, project,
+    send: (body: string) => service.sendMessageAndWake({ agent_id: OP, room_id: roomId, to_agent_id: WORKER, body }),
+    ack: (text: string) => { for (const [, token] of text.matchAll(/ack: tt ack (\S+)/g)) {
+      service.acknowledgeNativeDelivery({ agent_id: WORKER, token, harness_session_id: "harness:native-1", host_id: HOST }); } },
+    endTurn: () => handle.emit({ type: "turn_completed", native_turn_id: "long", outcome: "success" }),
+    advance: (ms: number) => { now += ms; },
+    inputs: () => store.db.prepare("SELECT state FROM inputs WHERE source = 'tt_envelope' ORDER BY rowid").all()
+      .map(row => (row as { state: string }).state) };
+}
+
+describe("a supervised Antigravity worker in a long turn", () => {
+  test("reads a waiting request at its next step, and is not sent it again", async () => {
+    const t = await setup();
+    await t.send("please review");
+    expect(t.inputs()).toEqual(["journalled"]);
+    const text = await t.step();
+    expect(text).toContain("please review");
+    t.ack(text!);
+    expect(await t.step()).toBeNull();
+    t.endTurn();
+    await expect.poll(t.inputs).toEqual(["rejected"]);
+    await pause(50);
+    expect(t.handle.submitted).toHaveLength(0);
+  });
+
+  test("gets what arrives after its acknowledgement at a later step of the same turn", async () => {
+    const t = await setup();
+    await t.send("first");
+    t.ack((await t.step())!);
+    await t.send("second");
+    const text = await t.step();
+    expect(text).toContain("second");
+    expect(text).not.toContain("first");
+    t.ack(text!);
+    t.endTurn();
+    await expect.poll(t.inputs).toEqual(["rejected", "rejected"]);
+    expect(t.handle.submitted).toHaveLength(0);
+  });
+
+  test("is offered an unacknowledged message again after a minute, under the same token", async () => {
+    const t = await setup();
+    await t.send("lost output");
+    const first = await t.step();
+    expect(await t.step()).toBeNull();
+    t.advance(61_000);
+    expect(await t.step()).toBe(first);
+  });
+
+  test("still gets a message it never acknowledged when the turn ends, marked as a possible repeat", async () => {
+    const t = await setup();
+    await t.send("unanswered");
+    const token = /tt ack (\S+)/.exec((await t.step())!)![1];
+    t.endTurn();
+    await expect.poll(() => t.handle.submitted.length).toBe(1);
+    const text = t.handle.submitted[0].text;
+    expect(text).toMatch(/^\[talking-stick\] You may have been shown this during your last turn/);
+    expect(text).toContain("unanswered");
+    expect(text).toContain(`ack: tt ack ${token}`);
+    await pause(50);
+    expect(t.handle.submitted).toHaveLength(1);
+    // The server owns it now, so no later step shows it a third time.
+    t.advance(61_000);
+    expect(await t.step()).toBeNull();
+  });
+
+  test("is sent an unseen message without the repeat notice", async () => {
+    const t = await setup();
+    await t.send("never shown");
+    t.endTurn();
+    await expect.poll(() => t.handle.submitted.length).toBe(1);
+    expect(t.handle.submitted[0].text).toMatch(/^\[talking-stick\] room /);
+  });
+
+  test("shows nothing at the end of a turn, to another conversation, or to another process", async () => {
+    const t = await setup();
+    await t.send("private");
+    expect(await t.step("Stop")).toBeNull();
+    expect(await t.step("PreInvocation", "native-2")).toBeNull();
+    expect(await t.step("PreInvocation", "native-1", "an earlier start")).toBeNull();
+    expect(await t.step()).toContain("private");
+  });
+
+  test("shows nothing when the server's route still belongs to an earlier conversation", async () => {
+    const t = await setup();
+    await t.send("for the earlier one");
+    t.service.db.prepare("UPDATE room_members SET harness_session_id = 'harness:native-2' WHERE agent_id = ?").run(WORKER);
+    expect(await t.step("PreInvocation", "native-2")).toBeNull();
+  });
+
+  test("names the command that reads messages too large for a hook", async () => {
+    const t = await setup();
+    // One batch: both arrived before the server was offered either.
+    for (const letter of ["x", "y"]) t.service.sendMessage({ agent_id: OP, room_id: t.roomId, to_agent_id: WORKER, body: letter.repeat(4_000) });
+    await t.service.flushWakes();
+    expect(await t.step()).toMatch(/exceed hook capacity\. Run tt wait --in \S+ --json/);
+    expect(await t.step()).toBeNull();
+  });
+
+  test("no longer counts what was read during the turn as waiting", async () => {
+    const t = await setup();
+    await t.send("counted");
+    const token = t.handle.spec.server_env!.TT_SERVER_TOKEN!;
+    const row = t.store.db.prepare("SELECT batch_token, created_at FROM inputs").get() as { batch_token: string; created_at: string };
+    const waiting = () => t.bridge.outstandingWork!({ worker_id: "w1", generation: t.handle.generation, session_id: "native-1",
+      delivery_token_hash: createHash("sha256").update(token).digest("hex"), queued_inputs: 1, oldest_queued_at: row.created_at,
+      waiting: JSON.stringify([[row.created_at, row.batch_token]]) });
+    expect(waiting()).toMatchObject({ outstanding_inputs: 1, queue_unknown: false });
+    t.ack((await t.step())!);
+    expect(waiting()).toMatchObject({ outstanding_inputs: 0, queue_unknown: false });
+  });
+});

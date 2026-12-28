@@ -20,6 +20,7 @@ changes will be called out under **Breaking changes**.
 - The rooms server no longer runs `git` for every worker in every room when it checks for idle rooms. On a busy machine that kept senders waiting past their limit, so messages that had arrived were shown as uncertain.
 - A message whose sender stopped waiting is shown as queued once the server finds it in its own journal. It is never sent again, and stays uncertain when there is no such record.
 - After a host reboot or power loss on macOS or Linux, a worker whose start was interrupted resumes its saved conversation instead of staying held, and an emptied, half-replaced or unverifiable server lock from the earlier boot no longer stops the server from starting. Stopped and paused workers stay as they were.
+- A busy Antigravity worker sees waiting room messages between the steps of its current turn instead of only after the turn ends, so a liaison in a long turn no longer leaves requests unread for an hour. It works through the installed Antigravity hook. Each message keeps its original delivery token, and one the worker acknowledges is not sent again at the end of the turn.
 
 ### Changed
 

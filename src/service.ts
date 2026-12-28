@@ -978,6 +978,12 @@ interface InterruptDeliveryRow {
 }
 
 // Possibly delivered steering whose outcome is unknown; reported as ambiguous.
+// A hook's output can be lost, so what it showed is offered again after this
+// long without an acknowledgement.
+const HOOK_RETRY_MS = 60_000;
+const HOOK_TEXT_MAX_BYTES = 8_000;
+const repeatNotice = (token: string): string =>
+  `[talking-stick] You may have been shown this during your last turn. If you already handled it, only run tt ack ${token}.`;
 const HELD_UNCERTAIN_MODES = new Set(["steering", "uncertain", "recovering", "recovery_uncertain"]);
 
 interface SteeringBatch {
@@ -1937,8 +1943,8 @@ export class TalkingStickService {
         throw new ProtocolError("invalid_input", "This is not the current server endpoint for that member.");
       }
       const batch = this.db.prepare<[string], { room_id: string; agent_id: string; harness_session_id: string;
-        delivery_mode: string | null; acknowledged_at: string | null; event_seqs_json: string }>(
-        "SELECT room_id, agent_id, harness_session_id, delivery_mode, acknowledged_at, event_seqs_json FROM native_delivery_batches WHERE token = ?"
+        delivery_mode: string | null; acknowledged_at: string | null; event_seqs_json: string; created_at: string | null }>(
+        "SELECT room_id, agent_id, harness_session_id, delivery_mode, acknowledged_at, event_seqs_json, created_at FROM native_delivery_batches WHERE token = ?"
       ).get(input.batch_token);
       if (!batch || batch.room_id !== input.room_id || batch.agent_id !== input.agent_id ||
           batch.harness_session_id !== endpoint.harness_session_id || batch.acknowledged_at) {
@@ -1970,11 +1976,22 @@ export class TalkingStickService {
             if (text) {
               this.db.prepare("UPDATE native_delivery_batches SET event_seqs_json = ?, delivery_mode = 'managed_writing' WHERE token = ?")
                 .run(JSON.stringify(remaining), input.batch_token);
-              return { status: "managed_writing", text };
+              return { status: "managed_writing", text: batch.created_at ? `${repeatNotice(input.batch_token)}\n\n${text}` : text };
             }
           }
           this.releaseManagedBatchAndRearm(input.room_id, input.agent_id, input.batch_token, endpoint);
           return { stale: "That batch repeats an event that was read or is already being delivered; it was released unwritten." };
+        }
+        // Shown during the last turn but never acknowledged: whether the model
+        // took it is unknown, so say so instead of presenting it as new work.
+        if (batch.created_at && input.rebuild) {
+          const text = formatNativeEventText({ token: input.batch_token, room_id: input.room_id,
+            path: this.requireRoom(input.room_id).canonical_path, recipient: input.agent_id,
+            events: batchSeqs.map(seq => this.mapEvent(this.getEventBySeq(seq)!)) });
+          if (text) {
+            this.db.prepare("UPDATE native_delivery_batches SET delivery_mode = 'managed_writing' WHERE token = ?").run(input.batch_token);
+            return { status: "managed_writing", text: `${repeatNotice(input.batch_token)}\n\n${text}` };
+          }
         }
       }
       if (input.transition === "unsent") {
@@ -12951,6 +12968,8 @@ export class TalkingStickService {
   }
 
   prepareHarnessHookDelivery(input: { context_path: string; harness_session_id: string;
+    /** The hook runs before another model step of a turn already under way, not as the turn ends. */
+    mid_turn?: boolean;
     diagnostic?: (text: string) => void } & ({ harness: "grok" } |
     { harness: "antigravity" | "opencode"; pid: number; processStartedAt: string })): string | null {
     const resolved = resolveContextPath(input.context_path);
@@ -12996,12 +13015,19 @@ export class TalkingStickService {
         return null;
       }
       const member = members[0];
-      // A supervised worker receives room work only through its server.
-      if (this.getNativeWakeEndpoint(room.room_id, member.agent_id, "server")) return null;
+      // A supervised worker's server owns its room work and starts its turns.
+      // Between the steps of a turn the server cannot write to it, so its own
+      // hook may show what is waiting there.
+      const supervised = this.getNativeWakeEndpoint(room.room_id, member.agent_id, "server");
+      if (supervised) {
+        const bound = supervised.harness_session_id === member.harness_session_id && supervised.host_id === this.hostId;
+        return bound && input.mid_turn && input.harness === "antigravity"
+          ? this.showWaitingServerBatches(room, member, supervised) : null;
+      }
       // A failed hook write must not strand events forever. Retrying can
       // create another token for the same IDs; model event-ID dedup and exact
       // acknowledgements intentionally make either token safe to accept.
-      const retryBefore = new Date(this.now().getTime() - 60_000).toISOString();
+      const retryBefore = new Date(this.now().getTime() - HOOK_RETRY_MS).toISOString();
       const outstanding = this.db.prepare(`SELECT 1 FROM native_delivery_batches b
         WHERE b.room_id = ? AND b.agent_id = ? AND b.harness_session_id = ? AND b.host_id = ?
           AND b.source = ? AND b.acknowledged_at IS NULL AND b.created_at > ?
@@ -13025,7 +13051,7 @@ export class TalkingStickService {
           recipient: member.agent_id, events: [...selected, row].map(event => this.mapEvent(event)) });
         // Grok clips hook feedback at 10,000 characters. Bound UTF-8 bytes more
         // conservatively so the complete envelope and acknowledgement survive.
-        if (!candidate || Buffer.byteLength(candidate, "utf8") > 8_000) break;
+        if (!candidate || Buffer.byteLength(candidate, "utf8") > HOOK_TEXT_MAX_BYTES) break;
         selected.push(row);
       }
       const text = selected.length > 0
@@ -13045,6 +13071,55 @@ export class TalkingStickService {
       this.touchKnownMember(room.room_id, member.agent_id, this.now().toISOString());
       return text ?? "[talking-stick] A room event exceeds hook capacity. Run tt wait --json to read it; acquire writer authority only from a valid turn result.";
     });
+  }
+
+  /**
+   * Shows a busy supervised worker the envelopes its server holds for the end
+   * of the turn. Each keeps its own token and events, so nothing is enqueued:
+   * once the worker acknowledges one, the server's write fence refuses that
+   * batch. One shown but never acknowledged still arrives as the next turn.
+   * A batch the server has begun writing is never shown.
+   */
+  private showWaitingServerBatches(room: PathRoomRow, member: RoomMemberRow, endpoint: NativeWakeEndpointRow): string | null {
+    const now = this.now();
+    const retryBefore = new Date(now.getTime() - HOOK_RETRY_MS).toISOString();
+    // For a server batch, created_at records only when a hook last showed it.
+    const batches = this.db.prepare<[string, string, string, string], { token: string; event_seqs_json: string; created_at: string | null }>(`
+      SELECT token, event_seqs_json, created_at FROM native_delivery_batches
+      WHERE room_id = ? AND agent_id = ? AND harness_session_id = ? AND host_id = ?
+        AND source = 'native' AND delivery_mode IS NULL AND acknowledged_at IS NULL
+      ORDER BY json_extract(event_seqs_json, '$[0]')`)
+      .all(room.room_id, member.agent_id, endpoint.harness_session_id, endpoint.host_id);
+    const shown: string[] = [];
+    let bytes = 0;
+    for (const batch of batches) {
+      if (batch.created_at && batch.created_at > retryBefore) continue;
+      const seqs = JSON.parse(batch.event_seqs_json) as number[];
+      const waiting = managedEvents(this.db, room.room_id, member.agent_id, batch.token, seqs)
+        .filter(event => event.pending).map(event => this.getEventBySeq(event.seq)!)
+        .filter(row => this.isEventInWakeRecipientScope(row, member.agent_id));
+      if (!waiting.length) continue;
+      const text = formatNativeEventText({ token: batch.token, room_id: room.room_id, path: room.canonical_path,
+        recipient: member.agent_id, events: waiting.map(row => this.mapEvent(row)) });
+      // Oldest first: what does not fit waits for a later step, or the server.
+      const size = text ? Buffer.byteLength(text, "utf8") : Infinity;
+      if (bytes + size > HOOK_TEXT_MAX_BYTES) {
+        if (shown.length) break;
+        shown.push(`[talking-stick] Room messages are waiting that exceed hook capacity. Run tt wait --in ${room.room_id} --json to read them.`);
+        this.markServerBatchShown(batch.token, now);
+        break;
+      }
+      shown.push(text!);
+      bytes += size;
+      this.markServerBatchShown(batch.token, now);
+    }
+    if (!shown.length) return null;
+    this.touchKnownMember(room.room_id, member.agent_id, now.toISOString());
+    return shown.join("\n\n");
+  }
+
+  private markServerBatchShown(token: string, at: Date): void {
+    this.db.prepare("UPDATE native_delivery_batches SET created_at = ? WHERE token = ?").run(at.toISOString(), token);
   }
 
   acknowledgeNativeDelivery(input: { agent_id: string; token: string; harness_session_id?: string | null; host_id?: string | null; process_metadata?: ProcessMetadata }) {
