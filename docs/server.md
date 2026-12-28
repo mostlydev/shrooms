@@ -169,6 +169,15 @@ held:
 | `folder_missing` | The worker's folder is gone; the record is kept. Restore the folder and the server starts it again, or stop and remove the worker. |
 | `protocol_error` (`held: configured model unavailable`) | Set for Grok/Antigravity ACP workers when `rpc.pin_unavailable` is true. Model switches are refused while held and the worker is never removed automatically: check `tt server status` for the configured model, restore its availability before running `tt server resume <worker>`, or if permanently unavailable leave the worker held (preserving its records) and start a separate worker. |
 
+### Messages during a long turn
+
+Codex can take room messages into a running turn. An Antigravity worker is shown
+them by its installed hook before each model step. Claude, Grok and OpenCode
+workers get them only when the turn ends. If one of those is busy and the request
+cannot wait, ask another member and say that the first request is still queued,
+because the busy worker reads it later. Interrupting the worker also frees its
+queue, but cancels its current turn.
+
 ### Tool time and waiting input
 
 While a tool is open, status and chat show its elapsed time separately from the

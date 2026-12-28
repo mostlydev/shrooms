@@ -40,7 +40,7 @@ export async function runAntigravityHookCommand(event: string | undefined, optio
     const workspaces = Array.isArray(input.workspacePaths) ? input.workspacePaths : [];
     for (const workspace of new Set([input.cwd, ...workspaces])) {
       if (typeof workspace !== "string" || !workspace.trim()) continue;
-      const text = service.prepareHarnessHookDelivery({ harness: "antigravity", context_path: workspace,
+      const text = service.prepareHarnessHookDelivery({ harness: "antigravity", context_path: workspace, mid_turn: event === "PreInvocation",
         harness_session_id: `harness:${sessionId}`, pid: root.pid, processStartedAt: root.startTime });
       if (!text) continue;
       const output = event === "Stop" ? { decision: "continue", reason: text }

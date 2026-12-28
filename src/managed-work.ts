@@ -40,13 +40,12 @@ export function outstandingWork(db: SqliteDatabase | undefined, worker: WorkerQu
     if (rows.length !== worker.queued_inputs) return unknown;
     // Oldest refers to the original journal time of a surviving delivery.
     // Count a mixed batch once even if several messages remain in it.
-    const lookup = db?.prepare<[string, string], { room_id: string; agent_id: string; address: string; secret: string; event_seqs_json: string }>(
-          `SELECT b.room_id,b.agent_id,w.address,w.secret,b.event_seqs_json FROM native_delivery_batches b
+    const lookup = db?.prepare<[string, string], { room_id: string; agent_id: string; address: string; secret: string; event_seqs_json: string; acknowledged_at: string | null }>(
+          `SELECT b.room_id,b.agent_id,w.address,w.secret,b.event_seqs_json,b.acknowledged_at FROM native_delivery_batches b
            JOIN member_wake_endpoints w USING(room_id,agent_id,harness_session_id,host_id)
            JOIN room_members m ON m.room_id=b.room_id AND m.agent_id=b.agent_id
              AND m.harness_session_id=b.harness_session_id AND m.harness_host_id=b.host_id
-           WHERE w.transport='server' AND b.token=? AND b.harness_session_id=? AND b.delivery_mode IS NULL
-             AND b.acknowledged_at IS NULL`);
+           WHERE w.transport='server' AND b.token=? AND b.harness_session_id=? AND b.delivery_mode IS NULL`);
     const inspect = db && eventReader(db);
     for (const [at, token] of rows) {
       if (token !== null) {
@@ -55,6 +54,8 @@ export function outstandingWork(db: SqliteDatabase | undefined, worker: WorkerQu
         if (!batch || createHash("sha256").update(batch.secret).digest("hex") !== worker.delivery_token_hash) return unknown;
         const target = parseServerAddress(batch.address);
         if (target?.worker_id !== worker.worker_id || target.generation !== worker.generation) return unknown;
+        // Read during the turn: the server drops its copy when the turn ends.
+        if (batch.acknowledged_at) continue;
         const seqs = JSON.parse(batch.event_seqs_json);
         if (!Array.isArray(seqs) || !seqs.length || seqs.length > 256 || !seqs.every(Number.isSafeInteger)) return unknown;
         const events = inspect(batch.room_id, batch.agent_id, token, seqs);

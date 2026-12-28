@@ -18,6 +18,7 @@ changes will be called out under **Breaking changes**.
 ### Fixed
 
 - After a host reboot or power loss on macOS or Linux, a worker whose start was interrupted resumes its saved conversation instead of staying held, and an emptied, half-replaced or unverifiable server lock from the earlier boot no longer stops the server from starting. Stopped and paused workers stay as they were.
+- A busy Antigravity worker sees waiting room messages between the steps of its current turn instead of only after the turn ends, so a liaison in a long turn no longer leaves requests unread for an hour. It works through the installed Antigravity hook. Each message keeps its original delivery token, and one the worker acknowledges is not sent again at the end of the turn.
 
 ### Changed
 
