@@ -9,7 +9,9 @@ import { buildPortalRoomRoles } from "./portal/room-roles.js";
 import { shortMemberLabel } from "./service.js";
 import fs from "node:fs";
 import path from "node:path";
-import { ROOM_DECLARATION_FILE, readDeclaration } from "./path-resolution.js";
+import { ROOM_DECLARATION_FILE, readDeclaration, resolveContextPath, resolveGitRootsFromFilesystem } from "./path-resolution.js";
+import { createBatchProcessInspector, type ProcessInspector } from "./process-utils.js";
+import { readUserRoleDefaults } from "./roles.js";
 import { resolveDataDir } from "./config.js";
 import { resolveDatabasePath } from "./db.js";
 import { deriveHumanCliIdentity } from "./identity.js";
@@ -177,13 +179,36 @@ interface PortalNeed {
 }
 
 /** Explicitly read-only: no schema migration, profile setup, presence or wake dispatch. */
-export function readPortalProfile<T>(dataDir: string, read: (service: TalkingStickService | null) => T): T {
+export function readPortalProfile<T>(
+  dataDir: string,
+  read: (service: TalkingStickService | null) => T,
+  options: { inspector?: ProcessInspector; batchProcessLiveness?: boolean } = {}
+): T {
   const dbPath = resolveDatabasePath({ dataDir });
   if (!fs.statSync(dbPath, { throwIfNoEntry: false })) return read(null);
   const db = openSqlite(dbPath, { readonly: true, timeout: 500 });
   try {
     db.exec("BEGIN");
-    return read(new TalkingStickService({ db, dataDir }));
+    let inspector = options.inspector;
+    if (!inspector && options.batchProcessLiveness && process.platform !== "win32") {
+      try {
+        const pidRows = db.prepare<[], { pid: number | null; harness_pid: number | null }>(
+          "SELECT pid, harness_pid FROM room_members WHERE pid IS NOT NULL OR harness_pid IS NOT NULL"
+        ).all();
+        const pids: number[] = [];
+        for (const row of pidRows) {
+          if (typeof row.pid === "number") pids.push(row.pid);
+          if (typeof row.harness_pid === "number") pids.push(row.harness_pid);
+        }
+        if (pids.length > 0) inspector = createBatchProcessInspector(pids);
+      } catch {
+        // Older or partial schemas fall back to the default per-service inspector.
+      }
+    }
+    const service = inspector
+      ? new TalkingStickService({ db, dataDir, processInspector: inspector })
+      : new TalkingStickService({ db, dataDir });
+    return read(service);
   } finally {
     db.close();
   }
@@ -482,7 +507,25 @@ function linkRestartingWorkers(records: readonly ServerWorkerStatus[], members: 
   }
 }
 
-function buildRoomData(service: TalkingStickService, server: ServerSnapshot, availability: InviteAvailability, now: Date) {
+function fastRoomPeek(service: TalkingStickService) {
+  const cache = new Map<string, ReturnType<TalkingStickService["peekResolvedRoom"]>>();
+  return (contextPath: string) => {
+    const cached = cache.get(contextPath);
+    if (cached !== undefined) return cached;
+    const resolved = resolveContextPath(contextPath, { gitRoots: resolveGitRootsFromFilesystem });
+    const match = service.peekResolvedRoom(resolved);
+    cache.set(contextPath, match);
+    return match;
+  };
+}
+
+function buildRoomData(
+  service: TalkingStickService,
+  server: ServerSnapshot,
+  availability: InviteAvailability,
+  now: Date,
+  peekRoom: (contextPath: string) => ReturnType<TalkingStickService["peekResolvedRoom"]>
+) {
   const roster = service.listRooms({ read_only: true }).rooms.map(room => ({
     ...service.getRoomState({ room_id: room.room_id, read_only: true }),
     move: room.move
@@ -499,13 +542,16 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
     memberAlive: (room, agent) => aliveByRoom.get(room)?.has(agent) ?? false,
     heldDeliveries: () => service.heldDeliveries(),
     roomForPath: cwd => {
-      const match = service.peekRoomForPath({ context_path: cwd });
+      const match = peekRoom(cwd);
       return { room_path: match.room_path, room_id: match.room?.room_id ?? null };
     }
   }).workers;
   const routedByWorkerId = new Map(routed.map(worker => [worker.worker_id, worker]));
   const localHost = service.getHostId();
-  const resolve = roomResolver(context_path => service.peekRoomForPath({ context_path }));
+  const resolve = roomResolver(context_path => peekRoom(context_path));
+  const preloadedUserDefaults = readUserRoleDefaults({
+    env: { ...process.env, TALKING_STICK_DATA_DIR: service.getDataDir() }
+  });
   const foreignWorkerRecords = server.kind === "ready" ? getForeignHostedWorkers(server) : null;
   const setRoomIds = new Set(service.listRoomSets().flatMap(set => set.members.map(member => member.room_id)));
   const rooms = roster.map(read => {
@@ -673,7 +719,14 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
     const progress = room.lifecycle ? service.getRoomDown(room.room_id) : null;
     const downAttempt = progress?.phase === "down" ? progress.attempt_id : null;
     const state = read.move === "moving" ? "moving" : room.state === "closed" || room.lifecycle === "down" ? "down" : "open";
-    const roles = buildPortalRoomRoles(service, room.room_id, room.canonical_path, read.members, service.getDataDir());
+    const roles = buildPortalRoomRoles(
+      service,
+      room.room_id,
+      room.canonical_path,
+      read.members,
+      service.getDataDir(),
+      preloadedUserDefaults
+    );
     const declarationPath = path.join(room.canonical_path, ROOM_DECLARATION_FILE);
     const declaredName = fs.existsSync(declarationPath) ? readDeclaration(declarationPath).name : null;
     const emptyUnassigned = !read.keeper &&
@@ -949,7 +1002,8 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
   availability: InviteAvailability = new Map(), serverKeepers: readonly ServerKeeper[] = []) {
   const serverRun = new Map(serverKeepers.map(keeper => [keeper.alias, keeper]));
   const serverUp = server.kind === "ready" && server.daemon === "running";
-  const { rooms, routed } = service ? buildRoomData(service, server, availability, now) : {
+  const peekRoom = service ? fastRoomPeek(service) : null;
+  const { rooms, routed } = service && peekRoom ? buildRoomData(service, server, availability, now, peekRoom) : {
     rooms: [],
     routed: routeHeadlessWorkers(server, {
       membersForSession: () => [],
@@ -957,7 +1011,7 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
       roomForPath: cwd => ({ room_path: cwd, room_id: null })
     }).workers
   };
-  const resolve = service ? roomResolver(context_path => service.peekRoomForPath({ context_path })) : null;
+  const resolve = peekRoom ? roomResolver(context_path => peekRoom(context_path)) : null;
   const archivedRooms = (service?.listRooms({ read_only: true, include_archived: true }).rooms ?? [])
     .filter(room => room.archived_at).map(room => {
       const name = roomShortName(room);
@@ -1060,7 +1114,7 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
     message_body_limit: { max_bytes: MAX_MESSAGE_BODY_BYTES, warn_bytes: MESSAGE_BODY_BYTE_WARNING },
     needs: buildNeeds(rooms, routed, now, archived, ackReminderSupported, workerId => {
       const record = server.kind === "ready" ? server.workers.find(entry => entry.worker_id === workerId) : undefined;
-      return record ? service?.peekRoomForPath({ context_path: record.cwd }).room?.room_id ?? null : null;
+      return record && peekRoom ? peekRoom(record.cwd).room?.room_id ?? null : null;
     }, workerId => {
       if (!service || server.kind !== "ready" || server.daemon !== "running") return false;
       const record = server.workers.find(entry => entry.worker_id === workerId);
@@ -1149,5 +1203,5 @@ export function readPortalSnapshot(dataDir = resolveDataDir()) {
   const server = readServerSnapshot(dataDir);
   return readPortalProfile(dataDir, service => buildPortalSnapshot(service, server, deriveHumanCliIdentity().agent_id, new Date(),
     service && process.platform !== "win32" && server.kind === "ready" && server.daemon === "running" ? inviteAvailability(dataDir) : undefined,
-    listServerKeepers(dataDir)));
+    listServerKeepers(dataDir)), { batchProcessLiveness: true });
 }

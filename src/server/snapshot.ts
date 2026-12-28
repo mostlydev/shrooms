@@ -8,7 +8,7 @@ import { outstandingWork } from "../managed-work.js";
 import { openSqlite, type SqliteDatabase } from "../sqlite.js";
 import { resolveDatabasePath } from "../db.js";
 import { currentHostBootId } from "../process-utils.js";
-import { resolveContextPath, roomCandidatePaths } from "../path-resolution.js";
+import { resolveContextPath, resolveGitRootsFromFilesystem, roomCandidatePaths } from "../path-resolution.js";
 import { parseExitRpc, type TurnPhase, type WorkerPermissions, type WorkerSpec } from "./adapter.js";
 import { readLiveServerCapabilities, readServerOwnerLock, type ProcessLivenessReader } from "./daemon.js";
 import { executableFailure } from "./executable.js";
@@ -413,16 +413,24 @@ export function readRoomPresence(dataDir: string): { roomOpen: RoomPresence; dow
   } catch {
     db = null;
   }
+  const roomCache = new Map<string, { canonical_path: string; state: string; room_id: string; archived_at: string | null } | null>();
   const deepestRoom = (cwd: string) => {
     if (!db) return null;
+    if (roomCache.has(cwd)) return roomCache.get(cwd) ?? undefined;
     let candidates = [path.resolve(cwd)];
-    try { candidates = [...new Set([path.resolve(cwd), ...roomCandidatePaths(resolveContextPath(cwd))])]; }
-    catch { /* a missing folder still matches a room at its own path */ }
+    try {
+      candidates = [...new Set([
+        path.resolve(cwd),
+        ...roomCandidatePaths(resolveContextPath(cwd, { gitRoots: resolveGitRootsFromFilesystem }))
+      ])];
+    } catch { /* a missing folder still matches a room at its own path */ }
     const rows = db.prepare<string[], { canonical_path: string; state: string; room_id: string; archived_at: string | null }>(
       `SELECT room_id, canonical_path, state, archived_at FROM path_rooms WHERE canonical_path IN (${candidates.map(() => "?").join(", ")})`).all(...candidates);
     const byPath = new Map(rows.map((row) => [row.canonical_path, row]));
     // Candidates come deepest first, as the room service searches them.
-    return candidates.map((candidate) => byPath.get(candidate)).find(Boolean);
+    const found = candidates.map((candidate) => byPath.get(candidate)).find(Boolean) ?? null;
+    roomCache.set(cwd, found);
+    return found ?? undefined;
   };
   return {
     roomOpen: cwd => {
