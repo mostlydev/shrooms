@@ -6638,13 +6638,24 @@ export class TalkingStickService {
       WHERE r.request_id = ?`).all(request.request_id).map((row) => row.from_agent_id));
     const receipt = this.db.prepare<[string, string, number], { consumed_at: string | null }>(
       "SELECT consumed_at FROM native_event_receipts WHERE room_id = ? AND agent_id = ? AND event_seq = ?");
-    const recipientStatus = recipients.map((agentId) => ({
-      agent_id: agentId,
-      in_room: Boolean(this.getMember(request.room_id, agentId)),
-      delivery: this.requestDelivery(request.room_id, agentId, request.event_seq),
-      received_at: receipt.get(request.room_id, agentId, request.event_seq)?.consumed_at ?? null,
-      replied: repliedBy.has(agentId)
-    }));
+    // Handoff keeps the request ID but assigns a new event to the new recipient.
+    const sentAt = this.getEventBySeq(request.event_seq)?.created_at;
+    const waiting = sentAt ? this.now().getTime() - Date.parse(sentAt) : NaN;
+    const recipientStatus = recipients.map((agentId) => {
+      const delivery = this.requestDelivery(request.room_id, agentId, request.event_seq);
+      const eventReceipt = receipt.get(request.room_id, agentId, request.event_seq);
+      const received_at = eventReceipt?.consumed_at ?? null;
+      const replied = repliedBy.has(agentId);
+      // The sender may no longer be able to inspect the endpoint. An unread
+      // receipt proves a wait, even when transport status is unavailable.
+      const pending = eventReceipt?.consumed_at === null && !replied;
+      return {
+        agent_id: agentId,
+        in_room: Boolean(this.getMember(request.room_id, agentId)),
+        delivery, received_at, replied,
+        ...(pending && Number.isFinite(waiting) ? { waiting_ms: Math.max(0, waiting) } : {})
+      };
+    });
     const deliveryStmt = this.db.prepare<[string, number], VisitorReplyDeliveryRow>(
       "SELECT * FROM visitor_reply_deliveries WHERE request_id = ? AND event_seq = ?"
     );

@@ -13,6 +13,8 @@ changes will be called out under **Breaking changes**.
 
 ### Added
 
+- `tt room replies` shows how long an unanswered request has waited for a receipt from its current recipient.
+
 - `tt msg handoff <request-id> --to <agent>` moves a visitor's or keeper's request that is still waiting behind a busy member's turn. It keeps the request ID and refuses once the first member may have received it, so only one member gets the work.
 
 - Server status and the portal snapshot say where each returning worker is: waiting its turn and how many start before it, starting, trying again and why, or blocked with the fix, and whether it reopens the same conversation.
