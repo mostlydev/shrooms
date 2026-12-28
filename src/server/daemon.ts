@@ -474,9 +474,9 @@ export class Server {
     // Control requests run per-worker off the global tick so one unresponsive
     // child write can never block reconciliation or restarts for other workers.
     this.startControlRequests();
-    this.scheduleStarts();
+    const starts = this.scheduleStarts();
     const workers = this.store.workers();
-    const settled = await Promise.allSettled(workers.map((worker) => bounded(this.reconcileWorker(worker), this.tickWaitMs)));
+    const settled = await Promise.allSettled(workers.map((worker) => bounded(this.reconcileWorker(worker, starts.has(worker.worker_id)), this.tickWaitMs)));
     if (this.log) {
       for (let i = 0; i < settled.length; i++) {
         const result = settled[i]!;
@@ -488,7 +488,8 @@ export class Server {
     }
     if (!this.shuttingDown) this.reapGuards();
     this.ticksSinceStartup++;
-    return this.nextStartDelay();
+    const failed = workers.filter((_, i) => settled[i]?.status === "rejected");
+    return this.nextStartDelay(new Set(failed.map(worker => worker.worker_id)));
   }
 
   /**
@@ -1917,19 +1918,21 @@ export class Server {
   }
 
   /** Starts a bounded number of due workers. The rest are spread a few seconds apart. */
-  private scheduleStarts(): void {
+  private waitingToStart(worker: WorkerRow): boolean {
+    const id = worker.worker_id;
+    return worker.desired === "running" && !worker.hold_reason && !this.priorWorkers.has(id) &&
+      !this.handles.has(id) && !this.pendingStarts.has(id) && !this.starting.has(id) &&
+      !this.stopping.has(id) && !this.unrecordedChildren.has(id);
+  }
+
+  private scheduleStarts(): Set<string> {
     const now = this.now().getTime();
     // A worker sits in both sets while its start is awaited. Count it once.
     const inflight = new Set([...this.pendingStarts.keys(), ...this.starting]).size;
     // Serialize starts (at most BOOT_START_CAP = 1 inflight, including auth probes)
     // so reboots and recovery bursts never stampede harnesses at once.
     const limit = BOOT_START_CAP;
-    const waiting = this.store.workers().filter(worker => {
-      if (worker.desired !== "running" || worker.hold_reason || this.priorWorkers.has(worker.worker_id)) return false;
-      if (this.handles.has(worker.worker_id) || this.pendingStarts.has(worker.worker_id) ||
-          this.starting.has(worker.worker_id) || this.stopping.has(worker.worker_id)) return false;
-      return true;
-    });
+    const waiting = this.store.workers().filter(worker => this.waitingToStart(worker));
     if (waiting.length > 1) {
       const unread = this.bridge?.sessionsWithUnread?.() ?? new Set<string>();
       const ranks = new Map(waiting.map(worker => [worker.worker_id, startRank({
@@ -1940,7 +1943,7 @@ export class Server {
         { worker_id: b.worker_id, rank: ranks.get(b.worker_id)! }));
     }
     const due = waiting.filter(worker => !worker.next_start_at || Date.parse(worker.next_start_at) <= now);
-    if (due.length === 0) return;
+    if (due.length === 0) return new Set();
     const room = Math.max(0, limit - inflight);
     const startingNow = new Set(due.slice(0, room).map(worker => worker.worker_id));
     // Push deadlines past the next gap even if every slot is occupied.
@@ -1950,15 +1953,22 @@ export class Server {
       const current = worker.next_start_at ? Date.parse(worker.next_start_at) : 0;
       if (current < earliest) this.store.setNextStart(worker.worker_id, new Date(earliest).toISOString());
     });
+    return startingNow;
   }
 
-  private nextStartDelay(): number | null {
+  private nextStartDelay(failed: ReadonlySet<string>): number | null {
     const now = this.now().getTime();
     let soonest: number | null = null;
     for (const worker of this.store.workers()) {
-      if (worker.desired !== "running" || worker.hold_reason || !worker.next_start_at || this.handles.has(worker.worker_id)) continue;
-      const delay = Date.parse(worker.next_start_at) - now;
-      if (delay < 0) continue;
+      if (!worker.next_start_at || !this.waitingToStart(worker)) continue;
+      let delay = Date.parse(worker.next_start_at) - now;
+      if (delay <= 0) {
+        // An unchanged deadline after a rejected reconciliation must not spin.
+        if (failed.has(worker.worker_id)) continue;
+        // A slow handshake can outlive the tick. Keep polling at the stagger
+        // while occupied, otherwise service a missed deadline immediately.
+        delay = this.pendingStarts.size || this.starting.size ? BOOT_STAGGER_MS : 0;
+      }
       soonest = soonest === null ? delay : Math.min(soonest, delay);
     }
     return soonest;
@@ -2097,7 +2107,7 @@ export class Server {
     if (this.stateDir) removeWorkerTurnLog(this.stateDir, workerId);
   }
 
-  private async reconcileWorker(worker: WorkerRow): Promise<void> {
+  private async reconcileWorker(worker: WorkerRow, selected: boolean): Promise<void> {
     const handle = this.handles.get(worker.worker_id);
     if (worker.desired === "running" && this.folderMissing(worker)) {
       this.cancelPendingRetry(worker.worker_id, "folder_missing");
@@ -2233,6 +2243,8 @@ export class Server {
     if (pendingRetry && (current.restart_next || current.desired_version !== pendingRetry.desiredVersion)) {
       this.cancelPendingRetry(worker.worker_id, "restarted");
     }
+    // Time can advance during an earlier synchronous start. Only this tick's selection owns a slot.
+    if (!selected) return;
     if (current.next_start_at && Date.parse(current.next_start_at) > this.now().getTime()) return;
     if (this.shuttingDown) return;
     // The restart is pending until its replacement is actually started, so a start the
