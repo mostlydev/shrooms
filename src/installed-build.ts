@@ -54,10 +54,17 @@ export function adoptBuild(root: string, from: string, id: string): () => void {
   if (fs.existsSync(path.join(from, "themes"))) fs.cpSync(path.join(from, "themes"), path.join(target, "themes"), { recursive: true });
   fs.copyFileSync(path.join(from, "package.json"), path.join(target, "package.json"));
   fs.renameSync(path.join(from, "dist"), path.join(target, "dist"));
+  const previous = path.join(root, BUILDS, "previous");
+  const previousBefore = fs.lstatSync(previous, { throwIfNoEntry: false }) ? fs.readlinkSync(previous) : null;
   const earlier = path.dirname(path.resolve(root, before));
-  if (path.dirname(earlier) === path.join(root, BUILDS)) pointLink(path.join(root, BUILDS, "previous"), path.basename(earlier));
+  if (path.dirname(earlier) === path.join(root, BUILDS)) pointLink(previous, path.basename(earlier));
   pointLink(path.join(root, "dist"), path.join(BUILDS, id, "dist"));
-  return () => pointLink(path.join(root, "dist"), before);
+  return () => {
+    pointLink(path.join(root, "dist"), before);
+    // The build before this one is again what a rollback goes to.
+    if (previousBefore === null) fs.rmSync(previous, { force: true });
+    else pointLink(previous, previousBefore);
+  };
 }
 
 /**

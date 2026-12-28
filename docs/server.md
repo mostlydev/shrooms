@@ -761,7 +761,9 @@ the databases. Changes a newer build made to a database stay, and an older build
 does not check for them.
 
 The first build in an existing checkout replaces its `dist` folder with the link,
-in two quick renames. After that there is no gap. Changing dependencies with
+in two quick renames. After that there is no gap. If that step is killed halfway,
+the next build or `--rollback` puts the old folder back first. A build also stops,
+and changes nothing, when source or theme files change while it runs. Changing dependencies with
 `npm install` still changes them in place, for running processes too.
 
 ### Source checkout cutover

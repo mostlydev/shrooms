@@ -139,6 +139,54 @@ describe.skipIf(process.platform === "win32")("building a checkout", () => {
     expect(c.run()).toBe("three theme-three");
   });
 
+  test("a first conversion killed between its two renames is put back by a rollback or the next build", () => {
+    for (const recoverWith of ["--rollback", "build"]) {
+      const c = checkout();
+      c.build("--prepare");
+      c.source("two");
+      // Dies right after the folder is moved aside.
+      const killer = path.join(c.root, "kill.cjs");
+      fs.writeFileSync(killer, `const fs = require("node:fs"); const rename = fs.renameSync;
+        fs.renameSync = (from, to) => { rename(from, to); if (String(to).endsWith(".old")) process.kill(process.pid, "SIGKILL"); };`);
+      expect(spawnSync(process.execPath, ["--require", killer, c.script], { cwd: c.root, env: c.env }).signal).toBe("SIGKILL");
+      expect(fs.existsSync(c.cli)).toBe(false);
+      if (recoverWith === "build") c.source("does not compile");
+      const recovered = c.build(...(recoverWith === "build" ? [] : ["--rollback"]));
+      expect(recovered.status === 0).toBe(recoverWith === "--rollback");
+      expect(spawnSync(process.execPath, [c.cli], { encoding: "utf8" }).stdout).toMatch(/^one /);
+      expect(fs.readdirSync(c.root).filter(name => name.startsWith(".dist") || name.startsWith("dist."))).toEqual([]);
+      c.source("three");
+      expect(c.build().status).toBe(0);
+      expect(c.run()).toBe("three theme-three");
+    }
+  });
+
+  test("with two copies left behind, nothing is guessed", () => {
+    const c = checkout();
+    c.build("--prepare");
+    fs.cpSync(path.join(c.root, "dist"), path.join(c.root, ".dist-999999998.old"), { recursive: true });
+    fs.renameSync(path.join(c.root, "dist"), path.join(c.root, ".dist-999999999.old"));
+    const refused = c.build("--rollback");
+    expect(refused.status).toBe(1);
+    expect(refused.stderr).toContain(".dist-999999998.old, .dist-999999999.old");
+    expect(fs.readdirSync(c.root).filter(name => name.endsWith(".old"))).toHaveLength(2);
+  });
+
+  test("a build whose files change under it is not used", async () => {
+    const c = checkout();
+    c.build();
+    c.source("two");
+    const child = spawn(process.execPath, [c.script], { cwd: c.root, env: { ...c.env, SLOW_MS: "1000" }, stdio: ["ignore", "ignore", "pipe"] });
+    let errors = "";
+    child.stderr.on("data", chunk => { errors += chunk; });
+    await expect.poll(() => fs.readdirSync(path.join(c.root, ".builds")).some(name =>
+      fs.existsSync(path.join(c.root, ".builds", name, "dist", "part.js")) && name.startsWith(".partial-")), { timeout: 10_000 }).toBe(true);
+    fs.writeFileSync(path.join(c.root, "themes", "theme.txt"), "theme-edited-meanwhile");
+    expect(await new Promise(resolve => child.once("close", resolve))).toBe(1);
+    expect(errors).toContain("changed during the build");
+    expect(c.run()).toBe("one theme-one");
+  });
+
   test("sources without a repository build a plain folder, and a failed build keeps it", () => {
     const c = checkout({ git: false });
     expect(c.build().status).toBe(0);
@@ -181,6 +229,8 @@ test.skipIf(process.platform === "win32")("an update from the portal adds a buil
   fs.mkdirSync(path.join(f.root, ".builds", "first"), { recursive: true });
   fs.renameSync(path.join(f.root, "dist"), path.join(f.root, ".builds", "first", "dist"));
   fs.symlinkSync(path.join(".builds", "first", "dist"), path.join(f.root, "dist"), "dir");
+  const previous = path.join(f.root, ".builds", "previous");
+  fs.symlinkSync("older", previous, "dir");
   const to = f.publish("Second", () => f.pack("1.0.1"));
   const check = await checkForUpdate(f.root);
   if (check.kind !== "available") throw new Error("expected an update");
@@ -191,7 +241,9 @@ test.skipIf(process.platform === "win32")("an update from the portal adds a buil
   expect(readBuildInfo(f.root).commit).toBe(to);
   expect(fs.lstatSync(path.join(f.root, "dist")).isSymbolicLink()).toBe(true);
   expect(fs.existsSync(path.join(f.root, ".builds", "first", "dist", "cli.js"))).toBe(true);
+  expect(fs.readlinkSync(previous)).toBe("first");
   await undo();
+  expect(fs.readlinkSync(previous)).toBe("older");
   expect(version()).toBe("1.0.0");
   expect(f.head()).toBe(check.plan.from);
 });

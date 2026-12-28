@@ -51,7 +51,8 @@ function pointLink(link, target) {
 }
 
 /** A build from before the server rename stays runnable: a launchd job can still name it. */
-function setAsideFolder(from) {
+function setAside(from) {
+  if (lstat(from)?.isSymbolicLink()) return fs.unlinkSync(from);
   const registry = path.join(from, "cli", "registry.js");
   const preserved = path.join(root, ".dist-before-server");
   if (fs.existsSync(registry) && !fs.existsSync(preserved) && /name:\s*"supervisor"/.test(fs.readFileSync(registry, "utf8"))) {
@@ -59,6 +60,27 @@ function setAsideFolder(from) {
   } else {
     remove(from);
   }
+}
+
+/**
+ * Replacing a folder takes two renames, and a kill between them leaves no dist.
+ * The folder moved aside is then the last working build, so it goes back first.
+ * Returns whether it did. What other interrupted runs left is cleaned up.
+ */
+function recover() {
+  const leftovers = fs.readdirSync(root).map((name) => /^(?:\.dist-(\d+)\.(old|next)|dist\.(\d+)\.next)$/.exec(name))
+    .filter((match) => match && !alive(Number(match[1] ?? match[3])));
+  const aside = leftovers.filter((match) => match[2] === "old").map((match) => match[0]);
+  const missing = !lstat(dist);
+  if (missing && aside.length > 1) {
+    fail(`dist is missing, and more than one earlier copy was left behind: ${aside.join(", ")}. Rename the one to use to dist.`);
+  }
+  if (missing && aside.length) fs.renameSync(path.join(root, aside[0]), dist);
+  for (const [name] of leftovers) {
+    if (name.endsWith(".old")) { if (lstat(path.join(root, name))) setAside(path.join(root, name)); }
+    else remove(path.join(root, name));
+  }
+  return missing && aside.length === 1;
 }
 
 function useBuild(id) {
@@ -72,7 +94,7 @@ function useBuild(id) {
   fs.symlinkSync(target, next, "dir");
   fs.renameSync(dist, aside);
   try { fs.renameSync(next, dist); } catch (error) { fs.renameSync(aside, dist); throw error; }
-  setAsideFolder(aside);
+  setAside(aside);
 }
 
 function builtAt(id) {
@@ -105,6 +127,19 @@ function prune() {
   }
 }
 
+/** The files a build is made from. Two readings that differ mean something changed in between. */
+function sources() {
+  const found = [];
+  const visit = (file) => {
+    const stat = lstat(file);
+    if (!stat) return;
+    if (stat.isDirectory()) for (const name of fs.readdirSync(file).sort()) visit(path.join(file, name));
+    else found.push(`${file}:${stat.size}:${stat.mtimeMs}`);
+  };
+  for (const name of ["src", "themes", "package.json", "tsconfig.json", "tsconfig.build.json"]) visit(path.join(root, name));
+  return found.join("\n");
+}
+
 function compile(outDir) {
   const run = (...argv) => {
     const result = spawnSync(process.execPath, argv, { cwd: root, stdio: "inherit" });
@@ -124,10 +159,16 @@ function buildVersioned() {
   let id;
   try {
     fs.mkdirSync(partial);
+    const before = sources();
     if (!compile(path.join(partial, "dist"))) return;
     // What the build reads beside itself at run time, so one version is one version.
     fs.cpSync(path.join(root, "themes"), path.join(partial, "themes"), { recursive: true });
     fs.copyFileSync(path.join(root, "package.json"), path.join(partial, "package.json"));
+    if (sources() !== before) {
+      console.error("Source or theme files changed during the build, so it could mix two versions. The current build stays in place. Run the build again.");
+      process.exitCode = 1;
+      return;
+    }
     const smoke = spawnSync(process.execPath, [path.join(partial, "dist", "cli.js"), "--version"], { cwd: root, encoding: "utf8", timeout: 60_000 });
     if (smoke.status !== 0) {
       console.error(`The new build does not start, so the current one stays in place.\n${smoke.stderr || smoke.error?.message || ""}`.trim());
@@ -149,16 +190,16 @@ function buildFolder() {
   const old = path.join(root, `.dist-${process.pid}.old`);
   try {
     if (!compile(next)) return;
-    if (linked()) fs.unlinkSync(dist);
-    else if (lstat(dist)) fs.renameSync(dist, old);
+    if (lstat(dist)) fs.renameSync(dist, old);
     fs.renameSync(next, dist);
-    if (lstat(old)) setAsideFolder(old);
+    if (lstat(old)) setAside(old);
   } finally {
     remove(next);
   }
 }
 
-function goBack(id) {
+function goBack(id, restored) {
+  if (restored && !id) return console.log("An interrupted build had left no dist. The build from before it is back in place.");
   if (!linked()) fail("There is no earlier build here to go back to.");
   const target = id ?? linkedId(path.join(builds, "previous"));
   const known = finishedBuilds().map((build) => build.id);
@@ -171,7 +212,8 @@ function goBack(id) {
 }
 
 const packing = process.env.npm_command === "pack" || process.env.npm_command === "publish";
-if (rollback >= 0) goBack(args[rollback + 1]);
+const restored = recover();
+if (rollback >= 0) goBack(args[rollback + 1], restored);
 // `npm install` builds too. It never changes which layout a checkout has, because a package installed from git is built that way.
 else if (process.platform !== "win32" && !packing && (linked() || (!args.includes("--prepare") && fs.existsSync(path.join(root, ".git"))))) buildVersioned();
 else buildFolder();
