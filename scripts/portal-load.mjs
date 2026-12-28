@@ -1,10 +1,18 @@
 // Run with node --import tsx scripts/portal-load.mjs. Requires Playwright and Chrome.
+import { now, loopDelay } from "./portal-load-clock.mjs";
+import { fork } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 const { chromium } = createRequire(import.meta.url)("playwright");
+const seconds = Number(process.argv.find(arg => arg.startsWith("--seconds="))?.split("=")[1] ?? 0);
+if (!Number.isInteger(seconds) || seconds < 0 || seconds > 600) throw Error("Expected 0–600 seconds");
+const paired = seconds > 0 || process.argv.includes("--paired");
+function sample(kind, fields) {
+  if (paired) console.log(JSON.stringify({ kind, theme, at: Date.now(), load: os.loadavg()[0], ...fields }));
+}
 const theme = process.argv[2] || "orrery";
 if (!["orrery", "lens"].includes(theme)) throw Error("Expected orrery or lens");
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "portal-load-")));
@@ -28,10 +36,13 @@ const { ServerStore } = await import("../src/server/state.ts");
 const { prepareServerRoot } = await import("../src/server/root.ts");
 const { Server, acquireOwnerLock, SERVER_CONTROL_CAPABILITIES } = await import("../src/server/daemon.ts");
 const { serverPaths } = await import("../src/server/run.ts");
-const { createPortalServer } = await import("../src/portal/server.ts");
-const { resolveBuiltinThemeByName } = await import("../src/portal/theme.ts");
 const { getCurrentProcessStartedAt } = await import("../src/process-utils.ts");
-const service = new TalkingStickService({ dataDir, processLivenessChecker: () => "alive" });
+const { createSystemNativeWakeTransport, TalkingStickCommands } = await import("../src/index.ts");
+const { startIntakeServer } = await import("../src/server/intake.ts");
+const { createRoomBridge } = await import("../src/server/room-bridge.ts");
+const hostId = os.hostname();
+const service = new TalkingStickService({ dataDir, hostId, processLivenessChecker: () => "alive",
+  nativeWakeTransport: createSystemNativeWakeTransport({ timeout_ms: 5000 }) });
 const srv = prepareServerRoot(dataDir);
 const paths = serverPaths(srv.dir);
 const store = new ServerStore(path.join(srv.dir, "server.sqlite"));
@@ -55,14 +66,24 @@ const release = acquireOwnerLock(
 );
 const at = new Date().toISOString();
 const { FakeAdapter } = await import("../tests/fixtures/server-fake.ts");
-const { readServerSnapshot } = await import("../src/server/snapshot.ts");
-const { buildPortalSnapshot } = await import("../src/portal-model.ts");
 const attempts = [];
 const adapters = { claude: new FakeAdapter(), codex: new FakeAdapter("codex") };
-const daemon = new Server({ store, dataDir, adapters, processLiveness: () => "alive", log: console.warn });
+const socketPath = path.join(root, "i.sock");
+const daemon = new Server({ store, dataDir, adapters, processLiveness: () => "alive", log: console.warn,
+  ...(seconds ? { socketPath, bridge: createRoomBridge(service, { dataDir, hostId }) } : {}) });
 daemon.reconcileStartup();
-let portal, browser, storm;
+let portal, browser, storm, listener, traffic, sender;
+let stopTraffic = false;
 try {
+  let intake;
+  const daemonDelay = seconds && loopDelay();
+  const depth = () => store.db.prepare("SELECT count(*) n FROM inputs WHERE state='journalled'").get().n;
+  if (seconds) listener = await startIntakeServer(socketPath, async message => {
+    const entered = now();
+    const result = await daemon.acceptIntake(message);
+    if (message.type === "deliver") intake = { entered, handler: now() - entered, depth: depth() };
+    return result;
+  });
   const rooms = Array.from({ length: 20 }, (_, i) => {
     const cwd = path.join(root, "project-" + String(i).padStart(2, "0"));
     fs.mkdirSync(cwd);
@@ -107,43 +128,33 @@ try {
       capabilities: { timing: "when_idle", refresh_mode: "live", effort: "unsupported", reset: "native" },
       fetched_at: at,
     });
-    service.joinPath({
-      agent_id: harness + ":" + id,
-      context_path: cwd,
-      process_metadata: {
-        host_id: os.hostname(),
-        pid: process.pid,
-        process_started_at: started,
-        harness_host_id: os.hostname(),
-        harness_pid: handle.pid,
-        harness_process_started_at: handle.processStartedAt,
-        session_kind: "harness_cli",
-        display_name: id,
-        harness_name: harness,
-        harness_session_id: "harness:" + session,
-      },
-    });
+    const process_metadata = {
+      host_id: os.hostname(),
+      pid: process.pid,
+      process_started_at: started,
+      harness_host_id: os.hostname(),
+      harness_pid: handle.pid,
+      harness_process_started_at: handle.processStartedAt,
+      session_kind: "harness_cli",
+      display_name: id,
+      harness_name: harness,
+      harness_session_id: "harness:" + session,
+    };
+    const agent_id = harness + ":" + id;
+    const { room_id } = service.joinPath({ agent_id, context_path: cwd, process_metadata });
+    if (seconds && i === 69) {
+      new TalkingStickCommands(service).registerNativeWakeEndpoints({ agent_id, process_metadata },
+        { room_id, env: handle.spec.server_env, host_id: hostId });
+    }
   }
   // The room store, snapshot projection, HTTP actions, SSE and daemon are real.
   // The fake adapters supply catalogs, model outcomes and liveness without
   // spawning or querying any provider.
-  const readSnapshot = () =>
-    buildPortalSnapshot(
-      service,
-      readServerSnapshot(dataDir, { liveness: () => "alive" }),
-      "human:operator",
-      new Date(),
-    );
-  portal = await createPortalServer({
-    dataDir,
-    theme: resolveBuiltinThemeByName(theme),
-    updater: null,
-    streamOptions: {
-      readSnapshot,
-      modelPollMs: 4000,
-      readEventCursor: () => service.getHostEventCursor(),
-      readRoomEvents: (after_event_seq, limit) => service.getHostEvents({ after_event_seq, limit }),
-    },
+  portal = fork(new URL("./portal-load-child.mjs", import.meta.url), [dataDir, theme], { env });
+  const launchFile = await new Promise((resolve, reject) => {
+    portal.once("message", resolve);
+    portal.once("error", reject);
+    portal.once("exit", code => reject(Error("Portal exited " + code)));
   });
   browser = await chromium.launch({
     ...(chrome ? { executablePath: chrome } : { channel: "chrome" }),
@@ -151,6 +162,12 @@ try {
     headless: true,
   });
   const page = await browser.newPage({ viewport: { width: 1550, height: 970 } });
+  sample("browser", { version: browser.version() });
+  const control = paired ? await browser.newPage() : null;
+  if (control) {
+    await control.setContent(`<button onclick="document.querySelector('output').textContent='Ready'">Change</button>
+      <select id="pick" oninput="document.querySelector('output').textContent='Ready'"><option>One</option><option>Two</option></select><output></output>`);
+  }
   page.setDefaultTimeout(25000);
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message.slice(0, 100)));
@@ -163,7 +180,9 @@ try {
     if (["batch_apply", "apply"].includes(action)) submits++;
     if (action === "refresh") refreshes++;
     try {
+      const started = performance.now();
       const res = await route.fetch({ timeout: 60000 });
+      sample("http", { action, status: res.status(), ms: Math.ceil(performance.now() - started) });
       console.log(action, res.status());
       if (action === "batch_apply") admitted = res.status() === 200;
       await new Promise((r) => setTimeout(r, 650));
@@ -181,6 +200,63 @@ try {
     console.log(label, value);
     if (!value) errors.push(label);
   };
+  // Keep one real intake route busy alongside the browser. Never infer receipt
+  // from the socket response or completion from the receipt.
+  async function requests() {
+    const worker = adapters.codex.last;
+    sender = fork(new URL("./portal-load-sender.mjs", import.meta.url),
+      [dataDir, socketPath, rooms[9].id], { env });
+    const next = () => new Promise((resolve, reject) => {
+      const exited = () => reject(Error("Sender exited before responding"));
+      sender.once("exit", exited);
+      sender.once("message", message => {
+        sender.off("exit", exited);
+        resolve(message);
+      });
+    });
+    if (!(await next()).ready) throw Error("sender startup failed");
+    let n = 0;
+    const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+    let due = now();
+    daemonDelay();
+    do {
+      const body = "sample-" + (++n) + "-end";
+      intake = undefined;
+      const response = next();
+      const issued = now();
+      sender.send({ n, body, due });
+      const asked = await response;
+      const resumed = now();
+      const { scheduled, start, connectAt, writeAt, answerAt, returnAt, sentAt, senderLag } = asked;
+      if (!intake || n !== asked.n || !(start <= connectAt && connectAt <= writeAt &&
+        writeAt <= intake.entered && intake.entered <= answerAt && answerAt <= returnAt))
+        throw Error("missing or unordered socket timestamps");
+      while (worker.submitted.length < n && now() - start < 5000) await pause(10);
+      const input = worker.submitted[n - 1];
+      if (!input?.text.includes(body) || worker.submitted.length !== n) throw Error("missing or duplicate prompt " + n);
+      const native_turn_id = "sample-" + n;
+      worker.emit({ type: "turn_started", native_turn_id, input_id: input.input_id });
+      const status = () => service.getRequestReplies({ request_id: asked.request_id }).recipient_status[0];
+      if (status().received_at) throw Error("premature receipt");
+      service.acknowledgeNativeDelivery({ agent_id: "codex:worker-69", token: /tt ack (\S+)/.exec(input.text)[1],
+        harness_session_id: "harness:fixture-69", host_id: hostId });
+      const ackAt = now();
+      if (!status().received_at || status().replied) throw Error("receipt and answer conflated");
+      worker.emit({ type: "turn_completed", native_turn_id, outcome: "success" });
+      if (store.input(input.input_id).state !== "completed") throw Error("missing completion");
+      sample("intake", {
+        n, due, issued, scheduled, start, connectAt, writeAt, intakeAt: intake.entered, answerAt, returnAt, sentAt, resumed, ackAt,
+        issueDelay: Math.max(0, start - due), senderLag, daemonLag: daemonDelay(),
+        toSender: scheduled - issued, toWrite: writeAt - start, wireWait: intake.entered - writeAt,
+        beforeIntake: intake.entered - start, handler: intake.handler, roundtrip: returnAt - start,
+        retry: sentAt - returnAt, toDaemon: resumed - sentAt, receipt: ackAt - start,
+        rss: process.memoryUsage().rss, atIntake: intake.depth, queued: depth(),
+      });
+      due = now() + 250;
+    } while (!stopTraffic);
+    if (!n || worker.submitted.length !== n || depth() !== 0) throw Error("intake did not drain");
+  }
+  if (seconds) traffic = requests().catch(error => { console.error(error); errors.push("intake: " + error.message); });
   const key = (k) => page.locator('[data-key="' + k + '"]');
   const group = key("settings:cell:claude:group:model");
   const apply = key("settings:apply");
@@ -200,7 +276,7 @@ try {
       }, 32);
     }, value);
   }
-  async function time(label, trigger, selector, pattern) {
+  async function measure(page, trigger, selector, pattern) {
     await page.evaluate(
       ({ selector, pattern }) => {
         const match = new RegExp(pattern, "i");
@@ -228,6 +304,7 @@ try {
           for (const type of ["pointerdown", "keydown", "input"])
             window.removeEventListener(type, observe, true);
           const start = e.isTrusted ? e.timeStamp : (window.selectDue ?? e.timeStamp);
+          window.inputDelay = performance.now() - start;
           function read() {
             const seen = visible();
             // The next frame includes a paint opportunity for the frame we observed.
@@ -246,7 +323,23 @@ try {
     );
     await trigger();
     await page.waitForFunction(() => window.sample !== null, undefined, { timeout: 8000 });
-    const ms = Math.ceil(await page.evaluate(() => window.sample));
+    return page.evaluate(() => ({ ms: Math.ceil(window.sample), inputDelay: Math.ceil(window.inputDelay) }));
+  }
+  async function time(label, trigger, selector, pattern) {
+    const result = await measure(page, trigger, selector, pattern);
+    const { ms } = result;
+    sample("paint", { label, ...result, rss: process.memoryUsage().rss });
+    if (control) {
+      await control.evaluate(() => { document.querySelector("output").textContent = ""; });
+      const button = control.locator("button");
+      const baseline = await measure(control, () => {
+        if (label.startsWith("room-") || label === "stage") return selectOnFrame(control.locator("select"), "Two");
+        if (label === "edit") return button.press("Enter");
+        return label === "apply" ? button.dblclick() : button.click();
+      }, "output", "Ready");
+      sample("control", { label, ...baseline });
+      check("control responded", baseline.ms >= 0);
+    }
     records.push({ label, ms });
     console.log(label, ms);
   }
@@ -261,7 +354,7 @@ try {
     await time("edit", () => choice.press("Enter"), '[data-key="settings:cell:claude:group:model"]', "Second");
     await page.locator('[data-key="settings:apply"]:enabled').waitFor();
   };
-  await page.goto(pathToFileURL(portal.launchFilePath).href);
+  await page.goto(pathToFileURL(launchFile).href);
   console.log(browser.version());
   if (theme === "lens") {
     const openLens = async () => {
@@ -329,13 +422,15 @@ try {
     await page.locator('[data-key="settings:apply"]:enabled').waitFor();
     let count = 0;
     const rect = await apply.boundingBox();
+    const until = performance.now() + seconds * 1000;
     storm = setInterval(() => {
-      if (count >= 120) {
+      if (count >= 120 && performance.now() >= until) {
         clearInterval(storm);
         return;
       }
       for (let i = 0; i < 4; i++) {
         const n = count++ % 20;
+        if (seconds && n === 9) continue;
         service.sendMessage({
           room_id: rooms[n].id,
           agent_id: "claude:worker-" + String(n).padStart(2, "0"),
@@ -362,6 +457,11 @@ try {
     await page.context().setOffline(true);
     await page.waitForTimeout(350);
     await page.context().setOffline(false);
+    let nextRoom = 4;
+    while (performance.now() < until) {
+      await visit(nextRoom++ % 20);
+      await page.waitForTimeout(500);
+    }
     clearInterval(storm);
     await page.reload();
     await open();
@@ -376,15 +476,26 @@ try {
     const states = () =>
       store.db.prepare("SELECT status,count(*) n FROM settings_batch_items GROUP BY status").all();
     console.log(states());
-    for (let i = 0; i < 20; i++) await daemon.tick();
+    async function ticks(count) {
+      const start = now();
+      const durations = [];
+      for (let i = 0; i < count; i++) {
+        const before = now();
+        await daemon.tick();
+        durations.push(now() - before);
+        if (process.argv.includes("--yield-ticks")) await new Promise(resolve => setImmediate(resolve));
+      }
+      sample("ticks", { start, end: now(), durations });
+    }
+    await ticks(20);
     console.log("before idle", states(), attempts.length);
     check(
       "busy deferred",
       !attempts.includes("worker-00") && states().find((s) => s.status === "queued")?.n === 1,
     );
     adapters.claude.handles[0].emit({ type: "turn_completed", native_turn_id: "busy", outcome: "success" });
-    for (let i = 0; i < 4; i++) await daemon.tick();
-    portal.stream.syncNow();
+    await ticks(4);
+    portal.send("sync");
     await page.waitForTimeout(2000);
     console.log("terminal", states(), attempts.length);
     const summary = await page.locator("#settings-grid").innerText();
@@ -407,6 +518,8 @@ try {
     check("49 applied", states().find((s) => s.status === "applied")?.n === 49);
     check("one failed", states().find((s) => s.status === "failed")?.n === 1);
   }
+  stopTraffic = true;
+  await traffic;
   const ms = records
     .map((r) => r.ms)
     .filter((n) => n >= 0)
@@ -428,8 +541,22 @@ try {
   if (errors.length) throw Error(errors.join(", "));
 } finally {
   clearInterval(storm);
+  stopTraffic = true;
+  await traffic;
+  if (sender?.connected) {
+    await new Promise(resolve => {
+      sender.once("exit", resolve);
+      sender.disconnect();
+    });
+  }
+  await listener?.close();
   await browser?.close();
-  await portal?.close();
+  if (portal?.connected) {
+    await new Promise(resolve => {
+      portal.once("exit", resolve);
+      portal.disconnect();
+    });
+  }
   release();
   store.close();
   service.close();
