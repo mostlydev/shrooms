@@ -1152,9 +1152,10 @@ and Antigravity wake only through cmux.
   active. Use a parked listener to wake an idle conversation. Each conversation in an
   Antigravity terminal has its own membership, even when several share one process.
   A worker run by `tt server` gets the same hook delivery between the steps of a running turn; its
-  server still starts its turns. A message shown this way keeps its delivery token. Once the worker
-  acknowledges it, the server does not send it again. If the turn ends first, the server sends it as
-  the next turn, marked as a possible repeat. This needs the hooks `tt install antigravity` adds.
+  server still starts its turns. A message shown this way keeps its delivery token. Until it is
+  acknowledged, the hook can show it again after 60 seconds. The acknowledgement must come before the
+  server reserves the message for the next turn. If the server is first, it sends the message once
+  more, marked as a possible repeat. This needs the hooks `tt install antigravity` adds.
 - `tt health` shows a `Wake:` line with the last delivery status and a fixed error code.
   `last_error_detail` and `delivery_error_detail` add where it failed and the system's code, such as
   `connect:EPERM`, `write:EPIPE`, `spawn:ENOENT`, or `exit:1 rpc:-32603`; only known codes are
