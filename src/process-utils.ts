@@ -256,7 +256,7 @@ export function createAsyncProcessSnapshotInspector(
 
   const execAsync = options.execFileAsync ?? defaultExecFileAsync;
   const exists = options.processExists ?? processExistsViaSignal;
-  const timeoutMs = options.timeoutMs ?? 1_000;
+  const timeoutMs = options.timeoutMs ?? 5_000;
   let entries = new Map<number, ProcessInspection>();
   let lastOk = false;
   let inFlight: Promise<boolean> | null = null;

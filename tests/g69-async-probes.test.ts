@@ -537,3 +537,126 @@ test("runServer retries startup asyncInspector.refresh() once if the first refre
     await serverPromise;
   }
 });
+
+test.skipIf(process.platform === "win32")("failed ps refresh skips live probes and keeps idle workers deliverable without waiting for a good refresh", async () => {
+  const dir = makeTempDir("tt-g69-failed-refresh-");
+  const project = path.join(dir, "project");
+  fs.mkdirSync(project);
+  const store = new ServerStore(path.join(dir, "server.sqlite"));
+  cleanup.push(() => store.close());
+
+  let failRefresh = false;
+  const spawned = new Map<number, string>();
+  const asyncInspector = createAsyncProcessSnapshotInspector({
+    platform: "darwin",
+    processExists: pid => spawned.has(pid),
+    execFileAsync: async () => {
+      if (failRefresh) throw new Error("ps timed out");
+      return [...spawned.entries()].map(([pid, started]) => `${pid} ${process.pid} ${started} node claude-stream`).join("\n");
+    }
+  });
+
+  const deliveryTokens = new Map<string, string>();
+  const claudeAdapter = new ClaudeAdapter({
+    command: process.execPath,
+    argsPrefix: [fileURLToPath(new URL("./fixtures/claude-stream.cjs", import.meta.url))],
+    requestTimeoutMs: 500,
+    startTimeoutMs: 3_000,
+    readAuthStatus: async () => ({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty" }),
+    processInspector: asyncInspector
+  });
+  const origClaudeStart = claudeAdapter.start.bind(claudeAdapter);
+  claudeAdapter.start = async (spec, generation, onSpawn, signal) => {
+    if (spec.server_env?.TT_SERVER_TOKEN) deliveryTokens.set(spec.worker_id, spec.server_env.TT_SERVER_TOKEN);
+    return origClaudeStart(spec, generation, onSpawn, signal);
+  };
+
+  let clock = Date.parse("2026-12-28T21:30:00.000Z");
+  const server = new Server({
+    store,
+    adapters: { claude: claudeAdapter },
+    socketPath: path.join(dir, "intake.sock"),
+    bridge: {
+      fence: () => ({ status: "ok" }),
+      recover: () => false,
+      sessionStarted: () => {},
+      lostSessions: () => [],
+      isEnrolled: () => true
+    } as unknown as ConstructorParameters<typeof Server>[0]["bridge"],
+    processLiveness: processLivenessFromInspector(asyncInspector),
+    processSnapshotOk: () => asyncInspector.lastRefreshOk(),
+    now: () => new Date(clock)
+  });
+  for (const id of ["w-idle-1", "w-idle-2"]) {
+    store.addWorker({
+      worker_id: id,
+      harness: "claude",
+      cwd: project,
+      permissions: { harness: "claude", mode: "default" },
+      env: [{ name: "FIXTURE_MODE", from: "literal", value: "normal" }]
+    }, "human:op", new Date(clock).toISOString());
+  }
+  server.reconcileStartup();
+
+  try {
+    // Start both idle workers across two staggered ticks, then run one good refresh + tick.
+    await server.tick();
+    clock += 3_500;
+    await server.tick();
+    for (const id of ["w-idle-1", "w-idle-2"]) {
+      const gen = store.latestGeneration(id);
+      expect(gen?.state).toBe("idle");
+      spawned.set(gen!.pid!, gen!.process_started_at!);
+    }
+    expect(await asyncInspector.refresh()).toBe(true);
+    clock += 3_500;
+    await server.tick();
+    expect(store.latestGeneration("w-idle-1")?.state).toBe("idle");
+    expect(store.latestGeneration("w-idle-2")?.state).toBe("idle");
+
+    // Now the next refresh fails/times out: lastRefreshOk() becomes false.
+    failRefresh = true;
+    expect(await asyncInspector.refresh()).toBe(false);
+    expect(asyncInspector.lastRefreshOk()).toBe(false);
+
+    // Run a tick with the failed refresh, then queue a message for each idle worker.
+    clock += 3_500;
+    await server.tick();
+    expect(store.latestGeneration("w-idle-1")?.state).toBe("idle");
+    expect(store.latestGeneration("w-idle-2")?.state).toBe("idle");
+
+    const r1 = server.acceptIntake({
+      type: "deliver",
+      worker_id: "w-idle-1",
+      generation: 1,
+      token: deliveryTokens.get("w-idle-1")!,
+      batch_token: "batch-failed-refresh-1",
+      text: "hello one"
+    });
+    const r2 = server.acceptIntake({
+      type: "deliver",
+      worker_id: "w-idle-2",
+      generation: 1,
+      token: deliveryTokens.get("w-idle-2")!,
+      batch_token: "batch-failed-refresh-2",
+      text: "hello two"
+    });
+    expect(r1).toEqual({ outcome: "queued" });
+    expect(r2).toEqual({ outcome: "queued" });
+
+    // Both queued messages are delivered without waiting for a good refresh!
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const i1 = store.inputForBatch("batch-failed-refresh-1")?.state;
+      const i2 = store.inputForBatch("batch-failed-refresh-2")?.state;
+      if (i1 && i1 !== "journalled" && i2 && i2 !== "journalled") break;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    expect(store.latestGeneration("w-idle-1")?.state).not.toBe("unknown");
+    expect(store.latestGeneration("w-idle-2")?.state).not.toBe("unknown");
+    expect(store.inputForBatch("batch-failed-refresh-1")?.state).toBe("completed");
+    expect(store.inputForBatch("batch-failed-refresh-2")?.state).toBe("completed");
+  } finally {
+    await server.shutdown();
+  }
+});

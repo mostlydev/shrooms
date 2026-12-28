@@ -185,7 +185,9 @@ export async function runServer(options: RunServerOptions): Promise<void> {
       timer = setTimeout(() => { void runTick(); }, 0);
     };
     const env = options.env ?? process.env;
-    const server = new Server({ store, adapters, processLiveness: liveness, childProcessLiveness: childLiveness, hostBootId, requestTick,
+    const server = new Server({ store, adapters, processLiveness: liveness, childProcessLiveness: childLiveness,
+      ...(asyncInspector ? { processSnapshotOk: () => asyncInspector.lastRefreshOk() } : {}),
+      hostBootId, requestTick,
       toolNoticeMs: noticeThreshold(env.TT_SERVER_LONG_TOOL_MS, DEFAULT_TOOL_NOTICE_MS),
       queueNoticeMs: noticeThreshold(env.TT_SERVER_QUEUED_INPUT_MS, DEFAULT_QUEUE_NOTICE_MS),
       bridge: createRoomBridge(service, { dataDir: options.dataDir }), socketPath: resolvedSocket.socketPath,

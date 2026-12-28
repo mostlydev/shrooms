@@ -113,6 +113,8 @@ export interface ServerOptions {
   processLiveness: ProcessLivenessReader;
   /** Fresh liveness check for newly-spawned failed-start children (never judged against an older pre-tick snapshot). */
   childProcessLiveness?: ProcessLivenessReader;
+  /** Returns false when the daemon's tick process-table snapshot failed/timed out, so live probes skip instead of marking every worker unknown. */
+  processSnapshotOk?: () => boolean;
   /** This host's boot, where it names one: nothing recorded in another boot still runs. */
   hostBootId?: string | null;
   now?: () => Date;
@@ -218,6 +220,7 @@ export class Server {
   private readonly adapters: Partial<Record<Harness, HarnessAdapter>>;
   private readonly processLiveness: ProcessLivenessReader;
   private readonly childProcessLiveness: ProcessLivenessReader;
+  private readonly processSnapshotOk: (() => boolean) | null;
   private readonly hostBootId: string | null;
   private readonly guardInspector: ProcessInspector | undefined;
   private readonly guardSignalInspector: ProcessInspector | undefined;
@@ -358,6 +361,7 @@ export class Server {
     this.adapters = options.adapters;
     this.processLiveness = options.processLiveness;
     this.childProcessLiveness = options.childProcessLiveness ?? options.processLiveness;
+    this.processSnapshotOk = options.processSnapshotOk ?? null;
     this.hostBootId = options.hostBootId ?? null;
     this.guardInspector = options.guardInspector;
     this.guardSignalInspector = options.guardSignalInspector ?? options.guardInspector;
@@ -2163,6 +2167,13 @@ export class Server {
         if (!this.stopping.has(worker.worker_id)) {
           await this.stopHandle(worker.worker_id, handle);
         }
+        return;
+      }
+      if (this.processSnapshotOk && !this.processSnapshotOk()) {
+        // The tick's process-table snapshot failed/timed out: keep each live worker's
+        // last known state instead of flipping every worker to unknown and pausing deliveries.
+        this.bootstrapWorker(handle, worker.worker_id);
+        this.drain(worker.worker_id);
         return;
       }
       if (this.probingHandles.has(handle)) return;
