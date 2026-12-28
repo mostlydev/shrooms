@@ -22,7 +22,7 @@ import { folderMissing, readServerSnapshot, snapshotProblem, type ServerSnapshot
 import { externalModelSnapshot } from "./server/worker-model.js";
 import { routeHeadlessWorkers } from "./cli/chat-server.js";
 import { roomShortName } from "./cli/room-selector.js";
-import { HUMAN_CHAT_SESSION_KIND, type GetRoomStateResult, type RoomBlocker, type RoomGoal, type RoomMember } from "./types.js";
+import { HUMAN_CHAT_SESSION_KIND, type AgentId, type GetRoomStateResult, type LostMember, type RoomBlocker, type RoomGoal, type RoomMember } from "./types.js";
 import { findOccupiedSeat, roomResolver, workerBelongsToRoom } from "./seat-census.js";
 import { inspectServerState } from "./server/root.js";
 import { agentLabel, checkHeadlessAgentAvailability, matchingServiceSearchPath, mergeSearchPaths, workerSearchPath } from "./cli/up-headless.js";
@@ -34,7 +34,45 @@ import { catalogLabel } from "./server/adapters/catalog.js";
 
 export const PORTAL_API = 1 as const;
 
-export type PortalAgentState = "working" | "idle" | "stick" | "held" | "lost" | "restarting";
+export type PortalAgentState = "working" | "idle" | "stick" | "held" | "lost" | "restarting" | "recovering";
+
+export interface PortalSeatRecovery {
+  phase: "queued" | "starting" | "retrying" | "rejoining" | "blocked";
+  since: string | null;
+  next_at: string | null;
+  ahead: number;
+  conversation: "same" | "new" | "none";
+  cause: string | null;
+  action: string | null;
+  overdue?: boolean;
+}
+
+export interface PortalRoomRecoverySummary {
+  total: number;
+  queued: number;
+  starting: number;
+  retrying: number;
+  rejoining: number;
+  overdue: number;
+  next_at: string | null;
+}
+
+export type PortalUnlinkedReason =
+  | "orphan"
+  | "stopped"
+  | "paused"
+  | "blocked"
+  | "ambiguous"
+  | "server_unavailable"
+  | "liveness_unknown";
+
+export type PortalManagementWorkerCategory =
+  | "recovering"
+  | "blocked"
+  | "stopped"
+  | "paused"
+  | "unknown"
+  | "unlinked";
 
 /**
  * How long a restart may take, from the old generation's exit to the new one starting, or from
@@ -144,7 +182,9 @@ interface PortalAgent {
   /** Null unless its worker is held or its folder is gone. */
   hold: PortalHold | null;
   worker_id: string | null;
-  pairing?: "paired" | "foreign" | "external" | "unlinked";
+  pairing?: "paired" | "recovering" | "foreign" | "external" | "unlinked";
+  unlinked_reason?: PortalUnlinkedReason;
+  recovery?: PortalSeatRecovery | null;
   auto_interrupt_stalled?: true;
   doing: string | null;
   since: string | null;
@@ -445,7 +485,7 @@ function pairRoomWorkersBidirectionally(
   members: readonly RoomMember[],
   routedByWorkerId: ReadonlyMap<string, RoutedWorker>,
   localHost: string
-): { workerByAgent: Map<string, RoutedWorker>; ambiguousAgents: Set<string> } {
+): { workerByAgent: Map<string, RoutedWorker>; ambiguousAgents: Set<string>; ambiguousWorkerIds: Set<string> } {
   const workersByKey = new Map<string, ServerWorkerStatus[]>();
   for (const worker of records) {
     const key = workerPairingKey(worker, localHost);
@@ -464,6 +504,7 @@ function pairRoomWorkersBidirectionally(
   }
   const workerByAgent = new Map<string, RoutedWorker>();
   const ambiguousAgents = new Set<string>();
+  const ambiguousWorkerIds = new Set<string>();
   for (const [key, matchingWorkers] of workersByKey) {
     const matchingMembers = membersByKey.get(key) ?? [];
     if (matchingWorkers.length === 1 && matchingMembers.length === 1) {
@@ -472,9 +513,10 @@ function pairRoomWorkersBidirectionally(
     } else if (matchingMembers.length > 0) {
       // Reject ambiguous duplicates in either direction: neither worker controls nor guessed external.
       for (const member of matchingMembers) ambiguousAgents.add(member.agent_id);
+      for (const worker of matchingWorkers) ambiguousWorkerIds.add(worker.worker_id);
     }
   }
-  return { workerByAgent, ambiguousAgents };
+  return { workerByAgent, ambiguousAgents, ambiguousWorkerIds };
 }
 
 /**
@@ -505,6 +547,159 @@ function linkRestartingWorkers(records: readonly ServerWorkerStatus[], members: 
     const routed = routedByWorkerId.get(workerId);
     if (routed && agents.length === 1) workerByAgent.set(agents[0]!, routed);
   }
+}
+
+function workerSeatRecovery(
+  worker: ServerWorkerStatus,
+  daemonRunning: boolean,
+  now: Date,
+  remedy?: string | null
+): PortalSeatRecovery | null {
+  if (worker.recovery) {
+    return {
+      ...worker.recovery,
+      action: worker.recovery.phase === "blocked" ? (remedy ?? worker.recovery.action) : null
+    };
+  }
+  if (
+    daemonRunning &&
+    worker.desired === "running" &&
+    !worker.hold_reason &&
+    !worker.folder_missing &&
+    worker.generation &&
+    worker.generation.ended_at === null &&
+    worker.generation.state !== "starting" &&
+    worker.generation.state !== "retrying"
+  ) {
+    const overdue = Boolean(worker.generation.started_at) &&
+      (now.getTime() - Date.parse(worker.generation.started_at) > RESTART_RECOVERY_MS);
+    return {
+      phase: "rejoining",
+      since: worker.generation.started_at,
+      next_at: null,
+      ahead: 0,
+      conversation: "same",
+      cause: null,
+      action: null,
+      ...(overdue ? { overdue: true } : {})
+    };
+  }
+  return null;
+}
+
+function managementWorkerCategory(
+  worker: ServerWorkerStatus,
+  recovery: PortalSeatRecovery | null,
+  daemonRunning: boolean
+): PortalManagementWorkerCategory {
+  if (worker.hold_reason || worker.folder_missing || recovery?.phase === "blocked") return "blocked";
+  if (worker.desired === "stopped") return "stopped";
+  if (worker.desired === "paused") return "paused";
+  if (recovery && (recovery.phase === "queued" || recovery.phase === "starting" || recovery.phase === "retrying" || recovery.phase === "rejoining")) {
+    return "recovering";
+  }
+  if (!daemonRunning) return "unknown";
+  return "unlinked";
+}
+
+function recoveringSeatDoing(recovery: PortalSeatRecovery, daemonRunning: boolean): string {
+  if (recovery.overdue) return "Rejoining stalled — needs attention";
+  if (!daemonRunning && recovery.phase !== "blocked") return "Server stopped — waiting to start";
+  if (recovery.phase === "rejoining") return "Rejoining room";
+  if (recovery.phase === "starting") return "Starting (resuming chat)";
+  if (recovery.phase === "retrying") {
+    return `Retrying start${recovery.cause ? ` (${recovery.cause})` : ""}${recovery.ahead > 0 ? ` · ${recovery.ahead} ahead` : ""}`;
+  }
+  return `Waiting to start${recovery.ahead > 0 ? ` (${recovery.ahead} ahead)` : ""}`;
+}
+
+/**
+ * Matches unpaired, non-alive managed seats (active rows with gone processes or lost_room_members)
+ * against room workers strictly 1-to-1 by (localHost, harness, exact harness:session_id).
+ * Never pairs into workerByAgent and never grants live model or management authority.
+ */
+function matchUnpairedSessionWorkers(
+  records: readonly ServerWorkerStatus[],
+  members: readonly RoomMember[],
+  lostMembers: readonly LostMember[],
+  lostIdentities: ReadonlyArray<{ agent_id: AgentId; harness_name: string; harness_session_id: string; harness_host_id: string; managed: boolean }>,
+  isManaged: (member: Pick<RoomMember, "room_id" | "agent_id" | "harness_session_id">) => boolean,
+  workerByAgent: ReadonlyMap<string, RoutedWorker>,
+  ambiguousAgents: ReadonlySet<string>,
+  localHost: string,
+  daemonRunning: boolean,
+  now: Date
+): {
+  recoveringByAgent: Map<string, { worker: ServerWorkerStatus; recovery: PortalSeatRecovery }>;
+  matchedUnlinked: Map<string, { reason: "stopped" | "paused" | "blocked"; worker: ServerWorkerStatus; recovery: PortalSeatRecovery | null }>;
+  ambiguousRecoveryAgents: Set<string>;
+} {
+  const pairedWorkerIds = new Set([...workerByAgent.values()].map(w => w.worker_id));
+  const workersByKey = new Map<string, ServerWorkerStatus[]>();
+  for (const worker of records) {
+    if (worker.keeper || pairedWorkerIds.has(worker.worker_id) || worker.recovery?.conversation === "new") continue;
+    const sessionId = worker.generation?.session_id;
+    const harness = normalizeHarness(worker.harness);
+    if (!harness || !sessionId) continue;
+    const key = JSON.stringify([localHost, harness, `harness:${sessionId}`]);
+    const bucket = workersByKey.get(key);
+    if (bucket) bucket.push(worker);
+    else workersByKey.set(key, [worker]);
+  }
+
+  const seatsByKey = new Map<string, string[]>();
+  const seenSeatIds = new Set<string>();
+  const addSeat = (agentId: string, harnessName: string | null | undefined, hostId: string | null | undefined, sessionId: string | null | undefined) => {
+    const harness = normalizeHarness(harnessName);
+    if (!harness || hostId !== localHost || !sessionId) return;
+    const key = JSON.stringify([hostId, harness, sessionId]);
+    const bucket = seatsByKey.get(key);
+    if (bucket) bucket.push(agentId);
+    else seatsByKey.set(key, [agentId]);
+  };
+
+  for (const member of members) {
+    seenSeatIds.add(member.agent_id);
+    if (human(member) || workerByAgent.has(member.agent_id) || ambiguousAgents.has(member.agent_id)) continue;
+    if (member.process_liveness !== "gone" || !isManaged(member)) continue;
+    addSeat(member.agent_id, member.harness_name, member.harness_host_id, member.harness_session_id);
+  }
+  const lostById = new Map(lostMembers.map(l => [l.agent_id, l]));
+  for (const lost of lostIdentities) {
+    if (seenSeatIds.has(lost.agent_id) || workerByAgent.has(lost.agent_id) || ambiguousAgents.has(lost.agent_id)) continue;
+    if (!lost.managed) continue;
+    const lostRow = lostById.get(lost.agent_id);
+    if (!lostRow || lostRow.process_liveness !== "gone") continue;
+    addSeat(lost.agent_id, lost.harness_name, lost.harness_host_id, lost.harness_session_id);
+  }
+
+  const recoveringByAgent = new Map<string, { worker: ServerWorkerStatus; recovery: PortalSeatRecovery }>();
+  const matchedUnlinked = new Map<string, { reason: "stopped" | "paused" | "blocked"; worker: ServerWorkerStatus; recovery: PortalSeatRecovery | null }>();
+  const ambiguousRecoveryAgents = new Set<string>();
+
+  for (const [key, matchingSeats] of seatsByKey) {
+    const matchingWorkers = workersByKey.get(key) ?? [];
+    if (matchingWorkers.length === 0) continue;
+    if (matchingWorkers.length !== 1 || matchingSeats.length !== 1) {
+      for (const agentId of matchingSeats) ambiguousRecoveryAgents.add(agentId);
+      continue;
+    }
+    const worker = matchingWorkers[0]!;
+    const agentId = matchingSeats[0]!;
+    if (worker.desired === "stopped") {
+      matchedUnlinked.set(agentId, { reason: "stopped", worker, recovery: null });
+    } else if (worker.desired === "paused") {
+      matchedUnlinked.set(agentId, { reason: "paused", worker, recovery: null });
+    } else if (worker.hold_reason || worker.folder_missing || worker.recovery?.phase === "blocked") {
+      matchedUnlinked.set(agentId, { reason: "blocked", worker, recovery: workerSeatRecovery(worker, daemonRunning, now) });
+    } else if (worker.desired === "running") {
+      const recovery = workerSeatRecovery(worker, daemonRunning, now);
+      if (recovery && recovery.phase !== "blocked" && recovery.conversation === "same") {
+        recoveringByAgent.set(agentId, { worker, recovery });
+      }
+    }
+  }
+  return { recoveringByAgent, matchedUnlinked, ambiguousRecoveryAgents };
 }
 
 function fastRoomPeek(service: TalkingStickService) {
@@ -570,7 +765,7 @@ function buildRoomData(
         if (!ownedElsewhere) candidateWorkers.push(worker);
       }
     }
-    const { workerByAgent: roomWorkerMap, ambiguousAgents } = pairRoomWorkersBidirectionally(candidateWorkers, read.members, routedByWorkerId, localHost);
+    const { workerByAgent: roomWorkerMap, ambiguousAgents, ambiguousWorkerIds } = pairRoomWorkersBidirectionally(candidateWorkers, read.members, routedByWorkerId, localHost);
     linkRestartingWorkers(candidateWorkers, read.members, roomWorkerMap, ambiguousAgents, routedByWorkerId, localHost);
     const agents = roomAgents(read, roomWorkerMap, now);
     const roomWorkers = routed.filter(worker => worker.room_id === room.room_id);
@@ -579,8 +774,28 @@ function buildRoomData(
       : new Map();
     const workersUnavailable = server.kind !== "none" && server.kind !== "ready";
     const daemonRunning = server.kind === "ready" && server.daemon === "running";
+    const lostIdentities = server.kind === "ready" ? service.listLostMemberRecoveryIdentities(room.room_id) : [];
+    const { recoveringByAgent, matchedUnlinked, ambiguousRecoveryAgents } = server.kind === "ready"
+      ? matchUnpairedSessionWorkers(
+        records,
+        read.members,
+        read.lost_members ?? [],
+        lostIdentities,
+        member => service.isManagedRoomMember(member),
+        roomWorkerMap,
+        ambiguousAgents,
+        localHost,
+        daemonRunning,
+        now
+      )
+      : {
+        recoveringByAgent: new Map<string, { worker: ServerWorkerStatus; recovery: PortalSeatRecovery }>(),
+        matchedUnlinked: new Map<string, { reason: "stopped" | "paused" | "blocked"; worker: ServerWorkerStatus; recovery: PortalSeatRecovery | null }>(),
+        ambiguousRecoveryAgents: new Set<string>()
+      };
     const shownWorkers = new Set<string>();
     const members = new Map(read.members.map(member => [member.agent_id, member]));
+    const lostMembersById = new Map((read.lost_members ?? []).map(lost => [lost.agent_id, lost]));
     const agentsWithMenus = agents.map(agent => {
       const record = agent.worker_id ? recordsById.get(agent.worker_id) : undefined;
       const member = members.get(agent.id);
@@ -628,8 +843,36 @@ function buildRoomData(
           };
         }
       }
-      const ambiguous = ambiguousAgents.has(agent.id);
+      const recovering = recoveringByAgent.get(agent.id);
+      if (recovering) {
+        shownWorkers.add(recovering.worker.worker_id);
+        return {
+          ...agent,
+          state: recovering.recovery.overdue ? ("lost" as const) : ("recovering" as const),
+          worker_id: null,
+          pairing: "recovering" as const,
+          recovery: recovering.recovery,
+          doing: recoveringSeatDoing(recovering.recovery, daemonRunning),
+          since: recovering.recovery.since ?? agent.since,
+          menu: [],
+          model: { ...externalModelSnapshot(), unsupported_reason: "Seat recovering — controls available once paired" }
+        };
+      }
+      const ambiguous = ambiguousAgents.has(agent.id) || ambiguousRecoveryAgents.has(agent.id);
       const provenExternal = Boolean(!workersUnavailable && !ambiguous && member && live(member) && !service.isManagedRoomMember(member));
+      const matchedNonRecovering = !provenExternal && !workersUnavailable && !ambiguous ? matchedUnlinked.get(agent.id) : undefined;
+      const lostEntry = !member ? lostMembersById.get(agent.id) : undefined;
+      const unlinkedReason: PortalUnlinkedReason | undefined = provenExternal
+        ? undefined
+        : workersUnavailable
+          ? "server_unavailable"
+          : ambiguous
+            ? "ambiguous"
+            : member?.process_liveness === "unknown" || lostEntry?.process_liveness === "unknown"
+              ? "liveness_unknown"
+              : matchedNonRecovering
+                ? matchedNonRecovering.reason
+                : "orphan";
       const menu = !ambiguous && member && !service.isManagedRoomMember(member)
         ? [menuItem("member.remove", { room_id: room.room_id, agent_id: member.agent_id, joined_at: member.joined_at },
           "Remove from room", null, `Remove ${member.display_name || agent.harness} from room`,
@@ -638,23 +881,53 @@ function buildRoomData(
         ...agent,
         worker_id: null,
         pairing: (provenExternal ? "external" : "unlinked") as "external" | "unlinked",
+        ...(unlinkedReason ? { unlinked_reason: unlinkedReason } : {}),
+        ...(matchedNonRecovering?.recovery ? { recovery: matchedNonRecovering.recovery } : {}),
         menu,
         model: provenExternal
           ? externalModelSnapshot()
           : { ...externalModelSnapshot(), unsupported_reason: "Worker link unavailable" }
       };
     });
-    const managementWorkers = records.filter(worker => !shownWorkers.has(worker.worker_id)).map(worker => ({
-      id: worker.worker_id, harness: worker.harness, desired: worker.desired,
-      ...unlinkedWorkerStatus(worker, daemonRunning),
-      ...(worker.auto_interrupt_stalled ? { auto_interrupt_stalled: true as const } : {}),
-      menu: workerManagementMenu(room.room_id, worker, { lifecycle: room.lifecycle, move: read.move }, daemonRunning),
-      ...(worker.last_turn_outcome ? { last_turn_outcome: worker.last_turn_outcome } : {}),
-      ...(worker.last_turn_error ? { last_turn_error: worker.last_turn_error } : {}),
-      ...(!worker.hold_reason && worker.last_turn_outcome === "error" && worker.last_turn_error
-        ? { last_turn_error_label: formatTurnErrorLabel(worker.last_turn_error) } : {}),
-      ...(worker.model ? { model: worker.model } : {})
-    }));
+    const managementWorkers = records.filter(worker => !shownWorkers.has(worker.worker_id)).map(worker => {
+      const isAmbiguousWorker = ambiguousWorkerIds.has(worker.worker_id);
+      const recovery = isAmbiguousWorker ? null : workerSeatRecovery(worker, daemonRunning, now);
+      const category = isAmbiguousWorker ? "unlinked" as const : managementWorkerCategory(worker, recovery, daemonRunning);
+      return {
+        id: worker.worker_id, harness: worker.harness, desired: worker.desired,
+        ...unlinkedWorkerStatus(worker, daemonRunning),
+        category,
+        ...(recovery ? { recovery } : {}),
+        ...(worker.auto_interrupt_stalled ? { auto_interrupt_stalled: true as const } : {}),
+        menu: workerManagementMenu(room.room_id, worker, { lifecycle: room.lifecycle, move: read.move }, daemonRunning),
+        ...(worker.last_turn_outcome ? { last_turn_outcome: worker.last_turn_outcome } : {}),
+        ...(worker.last_turn_error ? { last_turn_error: worker.last_turn_error } : {}),
+        ...(!worker.hold_reason && worker.last_turn_outcome === "error" && worker.last_turn_error
+          ? { last_turn_error_label: formatTurnErrorLabel(worker.last_turn_error) } : {}),
+        ...(worker.model ? { model: worker.model } : {})
+      };
+    });
+    const roomRecovery: PortalRoomRecoverySummary = {
+      total: 0, queued: 0, starting: 0, retrying: 0, rejoining: 0, overdue: 0, next_at: null
+    };
+    const tallyRecovery = (rec: PortalSeatRecovery | null | undefined) => {
+      if (!rec || rec.phase === "blocked") return;
+      roomRecovery.total += 1;
+      if (rec.phase === "queued") roomRecovery.queued += 1;
+      else if (rec.phase === "starting") roomRecovery.starting += 1;
+      else if (rec.phase === "retrying") roomRecovery.retrying += 1;
+      else if (rec.phase === "rejoining") roomRecovery.rejoining += 1;
+      if (rec.overdue) roomRecovery.overdue += 1;
+      if (rec.next_at && (!roomRecovery.next_at || Date.parse(rec.next_at) < Date.parse(roomRecovery.next_at))) {
+        roomRecovery.next_at = rec.next_at;
+      }
+    };
+    for (const agent of agentsWithMenus) {
+      if (agent.pairing === "recovering" && "recovery" in agent) tallyRecovery(agent.recovery);
+    }
+    for (const worker of managementWorkers) {
+      if (worker.category === "recovering" && "recovery" in worker) tallyRecovery(worker.recovery);
+    }
     const goals = service.listGoals({ room_id: room.room_id, all: true }).map(goalView);
     const blockers = service.listBlockers({ room_id: room.room_id, now }).map(blockerView);
     // One step closes the whole room: its workers are stopped and its other members removed, then it is archived or deleted.
@@ -757,13 +1030,14 @@ function buildRoomData(
       ended_management_ids: read.members.filter(member => member.process_liveness === "gone" &&
         service.isManagedRoomMember(member)).map(member => member.agent_id),
       management_workers: managementWorkers,
+      ...(roomRecovery.total > 0 ? { recovery: roomRecovery } : {}),
       counts: {
         agents: agents.length, working: agents.filter(agent => agent.state === "working" || agent.state === "stick").length,
         held: agents.filter(agent => agent.state === "held").length,
         // Over every worker routed to the room, joined or not, as the CLI's room totals count them.
         stale: roomWorkers.filter(worker => worker.stale_reason).length,
         folder_missing: roomWorkers.filter(worker => worker.folder_missing).length,
-        lost: agents.filter(agent => agent.state === "lost").length,
+        lost: agentsWithMenus.filter(agent => agent.state === "lost").length,
         open_goals: goals.filter(goal => goal.status === "open").length, open_blockers: blockers.length
       },
       last_message: message ? {

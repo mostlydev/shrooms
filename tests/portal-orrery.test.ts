@@ -16349,3 +16349,132 @@ test("G65/G66 requestAction timeout preserves exact request_id for idempotent re
   expect(post.byKey(`settings:cell:room:${r0Id}:agent:claude:wb1:roles`)!.textContent).toContain("Implementer");
   expect(postPreviewCalls).toBeGreaterThan(previewsBeforeDiscard);
 });
+
+test("G66 Orrery renders staggered recovery summary, queue position, rejoining, overdue attention, and groups stopped/recovering/orphan seats without alarming Unlinked labels", async () => {
+  const base = fixtureSnapshot();
+  const roomRec = {
+    ...base.rooms[0]!,
+    recovery: { total: 4, queued: 2, starting: 0, retrying: 0, rejoining: 2, overdue: 1, next_at: "2026-12-28T20:35:00.000Z" },
+    agents: [
+      {
+        ...base.rooms[0]!.agents[0]!,
+        id: "codex:rec1", harness: "codex", display_name: "codex-q", state: "recovering", worker_id: null, pairing: "recovering",
+        recovery: { phase: "queued", ahead: 3, next_at: "2026-12-28T20:35:00.000Z", since: "2026-12-28T20:33:00.000Z", conversation: "same", cause: null, action: null },
+        doing: "Waiting to start (3 ahead)", menu: [], model: { supported: false, unsupported_reason: "Seat recovering" }
+      },
+      {
+        ...base.rooms[0]!.agents[1]!,
+        id: "claude:rec2", harness: "claude", display_name: "claude-rj", state: "recovering", worker_id: null, pairing: "recovering",
+        recovery: { phase: "rejoining", ahead: 0, next_at: null, since: "2026-12-28T20:33:10.000Z", conversation: "same", cause: null, action: null },
+        doing: "Rejoining room", menu: [], model: { supported: false, unsupported_reason: "Seat recovering" }
+      },
+      {
+        ...base.rooms[0]!.agents[2]!,
+        id: "grok:od3", harness: "grok", display_name: "grok-od", state: "lost", worker_id: null, pairing: "recovering",
+        recovery: { phase: "rejoining", ahead: 0, next_at: null, since: "2026-12-28T20:29:00.000Z", conversation: "same", cause: null, action: null, overdue: true },
+        doing: "Rejoining stalled — needs attention", menu: [], model: { supported: false, unsupported_reason: "Seat recovering" }
+      },
+      {
+        ...base.rooms[0]!.agents[0]!,
+        id: "claude:st4", harness: "claude", display_name: "claude-stop", state: "lost", worker_id: null, pairing: "unlinked", unlinked_reason: "stopped",
+        doing: null, menu: [], model: { supported: false, unsupported_reason: "Worker link unavailable" }
+      },
+      {
+        ...base.rooms[0]!.agents[1]!,
+        id: "codex:uk5", harness: "codex", display_name: "codex-unk", state: "lost", worker_id: null, pairing: "unlinked", unlinked_reason: "server_unavailable",
+        doing: null, menu: [], model: { supported: false, unsupported_reason: "Worker link unavailable" }
+      },
+      {
+        ...base.rooms[0]!.agents[2]!,
+        id: "grok:or6", harness: "grok", display_name: "grok-orph", state: "lost", worker_id: null, pairing: "unlinked", unlinked_reason: "orphan",
+        doing: null, menu: [], model: { supported: false, unsupported_reason: "Worker link unavailable" }
+      }
+    ],
+    management_workers: [
+      {
+        id: "w-unmatched-q", harness: "claude", desired: "running", actual_state: "ended", running: false, hold_reason: null,
+        status_label: "Ended (configured to run)", category: "recovering",
+        recovery: { phase: "queued", ahead: 5, next_at: "2026-12-28T20:36:00.000Z", since: "2026-12-28T20:33:00.000Z", conversation: "new", cause: null, action: null },
+        menu: [{ action: "worker.stop", args: { worker_id: "w-unmatched-q" }, label: "Stop", enabled: true }]
+      },
+      {
+        id: "w-stopped-1", harness: "codex", desired: "stopped", actual_state: "ended", running: false, hold_reason: null,
+        status_label: "Stopped", category: "stopped",
+        menu: [{ action: "worker.resume", args: { worker_id: "w-stopped-1" }, label: "Start", enabled: true }]
+      }
+    ]
+  };
+  const snap = { ...base, rooms: [roomRec, base.rooms[1]!] };
+  const t = await loadTheme({
+    snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>,
+    actions: () => FULL_CATALOGUE()
+  });
+
+  await t.click(t.byKey("room:room-a")!);
+  await t.click(t.byKey("tab-members")!);
+
+  const sheetBody = t.dom.byId.get("sheet-body")!;
+  const allSheetNodes = findAll([sheetBody], () => true);
+
+  // Room-level recovering summary banner appears with queue/rejoining/stalled counts and NO ETA.
+  const summaryEl = allSheetNodes.find(n => n.attributes.get("data-room-recovery-summary") === "true");
+  expect(summaryEl).toBeDefined();
+  expect(summaryEl!.textContent).toContain("Recovering 4 seats");
+  expect(summaryEl!.textContent).toContain("2 queued");
+  expect(summaryEl!.textContent).toContain("2 rejoining");
+  expect(summaryEl!.textContent).toContain("1 stalled");
+  expect(summaryEl!.textContent).not.toMatch(/\bmin(ute)?s?\b/i);
+
+  // Recovering seats show truthful queue/rejoining/attention copy, NEVER "Unlinked", and NO live model buttons!
+  const qLine = t.byKey("row:codex:rec1")!.parentNode!;
+  expect(qLine.attributes.get("data-pairing")).toBe("recovering");
+  expect(qLine.attributes.get("data-recovery-phase")).toBe("queued");
+  expect(qLine.attributes.get("data-recovery-ahead")).toBe("3");
+  expect(qLine.attributes.get("data-recovery-next-at")).toBe("2026-12-28T20:35:00.000Z");
+  expect(qLine.textContent).toContain("3 ahead");
+  expect(qLine.textContent).not.toContain("Unlinked");
+  expect(t.byKey("row-model:worker:w-codex-rec")).toBeUndefined();
+
+  const rjLine = t.byKey("row:claude:rec2")!.parentNode!;
+  expect(rjLine.attributes.get("data-recovery-phase")).toBe("rejoining");
+  expect(rjLine.textContent).toContain("Rejoining");
+  expect(rjLine.textContent).not.toContain("Unlinked");
+
+  const odLine = t.byKey("row:grok:od3")!.parentNode!;
+  expect(odLine.attributes.get("data-recovery-overdue")).toBe("true");
+  expect(odLine.textContent).toContain("Rejoining stalled — needs attention");
+  expect(odLine.textContent).toContain("Needs attention");
+
+  // Stopped, unknown, and genuine orphan seats are clearly distinguished.
+  expect(t.byKey("row:claude:st4")!.parentNode!.textContent).toContain("Stopped");
+  expect(t.byKey("row:claude:st4")!.parentNode!.textContent).not.toContain("Unlinked");
+  expect(t.byKey("row:codex:uk5")!.parentNode!.textContent).toContain("Unknown");
+  expect(t.byKey("row:codex:uk5")!.parentNode!.textContent).not.toContain("Unlinked");
+  expect(t.byKey("row:grok:or6")!.parentNode!.textContent).toContain("Unlinked");
+
+  // Management workers are grouped under Recovering workers and Stopped workers — NOT "Unlinked workers"!
+  expect(sheetBody.textContent).toContain("Recovering workers");
+  expect(sheetBody.textContent).toContain("Stopped workers");
+  expect(sheetBody.textContent).not.toContain("Unlinked workers");
+  expect(sheetBody.textContent).toContain("5 ahead");
+  expect(sheetBody.textContent).not.toContain("Ended (configured to run)");
+
+  // Focus ring seat also exposes recovery hooks for recovering seats with worker_id: null!
+  const focusSeat = t.byKey("member:codex:rec1")!.parentNode!;
+  expect(focusSeat.attributes.get("data-recovery-phase")).toBe("queued");
+  expect(focusSeat.attributes.get("data-recovery-ahead")).toBe("3");
+
+  // Transitioning to paired via room frame removes recovery banner and enables paired live model button!
+  const pairedRoom = {
+    ...base.rooms[0]!,
+    agents: [
+      { ...base.rooms[0]!.agents[0]!, id: "codex:rec1", worker_id: "w-codex-rec", pairing: "paired", state: "idle" }
+    ],
+    management_workers: []
+  };
+  await t.pushFrame("room", pairedRoom);
+  await sleep(300);
+  const afterNodes = findAll([t.dom.byId.get("sheet-body")!], () => true);
+  expect(afterNodes.find(n => n.attributes.get("data-room-recovery-summary") === "true")).toBeUndefined();
+  expect(t.byKey("row-model:worker:w-codex-rec")).toBeDefined();
+});

@@ -14217,6 +14217,37 @@ export class TalkingStickService {
       member.room_id, member.agent_id, member.room_id, member.agent_id, member.harness_session_id));
   }
 
+  /** Read-only recovery identity for currently lost members of a room (never exposes credentials). */
+  listLostMemberRecoveryIdentities(roomId: string): Array<{
+    agent_id: AgentId;
+    harness_name: string;
+    harness_session_id: string;
+    harness_host_id: string;
+    managed: boolean;
+  }> {
+    return this.getLostMembers(roomId).map(lost => {
+      let hadServerEndpoint = false;
+      try {
+        const parsed = JSON.parse(lost.state_json) as { member_wake_endpoints?: Array<{ transport?: string }> };
+        hadServerEndpoint = Array.isArray(parsed?.member_wake_endpoints) &&
+          parsed.member_wake_endpoints.some(ep => ep && ep.transport === "server");
+      } catch {
+        hadServerEndpoint = false;
+      }
+      return {
+        agent_id: lost.agent_id,
+        harness_name: lost.harness_name,
+        harness_session_id: lost.session_id,
+        harness_host_id: lost.host_id,
+        managed: hadServerEndpoint || this.isManagedRoomMember({
+          room_id: lost.room_id,
+          agent_id: lost.agent_id,
+          harness_session_id: lost.session_id
+        })
+      };
+    });
+  }
+
   /** A stopped child can leave an enrollment row behind after its worker
    * record is removed. Only explicit portal deletion uses this, and only
    * while holding the server-side fence that excludes any room worker.
