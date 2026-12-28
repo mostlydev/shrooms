@@ -65,6 +65,7 @@ import {
   isWithinOrSame,
   readDeclaration,
   resolveContextPath,
+  resolveGitRootsFromFilesystem,
   roomCandidatePaths,
   type ResolvedContextPath
 } from "./path-resolution.js";
@@ -943,6 +944,15 @@ export interface TalkingStickServiceOptions extends OpenDatabaseOptions {
   keeperSessionProof?: KeeperSessionProofVerifier;
   keeperProofRootCapturer?: KeeperProofRootCapturer;
   keeperAnchorAncestry?: KeeperAnchorAncestryChecker;
+}
+
+export interface UnconfirmedServerBatch {
+  room_id: string;
+  agent_id: string;
+  address: string;
+  secret: string;
+  generation: number;
+  batch_id: string;
 }
 
 interface NativeAwareDelivery {
@@ -5356,6 +5366,38 @@ export class TalkingStickService {
    * Also retries definite pre-write socket-connect failures. Permanent server
    * refusals and post-write ambiguous attempts are never retried here.
    */
+  /** Batches handed to this server whose sender never heard whether they arrived. */
+  unconfirmedServerBatches(socketPath: string): UnconfirmedServerBatch[] {
+    return this.db.prepare<[string, string, string], UnconfirmedServerBatch>(`
+      SELECT room_id, agent_id, address, secret, generation, batch_id FROM member_wake_endpoints
+      WHERE transport = 'server' AND host_id = ? AND substr(address, 1, length(?) + 1) = ? || '#'
+        AND last_status = 'ambiguous' AND awaiting_wait = 1 AND batch_id IS NOT NULL AND secret IS NOT NULL
+    `).all(this.hostId, socketPath, socketPath);
+  }
+
+  /**
+   * Records that the server does hold this exact batch. It only corrects what
+   * is shown: the batch stays reserved, unread and unacknowledged, and nothing
+   * is sent again. A batch that has moved on since is left alone.
+   */
+  confirmServerBatch(batch: UnconfirmedServerBatch): boolean {
+    return this.writeTransaction(() => {
+      const settled = this.db.prepare(`UPDATE member_wake_endpoints SET last_status = 'queued', last_error = NULL, last_error_detail = NULL
+        WHERE room_id = ? AND agent_id = ? AND transport = 'server' AND address = ? AND secret = ? AND generation = ?
+          AND batch_id = ? AND awaiting_wait = 1 AND last_status = 'ambiguous'`)
+        .run(batch.room_id, batch.agent_id, batch.address, batch.secret, batch.generation, batch.batch_id);
+      if (settled.changes !== 1) return false;
+      // The member shows the same failure. A new standby clears it, so what is
+      // left is this batch's unless another route also failed.
+      this.db.prepare(`UPDATE room_members SET standby_last_error = NULL
+        WHERE room_id = ? AND agent_id = ? AND standby_last_error = 'wake_delivery_failed' AND standby_wake_pending = 0
+          AND NOT EXISTS (SELECT 1 FROM member_wake_endpoints w WHERE w.room_id = room_members.room_id
+            AND w.agent_id = room_members.agent_id AND w.last_status IN ('ambiguous', 'failed'))`)
+        .run(batch.room_id, batch.agent_id);
+      return true;
+    });
+  }
+
   async flushServerWakes(socketPath: string): Promise<number> {
     const targets = this.writeTransaction(() => {
       this.db.prepare(`
@@ -9909,7 +9951,8 @@ export class TalkingStickService {
 
   /** The room `tt join` from a worker's folder would use; a missing folder still matches its own room. */
   private workerRoom(cwd: string): PathRoomRow | null {
-    const candidates = roomCandidatePaths(resolveContextPath(cwd));
+    // The server asks this for every worker on its own thread, where running git would keep senders waiting.
+    const candidates = roomCandidatePaths(resolveContextPath(cwd, { gitRoots: resolveGitRootsFromFilesystem }));
     return this.findDeepestRoom([...new Set([path.resolve(cwd), ...candidates])]);
   }
 
@@ -12321,15 +12364,19 @@ export class TalkingStickService {
             AND harness_session_id = ? AND host_id = ? AND generation = ? AND batch_id = ?`
         ).run(this.now().toISOString(), effectiveOutcome, effectiveError, detail,
           roomId, agentId, endpoint.transport, endpoint.harness_session_id, endpoint.host_id, endpoint.generation, batchId);
-        return { changes: updated.changes, error: effectiveError };
+        // With the endpoint, so a later settlement of this batch cannot land
+        // between the two and leave the member showing a failure.
+        if (updated.changes === 1 && result.outcome !== "failed") {
+          this.db.prepare(`UPDATE room_members SET standby_wake_pending = 0,
+            standby_delivered_at = ?, standby_last_error = ?
+            WHERE room_id = ? AND agent_id = ? AND standby_generation = ?`
+          ).run(this.now().toISOString(), effectiveError, roomId, agentId, standbyGeneration);
+        }
+        return { changes: updated.changes };
       });
       if (recorded.changes !== 1) return { dispatched: true, outcome: "skipped", includesTarget };
       if (result.outcome === "failed" && result.local) anyLocal = true;
       if (result.outcome !== "failed") {
-        this.db.prepare(`UPDATE room_members SET standby_wake_pending = 0,
-          standby_delivered_at = ?, standby_last_error = ?
-          WHERE room_id = ? AND agent_id = ? AND standby_generation = ?`
-        ).run(this.now().toISOString(), recorded.error, roomId, agentId, standbyGeneration);
         return {
           dispatched: true,
           outcome: result.outcome === "ambiguous" ? "ambiguous" : "delivered",
