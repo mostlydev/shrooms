@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 
 export interface ProcessSignaler {
   kill(pid: number, signal: NodeJS.Signals): void;
@@ -111,6 +112,52 @@ export function createSystemProcessInspector(
       return inspection;
     }
   };
+}
+
+let hostBootId: string | null | undefined;
+
+/** A well-formed boot id, or null: a damaged record is unknown, never another boot. */
+export function parseHostBootId(value: unknown): string | null {
+  const id = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id) ? id : null;
+}
+
+/**
+ * An id the operating system gives each boot, or null where it names none. No
+ * process outlives its boot, so a different id proves a recorded process is
+ * gone even when its pid was reused or cannot be read. Linux and macOS keep it
+ * through sleep and clock changes; Windows has no equivalent, so there the
+ * exact process check decides alone.
+ */
+export function readHostBootId(options: {
+  platform?: NodeJS.Platform;
+  readFile?: (file: string) => string;
+  execFile?: ProcessInspectorOptions["execFile"];
+} = {}): string | null {
+  const platform = options.platform ?? process.platform;
+  try {
+    const raw = platform === "linux"
+      ? (options.readFile ?? ((file) => fs.readFileSync(file, "utf8")))("/proc/sys/kernel/random/boot_id")
+      : platform === "darwin"
+        ? (options.execFile ?? defaultExecFile)("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"],
+          { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
+        : "";
+    return parseHostBootId(raw);
+  } catch {
+    return null;
+  }
+}
+
+/** This host's boot id, read once: it cannot change while this process runs. */
+export function currentHostBootId(): string | null {
+  return hostBootId ??= readHostBootId();
+}
+
+/** True only when both boots are known and differ. */
+export function isFromEarlierBoot(recorded: string | null | undefined, current: string | null | undefined): boolean {
+  const from = parseHostBootId(recorded);
+  const here = parseHostBootId(current);
+  return from !== null && here !== null && from !== here;
 }
 
 export function getCurrentProcessStartedAt(

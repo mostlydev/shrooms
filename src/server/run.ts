@@ -5,7 +5,7 @@ import { readBuildInfo } from "../build-info.js";
 import { TalkingStickService } from "../service.js";
 import { createSystemWakeTransport } from "../wake.js";
 import { createSystemNativeWakeTransport } from "../native-wake.js";
-import { createSystemProcessInspector, getCurrentProcessStartedAt } from "../process-utils.js";
+import { createSystemProcessInspector, currentHostBootId, getCurrentProcessStartedAt } from "../process-utils.js";
 import type { Harness, HarnessAdapter } from "./adapter.js";
 import { Server, SERVER_CONTROL_CAPABILITIES, acquireServerOwnerLock, readServerOwnerLock, type ProcessLivenessReader } from "./daemon.js";
 import { startIntakeServer } from "./intake.js";
@@ -107,10 +107,12 @@ export async function runServer(options: RunServerOptions): Promise<void> {
   // Ownership names this exact process; without its start time it can't be proven later.
   const selfStartedAt = getCurrentProcessStartedAt();
   if (!selfStartedAt?.trim()) throw new Error("The server can't read its own process start time, so it won't take ownership.");
+  const hostBootId = currentHostBootId();
   const ownerSelf = { pid: process.pid, process_started_at: selfStartedAt };
+  const boot = hostBootId ? { boot_id: hostBootId } : {};
   // Explicit socket_path: null distinguishes a starting 0.45+ daemon from a legacy 0.44.1 lock.
   const capabilities = [...SERVER_CONTROL_CAPABILITIES];
-  const lock = acquireServerOwnerLock(paths.lock, { ...ownerSelf, socket_path: null, capabilities }, liveness);
+  const lock = acquireServerOwnerLock(paths.lock, { ...ownerSelf, ...boot, socket_path: null, capabilities }, liveness);
   // Everything opened after the lock registers its cleanup, so any failure,
   // at startup or later, closes it all and releases ownership, newest first.
   const cleanups: Array<() => unknown> = [() => lock.release()];
@@ -158,7 +160,7 @@ export async function runServer(options: RunServerOptions): Promise<void> {
       timer = setTimeout(() => { void runTick(); }, 0);
     };
     const env = options.env ?? process.env;
-    const server = new Server({ store, adapters: options.adapters, processLiveness: liveness, requestTick,
+    const server = new Server({ store, adapters: options.adapters, processLiveness: liveness, hostBootId, requestTick,
       toolNoticeMs: noticeThreshold(env.TT_SERVER_LONG_TOOL_MS, DEFAULT_TOOL_NOTICE_MS),
       queueNoticeMs: noticeThreshold(env.TT_SERVER_QUEUED_INPUT_MS, DEFAULT_QUEUE_NOTICE_MS),
       bridge: createRoomBridge(service, { dataDir: options.dataDir }), socketPath: resolvedSocket.socketPath,
@@ -172,7 +174,7 @@ export async function runServer(options: RunServerOptions): Promise<void> {
     cleanups.push(() => server.shutdown());
     const intake = await startIntakeServer(resolvedSocket.socketPath, (message) => server.acceptIntake(message));
     cleanups.push(() => intake.close());
-    lock.update({ ...ownerSelf, socket_path: intake.socketPath, capabilities });
+    lock.update({ ...ownerSelf, ...boot, socket_path: intake.socketPath, capabilities });
     recordLastSocketPath(root, intake.socketPath);
     if (paths.legacySocket !== intake.socketPath) removeStaleSocket(paths.legacySocket);
     server.reconcileStartup();
