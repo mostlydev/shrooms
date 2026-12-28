@@ -1,6 +1,6 @@
 // Run with node --import tsx scripts/portal-load.mjs. Requires Playwright and Chrome.
 import { now, loopDelay } from "./portal-load-clock.mjs";
-import { fork } from "node:child_process";
+import { fork, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -9,9 +9,23 @@ import { pathToFileURL } from "node:url";
 const { chromium } = createRequire(import.meta.url)("playwright");
 const seconds = Number(process.argv.find(arg => arg.startsWith("--seconds="))?.split("=")[1] ?? 0);
 if (!Number.isInteger(seconds) || seconds < 0 || seconds > 600) throw Error("Expected 0–600 seconds");
-const paired = seconds > 0 || process.argv.includes("--paired");
+const slow = process.argv.slice(3).filter(arg => arg === "--slow" || arg.startsWith("--slow="));
+if (slow.length > 1 || (slow.length && !/^--slow=([1-9]|[1-9][0-9]|100)$/.test(slow[0])))
+  throw Error("Expected --slow=N with an integer from 1 to 100");
+const cpuRate = slow.length ? Number(slow[0].slice(7)) : 1;
+const paired = seconds > 0 || slow.length > 0 || process.argv.includes("--paired");
+
+// Only probe outside the workload. Never request a display wake.
+function displayState() {
+  if (process.platform !== "darwin") return "unknown";
+  const probe = spawnSync("/usr/bin/osascript", ["-l", "JavaScript", "-e",
+    'ObjC.import("CoreGraphics"); var id=$.CGMainDisplayID(); id ? ($.CGDisplayIsAsleep(id) ? "asleep" : "awake") : "unknown"'],
+    { encoding: "utf8", timeout: 2000 });
+  const value = probe.stdout?.trim();
+  return probe.status === 0 && ["awake", "asleep"].includes(value) ? value : "unknown";
+}
 function sample(kind, fields) {
-  if (paired) console.log(JSON.stringify({ kind, theme, at: Date.now(), load: os.loadavg()[0], ...fields }));
+  if (paired || kind === "browser" || kind === "display") console.log(JSON.stringify({ kind, theme, cpuRate, at: Date.now(), load: os.loadavg()[0], ...fields }));
 }
 const theme = process.argv[2] || "orrery";
 if (!["orrery", "lens"].includes(theme)) throw Error("Expected orrery or lens");
@@ -162,9 +176,28 @@ try {
     headless: true,
   });
   const page = await browser.newPage({ viewport: { width: 1550, height: 970 } });
-  sample("browser", { version: browser.version() });
+  sample("browser", { version: browser.version(), executable: chrome ? path.basename(chrome) : "chrome",
+    display: displayState() });
   const control = paired ? await browser.newPage() : null;
   if (control) {
+    if (slow.length) {
+      for (const target of [page, control]) {
+        const session = await target.context().newCDPSession(target);
+        await session.send("Emulation.setCPUThrottlingRate", { rate: cpuRate });
+      }
+    }
+    const frames = await control.evaluate(() => new Promise(resolve => {
+      const times = [];
+      const deadline = setTimeout(() => resolve(null), 5000);
+      function frame(t) {
+        times.push(t);
+        if (times.length < 22) return requestAnimationFrame(frame);
+        clearTimeout(deadline);
+        resolve(times.slice(2).map((time, i) => time - times[i + 1]).sort((a, b) => a - b));
+      }
+      requestAnimationFrame(frame);
+    }));
+    sample("blankFrames", { count: frames?.length ?? 0, p50: frames?.[9] ?? null, max: frames?.at(-1) ?? null });
     await control.setContent(`<button onclick="document.querySelector('output').textContent='Ready'">Change</button>
       <select id="pick" oninput="document.querySelector('output').textContent='Ready'"><option>One</option><option>Two</option></select><output></output>`);
   }
@@ -550,6 +583,7 @@ try {
     });
   }
   await listener?.close();
+  if (browser) sample("display", { phase: "end", display: displayState() });
   await browser?.close();
   if (portal?.connected) {
     await new Promise(resolve => {
