@@ -45,7 +45,7 @@ import {
   shouldAutoSyncInstalledSkills,
   shouldUseJson,
   withCoordinationPrompt
-} from "../src/cli.js";
+} from "../src/cli-main.js";
 import {
   deriveHumanCliIdentity,
   getCurrentProcessStartedAt,

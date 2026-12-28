@@ -1,9 +1,6 @@
-import { resolveDatabasePath } from "../db.js";
-import { findHarnessRootInAncestry } from "../identity.js";
 import { consumeHookInterrupt, hasHookInterrupt, pruneExpiredHookInterrupts, takeMessageFlag, type HookInterruptHarness } from "../interrupt-flags.js";
-import { createSystemProcessInspector, type ProcessInspector } from "../process-utils.js";
-import { TalkingStickService } from "../service.js";
-import { openSqlite, type SqliteDatabase } from "../sqlite.js";
+import type { ProcessInspector } from "../process-utils.js";
+import type { TalkingStickService } from "../service.js";
 
 export interface InterruptHookOptions {
   stdin?: string;
@@ -55,6 +52,8 @@ export async function runInterruptHookCommand(harness: string | undefined, optio
     if (!pending) {
       // A message belongs to the worker's own conversation, not to a subagent.
       if (event !== "PostToolUse" || subagent || !takeMessageFlag(target, sessionId, options.dataDir)) return;
+      // Only a waiting message needs the room store. Everything above must stay cheap to load.
+      const { waitingMessages } = await import("./waiting-messages.js");
       const text = waitingMessages(sessionId, typeof input.cwd === "string" ? input.cwd : process.cwd(), options);
       if (text) write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: text } }) + "\n");
       return;
@@ -72,23 +71,5 @@ export async function runInterruptHookCommand(harness: string | undefined, optio
     }) + "\n");
   } catch {
     // An interrupt hook must never break a tool call.
-  }
-}
-
-function waitingMessages(sessionId: string, cwd: string, options: InterruptHookOptions): string | null {
-  let db: SqliteDatabase | undefined;
-  try {
-    const inspector = options.inspector ?? createSystemProcessInspector();
-    const parent = options.parentPid ?? process.ppid;
-    const root = findHarnessRootInAncestry("claude", parent, inspector.inspect(parent), inspector, 20, true);
-    if (!root?.startTime) return null;
-    if (!options.service) {
-      db = openSqlite(resolveDatabasePath(), { fileMustExist: true, timeout: 1_000 });
-      db.pragma("foreign_keys = ON");
-    }
-    return (options.service ?? new TalkingStickService({ db })).prepareHarnessHookDelivery({ harness: "claude", context_path: cwd,
-      mid_turn: true, harness_session_id: `harness:${sessionId}`, pid: root.pid, processStartedAt: root.startTime });
-  } finally {
-    try { db?.close(); } catch { /* the message is still queued */ }
   }
 }

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
-import { runCli } from "../src/cli.js";
+import { runCli } from "../src/cli-main.js";
 import { buildPortalSnapshot } from "../src/portal-model.js";
 import { PortalActions } from "../src/portal/actions.js";
 import { CodexAdapter } from "../src/server/adapters/codex.js";

@@ -224,17 +224,17 @@ test.skipIf(process.platform === "win32")("the real command still runs when the 
   }
   fs.symlinkSync(fs.realpathSync("node_modules"), path.join(root, "node_modules"), "dir");
   fs.symlinkSync(path.join(".builds", "a", "dist"), path.join(root, "dist"), "dir");
-  // Node has loaded build a by the time the command looks up its own path; the switch lands right there.
+  // Node has already resolved the entry file in build a. The switch lands before the entry loads the rest of itself.
   const swap = path.join(root, "swap.cjs");
-  fs.writeFileSync(swap, `const fs = require("node:fs"); const real = fs.realpathSync; let done = false;
-    fs.realpathSync = Object.assign((file, ...rest) => {
-      if (!done && file === process.argv[1] && new Error().stack.includes("isDirectExecution")) {
+  fs.writeFileSync(swap, `const fs = require("node:fs"); let done = false;
+    require("node:module").registerHooks({ load(url, context, next) {
+      if (!done && url.endsWith("/dist/cli.js")) {
         done = true;
         fs.symlinkSync(".builds/b/dist", ${JSON.stringify(path.join(root, "next"))}, "dir");
         fs.renameSync(${JSON.stringify(path.join(root, "next"))}, ${JSON.stringify(path.join(root, "dist"))});
       }
-      return real(file, ...rest);
-    }, real);`);
+      return next(url, context);
+    } });`);
   const result = spawnSync(process.execPath, ["--require", swap, path.join(root, "dist", "cli.js"), "--version"], { encoding: "utf8",
     env: { ...process.env, HOME: root, TALKING_STICK_DATA_DIR: path.join(root, "data") } });
   expect(fs.readlinkSync(path.join(root, "dist"))).toBe(".builds/b/dist");

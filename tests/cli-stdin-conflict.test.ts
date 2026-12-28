@@ -30,7 +30,7 @@ vi.mock("../src/cli/startup-update.js", async (importOriginal) => {
   } };
 });
 
-import { runCli, runCliMain } from "../src/cli.js";
+import { runCli, runCliMain } from "../src/cli-main.js";
 import { resolveHandoff } from "../src/cli/handoff.js";
 import { parseCommand } from "../src/cli/parser.js";
 import { TalkingStickService } from "../src/service.js";

@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
 import { afterEach, expect, test, vi } from "vitest";
-import { runCli } from "../src/cli.js";
+import { runCli } from "../src/cli-main.js";
 import { openDatabase, resolveDatabasePath } from "../src/db.js";
 import { MAX_MESSAGE_BODY_BYTES, MESSAGE_BODY_BYTE_WARNING } from "../src/message-limits.js";
 import { createPortalServer, type PortalServerHandle } from "../src/portal/server.js";

@@ -12,7 +12,7 @@ import { createRoomBridge } from "../src/server/room-bridge.js";
 import { createSystemProcessInspector } from "../src/process-utils.js";
 import { TalkingStickCommands, TalkingStickService, createSystemNativeWakeTransport } from "../src/index.js";
 import type { ProcessMetadata } from "../src/types.js";
-import { runCli } from "../src/cli.js";
+import { runCli } from "../src/cli-main.js";
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
