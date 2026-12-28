@@ -132,6 +132,7 @@ const server = http.createServer((request, response) => {
       if (url.pathname === "/api/model/default") return json(response, 200, { location, data: configuredDefaultModel(models) });
       if (url.pathname === "/api/model") return json(response, 200, { location, data: models });
       if (url.pathname === "/api/plugin") {
+        if (process.env.FAKE_OPENCODE_HANG_GATE_AFTER && fs.existsSync(process.env.FAKE_OPENCODE_HANG_GATE_AFTER)) return;
         const policy = JSON.parse(fs.readFileSync(process.env.OPENCODE_CONFIG, "utf8"));
         const laterRead = guardReads++ > 0;
         const guardDrops = Boolean(

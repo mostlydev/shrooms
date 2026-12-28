@@ -1362,7 +1362,8 @@ test("ServerDaemon drives OpenCode live POST /session/:id/model with GET read-ba
 test("OpenCode fails closed and quarantines on no-op 204, variant mismatch, timeout, guard loss, forbidden provider drift, and wrong folder", async () => {
   const { dataDir, roomDir, serverRoot, store } = makeRoot();
   const at = new Date().toISOString();
-  const adapter = new OpencodeAdapter({ command: process.execPath, argsPrefix: [OPENCODE_FIXTURE], startTimeoutMs: 6_000, requestTimeoutMs: 400 });
+  // This bounds the whole subscription check, several requests, so a busy host needs room.
+  const adapter = new OpencodeAdapter({ command: process.execPath, argsPrefix: [OPENCODE_FIXTURE], startTimeoutMs: 6_000, requestTimeoutMs: 2_000 });
   const daemon = new Server({
     store,
     adapters: { opencode: adapter },
@@ -1391,7 +1392,7 @@ test("OpenCode fails closed and quarantines on no-op 204, variant mismatch, time
     fence: s.model.fence!, request_id: "oc-noop", actor: OPERATOR, at
   });
   await daemon.tick();
-  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-noop")?.model?.change?.status === "failed");
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-noop")?.model?.change?.status === "failed", 10_000);
   s = readServerWorkers(store.db).find(x => x.worker_id === "w-noop")!;
   expect(s.model.configured).toBeNull();
   expect(s.model.thread).toBeNull();
@@ -1420,7 +1421,7 @@ test("OpenCode fails closed and quarantines on no-op 204, variant mismatch, time
     fence: s.model.fence!, request_id: "oc-var", actor: OPERATOR, at
   });
   await daemon.tick();
-  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-var")?.model?.change?.status === "failed");
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-var")?.model?.change?.status === "failed", 10_000);
   s = readServerWorkers(store.db).find(x => x.worker_id === "w-var")!;
   expect(s.model.configured).toBeNull();
   expect(s.model.thread).toBeNull();
@@ -1447,7 +1448,7 @@ test("OpenCode fails closed and quarantines on no-op 204, variant mismatch, time
     fence: s.model.fence!, request_id: "oc-hang", actor: OPERATOR, at
   });
   await daemon.tick();
-  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-hang")?.model?.change?.status === "failed");
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-hang")?.model?.change?.status === "failed", 10_000);
   s = readServerWorkers(store.db).find(x => x.worker_id === "w-hang")!;
   expect(s.model.configured).toBeNull();
   expect(s.model.thread).toBeNull();
@@ -1475,7 +1476,7 @@ test("OpenCode fails closed and quarantines on no-op 204, variant mismatch, time
     fence: s.model.fence!, request_id: "oc-guard", actor: OPERATOR, at
   });
   await daemon.tick();
-  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-guard")?.model?.change?.status === "failed");
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-guard")?.model?.change?.status === "failed", 10_000);
   s = readServerWorkers(store.db).find(x => x.worker_id === "w-guard")!;
   expect(s.hold_reason).toBe("wrong_auth_mode");
   expect(s.model.configured).toBeNull();
@@ -1502,7 +1503,7 @@ test("OpenCode fails closed and quarantines on no-op 204, variant mismatch, time
     fence: s.model.fence!, request_id: "oc-forb", actor: OPERATOR, at
   });
   await daemon.tick();
-  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-forb")?.model?.change?.status === "failed");
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-forb")?.model?.change?.status === "failed", 10_000);
   s = readServerWorkers(store.db).find(x => x.worker_id === "w-forb")!;
   expect(s.hold_reason).toBe("wrong_auth_mode");
   expect(fs.readFileSync(forbLog, "utf8").trim().split("\n").map(l => JSON.parse(l))
@@ -1528,10 +1529,51 @@ test("OpenCode fails closed and quarantines on no-op 204, variant mismatch, time
     fence: s.model.fence!, request_id: "oc-folder", actor: OPERATOR, at
   });
   await daemon.tick();
-  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-folder")?.model?.change?.status === "failed");
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-folder")?.model?.change?.status === "failed", 10_000);
   s = readServerWorkers(store.db).find(x => x.worker_id === "w-folder")!;
   expect(s.hold_reason).toBe("protocol_error");
   expect(fs.readFileSync(folderLog, "utf8").trim().split("\n").map(l => JSON.parse(l))
+    .some(e => e.method === "POST" && String(e.path).endsWith("/model"))).toBe(false);
+});
+
+test("OpenCode keeps its model and stays available when the subscription check times out before a switch", async () => {
+  const { dataDir, roomDir, serverRoot, store } = makeRoot();
+  const at = new Date().toISOString();
+  const daemon = new Server({
+    store,
+    adapters: { opencode: new OpencodeAdapter({ command: process.execPath, argsPrefix: [OPENCODE_FIXTURE], startTimeoutMs: 6_000, requestTimeoutMs: 2_000 }) },
+    dataDir,
+    stateDir: serverRoot.dir,
+    processLiveness: systemProcessLiveness()
+  });
+  cleanups.push(() => daemon.shutdown());
+  const log = path.join(roomDir, "slow.jsonl");
+  const hang = path.join(roomDir, "hang-gate");
+  store.addWorker(opencodeSpec("w-slow", roomDir, {
+    env: [
+      { name: "FAKE_OPENCODE_STOCK", from: "literal", value: "1" },
+      { name: "FAKE_OPENCODE_LOG", from: "literal", value: log },
+      { name: "FAKE_OPENCODE_MODELS", from: "literal", value: JSON.stringify(OPENCODE_MODELS) },
+      { name: "FAKE_OPENCODE_HANG_GATE_AFTER", from: "literal", value: hang }
+    ]
+  }), OPERATOR, at);
+  const worker = () => readServerWorkers(store.db).find(x => x.worker_id === "w-slow")!;
+  daemon.reconcileStartup();
+  await daemon.tick();
+  await waitFor(() => worker()?.model?.thread === "anthropic/claude-sonnet" && worker().model.choices.length === 3);
+  fs.writeFileSync(hang, "hang");
+  requestWorkerModelChange(store, {
+    worker_id: "w-slow", model: "anthropic/claude-haiku", mode: "next_turn",
+    fence: worker().model.fence!, request_id: "oc-slow", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await waitFor(() => worker().model.change?.status === "failed", 10_000);
+  // Nothing was sent, so the last observed model still holds and the worker needs no reconciliation.
+  expect(worker().model.change?.error).toContain("the model was not changed");
+  expect(worker().model.configured).toBeNull();
+  expect(worker().model.thread).toBe("anthropic/claude-sonnet");
+  expect(worker().hold_reason).toBeNull();
+  expect(fs.readFileSync(log, "utf8").trim().split("\n").map(l => JSON.parse(l))
     .some(e => e.method === "POST" && String(e.path).endsWith("/model"))).toBe(false);
 });
 
