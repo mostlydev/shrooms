@@ -1,8 +1,11 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, expect, test } from "vitest";
 import { createAsyncProcessSnapshotInspector } from "../src/process-utils.js";
+import { TransientStartError } from "../src/server/adapter.js";
+import { ClaudeAdapter } from "../src/server/adapters/claude.js";
 import { Server } from "../src/server/daemon.js";
 import { sendIntakePoke } from "../src/server/intake.js";
 import { prepareServerRoot } from "../src/server/root.js";
@@ -345,6 +348,191 @@ test("a wedged maintenance sweep times out cleanly without stalling subsequent t
     expect(logs.some(line => line.includes("keeper delivery sweep failed") && line.includes("timed out"))).toBe(true);
   } finally {
     releaseKeeperSweep?.();
+    abort.abort();
+    await serverPromise;
+  }
+});
+
+test.skipIf(process.platform === "win32")("built-in adapter handle.probe() uses injected async processInspector with zero sync ps during server.tick()", async () => {
+  const dir = makeTempDir("tt-g69-adapter-probe-");
+  const project = path.join(dir, "project");
+  fs.mkdirSync(project);
+  const store = new ServerStore(path.join(dir, "server.sqlite"));
+  cleanup.push(() => store.close());
+
+  const inspectedPids: number[] = [];
+  let spawnedPid = 0;
+  let spawnedStartTime = "";
+  const snapshotInspector = {
+    inspect(pid: number) {
+      inspectedPids.push(pid);
+      if (pid === spawnedPid) {
+        return { pid, ppid: process.pid, startTime: spawnedStartTime, command: "node claude-stream" };
+      }
+      return null;
+    }
+  };
+
+  const claudeAdapter = new ClaudeAdapter({
+    command: process.execPath,
+    argsPrefix: [fileURLToPath(new URL("./fixtures/claude-stream.cjs", import.meta.url))],
+    requestTimeoutMs: 500,
+    startTimeoutMs: 3_000,
+    readAuthStatus: async () => ({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty" }),
+    processInspector: snapshotInspector
+  });
+
+  let clock = Date.parse("2026-12-28T21:10:00.000Z");
+  const server = new Server({
+    store,
+    adapters: { claude: claudeAdapter },
+    processLiveness: processLivenessFromInspector(snapshotInspector),
+    now: () => new Date(clock)
+  });
+  store.addWorker({
+    worker_id: "w-claude-async",
+    harness: "claude",
+    cwd: project,
+    permissions: { harness: "claude", mode: "default" },
+    env: [{ name: "FIXTURE_MODE", from: "literal", value: "normal" }]
+  }, "human:op", new Date(clock).toISOString());
+  server.reconcileStartup();
+
+  // Tick 1: starts the real child fixture (spawn reads startTime once at spawn).
+  await server.tick();
+  const gen1 = store.latestGeneration("w-claude-async");
+  expect(gen1?.state).toBe("idle");
+  expect(gen1?.pid).toBeTruthy();
+  expect(gen1?.process_started_at).toBeTruthy();
+  spawnedPid = gen1!.pid!;
+  spawnedStartTime = gen1!.process_started_at!;
+
+  // Tick 2 with PATH stripped so any synchronous `execFileSync("ps", ...)` would fail immediately.
+  const prevPath = process.env.PATH;
+  process.env.PATH = "";
+  try {
+    clock += 5_000;
+    inspectedPids.length = 0;
+    await server.tick();
+    expect(inspectedPids).toContain(spawnedPid);
+    expect(store.latestGeneration("w-claude-async")?.state).toBe("idle");
+  } finally {
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    await server.shutdown();
+  }
+});
+
+test("failed-start child uses fresh childProcessLiveness so a live child holds as prior_generation_alive even when absent from pre-tick snapshot", async () => {
+  const dir = makeTempDir("tt-g69-child-live-");
+  const project = path.join(dir, "project");
+  fs.mkdirSync(project);
+  const store = new ServerStore(path.join(dir, "server.sqlite"));
+  cleanup.push(() => store.close());
+
+  const adapter = new FakeAdapter();
+  adapter.start = async (_spec, _gen, onSpawn) => {
+    onSpawn({ pid: 77777, processStartedAt: "Mon Dec 28 21:20:00 2026", pgid: 77777 });
+    throw new TransientStartError("start_timeout", "handshake timed out while child survived");
+  };
+
+  let freshCalls = 0;
+  const server = new Server({
+    store,
+    adapters: { claude: adapter },
+    // Pre-tick snapshot does not contain the newly-spawned PID -> unknown.
+    processLiveness: () => "unknown",
+    // Fresh check confirms the newly-spawned child is actually alive.
+    childProcessLiveness: (pid, startedAt) => {
+      freshCalls++;
+      return pid === 77777 && startedAt === "Mon Dec 28 21:20:00 2026" ? "alive" : "gone";
+    }
+  });
+  store.addWorker({
+    worker_id: "w-surviving-child",
+    harness: "claude",
+    cwd: project,
+    permissions: { harness: "claude", mode: "default" },
+    env: []
+  }, "human:op", "2026-12-28T21:20:00.000Z");
+  server.reconcileStartup();
+
+  await server.tick();
+  expect(freshCalls).toBe(1);
+  expect(store.worker("w-surviving-child")?.hold_reason).toBe("prior_generation_alive");
+  await server.shutdown();
+});
+
+test("runServer retries startup asyncInspector.refresh() once if the first refresh fails before reconcileStartup", async () => {
+  const dir = makeTempDir("tt-g69-startup-retry-");
+  const dataDir = path.join(dir, "data");
+  const serverDir = path.join(dir, "server");
+  const project = path.join(dir, "project");
+  fs.mkdirSync(project);
+
+  // Seed a recorded prior generation for a live PID (our own PID with a mismatched startTime -> proven gone only if refresh succeeds).
+  const root = prepareServerRoot(dataDir, { ...process.env, TT_SERVER_STATE_DIR: serverDir });
+  const paths = serverPaths(root.dir);
+  const seedStore = new ServerStore(paths.database);
+  seedStore.addWorker({
+    worker_id: "w-prior",
+    harness: "claude",
+    cwd: project,
+    permissions: { harness: "claude", mode: "default" },
+    env: []
+  }, "human:op", "2026-12-28T20:00:00.000Z");
+  seedStore.recordGeneration({
+    worker_id: "w-prior",
+    generation: 1,
+    pid: process.pid,
+    process_started_at: "Mon Dec 28 10:00:00 2026",
+    pgid: process.pid,
+    session_id: null,
+    state: "idle",
+    started_at: "2026-12-28T20:00:00.000Z",
+    host_boot_id: null
+  });
+  seedStore.close();
+
+  let refreshAttempts = 0;
+  const asyncInspector = createAsyncProcessSnapshotInspector({
+    platform: "darwin",
+    processExists: pid => pid === process.pid,
+    execFileAsync: async () => {
+      refreshAttempts++;
+      if (refreshAttempts === 1) throw new Error("transient boot ps timeout");
+      return `${process.pid} 1 Mon Dec 28 21:00:00 2026 node daemon\n`;
+    }
+  });
+
+  const abort = new AbortController();
+  const logs: string[] = [];
+  const serverPromise = runServer({
+    dataDir,
+    adapters: { claude: new FakeAdapter() },
+    signal: abort.signal,
+    tickIntervalMs: 60_000,
+    asyncProcessInspector: asyncInspector,
+    env: { ...process.env, TT_SERVER_STATE_DIR: serverDir },
+    tmpRoot: path.join(dir, "tmp"),
+    log: line => logs.push(line)
+  });
+
+  try {
+    const deadline = Date.now() + 5_000;
+    while (!logs.some(l => l.includes("server running")) && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    expect(refreshAttempts).toBeGreaterThanOrEqual(2);
+    expect(logs.some(l => l.includes("initial process snapshot failed; retrying once"))).toBe(true);
+    // Because the retry succeeded before reconcileStartup, generation 1 (mismatched startTime) was proven gone instead of held as prior_generation_unknown!
+    const checkStore = new ServerStore(paths.database);
+    try {
+      expect(checkStore.worker("w-prior")?.hold_reason).toBeNull();
+    } finally {
+      checkStore.close();
+    }
+  } finally {
     abort.abort();
     await serverPromise;
   }

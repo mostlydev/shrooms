@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { createSystemProcessInspector } from "../../process-utils.js";
+import { createSystemProcessInspector, type ProcessInspector } from "../../process-utils.js";
 import { AuthModeError, StartProtocolError, type InputOutcome, type InterruptOutcome, type SpawnedProcess, type WorkerEvent, type WorkerHandle, type WorkerModelCatalog } from "../adapter.js";
 import { approvalDetail, approvalSummary } from "../approval-detail.js";
 import { spawnManagedProcess, type ManagedProcess } from "./process.js";
@@ -65,6 +65,7 @@ export interface OpencodeStartOptions {
   requestTimeoutMs?: number;
   /** How long an admitted prompt may wait for its delivery or another outcome; a running turn has no cap. */
   ackTimeoutMs?: number;
+  processInspector?: ProcessInspector;
 }
 
 interface Turn {
@@ -155,7 +156,8 @@ export class OpencodeWorkerHandle implements WorkerHandle {
   constructor(generation: number, readonly password: string, private readonly requestTimeoutMs = 10_000,
     private readonly ackTimeoutMs = 30_000,
     private readonly beforePrompt?: OpencodeStartOptions["beforePrompt"],
-    private readonly verifyModelSwitch?: OpencodeStartOptions["verifyModelSwitch"]) {
+    private readonly verifyModelSwitch?: OpencodeStartOptions["verifyModelSwitch"],
+    private readonly processInspector?: ProcessInspector) {
     this.generation = generation;
     this.authorization = "Basic " + Buffer.from(`opencode:${password}`).toString("base64");
   }
@@ -858,7 +860,7 @@ export class OpencodeWorkerHandle implements WorkerHandle {
   async probe(): Promise<"alive" | "gone" | "unknown"> {
     if (!this.child?.alive()) return "gone";
     if (!this.session || this.terminal) return "unknown";
-    const inspection = createSystemProcessInspector().inspect(this.pid);
+    const inspection = (this.processInspector ?? createSystemProcessInspector()).inspect(this.pid);
     if (!inspection?.startTime) return inspection === null ? "gone" : "unknown";
     if (inspection.startTime.trim() !== this.processStartedAt) return "gone";
     try {
@@ -885,7 +887,7 @@ export class OpencodeWorkerHandle implements WorkerHandle {
 export async function startOpencodeWorker(options: OpencodeStartOptions): Promise<OpencodeWorkerHandle> {
   const password = randomBytes(24).toString("hex");
   const handle = new OpencodeWorkerHandle(options.generation, password, options.requestTimeoutMs,
-    options.ackTimeoutMs, options.beforePrompt, options.verifyModelSwitch);
+    options.ackTimeoutMs, options.beforePrompt, options.verifyModelSwitch, options.processInspector);
   const timeout = options.startTimeoutMs ?? 15_000;
   const announced = handle.waitForUrl(timeout);
   announced.catch(() => {});

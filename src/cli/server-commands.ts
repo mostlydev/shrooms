@@ -16,7 +16,6 @@ import type { EnvReference, Harness, InterruptOutcome, WorkerPermissions, Worker
 import { sendIntakePoke } from "../server/intake.js";
 import { parseOpenCodeModelRef } from "../server/adapters/opencode-gate.js";
 import { preflightWorkerExecutable } from "../server/executable.js";
-import { builtinAdapters } from "../server/adapters/index.js";
 import {
   defaultSleepSync,
   PREVIOUS_LAUNCHD_LABEL,
@@ -1006,7 +1005,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
     return;
   }
   if (action === "run") {
-    await runServer({ dataDir, adapters: builtinAdapters(), log: createFileLog(paths.log) });
+    await runServer({ dataDir, log: createFileLog(paths.log) });
     return;
   }
   if (action === "install") {

@@ -111,6 +111,8 @@ export interface ServerOptions {
   store: ServerStore;
   adapters: Partial<Record<Harness, HarnessAdapter>>;
   processLiveness: ProcessLivenessReader;
+  /** Fresh liveness check for newly-spawned failed-start children (never judged against an older pre-tick snapshot). */
+  childProcessLiveness?: ProcessLivenessReader;
   /** This host's boot, where it names one: nothing recorded in another boot still runs. */
   hostBootId?: string | null;
   now?: () => Date;
@@ -215,6 +217,7 @@ export class Server {
   private readonly store: ServerStore;
   private readonly adapters: Partial<Record<Harness, HarnessAdapter>>;
   private readonly processLiveness: ProcessLivenessReader;
+  private readonly childProcessLiveness: ProcessLivenessReader;
   private readonly hostBootId: string | null;
   private readonly guardInspector: ProcessInspector | undefined;
   private readonly guardSignalInspector: ProcessInspector | undefined;
@@ -354,6 +357,7 @@ export class Server {
     this.store = options.store;
     this.adapters = options.adapters;
     this.processLiveness = options.processLiveness;
+    this.childProcessLiveness = options.childProcessLiveness ?? options.processLiveness;
     this.hostBootId = options.hostBootId ?? null;
     this.guardInspector = options.guardInspector;
     this.guardSignalInspector = options.guardSignalInspector ?? options.guardInspector;
@@ -2495,7 +2499,7 @@ export class Server {
       }
     } catch (error) {
       const deadChild = spawned as SpawnedProcess | null;
-      const childLiveness = deadChild !== null ? this.processLiveness(deadChild.pid, deadChild.processStartedAt) : "gone";
+      const childLiveness = deadChild !== null ? this.childProcessLiveness(deadChild.pid, deadChild.processStartedAt) : "gone";
       const keepChildFence = childLiveness !== "gone";
       const pidUnrecorded = keepChildFence && deadChild !== null
         ? this.preserveUnrecordedChild(worker.worker_id, generation, deadChild)

@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { createProcessEvidence } from "../../server-process-evidence.js";
-import { createSystemProcessInspector } from "../../process-utils.js";
+import { createSystemProcessInspector, type ProcessInspector } from "../../process-utils.js";
 import { approvalDetail, approvalSummary } from "../approval-detail.js";
 import { CatalogFailure, AuthModeError, StartProtocolError, TransientStartError, WorkerExecutableError, type ApprovalRefusal, type Capabilities, type HarnessAdapter, InputMode, InputOutcome, type InterruptOutcome, SpawnedProcess, WorkerEvent, WorkerHandle, type WorkerModelCatalog, type WorkerModelOption, WorkerSpec } from "../adapter.js";
 import { spawnManagedProcess, UnsentInputError, workerEnvironment, type ManagedProcess } from "./process.js";
@@ -103,6 +103,8 @@ export interface CodexAdapterOptions {
   startTimeoutMs?: number;
   /** The CODEX_HOME to run in; the user's own (CODEX_HOME, else ~/.codex) by default. */
   home?: string;
+  /** Shared process inspector (e.g. daemon's async tick snapshot) for non-blocking liveness probes. */
+  processInspector?: ProcessInspector;
 }
 
 const NATIVE_EXECUTABLE_MAGIC = new Set(["7f454c46", "cffaedfe", "cefaedfe", "feedfacf", "feedface", "cafebabe"]);
@@ -843,7 +845,7 @@ class CodexHandle implements WorkerHandle {
   }
   async probe(): Promise<"alive" | "gone" | "unknown"> {
     if (!this.child?.alive()) return "gone";
-    const inspection = createSystemProcessInspector().inspect(this.pid);
+    const inspection = (this.options.processInspector ?? createSystemProcessInspector()).inspect(this.pid);
     if (!inspection) return inspection === null ? "gone" : "unknown";
     if (inspection.startTime?.trim() !== this.processStartedAt) return inspection.startTime ? "gone" : "unknown";
     if (!this.thread) return "unknown";

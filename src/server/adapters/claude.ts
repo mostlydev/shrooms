@@ -5,7 +5,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createProcessEvidence } from "../../server-process-evidence.js";
-import { createSystemProcessInspector } from "../../process-utils.js";
+import { createSystemProcessInspector, type ProcessInspector } from "../../process-utils.js";
 import { approvalDetail, approvalSummary } from "../approval-detail.js";
 import { AuthModeError, StartProtocolError, TransientStartError, WorkerExecutableError, type Capabilities, type HarnessAdapter, type InputMode, type InputOutcome, type InterruptOutcome, RemoteControlRefused, type RemoteControlEntry, type SpawnedProcess,
   type TurnActivity, type WorkerEvent, type WorkerHandle, type WorkerModelCatalog, type WorkerModelOption, type WorkerSpec } from "../adapter.js";
@@ -81,6 +81,8 @@ export interface ClaudeAdapterOptions {
   authTimeoutMs?: number;
   /** Reads `claude auth status --json`; runs the executable by default. */
   readAuthStatus?: ClaudeAuthReader;
+  /** Shared process inspector (e.g. daemon's async tick snapshot) for non-blocking liveness probes. */
+  processInspector?: ProcessInspector;
 }
 
 /** Runs a non-model status command and parses its JSON, or rejects. */
@@ -703,7 +705,7 @@ class ClaudeHandle implements WorkerHandle {
 
   async probe(): Promise<"alive" | "gone" | "unknown"> {
     if (!this.child?.alive()) return "gone";
-    const inspection = createSystemProcessInspector().inspect(this.pid);
+    const inspection = (this.options.processInspector ?? createSystemProcessInspector()).inspect(this.pid);
     if (!inspection) return inspection === null ? "gone" : "unknown";
     if (inspection.startTime?.trim() !== this.processStartedAt) return inspection.startTime ? "gone" : "unknown";
     // Claude's stream has no cheap ping, so liveness is the exact process.

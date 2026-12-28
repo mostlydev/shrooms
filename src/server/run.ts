@@ -7,6 +7,7 @@ import { createSystemWakeTransport } from "../wake.js";
 import { createSystemNativeWakeTransport } from "../native-wake.js";
 import { createAsyncProcessSnapshotInspector, createSystemProcessInspector, currentHostBootId, getCurrentProcessStartedAt, type AsyncProcessSnapshotInspector, type ProcessInspector } from "../process-utils.js";
 import type { Harness, HarnessAdapter } from "./adapter.js";
+import { builtinAdapters } from "./adapters/index.js";
 import { Server, SERVER_CONTROL_CAPABILITIES, acquireServerOwnerLock, readServerOwnerLock, type ProcessLivenessReader } from "./daemon.js";
 import { startIntakeServer } from "./intake.js";
 import { createRoomBridge } from "./room-bridge.js";
@@ -86,13 +87,14 @@ export function rotateLog(file: string, maxBytes = LOG_ROTATE_BYTES): void {
 
 export interface RunServerOptions {
   dataDir: string;
-  adapters: Partial<Record<Harness, HarnessAdapter>>;
+  adapters?: Partial<Record<Harness, HarnessAdapter>>;
   signal?: AbortSignal;
   tickIntervalMs?: number;
   tickWaitMs?: number;
   maintenanceTimeoutMs?: number;
   log?: (line: string) => void;
   processLiveness?: ProcessLivenessReader;
+  childProcessLiveness?: ProcessLivenessReader;
   asyncProcessInspector?: AsyncProcessSnapshotInspector;
   guardSignalInspector?: ProcessInspector;
   service?: TalkingStickService;
@@ -114,9 +116,19 @@ export async function runServer(options: RunServerOptions): Promise<void> {
   const log = options.log ?? ((line: string) => process.stderr.write(`${new Date().toISOString()} ${line}\n`));
   const asyncInspector = options.asyncProcessInspector ??
     (process.platform !== "win32" ? createAsyncProcessSnapshotInspector() : null);
-  if (asyncInspector) await asyncInspector.refresh();
+  if (asyncInspector) {
+    const refreshed = await asyncInspector.refresh();
+    if (!refreshed) {
+      log("initial process snapshot failed; retrying once before startup reconciliation");
+      await asyncInspector.refresh();
+    }
+  }
   const liveness = options.processLiveness ??
     (asyncInspector ? processLivenessFromInspector(asyncInspector) : systemProcessLiveness());
+  // Failed-start children are spawned after the tick's snapshot, so judge them live instead of against the snapshot.
+  const childLiveness = options.childProcessLiveness ??
+    (options.processLiveness ? liveness : processLivenessFromInspector(createSystemProcessInspector({ cacheTtlMs: 0 })));
+  const adapters = options.adapters ?? builtinAdapters({ processInspector: asyncInspector ?? undefined });
   // Ownership names this exact process; without its start time it can't be proven later.
   const selfStartedAt = getCurrentProcessStartedAt();
   if (!selfStartedAt?.trim()) throw new Error("The server can't read its own process start time, so it won't take ownership.");
@@ -142,8 +154,7 @@ export async function runServer(options: RunServerOptions): Promise<void> {
     const store = new ServerStore(paths.database);
     cleanups.push(() => store.close());
     const service = options.service ?? new TalkingStickService({ dataDir: options.dataDir,
-      wakeTransport: createSystemWakeTransport(), nativeWakeTransport: createSystemNativeWakeTransport(),
-      ...(asyncInspector ? { processInspector: asyncInspector } : {}) });
+      wakeTransport: createSystemWakeTransport(), nativeWakeTransport: createSystemNativeWakeTransport() });
     if (!options.service) cleanups.push(() => service.close());
     // An earlier version's control token is never left behind.
     fs.rmSync(path.join(root.dir, "control.token"), { force: true });
@@ -174,7 +185,7 @@ export async function runServer(options: RunServerOptions): Promise<void> {
       timer = setTimeout(() => { void runTick(); }, 0);
     };
     const env = options.env ?? process.env;
-    const server = new Server({ store, adapters: options.adapters, processLiveness: liveness, hostBootId, requestTick,
+    const server = new Server({ store, adapters, processLiveness: liveness, childProcessLiveness: childLiveness, hostBootId, requestTick,
       toolNoticeMs: noticeThreshold(env.TT_SERVER_LONG_TOOL_MS, DEFAULT_TOOL_NOTICE_MS),
       queueNoticeMs: noticeThreshold(env.TT_SERVER_QUEUED_INPUT_MS, DEFAULT_QUEUE_NOTICE_MS),
       bridge: createRoomBridge(service, { dataDir: options.dataDir }), socketPath: resolvedSocket.socketPath,

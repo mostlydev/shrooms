@@ -1,7 +1,7 @@
 import { acpModels, capabilitiesFor, catalogId, catalogLabel, matchAcpModel } from "./catalog.js";
 import type { ModelSetting } from "../adapter.js";
 import { ReadObserver } from "../../worker-view.js";
-import { createSystemProcessInspector } from "../../process-utils.js";
+import { createSystemProcessInspector, type ProcessInspector } from "../../process-utils.js";
 import { StartProtocolError, type InputOutcome, type InterruptOutcome, type TurnErrorInfo, type WorkerEvent, type WorkerHandle, type WorkerModelCatalog, type WorkerModelOption } from "../adapter.js";
 import { approvalDetail, approvalSummary } from "../approval-detail.js";
 import { AcpError, AcpRpc, acpObject, type AcpObject } from "./acp-rpc.js";
@@ -115,6 +115,7 @@ export class AcpWorkerHandle implements WorkerHandle {
     journalPermissions: boolean;
     requestTimeoutMs?: number;
     modelProtocol?: "grok" | "antigravity";
+    processInspector?: ProcessInspector;
   }) { this.generation = generation; }
   get pid(): number { return this.child!.pid; }
   get processStartedAt(): string { return this.child!.processStartedAt; }
@@ -684,7 +685,7 @@ export class AcpWorkerHandle implements WorkerHandle {
   async probe(): Promise<"alive" | "gone" | "unknown"> {
     if (!this.child?.alive()) return "gone";
     if (!this.session || this.terminal) return "unknown";
-    const inspection = createSystemProcessInspector().inspect(this.pid);
+    const inspection = (this.native.processInspector ?? createSystemProcessInspector()).inspect(this.pid);
     if (!inspection?.startTime) return inspection === null ? "gone" : "unknown";
     if (inspection.startTime.trim() !== this.processStartedAt) return "gone";
     try {
