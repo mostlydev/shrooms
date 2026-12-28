@@ -204,6 +204,21 @@ try {
     await page.evaluate(
       ({ selector, pattern }) => {
         const match = new RegExp(pattern, "i");
+        const visible = () =>
+          Array.from(document.querySelectorAll(selector)).some((node) => {
+            const r = node.getBoundingClientRect();
+            return (
+              node.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
+              r.width &&
+              r.height &&
+              r.top < innerHeight &&
+              r.bottom > 0 &&
+              r.left < innerWidth &&
+              r.right > 0 &&
+              match.test(node.innerText)
+            );
+          });
+        if (visible()) throw Error("Status already visible before input " + pattern);
         window.sample = null;
         // Trusted input carries a browser timestamp from before its handlers.
         // Synthetic select changes use a deadline in the renderer. Timing
@@ -214,19 +229,7 @@ try {
             window.removeEventListener(type, observe, true);
           const start = e.isTrusted ? e.timeStamp : (window.selectDue ?? e.timeStamp);
           function read() {
-            const seen = Array.from(document.querySelectorAll(selector)).some((node) => {
-              const r = node.getBoundingClientRect();
-              return (
-                node.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
-                r.width &&
-                r.height &&
-                r.top < innerHeight &&
-                r.bottom > 0 &&
-                r.left < innerWidth &&
-                r.right > 0 &&
-                match.test(node.innerText)
-              );
-            });
+            const seen = visible();
             // The next frame includes a paint opportunity for the frame we observed.
             if (seen)
               requestAnimationFrame(() => {
@@ -262,6 +265,7 @@ try {
   console.log(browser.version());
   if (theme === "lens") {
     const openLens = async () => {
+      await page.waitForFunction(() => window.lensConnection?.state.rooms.size === 20);
       if (!(await page.locator(".model-panel").isVisible())) {
         await time("models", () => page.locator("#models").click(), ".model-panel .model-note", "70 session");
       }
