@@ -1,5 +1,6 @@
 import { ProtocolError } from "../errors.js";
 import type { DerivedIdentity } from "../identity.js";
+import { resolveGitRootsFromFilesystem } from "../path-resolution.js";
 import { definitionMap, loadRoleDefinitions } from "../role-definitions.js";
 import {
   BUNDLED_ROLE_DEFAULTS,
@@ -63,13 +64,18 @@ export function buildPortalRoomRoles(
   roomId: string,
   roomPath: string,
   members: readonly RoomMember[],
-  dataDir: string
+  dataDir: string,
+  preloadedUserDefaults?: Record<string, string[]>
 ): PortalRoomRolesSnapshot {
   const { version, assignments } = service.getRoomRoles({ room_id: roomId });
   const env = { ...process.env, TALKING_STICK_DATA_DIR: dataDir };
-  const userDefaults = readUserRoleDefaults({ env });
+  const userDefaults = preloadedUserDefaults ?? readUserRoleDefaults({ env });
   const bundledDefaults = canonicalRoleDefaults(BUNDLED_ROLE_DEFAULTS);
-  const loadedDefs = loadRoleDefinitions({ contextPath: roomPath, env });
+  const loadedDefs = loadRoleDefinitions({
+    contextPath: roomPath,
+    env,
+    gitRoots: resolveGitRootsFromFilesystem
+  });
   const definitions = definitionMap(loadedDefs);
 
   const roomDefaults: Record<string, string[]> = {};

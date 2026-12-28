@@ -160,6 +160,108 @@ export function isFromEarlierBoot(recorded: string | null | undefined, current: 
   return from !== null && here !== null && from !== here;
 }
 
+/**
+ * Lazily preloads liveness & start-time metadata for a batch of PIDs in one POSIX `ps`
+ * call on the first `inspect()` call (zero subprocess work if never queried, and falling
+ * back safely on Windows or when `ps` fails/is sandboxed).
+ */
+export function createBatchProcessInspector(
+  pids: Iterable<number>,
+  options: ProcessInspectorOptions = {}
+): ProcessInspector {
+  const platform = options.platform ?? process.platform;
+  const fallback = createSystemProcessInspector({
+    ...options,
+    cacheTtlMs: options.cacheTtlMs ?? 2_000
+  });
+  if (platform === "win32") {
+    return fallback;
+  }
+
+  const candidatePids = Array.from(pids);
+  let loaded = false;
+  let results: Map<number, ProcessInspection | null | undefined> | null = null;
+
+  const ensureLoaded = (): Map<number, ProcessInspection | null | undefined> => {
+    if (loaded && results) return results;
+    loaded = true;
+    const map = new Map<number, ProcessInspection | null | undefined>();
+    const exists = options.processExists ?? processExistsViaSignal;
+    const livePids: number[] = [];
+    const seen = new Set<number>();
+
+    for (const pid of candidatePids) {
+      if (!Number.isInteger(pid) || pid <= 0 || seen.has(pid)) continue;
+      seen.add(pid);
+      if (!exists(pid)) {
+        map.set(pid, null);
+      } else {
+        livePids.push(pid);
+      }
+    }
+
+    const exec = options.execFile ?? defaultExecFile;
+    const chunkSize = 200;
+    for (let i = 0; i < livePids.length; i += chunkSize) {
+      const chunk = livePids.slice(i, i + chunkSize);
+      try {
+        const output = exec(
+          "ps",
+          ["-o", "pid=", "-o", "ppid=", "-o", "lstart=", "-o", "command=", "-p", chunk.join(",")],
+          {
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "ignore"],
+            env: processTableEnv()
+          }
+        );
+        const found = new Map<number, ProcessInspection>();
+        for (const rawLine of output.split(/\r?\n/)) {
+          const line = rawLine.trimEnd();
+          if (!line.trim()) continue;
+          const match = line.trimStart().match(/^(\d+)\s+(\d+)\s+(.{24})\s+(.*)$/);
+          if (!match) continue;
+          const pid = parseInt(match[1], 10);
+          const ppid = parseInt(match[2], 10);
+          const startTime = match[3].trim();
+          const command = match[4].trim();
+          if (!Number.isInteger(pid) || pid <= 0) continue;
+          found.set(pid, {
+            pid,
+            ppid: Number.isNaN(ppid) ? null : ppid,
+            startTime: startTime || null,
+            command: command || null
+          });
+        }
+        for (const pid of chunk) {
+          const entry = found.get(pid);
+          if (entry) {
+            map.set(pid, entry);
+          } else {
+            // Process may have exited between kill(0) and ps, or ps omitted it.
+            map.set(pid, exists(pid) ? undefined : null);
+          }
+        }
+      } catch {
+        // Blocked/sandboxed ps must yield `undefined` (unknown), never `null` (gone).
+        for (const pid of chunk) {
+          map.set(pid, undefined);
+        }
+      }
+    }
+    results = map;
+    return map;
+  };
+
+  return {
+    inspect(pid: number): ProcessInspection | null | undefined {
+      if (!Number.isInteger(pid) || pid <= 0) return undefined;
+      const map = ensureLoaded();
+      if (map.has(pid)) return map.get(pid);
+      return fallback.inspect(pid);
+    }
+  };
+}
+
 export function getCurrentProcessStartedAt(
   inspector: ProcessInspector = createSystemProcessInspector()
 ): string {

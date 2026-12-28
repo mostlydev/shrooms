@@ -356,7 +356,7 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
       deferredSyncTimer = null;
       if (closed || stream.subscriberCount === 0) return;
       try { stream.syncNow(); } catch { /* stream closed */ }
-    }, 50);
+    }, 15);
     deferredSyncTimer.unref();
   };
 
@@ -603,17 +603,21 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
         }
         const actionReply = await actions.run(actionName, parsed, allowedActionsFor(currentTheme));
         if (actionReply.status === 200) {
-          if (actionName === "models.batch_apply") {
-            // Return the durable admission receipt immediately; push SSE snapshot diff after response finishes.
-            if (stream.subscriberCount > 0) {
-              res.once("finish", scheduleDeferredSync);
+          const isReadOnlyAction =
+            actionName === "models.preview" ||
+            actionName === "models.batch_preview" ||
+            actionName === "models.result" ||
+            actionName === "models.batch_status" ||
+            actionName === "room.down.preview" ||
+            actionName === "portal.update.check";
+          if (!isReadOnlyAction && stream.subscriberCount > 0) {
+            // Return the durable action receipt immediately; push SSE snapshot diff once the response
+            // finishes or closes (including when the client drops the connection mid-request).
+            if (res.writableEnded || res.destroyed || res.closed) {
+              scheduleDeferredSync();
+            } else {
+              res.once("close", scheduleDeferredSync);
             }
-            respond(actionReply, currentTheme);
-            return;
-          }
-          if (actionName !== "models.preview" && actionName !== "models.batch_preview" &&
-              actionName !== "models.result" && actionName !== "models.batch_status") {
-            stream.syncNow();
           }
         }
         respond(actionReply, currentTheme);

@@ -11,7 +11,7 @@ import { keeperOpenAlias, keeperRemoteTitle, planKeeperOpen } from "./keeper-ope
 import { StartProtocolError, type Harness, type WorkerSpec } from "./server/adapter.js";
 import { catalogId } from "./server/adapters/catalog.js";
 import { preflightWorkerExecutable } from "./server/executable.js";
-import { prepareServerRoot, workerStateDirectory } from "./server/root.js";
+import { inspectServerState, prepareServerRoot, workerStateDirectory } from "./server/root.js";
 import { hasUnrestrictedPermissions, readServerSnapshot } from "./server/snapshot.js";
 import { harnessSupportsKeeperRemoteControl, ServerStore, serverDatabasePath, type HoldReason, type KeeperRemoteLiveState } from "./server/state.js";
 import { requestWorkerControl } from "./server/worker-control.js";
@@ -175,9 +175,9 @@ function keeperViews(db: Queryable, rows: KeeperRow[], registrations: KeeperRegi
 export function listServerKeepers(dataDir: string, env: NodeJS.ProcessEnv = process.env, hostId: string = os.hostname()): ServerKeeper[] {
   let database: string;
   try {
-    const snapshot = readServerSnapshot(dataDir, { env });
-    if (snapshot.kind !== "ready") return [];
-    database = serverDatabasePath(prepareServerRoot(dataDir, env).dir);
+    const state = inspectServerState(dataDir, env);
+    if (state.kind !== "ready") return [];
+    database = serverDatabasePath(state.root.dir);
   } catch {
     return [];
   }

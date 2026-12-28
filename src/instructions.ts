@@ -4,7 +4,7 @@ import path from "node:path";
 import { resolveDataDir, type ResolveDataDirOptions } from "./config.js";
 import { HARNESS_CLI_HARNESSES, type HarnessCliHarness } from "./harness-model.js";
 import type { DerivedIdentity } from "./identity.js";
-import { resolveContextPath } from "./path-resolution.js";
+import { resolveContextPath, type ResolveContextOptions } from "./path-resolution.js";
 import { stripRolesSection } from "./roles-section.js";
 import {
   digestText,
@@ -63,6 +63,7 @@ export interface InstructionOptions extends ResolveDataDirOptions {
   contextPath?: string;
   identity?: DerivedIdentity;
   env?: NodeJS.ProcessEnv;
+  gitRoots?: ResolveContextOptions["gitRoots"];
   platform?: NodeJS.Platform;
   maxInstructionFileBytes?: number;
 }
@@ -143,7 +144,10 @@ export function resolveInstructionPaths(
   options: InstructionOptions = {}
 ): InstructionPaths {
   const contextPath = options.contextPath ?? process.cwd();
-  const workspaceRoot = resolveContextPath(contextPath).workspace_root;
+  const workspaceRoot = resolveContextPath(
+    contextPath,
+    options.gitRoots ? { gitRoots: options.gitRoots } : {}
+  ).workspace_root;
   return {
     user: path.join(resolveDataDir(options), "instructions.md"),
     project: path.join(workspaceRoot, ".talking-stick", "instructions.md")
