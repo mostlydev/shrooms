@@ -14,10 +14,12 @@ if (![cycles, seconds].every(Number.isInteger) || cycles < 1 || cycles > 20 || s
 
 function summarize(label, samples) {
   for (const [kind, field] of [["paint","ms"], ["control","ms"], ["http","ms"], ["snapshot","ms"],
-    ["intake","handler"], ["intake","roundtrip"], ["intake","receipt"]]) {
+    ["intake","issueDelay"], ["intake","senderLag"], ["intake","daemonLag"],
+    ["intake","toWrite"], ["intake","wireWait"], ["intake","handler"],
+    ["intake","roundtrip"], ["intake","receipt"]]) {
     const rows = samples.filter(row => row.kind === kind);
     if (!rows.length) continue;
-    const values = rows.map(row => row[field]).filter(v => v >= 0).sort((a,b) => a-b);
+    const values = rows.map(row => row[field]?.ms ?? row[field]).filter(v => v >= 0).sort((a,b) => a-b);
     const percentile = p => values[Math.ceil(values.length * p) - 1];
     const rss = rows.map(row => row.rss).filter(Number.isFinite);
     console.log(JSON.stringify({ label, kind, field, count: values.length, missing: rows.length - values.length,

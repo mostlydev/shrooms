@@ -90,10 +90,12 @@ timed on the host.
 
 To run just the sustained browser leg, append `--seconds=30` to the Orrery
 command. This implies `--paired`. The loopback portal runs in a child
-process and reads the same SQLite stores. The parent hosts the synthetic
-sender, real Unix socket intake, daemon and fake workers. It sends to a
-dedicated worker, repeats each request key, checks for one prompt, records
-a receipt, checks that this did not imply an answer, and verifies completion.
+process and reads the same SQLite stores. A second child runs the synthetic
+sender, including its own pacing timer. The parent hosts the real Unix
+socket intake, daemon, fake workers and browser driver. The sender addresses
+a dedicated worker and repeats each request key. The parent checks for one
+prompt, records a receipt, checks that this did not imply an answer, and
+verifies completion.
 One request is outstanding at a time, with 250 ms between requests.
 A separate stream of room broadcasts runs during the settings batch.
 This measures contention with a paced sender. It cannot establish the
@@ -116,3 +118,26 @@ maximum sustainable open-loop arrival rate.
   switches builds after Node resolves the CLI entry but before the CLI runs.
   A silent exit with status zero fails the check. The drill tests
   neither database downgrade nor live service restart.
+
+### Locating a slow receipt
+
+`intake` records use the host monotonic clock in milliseconds across both
+processes. Only `at` is wall time. Use the same `n` throughout one request.
+
+* The parent posts the next deadline `due` over IPC at `issued`. The sender
+  receives it at `scheduled` and calls the room service at `start`. Lateness
+  against the deadline is `issueDelay`, outside the receipt measurement.
+* `connectAt` precedes the connection attempt. `writeAt` is the call to
+  write on the fixture socket. `intakeAt` is handler entry after framing.
+  `wireWait` includes any scheduling delay between those observations.
+* The first answer bytes arrive at `answerAt`. The request returns at
+  `returnAt`. After checking the repeated key the sender reports to the
+  parent at `sentAt`. The parent resumes at `resumed`. The fake worker's
+  acknowledgment commits by `ackAt`. Thus receipt includes the explicit
+  retry and IPC, which can be inspected separately.
+* `senderLag` and `daemonLag` give the worst excess over a 10 ms heartbeat
+  since each process's previous sample and the time observed. They may
+  cover the idle interval. Compare timestamps before attributing a stall.
+* `ticks` records mark the fixture's accelerated 20- and four-tick loops.
+  Compare with the same command plus `--yield-ticks` to let socket I/O
+  run between ticks. Neither loop reproduces a live daemon's tick cadence.

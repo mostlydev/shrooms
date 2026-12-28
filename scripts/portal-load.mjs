@@ -1,4 +1,5 @@
 // Run with node --import tsx scripts/portal-load.mjs. Requires Playwright and Chrome.
+import { now, loopDelay } from "./portal-load-clock.mjs";
 import { fork } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -71,15 +72,16 @@ const socketPath = path.join(root, "i.sock");
 const daemon = new Server({ store, dataDir, adapters, processLiveness: () => "alive", log: console.warn,
   ...(seconds ? { socketPath, bridge: createRoomBridge(service, { dataDir, hostId }) } : {}) });
 daemon.reconcileStartup();
-let portal, browser, storm, listener, traffic;
+let portal, browser, storm, listener, traffic, sender;
 let stopTraffic = false;
 try {
   let intake;
+  const daemonDelay = seconds && loopDelay();
   const depth = () => store.db.prepare("SELECT count(*) n FROM inputs WHERE state='journalled'").get().n;
   if (seconds) listener = await startIntakeServer(socketPath, async message => {
-    const entered = performance.now();
+    const entered = now();
     const result = await daemon.acceptIntake(message);
-    if (message.type === "deliver") intake = { entered, handler: performance.now() - entered, depth: depth() };
+    if (message.type === "deliver") intake = { entered, handler: now() - entered, depth: depth() };
     return result;
   });
   const rooms = Array.from({ length: 20 }, (_, i) => {
@@ -202,38 +204,56 @@ try {
   // from the socket response or completion from the receipt.
   async function requests() {
     const worker = adapters.codex.last;
-    const room_id = rooms[9].id;
-    const recipient = "codex:worker-69";
+    sender = fork(new URL("./portal-load-sender.mjs", import.meta.url),
+      [dataDir, socketPath, rooms[9].id], { env });
+    const next = () => new Promise((resolve, reject) => {
+      const exited = () => reject(Error("Sender exited before responding"));
+      sender.once("exit", exited);
+      sender.once("message", message => {
+        sender.off("exit", exited);
+        resolve(message);
+      });
+    });
+    if (!(await next()).ready) throw Error("sender startup failed");
     let n = 0;
     const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
-    while (!stopTraffic) {
+    let due = now();
+    daemonDelay();
+    do {
       const body = "sample-" + (++n) + "-end";
-      const request = { room_id, agent_id: "agy:visitor", to: [recipient], body, request_key: body };
-      const start = performance.now();
       intake = undefined;
-      const asked = await service.askRoom(request);
-      const roundtrip = performance.now() - start;
-      if (!intake) throw Error("missing intake");
-      const retry = await service.askRoom(request);
-      if (!retry.deduplicated || retry.request_id !== asked.request_id) throw Error("request replay changed ID");
-      while (worker.submitted.length < n && performance.now() - start < 5000) await pause(10);
+      const response = next();
+      const issued = now();
+      sender.send({ n, body, due });
+      const asked = await response;
+      const resumed = now();
+      const { scheduled, start, connectAt, writeAt, answerAt, returnAt, sentAt, senderLag } = asked;
+      if (!intake || n !== asked.n || !(start <= connectAt && connectAt <= writeAt &&
+        writeAt <= intake.entered && intake.entered <= answerAt && answerAt <= returnAt))
+        throw Error("missing or unordered socket timestamps");
+      while (worker.submitted.length < n && now() - start < 5000) await pause(10);
       const input = worker.submitted[n - 1];
       if (!input?.text.includes(body) || worker.submitted.length !== n) throw Error("missing or duplicate prompt " + n);
       const native_turn_id = "sample-" + n;
       worker.emit({ type: "turn_started", native_turn_id, input_id: input.input_id });
       const status = () => service.getRequestReplies({ request_id: asked.request_id }).recipient_status[0];
       if (status().received_at) throw Error("premature receipt");
-      service.acknowledgeNativeDelivery({ agent_id: recipient, token: /tt ack (\S+)/.exec(input.text)[1],
+      service.acknowledgeNativeDelivery({ agent_id: "codex:worker-69", token: /tt ack (\S+)/.exec(input.text)[1],
         harness_session_id: "harness:fixture-69", host_id: hostId });
-      const receipt = performance.now() - start;
+      const ackAt = now();
       if (!status().received_at || status().replied) throw Error("receipt and answer conflated");
       worker.emit({ type: "turn_completed", native_turn_id, outcome: "success" });
       if (store.input(input.input_id).state !== "completed") throw Error("missing completion");
-      sample("intake", { n, roundtrip, beforeIntake: intake.entered - start, handler: intake.handler,
-        receipt, rss: process.memoryUsage().rss, atIntake: intake.depth,
-        queued: depth() });
-      await pause(250);
-    }
+      sample("intake", {
+        n, due, issued, scheduled, start, connectAt, writeAt, intakeAt: intake.entered, answerAt, returnAt, sentAt, resumed, ackAt,
+        issueDelay: Math.max(0, start - due), senderLag, daemonLag: daemonDelay(),
+        toSender: scheduled - issued, toWrite: writeAt - start, wireWait: intake.entered - writeAt,
+        beforeIntake: intake.entered - start, handler: intake.handler, roundtrip: returnAt - start,
+        retry: sentAt - returnAt, toDaemon: resumed - sentAt, receipt: ackAt - start,
+        rss: process.memoryUsage().rss, atIntake: intake.depth, queued: depth(),
+      });
+      due = now() + 250;
+    } while (!stopTraffic);
     if (!n || worker.submitted.length !== n || depth() !== 0) throw Error("intake did not drain");
   }
   if (seconds) traffic = requests().catch(error => { console.error(error); errors.push("intake: " + error.message); });
@@ -456,14 +476,25 @@ try {
     const states = () =>
       store.db.prepare("SELECT status,count(*) n FROM settings_batch_items GROUP BY status").all();
     console.log(states());
-    for (let i = 0; i < 20; i++) await daemon.tick();
+    async function ticks(count) {
+      const start = now();
+      const durations = [];
+      for (let i = 0; i < count; i++) {
+        const before = now();
+        await daemon.tick();
+        durations.push(now() - before);
+        if (process.argv.includes("--yield-ticks")) await new Promise(resolve => setImmediate(resolve));
+      }
+      sample("ticks", { start, end: now(), durations });
+    }
+    await ticks(20);
     console.log("before idle", states(), attempts.length);
     check(
       "busy deferred",
       !attempts.includes("worker-00") && states().find((s) => s.status === "queued")?.n === 1,
     );
     adapters.claude.handles[0].emit({ type: "turn_completed", native_turn_id: "busy", outcome: "success" });
-    for (let i = 0; i < 4; i++) await daemon.tick();
+    await ticks(4);
     portal.send("sync");
     await page.waitForTimeout(2000);
     console.log("terminal", states(), attempts.length);
@@ -512,6 +543,12 @@ try {
   clearInterval(storm);
   stopTraffic = true;
   await traffic;
+  if (sender?.connected) {
+    await new Promise(resolve => {
+      sender.once("exit", resolve);
+      sender.disconnect();
+    });
+  }
   await listener?.close();
   await browser?.close();
   if (portal?.connected) {
