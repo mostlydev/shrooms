@@ -173,3 +173,87 @@ describe("a supervised Antigravity worker in a long turn", () => {
     expect(waiting()).toMatchObject({ outstanding_inputs: 0, queue_unknown: false });
   });
 });
+
+describe("handing a waiting request to another member", () => {
+  const ASKER = "codex:keeper";
+  const OTHER = "codex:other";
+  const ask = async (t: Awaited<ReturnType<typeof setup>>, to = [WORKER]) => {
+    t.service.joinPath({ agent_id: OTHER, context_path: t.project });
+    return (await t.service.askRoom({ agent_id: ASKER, room_id: t.roomId, to, body: "fix the build", request_key: "k1" })).request_id;
+  };
+  const handOff = (t: Awaited<ReturnType<typeof setup>>, request_id: string, agent_id = ASKER, to = "codex") =>
+    t.service.handOffRequest({ agent_id, request_id, to });
+  const unread = (t: Awaited<ReturnType<typeof setup>>, agent: string) => t.service.db.prepare(
+    "SELECT COUNT(*) n FROM native_event_receipts WHERE agent_id = ? AND consumed_at IS NULL").get(agent) as { n: number };
+
+  test("gives it to exactly one member, under the same request ID", async () => {
+    const t = await setup();
+    const id = await ask(t);
+    expect(t.inputs()).toEqual(["journalled"]);
+    const moved = await handOff(t, id);
+    expect(moved).toMatchObject({ request_id: id, from_agent_id: WORKER, to_agent_id: OTHER });
+    expect(unread(t, OTHER)).toEqual({ n: 1 });
+    expect(await t.step()).toBeNull();
+    t.endTurn();
+    await expect.poll(t.inputs).toEqual(["rejected"]);
+    await pause(50);
+    expect(t.handle.submitted).toHaveLength(0);
+    const event = t.service.db.prepare("SELECT from_agent_id, payload_json FROM room_events WHERE event_seq = ?").get(moved.event_seq) as
+      { from_agent_id: string; payload_json: string };
+    expect(event.from_agent_id).toBe(ASKER);
+    expect(JSON.parse(event.payload_json)).toMatchObject({ request_id: id, body: expect.stringMatching(/^fix the build\n\n\(Moved from agy:wk/) });
+    // Its answer still reaches the asker, and asking again under the same key finds it.
+    t.service.replyToRequest({ agent_id: OTHER, request_id: id, body: "done" });
+    expect(t.service.getRequestReplies({ request_id: id })).toMatchObject({ recipient_status: [{ agent_id: OTHER, replied: true }] });
+    expect(await t.service.askRoom({ agent_id: ASKER, room_id: t.roomId, to: [WORKER], body: "fix the build", request_key: "k1" }))
+      .toMatchObject({ request_id: id, deduplicated: true });
+  });
+
+  test("leaves other messages of the same delivery with the first member", async () => {
+    const t = await setup();
+    t.service.joinPath({ agent_id: OTHER, context_path: t.project });
+    t.service.sendMessage({ agent_id: OP, room_id: t.roomId, to_agent_id: WORKER, body: "unrelated" });
+    const id = await ask(t);
+    await handOff(t, id);
+    const text = await t.step();
+    expect(text).toContain("unrelated");
+    expect(text).not.toContain("fix the build");
+  });
+
+  test.each([
+    ["shown during the turn", async (t: Awaited<ReturnType<typeof setup>>) => { await t.step(); }],
+    ["acknowledged", async (t: Awaited<ReturnType<typeof setup>>) => { t.ack((await t.step())!); }],
+    ["written when the turn ended", async (t: Awaited<ReturnType<typeof setup>>) => {
+      t.endTurn(); await expect.poll(() => t.handle.submitted.length).toBe(1); }],
+    ["already being written", async (t: Awaited<ReturnType<typeof setup>>) => {
+      t.service.db.prepare("UPDATE native_delivery_batches SET delivery_mode = 'managed_writing'").run(); }],
+    ["queued by the harness itself", async (t: Awaited<ReturnType<typeof setup>>) => {
+      t.service.db.prepare("UPDATE member_wake_endpoints SET transport = 'claude_inbox'").run(); }]
+  ])("is refused once it was %s", async (_name, change) => {
+    const t = await setup();
+    const id = await ask(t);
+    await change(t);
+    await expect(handOff(t, id)).rejects.toMatchObject({ code: "handoff_refused" });
+    expect(unread(t, OTHER)).toEqual({ n: 0 });
+  });
+
+  test("is refused after an answer, for several recipients, to the same member, and for a bystander", async () => {
+    const t = await setup();
+    const id = await ask(t);
+    await expect(handOff(t, id, OTHER)).rejects.toMatchObject({ code: "not_authorized" });
+    await expect(handOff(t, id, ASKER, WORKER)).rejects.toMatchObject({ code: "handoff_refused" });
+    await expect(handOff(t, id, ASKER, "grok")).rejects.toMatchObject({ code: "unknown_recipient" });
+    const both = (await t.service.askRoom({ agent_id: ASKER, room_id: t.roomId, to: [WORKER, OTHER], body: "either" })).request_id;
+    await expect(handOff(t, both)).rejects.toMatchObject({ code: "handoff_refused" });
+    t.service.replyToRequest({ agent_id: WORKER, request_id: id, body: "on it" });
+    await expect(handOff(t, id)).rejects.toMatchObject({ code: "handoff_refused" });
+  });
+
+  test("moves once when it is asked for twice", async () => {
+    const t = await setup();
+    const id = await ask(t);
+    const results = await Promise.allSettled([handOff(t, id), handOff(t, id)]);
+    expect(results.map(result => result.status).sort()).toEqual(["fulfilled", "rejected"]);
+    expect(unread(t, OTHER)).toEqual({ n: 1 });
+  });
+});

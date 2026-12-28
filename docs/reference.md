@@ -60,6 +60,7 @@ tt keeper stop <alias> | restart <alias>                  # operator shell: stop
 tt keeper set <alias> [--in ROOM] | show [--in ROOM] | clear [--in ROOM]
 tt keeper set <alias> --set SET | show --set SET | clear --set SET
 tt msg reply <request-id> <body...> [--stdin]             # answer a visitor's question
+tt msg handoff <request-id> --to <agent>                  # move a visitor's question its recipient has not received
 tt room adopt [path] [--name NAME]                        # declare an existing nested room, keeping its id
 tt room detach <room> <agent_id> [--confirm TOKEN]        # remove a foreign-hosted member without stopping its worker
 tt room idle-wait --episode <key> --goals <G1,...> --blockers <B1,...> <reason>  # pause silent idle rechecks while waiting on unchanged human decisions
@@ -900,6 +901,13 @@ after that it is removed with its answers. Reads of a removed question report
 `request_not_found`, and a retry under its key asks the room again, so use a key for a prompt
 retry, not as a long-term record. When the room closes, all its questions and answers are
 deleted with it.
+
+A question can wait behind its recipient's long turn. `tt msg handoff <request-id> --to <agent>` moves it to
+another member and keeps its request ID, so replies still reach the asker. The asker, the recipient or the
+operator can run it. It is refused with `handoff_refused` once the recipient may have received the question:
+it was read, answered, shown by a hook, or passed to the recipient's harness. It is also refused for a question
+sent to several members. Reading the room log with `tt events` records no receipt, so a recipient that already
+saw the question there is not detected.
 
 #### Desktop sessions
 

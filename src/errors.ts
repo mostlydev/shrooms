@@ -23,6 +23,7 @@ export type ProtocolErrorCode =
   | "request_key_conflict"
   | "no_recipients"
   | "not_liaison"
+  | "handoff_refused"
   | "not_authorized"
   | "unknown_member"
   | "session_ended"

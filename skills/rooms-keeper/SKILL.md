@@ -212,6 +212,7 @@ rooms server logs [--lines N]                    # read recent server logs
 
 With the operator's instruction:
 
+- If a request is still waiting behind a busy member's turn, move it with `rooms msg handoff <request-id> --to <agent>`. Do not ask a second member the same thing. If it is refused, the first member may already have it.
 - Use `rooms server steer <worker> --stdin` to send a new direction to a headless worker. Codex can accept it mid-turn; other harnesses take it before ordinary waiting messages on the next turn. Pass `--interrupt` only when the operator also approves interrupting a busy turn first. Check the receipt with `rooms server steer --status <request-id>` (available to the operator or that room's verified designated keeper). Acceptance means the harness took the input, not that the worker acted on it.
 - Use `rooms server interrupt <worker> [--reason TEXT]` to cancel an active headless turn without restarting its process or losing its session. Do not pass `--or-restart` unless the operator also approved a restart.
 
