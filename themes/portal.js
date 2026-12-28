@@ -593,6 +593,9 @@
   // token does, so it lasts for this tab across reloads, theme switches and portal restarts.
   var PREF_PREFIX = "rooms.portal.pref.";
   var PREF_NAME_RE = /^[a-z][a-z0-9.-]{0,40}$/;
+  var STATE_PREFIX = "rooms.portal.state.";
+  var STATE_KEY_RE = /^[a-zA-Z0-9:._|@-]{1,160}$/;
+  var MAX_STATE_BYTES = 131072;
 
   function preference(name) {
     if (!PREF_NAME_RE.test(text(name))) return "";
@@ -609,6 +612,95 @@
       root.sessionStorage.setItem(PREF_PREFIX + name, value);
       return true;
     } catch (error) { return false; }
+  }
+
+  function saveState(key, value) {
+    if (!STATE_KEY_RE.test(text(key))) return false;
+    try {
+      var storage = root.sessionStorage;
+      if (!storage || typeof storage.setItem !== "function") return false;
+      if (value === null || value === undefined || value === "") {
+        if (typeof storage.removeItem === "function") storage.removeItem(STATE_PREFIX + key);
+        return true;
+      }
+      var encoded = JSON.stringify(value);
+      if (typeof encoded !== "string" || encoded.length > MAX_STATE_BYTES) return false;
+      storage.setItem(STATE_PREFIX + key, encoded);
+      return true;
+    } catch (error) { return false; }
+  }
+
+  function loadState(key) {
+    if (!STATE_KEY_RE.test(text(key))) return null;
+    try {
+      var storage = root.sessionStorage;
+      if (!storage || typeof storage.getItem !== "function") return null;
+      var raw = storage.getItem(STATE_PREFIX + key);
+      if (typeof raw !== "string" || !raw) return null;
+      return JSON.parse(raw);
+    } catch (error) { return null; }
+  }
+
+  function clearState(key) {
+    if (!STATE_KEY_RE.test(text(key))) return false;
+    try {
+      var storage = root.sessionStorage;
+      if (!storage || typeof storage.removeItem !== "function") return false;
+      storage.removeItem(STATE_PREFIX + key);
+      return true;
+    } catch (error) { return false; }
+  }
+
+  function listState(prefix) {
+    var out = {};
+    var fullPrefix = STATE_PREFIX + text(prefix);
+    try {
+      var storage = root.sessionStorage;
+      if (!storage || typeof storage.length !== "number" || typeof storage.key !== "function") return out;
+      for (var index = 0; index < storage.length; index++) {
+        var fullKey = storage.key(index);
+        if (typeof fullKey !== "string" || fullKey.indexOf(fullPrefix) !== 0) continue;
+        var raw = storage.getItem(fullKey);
+        if (typeof raw !== "string" || !raw) continue;
+        try {
+          out[fullKey.slice(fullPrefix.length)] = JSON.parse(raw);
+        } catch (_ignored) { /* skip malformed entries */ }
+      }
+    } catch (error) { /* ignore */ }
+    return out;
+  }
+
+  /**
+   * Formats a server-reported worker.recovery record into truthful operator copy.
+   * Never invents time estimates from `ahead`, and prioritizes server-stopped when down.
+   */
+  function formatRecoverySummary(recovery, daemonRunning) {
+    if (!recovery || typeof recovery !== "object") return "";
+    var phase = text(recovery.phase);
+    var cause = text(recovery.cause);
+    var action = text(recovery.action);
+    var ahead = typeof recovery.ahead === "number" && recovery.ahead > 0 ? recovery.ahead : 0;
+    var conv = text(recovery.conversation);
+    var convNote = conv === "same" ? "same chat" : conv === "new" ? "new chat" : "";
+    if (phase === "blocked") {
+      return "Blocked" + (cause ? ": " + cause : "") + (action ? " — " + action : "");
+    }
+    if (daemonRunning === false) {
+      return "Server stopped — waiting to start" + (convNote ? " (" + convNote + ")" : "");
+    }
+    if (phase === "starting") {
+      return "Starting" + (conv === "same" ? " (resuming chat)" : convNote ? " (" + convNote + ")" : "");
+    }
+    if (phase === "retrying") {
+      return "Retrying start" + (cause ? " (" + cause + ")" : "") + (ahead ? " · " + ahead + " ahead" : "");
+    }
+    if (phase === "queued") {
+      return "Waiting to start" +
+        (ahead ? " (" + ahead + " ahead)" : "") +
+        (cause === "host_rebooted" ? " after reboot" : "") +
+        (convNote ? " · " + convNote : "");
+    }
+    return "";
   }
 
   function takeHandoff() {
@@ -3203,6 +3295,11 @@
     markdown: markdown,
     preference: preference,
     setPreference: setPreference,
+    saveState: saveState,
+    loadState: loadState,
+    clearState: clearState,
+    listState: listState,
+    formatRecoverySummary: formatRecoverySummary,
     safeLinkHref: safeLinkHref,
     senderTone: senderTone,
     harnessTone: harnessTone,

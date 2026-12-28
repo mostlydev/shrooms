@@ -310,6 +310,110 @@
     if (row) parent.appendChild(row);
   }
 
+  const LENS_DRAFT_PREFIX = "lens:draft:";
+  const LENS_MODEL_DRAFTS_KEY = "lens:model:drafts";
+  let lastSavedLensModelDraftJson = "";
+  let lensModelDraftsRestored = false;
+
+  function persistLensChatDraft(key, value) {
+    const portal = portalApi();
+    if (!portal || typeof portal.saveState !== "function" || !key) return;
+    if (typeof value === "string" && value.length > 0) portal.saveState(LENS_DRAFT_PREFIX + key, value);
+    else if (typeof portal.clearState === "function") portal.clearState(LENS_DRAFT_PREFIX + key);
+  }
+
+  function restoreLensChatDrafts() {
+    const portal = portalApi();
+    if (!portal || typeof portal.listState !== "function") return;
+    const saved = portal.listState(LENS_DRAFT_PREFIX);
+    for (const [k, v] of Object.entries(saved)) {
+      if (typeof v === "string" && v.length > 0) state.drafts[k] = v;
+    }
+  }
+
+  function persistLensModelDrafts() {
+    const portal = portalApi();
+    if (!portal || typeof portal.saveState !== "function") return;
+    const entries = {};
+    let count = 0;
+    for (const [rowId, draft] of modelDrafts.entries()) {
+      if (!draftHasEdit(draft)) continue;
+      count += 1;
+      entries[rowId] = {
+        kind: draft.kind,
+        workerId: draft.workerId,
+        roomId: draft.roomId,
+        keeperAlias: draft.keeperAlias,
+        keeperInbox: draft.keeperInbox,
+        baseFence: draft.baseFence,
+        baseCatalogDigest: draft.baseCatalogDigest,
+        model: draft.model === undefined ? "__unset__" : draft.model,
+        effort: draft.effort === undefined ? "__unset__" : draft.effort
+      };
+    }
+    const payload = count > 0
+      ? { openModelRowId, modelsOpen: Boolean(state.modelsOpen), entries }
+      : null;
+    const encoded = payload ? JSON.stringify(payload) : "";
+    if (encoded === lastSavedLensModelDraftJson) return;
+    lastSavedLensModelDraftJson = encoded;
+    if (payload) portal.saveState(LENS_MODEL_DRAFTS_KEY, payload);
+    else if (typeof portal.clearState === "function") portal.clearState(LENS_MODEL_DRAFTS_KEY);
+  }
+
+  function restoreLensModelDrafts() {
+    if (lensModelDraftsRestored) return;
+    const portal = portalApi();
+    if (!portal || typeof portal.loadState !== "function") return;
+    const saved = portal.loadState(LENS_MODEL_DRAFTS_KEY);
+    lensModelDraftsRestored = true;
+    if (!saved || typeof saved !== "object" || !saved.entries) return;
+    const snap = buildModelSnapshot();
+    const toPreview = [];
+    for (const [rowId, entry] of Object.entries(saved.entries)) {
+      const live = snap.byRowId.get(rowId) || null;
+      if (!live) continue;
+      const draft = ensureDraft(live);
+      const sameIdentity = draft.workerId === entry.workerId
+        && draft.roomId === entry.roomId
+        && draft.keeperInbox === entry.keeperInbox;
+      const fenceDrifted = Boolean(
+        (entry.baseFence && live.fence && entry.baseFence !== live.fence) ||
+        (entry.baseCatalogDigest && live.catalogDigest && entry.baseCatalogDigest !== live.catalogDigest)
+      );
+      if (entry.model !== "__unset__") draft.model = entry.model;
+      if (entry.effort !== "__unset__") draft.effort = entry.effort;
+      if (!sameIdentity) {
+        draft.replaced = true;
+        draft.driftDetected = true;
+        draft.driftReason = "Worker changed while page reloaded — discard and stage anew.";
+      } else if (fenceDrifted) {
+        draft.driftDetected = true;
+        draft.driftReason = "Worker model or catalog changed while page reloaded — review before applying.";
+      } else {
+        draft.effortConflict = stagedEffortConflict(live, draft);
+        if (!draft.effortConflict && !live.blockedReason) toPreview.push(rowId);
+      }
+    }
+    if (typeof saved.openModelRowId === "string" && snap.byRowId.has(saved.openModelRowId)) {
+      openModelRowId = saved.openModelRowId;
+    }
+    if (saved.modelsOpen === true) state.modelsOpen = true;
+    for (const rowId of toPreview) void previewModelRow(rowId);
+  }
+
+  function lensServerRunning() {
+    return !(state.workers_problem && /stopped|unavailable/i.test(String(state.workers_problem)));
+  }
+
+  function applyLensRecoveryAttrs(node, recovery) {
+    if (!node || !recovery || typeof recovery !== "object") return;
+    if (recovery.phase) node.setAttribute("data-recovery-phase", String(recovery.phase));
+    if (recovery.cause) node.setAttribute("data-recovery-cause", String(recovery.cause));
+    if (recovery.conversation) node.setAttribute("data-recovery-conversation", String(recovery.conversation));
+    if (typeof recovery.ahead === "number") node.setAttribute("data-recovery-ahead", String(recovery.ahead));
+  }
+
   const KEEP_SENTINEL = "__keep__";
   const DEFAULT_SENTINEL = "__default__";
   const ACCEPTED_APPLY_STATUSES = new Set(["applied", "queued", "applying"]);
@@ -859,8 +963,8 @@
     return outcome.error ? `Failed: ${outcome.error}` : "Failed";
   }
 
-  async function previewModelRow(rowId) {
-    const snap = buildModelSnapshot();
+  async function previewModelRow(rowId, initialSnap) {
+    const snap = initialSnap || buildModelSnapshot();
     const live = snap.byRowId.get(rowId) || null;
     const draft = modelDrafts.get(rowId);
     if (!draft || !draftHasEdit(draft) || draft.replaced || draft.effortConflict) return;
@@ -917,7 +1021,7 @@
     draft.driftReason = "";
     draft.previewing = true;
     draft.preview = null;
-    render();
+    if (!patchModelRowInPlace(live)) render();
     const edit = {};
     if (draft.model !== undefined) edit.model = draft.model;
     if (draft.effort !== undefined) edit.effort = draft.effort;
@@ -1054,8 +1158,8 @@
       return;
     }
     const shouldPreview = applyDraftStage(live, patch, null);
-    render();
-    if (shouldPreview) void previewModelRow(rowId);
+    if (shouldPreview) void previewModelRow(rowId, snap);
+    else render();
   }
 
   function stageGroupEdit(harness, field, value, groupBinding, control) {
@@ -1477,7 +1581,7 @@
     if (refreshEntry.confirm && !window.confirm(`Refresh model catalog for ${target.shortLabel}?`)) return;
     modelRefreshFlights.add(target.workerId);
     releaseStatus("Refreshing catalog…");
-    render();
+    if (!patchModelRowInPlace(live)) render();
     try {
       const answer = await portal.act("models.refresh", {
         worker_id: target.workerId,
@@ -1523,10 +1627,63 @@
     return button;
   }
 
+  function patchModelRowInPlace(target) {
+    if (!state.modelsOpen || !target || !pageEl || typeof pageEl.querySelectorAll !== "function") return false;
+    const rows = pageEl.querySelectorAll("[data-model-row-id]");
+    let existing = null;
+    for (const node of rows) {
+      if (node.getAttribute && node.getAttribute("data-model-row-id") === target.rowId) {
+        existing = node;
+        break;
+      }
+    }
+    if (!existing || !existing.parentNode) return false;
+    persistLensModelDrafts();
+    const activeFocusId = document.activeElement?.getAttribute?.("data-focus-id") || "";
+    const replacement = renderTargetModelEditor(target, false);
+    existing.parentNode.replaceChild(replacement, existing);
+    if (activeFocusId && typeof replacement.querySelectorAll === "function") {
+      for (const el of replacement.querySelectorAll("[data-focus-id]")) {
+        if (el.getAttribute("data-focus-id") === activeFocusId && typeof el.focus === "function") {
+          el.focus({ preventScroll: true });
+          break;
+        }
+      }
+    }
+    return true;
+  }
+
   function renderTargetModelEditor(target, inlineMode) {
     const box = document.createElement("div");
     box.className = inlineMode ? "model-editor" : "model-row";
+    if (!inlineMode) box.setAttribute("data-model-row-id", String(target.rowId));
+    if (target.workerId) box.setAttribute("data-worker-id", String(target.workerId));
+    if (target.roomId) box.setAttribute("data-room-id", String(target.roomId));
+    const targetWorker = target.workerId && state.workers ? state.workers.get(target.workerId) : null;
+    if (targetWorker && targetWorker.recovery) applyLensRecoveryAttrs(box, targetWorker.recovery);
     const draft = modelDrafts.get(target.rowId) || null;
+    const curModel = target.model && (target.model.thread || target.model.configured || target.model.default_model || target.model.observed_model || target.model.configured_model);
+    const curEffort = target.model && (target.model.thread_effort || target.model.configured_effort);
+    if (curModel) box.setAttribute("data-current-model", String(curModel));
+    if (curEffort) box.setAttribute("data-current-effort", String(curEffort));
+    if (draft && draft.model !== undefined) {
+      box.setAttribute("data-requested-model", draft.model === null ? "default" : String(draft.model));
+    }
+    if (draft && draft.effort !== undefined) {
+      box.setAttribute("data-requested-effort", draft.effort === null ? "default" : String(draft.effort));
+    }
+    const edActionState = draft?.applying ? "submitting"
+      : draft?.outcome?.status === "applied" ? "verified"
+      : draft?.outcome?.status === "applying" ? "running"
+      : draft?.outcome?.status === "queued" ? "accepted"
+      : draft?.outcome?.status === "failed" || draft?.outcome?.status === "superseded" || draft?.applyError ? "failed"
+      : target.blockedReason ? "blocked" : "";
+    if (edActionState) {
+      box.setAttribute("data-action-state", edActionState);
+      box.setAttribute("data-action-name", "models.apply");
+      if (target.workerId) box.setAttribute("data-action-target", String(target.workerId));
+      if (draft?.outcome?.receiptId) box.setAttribute("data-action-id", String(draft.outcome.receiptId));
+    }
     const hasEdit = draftHasEdit(draft);
     const hasPreview = Boolean(enabled("models.preview"));
     const hasApply = Boolean(enabled("models.apply"));
@@ -2007,6 +2164,8 @@
     if (members.length === 0 && !(room.management_workers || []).length) agents.appendChild(text("li", "muted", "No agents."));
     for (const agent of members) {
       const item = document.createElement("li");
+      item.setAttribute("data-room-id", String(room.id));
+      if (agent.worker_id) item.setAttribute("data-worker-id", String(agent.worker_id));
       const label = text("span", "", memberName(agent, room));
       label.title = portalNames() ? portalNames().memberDetail(agent) : "";
       const agentState = safeEnum(agent.state, KNOWN_AGENT_STATES);
@@ -2020,6 +2179,17 @@
       if (agent.last_turn_error_label) item.appendChild(text("span", "muted", ` · last turn failed: ${agent.last_turn_error_label}`));
       const pairedWorker = agent.worker_id && state.workers && typeof state.workers.get === "function"
         ? state.workers.get(agent.worker_id) : null;
+      if (pairedWorker && pairedWorker.recovery) {
+        applyLensRecoveryAttrs(item, pairedWorker.recovery);
+        const portal = portalApi();
+        const recText = portal && typeof portal.formatRecoverySummary === "function"
+          ? portal.formatRecoverySummary(pairedWorker.recovery, lensServerRunning()) : "";
+        if (recText) {
+          const recSpan = text("span", "muted", ` · ${recText}`);
+          applyLensRecoveryAttrs(recSpan, pairedWorker.recovery);
+          item.appendChild(recSpan);
+        }
+      }
       if (agent.auto_interrupt_stalled || (pairedWorker && pairedWorker.auto_interrupt_stalled)) {
         item.appendChild(text("span", "muted", " · auto-interrupt"));
       }
@@ -2027,10 +2197,19 @@
       agents.appendChild(item);
     }
     for (const worker of room.management_workers || []) {
+      const liveW = state.workers && typeof state.workers.get === "function" ? state.workers.get(worker.id) : null;
+      const wRecovery = worker.recovery || (liveW && liveW.recovery) || null;
+      const portal = portalApi();
+      const wRecText = wRecovery && portal && typeof portal.formatRecoverySummary === "function"
+        ? portal.formatRecoverySummary(wRecovery, lensServerRunning()) : "";
       const workerText = worker.id + " · " + worker.desired +
+        (wRecText ? ` · ${wRecText}` : "") +
         (worker.last_turn_error_label ? ` · last turn failed: ${worker.last_turn_error_label}` : "") +
         (worker.auto_interrupt_stalled ? " · auto-interrupt" : "");
       const item = text("li", worker.desired === "stopped" ? "management-stopped" : "", workerText);
+      item.setAttribute("data-room-id", String(room.id));
+      item.setAttribute("data-worker-id", String(worker.id));
+      if (wRecovery) applyLensRecoveryAttrs(item, wRecovery);
       appendManagement(item, room.id + ":worker:" + worker.id, worker.menu);
       agents.appendChild(item);
     }
@@ -2187,6 +2366,7 @@
     else if (sameQueued()) button.title = "This text is already queued.";
     draft.addEventListener("input", () => {
       state.drafts[key] = draft.value;
+      persistLensChatDraft(key, draft.value);
       button.disabled = !entry || !ready || Boolean(state.flights[key]) || state.accepted[key] === draft.value;
       if (!ready) button.title = "This keeper has no inbox.";
       else if (entry && state.accepted[key] === draft.value) button.title = "This text is already queued.";
@@ -2357,7 +2537,10 @@
           if (typeof eventSeq === "number") state.awaiting[key] = { kind: "room", seq: eventSeq };
           else delete state.awaiting[key];
         } else if (state.accepted[key] === body) delete state.accepted[key];
-        if (unchanged) delete state.drafts[key];
+        if (unchanged) {
+          delete state.drafts[key];
+          persistLensChatDraft(key, "");
+        }
       }
     } else if (answer && answer.ok && name === "keeper.message") {
       delete state.retries[key];
@@ -2372,7 +2555,10 @@
             state.awaiting[key] = { kind: "keeper", requestId: keeperRequest, alias };
           } else delete state.awaiting[key];
         } else if (state.accepted[key] === body) delete state.accepted[key];
-        if (unchanged) delete state.drafts[key];
+        if (unchanged) {
+          delete state.drafts[key];
+          persistLensChatDraft(key, "");
+        }
       }
     } else if (answer && answer.ok) {
       delete state.retries[key];
@@ -2631,6 +2817,7 @@
   }
 
   function render() {
+    persistLensModelDrafts();
     applyThemeHandoff();
     ensureRoom();
     const needed = labels.roomsInNeed(state.needs);
@@ -2740,6 +2927,7 @@
     onChange(next) {
       loaded = true;
       if (state.roomId && next && next.rooms && !next.rooms.has(state.roomId)) state.roomId = null;
+      restoreLensModelDrafts();
       render();
     },
     onStatus: showStatus
@@ -2751,6 +2939,7 @@
   state.modelsOpen = false;
   state.composeTarget = "room";
   state.drafts = {};
+  restoreLensChatDrafts();
   state.statuses = {};
   state.awaiting = {};
   state.statusKey = null;

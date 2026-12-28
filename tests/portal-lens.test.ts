@@ -3032,3 +3032,150 @@ test("G14 Lens declares keeper.remote_control, shows desired/confirmed status, a
   await new Promise(resolve => setImmediate(resolve));
   expect(posted).toEqual([{ name: "keeper.remote_control", args: fencedArgs, options: { confirmed: true } }]);
 });
+
+test("G65/G66 lens persists staged model drafts across reload, flags fence/catalog drift on restore, and renders worker.recovery hooks", async () => {
+  const persisted = new Map<string, unknown>();
+  const makeTestNode = (tag: string): Record<string, unknown> => {
+    const children: Array<Record<string, unknown>> = [];
+    const attrs: Record<string, string> = {};
+    const listeners: Record<string, () => void> = {};
+    let _text = "";
+    const node: Record<string, unknown> = {
+      tag, children, attrs, listeners, value: "", disabled: false, className: "", hidden: false, parentNode: null,
+      get textContent(): string { return children.length ? children.map(c => String(c.textContent ?? "")).join("") : _text; },
+      set textContent(v: string) { _text = String(v); children.length = 0; },
+      appendChild(c: Record<string, unknown>) { c.parentNode = node; children.push(c); return c; },
+      replaceChild(n: Record<string, unknown>, o: Record<string, unknown>) {
+        const idx = children.indexOf(o);
+        if (idx >= 0) { n.parentNode = node; children[idx] = n; }
+        return o;
+      },
+      setAttribute(k: string, v: string) { attrs[k] = String(v); },
+      getAttribute(k: string) { return attrs[k] ?? null; },
+      removeAttribute(k: string) { delete attrs[k]; },
+      addEventListener(type: string, fn: () => void) { listeners[type] = fn; },
+      querySelectorAll(sel: string) {
+        const m = /^\[([^\]]+)\]$/.exec(sel);
+        const attr = m ? m[1]! : "";
+        return walkNodes(node).filter(n => attr && attr in (n.attrs as Record<string, string>));
+      }
+    };
+    return node;
+  };
+  const walkNodes = (root: Record<string, unknown>): Array<Record<string, unknown>> => {
+    const out: Array<Record<string, unknown>> = [root];
+    for (const c of (root.children as Array<Record<string, unknown>>) || []) out.push(...walkNodes(c));
+    return out;
+  };
+  const makeReloadableLens = (modelOverrides: Record<string, unknown> = {}, workerRecovery: Record<string, unknown> | null = null) => {
+    const ids: Record<string, Record<string, unknown>> = {
+      standing: makeTestNode("p"),
+      page: makeTestNode("main"),
+      step: makeTestNode("button"),
+      stand: makeTestNode("button"),
+      models: makeTestNode("button"),
+      "theme-bar": makeTestNode("div"),
+      "portal-build": makeTestNode("div"),
+      "portal-version": makeTestNode("span")
+    };
+    const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    let emitChange: (next: unknown) => void = () => {};
+    const state = {
+      rooms: new Map([["r1", {
+        id: "r1",
+        name: "alpha",
+        state: "open",
+        agents: [{
+          id: "claude:w1",
+          display_name: "w1",
+          harness: "claude",
+          state: "idle",
+          worker_id: "w-1",
+          model: makeWorkerModel(modelOverrides)
+        }]
+      }]]),
+      workers: new Map([["w-1", {
+        id: "w-1",
+        harness: "claude",
+        room_id: "r1",
+        agent_id: "claude:w1",
+        desired: "running",
+        hold_reason: null,
+        generation_state: workerRecovery ? "starting" : "idle",
+        queued_inputs: 0,
+        ...(workerRecovery ? { recovery: workerRecovery } : {})
+      }]]),
+      keepers: new Map(),
+      needs: []
+    };
+    const context = vm.createContext({
+      document: {
+        activeElement: null,
+        getElementById: (id: string) => ids[id] ?? null,
+        createElement: makeTestNode,
+        addEventListener: () => {}
+      },
+      window: { confirm: () => true },
+      RoomsPortal: {
+        bindComposerSend: () => {},
+        memberLabel: (m: { display_name?: string; id?: string } | string) => (typeof m === "string" ? m : m.display_name || m.id || ""),
+        memberDetail: () => "",
+        needText: (n: { summary: string }) => n.summary,
+        actions: () => [
+          { name: "models.preview", confirm: false },
+          { name: "models.apply", confirm: false }
+        ],
+        saveState: (k: string, v: unknown) => { persisted.set(k, JSON.parse(JSON.stringify(v))); return true; },
+        loadState: (k: string) => persisted.has(k) ? JSON.parse(JSON.stringify(persisted.get(k))) : null,
+        clearState: (k: string) => { persisted.delete(k); },
+        listState: (prefix: string) => {
+          const out: Record<string, unknown> = {};
+          for (const [k, v] of persisted.entries()) if (k.startsWith(prefix)) out[k.slice(prefix.length)] = JSON.parse(JSON.stringify(v));
+          return out;
+        },
+        formatRecoverySummary: (rec: { phase?: string; ahead?: number } | null) => rec ? `Recovery: ${rec.phase} (${rec.ahead ?? 0} ahead)` : "",
+        act: async (name: string, args: Record<string, unknown>) => {
+          calls.push({ name, args });
+          return { ok: true, result: { confirmation: "conf-1", targets: [{ worker: "w-1", timing: "next_turn", reason: null }] } };
+        },
+        connect: (handlers: { onChange: (next: unknown) => void }) => {
+          emitChange = handlers.onChange;
+          return { state, messages: () => [], keeperMessages: () => [], loadMessages: async () => [], loadKeeperMessages: async () => [], closeKeeperMessages: () => {}, stop: () => {} };
+        }
+      },
+      Date, Map, Set, Array, Object, JSON, Promise, String, Number, Boolean
+    });
+    vm.runInContext(fs.readFileSync(path.join(themeDir, "labels.js"), "utf8"), context);
+    vm.runInContext(fs.readFileSync(path.join(themeDir, "app.js"), "utf8"), context);
+    emitChange(state);
+    const flush = async () => { for (let i = 0; i < 4; i++) await new Promise(r => setImmediate(r)); };
+    return { ids, calls, flush, allNodes: () => walkNodes(ids.page!) };
+  };
+
+  // 1. Stage gpt-beta in first tab session.
+  const first = makeReloadableLens();
+  (first.ids.models!.listeners as { click: () => void }).click();
+  await first.flush();
+  const sel1 = first.allNodes().find(n => String((n.attrs as Record<string, string>)["data-focus-id"] ?? "").startsWith("model|select|"))!;
+  sel1.value = "gpt-beta";
+  (sel1.listeners as { change: () => void }).change();
+  await first.flush();
+  expect(first.calls.some(c => c.name === "models.preview")).toBe(true);
+
+  // 2. Reload with identical fence & catalog digest -> restores staged selection and re-previews, plus shows worker.recovery hooks.
+  const second = makeReloadableLens({}, { phase: "queued", ahead: 2, conversation: "same", cause: null, action: null });
+  await second.flush();
+  const sel2 = second.allNodes().find(n => String((n.attrs as Record<string, string>)["data-focus-id"] ?? "").startsWith("model|select|"))!;
+  expect(sel2.value).toBe("gpt-beta");
+  expect(second.calls.some(c => c.name === "models.preview")).toBe(true);
+  const recNode = second.allNodes().find(n => (n.attrs as Record<string, string>)["data-recovery-phase"] === "queued");
+  expect(recNode).toBeDefined();
+  expect((recNode!.attrs as Record<string, string>)["data-recovery-ahead"]).toBe("2");
+  expect((recNode!.attrs as Record<string, string>)["data-recovery-conversation"]).toBe("same");
+
+  // 3. Reload when worker fence changed -> marks drift and refuses auto-preview.
+  const third = makeReloadableLens({ fence: "222222222222222222222222" });
+  await third.flush();
+  expect(third.calls.filter(c => c.name === "models.preview")).toHaveLength(0);
+  expect(String(third.ids.page!.textContent)).toContain("changed while page reloaded");
+});
