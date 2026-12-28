@@ -1372,6 +1372,20 @@ const migrations: Migration[] = [
       FOREIGN KEY(origin, mailbox, artifact) REFERENCES canopy_files(origin, mailbox, artifact)
     );
     CREATE INDEX canopy_refs ON canopy_attachments(origin,mailbox,artifact);`
+  }, {
+    id: 71,
+    name: "goal_requests",
+    up: `CREATE TABLE goal_requests (
+      room_id TEXT NOT NULL REFERENCES path_rooms(room_id) ON DELETE CASCADE,
+      goal_id INTEGER NOT NULL,
+      request_id TEXT NOT NULL REFERENCES visitor_requests(request_id) ON DELETE CASCADE,
+      linked_by TEXT NOT NULL,
+      linked_at TEXT NOT NULL,
+      reminded_at TEXT,
+      reminded_token TEXT,
+      PRIMARY KEY (room_id, goal_id),
+      FOREIGN KEY (room_id, goal_id) REFERENCES room_goals(room_id, id) ON DELETE CASCADE
+    );`
   }
 ];
 

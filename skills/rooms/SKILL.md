@@ -191,6 +191,8 @@ tt goal edit G1 --done-when "Revised criterion agreed with the operator"
 tt goal close G1 done "What shipped and how it was verified"
 ```
 
+When a goal comes from a keeper's request, run `tt goal follow G1 <request-id>`. Then report to that keeper with `tt msg reply <request-id> --stdin` when something merges, a target is missed, or work is blocked. Keep it to a few lines, and send nothing when there is nothing new. If the keeper has heard nothing for 45 minutes, the next envelope you receive carries a `Reminder:` line. Nothing wakes you just for that, so in a long turn report without waiting for it. The room already tells its own keeper about blockers and closed goals; do not repeat those.
+
 Before final handoff or standby on assigned work, check the goals you own. Close a goal as `done` once its criterion is verified. Cite concrete evidence, such as the merged PR and commit, the passing check, or the operator's acceptance when required. Opening a PR or merging only one slice does not finish the goal. Leave partial work open and record what shipped, what remains, and who goes next. If work stops permanently, use `failed` for an unmet outcome or `withdrawn` for a dropped or superseded goal, with the reason. Waiting for review or a decision is not a closure.
 
 ## Room blockers

@@ -253,6 +253,14 @@ export function formatNativeEventText(input: {
   return Buffer.byteLength(text, "utf8") > NATIVE_EVENT_TEXT_MAX_BYTES ? null : text;
 }
 
+/** Adds one line of the room's own before the envelope's end, or returns null when that would exceed the limit. */
+export function appendEnvelopeNote(text: string, note: string, maxBytes = NATIVE_EVENT_TEXT_MAX_BYTES): string | null {
+  const end = "[/talking-stick]";
+  if (!text.endsWith(`\n${end}`)) return null;
+  const noted = `${text.slice(0, -end.length)}${note}\n${end}`;
+  return Buffer.byteLength(noted, "utf8") > maxBytes ? null : noted;
+}
+
 /** The native envelope limit; anything longer is refused as keeper_event_too_large. */
 export const NATIVE_EVENT_TEXT_MAX_BYTES = 24 * 1024;
 

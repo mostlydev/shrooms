@@ -17,7 +17,7 @@ const roomTables = {
   room: [
     "path_rooms", "room_members", "member_credentials", "lost_room_members", "revoked_room_members",
     "ended_room_members", "ended_harness_sessions", "member_gone_observations", "room_events",
-    "notes", "room_roles", "room_goals", "room_blockers", "room_moves", "room_down_attempts",
+    "notes", "room_roles", "room_goals", "goal_requests", "room_blockers", "room_moves", "room_down_attempts",
     "room_down_members", "room_invites", "room_receivers", "member_wake_endpoints",
     "interrupt_deliveries", "message_receipts", "native_event_receipts", "native_delivery_batches",
     "visitor_requests", "visitor_replies", "visitor_reply_deliveries", "human_chat_cursors",
