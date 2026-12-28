@@ -13301,9 +13301,12 @@ export class TalkingStickService {
   /** Whether a hook could show one of these server batches now: unread, and not shown in the last minute. */
   hasServerBatchToShow(tokens: readonly string[]): boolean {
     const retryBefore = new Date(this.now().getTime() - HOOK_RETRY_MS).toISOString();
-    return !!this.db.prepare(`SELECT 1 FROM native_delivery_batches WHERE token IN (SELECT value FROM json_each(?))
-      AND source = 'native' AND delivery_mode IS NULL AND acknowledged_at IS NULL
-      AND (created_at IS NULL OR created_at <= ?) LIMIT 1`).get(JSON.stringify(tokens), retryBefore);
+    // A message can also be read with tt wait, so its own receipt decides.
+    return !!this.db.prepare(`SELECT 1 FROM native_delivery_batches b, json_each(b.event_seqs_json) j
+      JOIN native_event_receipts n ON n.room_id = b.room_id AND n.agent_id = b.agent_id AND n.event_seq = j.value
+      WHERE b.token IN (SELECT value FROM json_each(?)) AND b.source = 'native' AND b.delivery_mode IS NULL
+        AND b.acknowledged_at IS NULL AND (b.created_at IS NULL OR b.created_at <= ?) AND n.consumed_at IS NULL
+      LIMIT 1`).get(JSON.stringify(tokens), retryBefore);
   }
 
   private markServerBatchShown(token: string, at: Date): void {

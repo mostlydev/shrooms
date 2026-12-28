@@ -94,6 +94,17 @@ test("a busy worker reads a waiting message after its next tool call, and is not
   expect(t.handle.submitted).toHaveLength(0);
 });
 
+test("raises no flag again for a message read another way", async () => {
+  const t = await setup();
+  await t.send("read with tt wait");
+  await t.service.waitForEvents({ agent_id: WORKER, room_id: t.roomId, after_event_seq: 0, timeout_ms: 0 } as Parameters<typeof t.service.waitForEvents>[0]);
+  expect(await t.read()).toBeUndefined();
+  expect(t.flags()).toEqual([]);
+  t.advance(61_000);
+  await t.server.tick();
+  expect(t.flags()).toEqual([]);
+});
+
 test("finds the worker's room when its shell has moved to another folder", async () => {
   const t = await setup();
   await t.send("please review");
