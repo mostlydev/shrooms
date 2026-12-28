@@ -141,3 +141,29 @@ processes. Only `at` is wall time. Use the same `n` throughout one request.
 * `ticks` records mark the fixture's accelerated 20- and four-tick loops.
   Compare with the same command plus `--yield-ticks` to let socket I/O
   run between ticks. Neither loop reproduces a live daemon's tick cadence.
+
+## Display and renderer slowdown
+
+Use the same browser binary, profile setup, workload duration and machine for
+each side of a comparison. For example, with Playwright's Chromium headless
+shell installed and `CHROME_PATH` set to that executable, run each separately.
+
+```sh
+NODE_PATH="$driver/node_modules" node --import tsx scripts/portal-load.mjs orrery --seconds=45 --slow=1
+NODE_PATH="$driver/node_modules" node --import tsx scripts/portal-load.mjs orrery --seconds=45 --slow=15
+```
+
+`--slow=N` enables the paired control and sets Chrome's CPU throttling rate on
+both the portal and control targets via CDP. Use an integer from 1 (normal)
+to 100. It leaves the daemon, sender and host settings alone. A slowdown
+experiment does not reproduce system contention or predict a user's latency.
+
+The browser record includes the executable name, version and CPU rate. On
+macOS the drill reads the main display's sleep state at launch and teardown.
+Other systems and failed probes report `unknown`. Matching start and end
+states cannot exclude a change during the run. The paired drill also records
+20 blank control frame intervals before starting traffic. A stalled sample
+reports zero intervals and null timings. Installed Chrome can slow frame
+delivery while the display sleeps. Keep those results separate from awake
+runs and from headless shell runs. Compare matching room-switch labels and
+keep the absolute maximum and every miss alongside the paired differences.
