@@ -232,6 +232,8 @@ export interface GenerationRow {
   pid: number | null;
   process_started_at: string | null;
   pgid: number | null;
+  /** The host boot it started in; null when the host names none or an older server recorded it. */
+  host_boot_id?: string | null;
   session_id: string | null;
   state: GenerationState;
   started_at: string;
@@ -609,6 +611,10 @@ const MIGRATIONS: Array<{ id: number; up: string }> = [{
   id: 21,
   up: `ALTER TABLE keeper_sessions ADD COLUMN remote_state TEXT;
   ALTER TABLE keeper_sessions ADD COLUMN remote_version INTEGER;`
+}, {
+  // The host boot each generation started in: nothing it ran survives a later boot.
+  id: 22,
+  up: "ALTER TABLE generations ADD COLUMN host_boot_id TEXT;"
 }];
 
 export function serverDatabasePath(dataDir: string): string {
@@ -1152,9 +1158,10 @@ export class ServerStore {
     // A restart's acceptance moves to the generation that replaces it, so only that generation shows as restarting.
     this.transaction(() => {
       this.db.prepare(`INSERT INTO generations (worker_id, generation, pid, process_started_at, pgid, session_id, state, started_at,
-        delivery_token_hash, restart_requested_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?,
+        delivery_token_hash, host_boot_id, restart_requested_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
         (SELECT restart_requested_at FROM workers WHERE worker_id = ? AND restart_next = 0))`).run(row.worker_id, row.generation,
-          row.pid, row.process_started_at, row.pgid, row.session_id, row.state, row.started_at, row.delivery_token_hash ?? null, row.worker_id);
+          row.pid, row.process_started_at, row.pgid, row.session_id, row.state, row.started_at, row.delivery_token_hash ?? null,
+          row.host_boot_id ?? null, row.worker_id);
       this.db.prepare("UPDATE workers SET restart_requested_at = NULL WHERE worker_id = ? AND restart_next = 0").run(row.worker_id);
     });
   }

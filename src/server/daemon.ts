@@ -3,6 +3,7 @@ import { capabilitiesFor } from "./adapters/catalog.js";
 import { turnDigest, verifyWorkerView } from "../worker-view.js";
 import fs from "node:fs";
 import { heldDeliveryReminder, heldDeliverySteerText, type HeldDelivery } from "../held-delivery.js";
+import os from "node:os";
 import path from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { writeFileAtomic } from "../atomic-write.js";
@@ -27,7 +28,7 @@ import type { HeldWorkerDigestEntry, HeldWorkerNotice, RoomBridge } from "./room
 import { resolveBundledSkillPath } from "../skill-install.js";
 import { keeperRemoteTitle, keeperServerLine } from "../keeper-open.js";
 import { checkWorkerExecutable, executableFailure } from "./executable.js";
-import { terminateKnownProcess, type ProcessInspector, type ProcessSignaler } from "../process-utils.js";
+import { isFromEarlierBoot, terminateKnownProcess, type ProcessInspector, type ProcessSignaler } from "../process-utils.js";
 import { displayText, safeDetail } from "./approval-detail.js";
 import { ENROLMENT_TURN_MS, MEMBERSHIP_RECOVERY_MS, sharedHostBlocks, sharingGenerations } from "./membership-gc.js";
 import { CRASH_LIMIT } from "./history.js";
@@ -105,6 +106,8 @@ export interface ServerOptions {
   store: ServerStore;
   adapters: Partial<Record<Harness, HarnessAdapter>>;
   processLiveness: ProcessLivenessReader;
+  /** This host's boot, where it names one: nothing recorded in another boot still runs. */
+  hostBootId?: string | null;
   now?: () => Date;
   guardInspector?: ProcessInspector;
   guardSignaler?: ProcessSignaler;
@@ -203,6 +206,7 @@ export class Server {
   private readonly store: ServerStore;
   private readonly adapters: Partial<Record<Harness, HarnessAdapter>>;
   private readonly processLiveness: ProcessLivenessReader;
+  private readonly hostBootId: string | null;
   private readonly guardInspector: ProcessInspector | undefined;
   private readonly guardSignaler: ProcessSignaler | undefined;
   private readonly now: () => Date;
@@ -338,6 +342,7 @@ export class Server {
     this.store = options.store;
     this.adapters = options.adapters;
     this.processLiveness = options.processLiveness;
+    this.hostBootId = options.hostBootId ?? null;
     this.guardInspector = options.guardInspector;
     this.guardSignaler = options.guardSignaler;
     this.now = options.now ?? (() => new Date());
@@ -1838,7 +1843,9 @@ export class Server {
       }
       // A generation left in `retrying` with pid === null already proved its prior
       // child was gone before sleeping; close it cleanly instead of holding unknown.
-      const liveness = trackedChild !== null
+      // This runs again on every tick, so one unreadable process table never holds a worker for good.
+      const rebooted = isFromEarlierBoot(row.host_boot_id, this.hostBootId);
+      const liveness = rebooted ? "gone" : trackedChild !== null
         ? this.processLiveness(trackedChild.pid, trackedChild.processStartedAt)
         : row.state === "retrying" && row.pid === null
           ? "gone"
@@ -1860,7 +1867,7 @@ export class Server {
         }
         continue;
       }
-      this.store.endGeneration(row.worker_id, row.generation, this.at(), { reason });
+      this.store.endGeneration(row.worker_id, row.generation, this.at(), { reason: rebooted ? "host_rebooted" : reason });
       if (trackedChild !== null) this.unrecordedChildren.delete(row.worker_id);
       if (row.delivery_token_hash) {
         for (const sock of this.allSocketPaths()) {
@@ -2396,6 +2403,7 @@ export class Server {
       pendingModelChange = this.store.transaction(() => {
         this.store.recordGeneration({ worker_id: worker.worker_id, generation, pid: null, process_started_at: null,
           pgid: null, session_id: resume ?? null, state: "starting", started_at: this.at(),
+          host_boot_id: this.hostBootId,
           delivery_token_hash: supervised ? hashToken(supervised.token) : null });
         const claimedStartupModel = this.claimModel(worker.worker_id, generation, "startup", null);
         // A new generation must publish its own catalog, including on discovery failure.
@@ -4451,6 +4459,8 @@ export interface ServerOwner {
   socket_path?: string | null;
   /** Optional control capabilities advertised by this exact live daemon process. */
   capabilities?: readonly string[];
+  /** The host boot this daemon runs in, where the host names one. */
+  boot_id?: string;
 }
 
 function validSocketPath(value: unknown): string | undefined {
@@ -4481,12 +4491,14 @@ export function readServerOwnerLock(lockPath: string): ServerOwner | "missing" |
     if (typeof owner?.pid === "number" && Number.isSafeInteger(owner.pid) && owner.pid > 0 &&
         typeof owner.process_started_at === "string" && owner.process_started_at.trim()) {
       const capabilities = validCapabilities(owner.capabilities);
+      const bootId = typeof owner.boot_id === "string" && owner.boot_id ? owner.boot_id : undefined;
       const hasSocketField = Object.prototype.hasOwnProperty.call(owner, "socket_path");
       if (!hasSocketField) {
         return {
           pid: owner.pid,
           process_started_at: owner.process_started_at,
-          ...(capabilities ? { capabilities } : {})
+          ...(capabilities ? { capabilities } : {}),
+          ...(bootId ? { boot_id: bootId } : {})
         };
       }
       const socketPath = validSocketPath(owner.socket_path);
@@ -4494,7 +4506,8 @@ export function readServerOwnerLock(lockPath: string): ServerOwner | "missing" |
         pid: owner.pid,
         process_started_at: owner.process_started_at,
         socket_path: socketPath ?? null,
-        ...(capabilities ? { capabilities } : {})
+        ...(capabilities ? { capabilities } : {}),
+        ...(bootId ? { boot_id: bootId } : {})
       };
     }
     return "unknown";
@@ -4546,6 +4559,19 @@ export interface OwnerLockHandle {
  * process. A lock whose owner is gone is taken over, never one that may live,
  * and reapers are serialized so two of them never both take it.
  */
+/**
+ * A lock file nobody can read names no owner to check. A running server writes
+ * its lock whole, so one last written before this host booted is what a power
+ * loss left. The minute allows for the clock being set while the host starts.
+ */
+function lockPredatesBoot(lockPath: string): boolean {
+  try {
+    return fs.statSync(lockPath).mtimeMs < Date.now() - os.uptime() * 1000 - 60_000;
+  } catch {
+    return false;
+  }
+}
+
 export function acquireServerOwnerLock(
   lockPath: string,
   self: ServerOwner,
@@ -4573,7 +4599,8 @@ export function acquireServerOwnerLock(
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
-    const reaper = `${lockPath}.reap`;
+    // Named for the boot, so a takeover that a power loss cut short blocks no later one.
+    const reaper = `${lockPath}.reap${self.boot_id ? `-${self.boot_id}` : ""}`;
     try {
       fs.mkdirSync(reaper);
     } catch (error) {
@@ -4584,7 +4611,9 @@ export function acquireServerOwnerLock(
     }
     try {
       const owner = readServerOwnerLock(lockPath);
-      if (typeof owner === "string" || liveness(owner.pid, owner.process_started_at) !== "gone") {
+      const stale = typeof owner === "string" ? owner === "unknown" && lockPredatesBoot(lockPath)
+        : isFromEarlierBoot(owner.boot_id, self.boot_id) || liveness(owner.pid, owner.process_started_at) === "gone";
+      if (!stale) {
         throw new ServerError(`Another server owns ${lockPath}${typeof owner === "string" ? "" : ` (pid ${owner.pid})`}.`);
       }
       // Only a reaper removes a lock, and only one reaper runs, so this is the dead owner's.

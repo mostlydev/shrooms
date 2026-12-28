@@ -872,7 +872,10 @@ histories intact but cannot run this new adapter. Preserve CODEX_HOME when retai
   - A recorded generation whose exact process is alive, or can't be read, holds its worker
     (`prior_generation_alive`, `prior_generation_unknown`). Later ticks recheck it and end the
     prior generation once the exact process is proven gone. The worker can then start through
-    the normal queue if it is still desired-running and has no other hold.
+    the normal queue if it is still desired-running and has no other hold. On macOS and Linux each generation
+    also records the host boot it started in. After a reboot nothing from an earlier boot can still
+    run, so the server ends that generation (`host_rebooted`) and resumes the saved conversation, even
+    when the interrupted start never recorded a process.
   - A start intent with no recorded child stays held because the server cannot prove it exited.
     A resume or restart request cannot bypass that check.
   - The server never runs a second copy of a worker, or adopts a process it didn't record.
