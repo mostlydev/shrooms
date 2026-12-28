@@ -78,3 +78,18 @@ export function consumeHookInterrupt(harness: HookInterruptHarness, sessionId: s
     return false;
   }
 }
+
+// The same installed hook also carries room messages to a supervised worker in
+// a long turn. The server raises this flag; the prefix keeps the shell glob
+// matching, so nothing has to be installed again. Unclaimed flags are pruned
+// like interrupts, and the server raises one again while a message still waits.
+const MESSAGE_PREFIX = "waiting.";
+
+export function raiseMessageFlag(harness: HookInterruptHarness, sessionId: string, dataDir?: string): boolean {
+  return requestHookInterrupt(harness, MESSAGE_PREFIX + sessionId.replace(/^harness:/, "").trim(), dataDir) !== "failed";
+}
+
+/** True only for the caller that removed a fresh flag. */
+export function takeMessageFlag(harness: HookInterruptHarness, sessionId: string, dataDir?: string): boolean {
+  return consumeHookInterrupt(harness, MESSAGE_PREFIX + sessionId.replace(/^harness:/, "").trim(), dataDir);
+}
