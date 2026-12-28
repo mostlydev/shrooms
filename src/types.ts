@@ -1184,6 +1184,8 @@ export interface RequestRecipientStatus {
    * envelope); not proof the model read or acted on it. Null means no receipt
    * is on record: receipts go when a member leaves. */
   received_at: string | null;
+  /** Age of this unread request at the current recipient, until receipt or reply. */
+  waiting_ms?: number;
   /** Whether this agent has answered with tt msg reply. */
   replied: boolean;
 }

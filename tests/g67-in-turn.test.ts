@@ -37,7 +37,7 @@ async function setup() {
   const socketPath = path.join(dataDir, "sv", "c.sock");
   const adapter = new FakeAdapter("antigravity");
   const bridge = createRoomBridge(service, { dataDir, hostId: HOST });
-  const server = new Server({ store, adapters: { antigravity: adapter }, processLiveness: () => "gone", bridge, socketPath });
+  const server = new Server({ store, now: () => new Date(now), adapters: { antigravity: adapter }, processLiveness: () => "gone", bridge, socketPath });
   const listener = await startIntakeServer(socketPath, async (message) => server.acceptIntake(message));
   cleanup.push(() => listener.close());
   server.reconcileStartup();
@@ -48,12 +48,15 @@ async function setup() {
   await server.tick();
   const handle = adapter.last;
   handle.emit({ type: "session", session_id: "native-1" });
-  const metadata: ProcessMetadata = { host_id: HOST, pid: handle.pid, process_started_at: handle.processStartedAt,
-    session_kind: "harness_cli", display_name: "agy", harness_name: "antigravity", harness_session_id: "harness:native-1",
-    harness_host_id: HOST, harness_pid: handle.pid, harness_process_started_at: handle.processStartedAt };
-  service.joinPath({ agent_id: WORKER, context_path: project, process_metadata: metadata, recover: true });
-  new TalkingStickCommands(service).registerNativeWakeEndpoints({ agent_id: WORKER, process_metadata: metadata },
-    { room_id: roomId, env: handle.spec.server_env ?? {}, host_id: HOST });
+  const register = (agent: string, worker: typeof handle, session: string) => {
+    const metadata: ProcessMetadata = { host_id: HOST, pid: worker.pid, process_started_at: worker.processStartedAt,
+      session_kind: "harness_cli", display_name: "agy", harness_name: "antigravity", harness_session_id: `harness:${session}`,
+      harness_host_id: HOST, harness_pid: worker.pid, harness_process_started_at: worker.processStartedAt };
+    service.joinPath({ agent_id: agent, context_path: project, process_metadata: metadata, recover: true });
+    new TalkingStickCommands(service).registerNativeWakeEndpoints({ agent_id: agent, process_metadata: metadata },
+      { room_id: roomId, env: worker.spec.server_env ?? {}, host_id: HOST });
+  };
+  register(WORKER, handle, "native-1");
   handle.emit({ type: "turn_started", native_turn_id: "long" });
   const step = async (event = "PreInvocation", conversationId = "native-1", startTime = handle.processStartedAt) => {
     let out = "";
@@ -62,7 +65,7 @@ async function setup() {
       stdin: JSON.stringify({ conversationId, cwd: project, fullyIdle: true, terminationReason: "NO_TOOL_CALL" }) });
     return out ? JSON.parse(out).injectSteps?.[0].systemMessage.systemMessage as string ?? out : null;
   };
-  return { roomId, service, store, server, handle, step, bridge, project,
+  return { roomId, service, store, server, handle, adapter, register, step, bridge, project,
     send: (body: string) => service.sendMessageAndWake({ agent_id: OP, room_id: roomId, to_agent_id: WORKER, body }),
     ack: (text: string) => { for (const [, token] of text.matchAll(/ack: tt ack (\S+)/g)) {
       service.acknowledgeNativeDelivery({ agent_id: WORKER, token, harness_session_id: "harness:native-1", host_id: HOST }); } },
@@ -301,4 +304,103 @@ describe("handing a waiting request to another member", () => {
     expect(results.map(result => result.status).sort()).toEqual(["fulfilled", "rejected"]);
     expect(unread(t, OTHER)).toEqual({ n: 1 });
   });
+});
+
+describe("a liaison blocked inside a tool with no model step", () => {
+  const asker = "claude:guest";
+  const blocked = async () => {
+    const t = await setup();
+    t.handle.emit({ type: "activity", native_turn_id: "long", kind: "tool_started", activity_id: "job", detail: { tool: "Bash" } });
+    const request = { agent_id: asker, room_id: t.roomId, to: "room" as const, body: "check results", request_key: "result-check" };
+    const asked = await t.service.askRoom(request);
+    expect(asked.recipients).toEqual([WORKER]);
+    t.advance(43 * 60_000);
+    await t.server.tick();
+    const status = () => t.service.getRequestReplies({ request_id: asked.request_id }).recipient_status[0];
+    expect(t.handle.submitted).toHaveLength(0);
+    expect(status()).toMatchObject({ received_at: null, replied: false, waiting_ms: 43 * 60_000 });
+    return { ...t, request, request_id: asked.request_id, status };
+  };
+
+  test("shows the wait until an actual receipt, without inferring a reply", async () => {
+    const t = await blocked();
+    const text = await t.step();
+    expect(text).toContain(t.request_id);
+    expect(t.status()?.received_at).toBeNull();
+    t.ack(text!);
+    expect(t.status()).toMatchObject({ received_at: expect.any(String), replied: false });
+    expect(t.status()).not.toHaveProperty("waiting_ms");
+    t.endTurn();
+    await expect.poll(t.inputs).toEqual(["rejected"]);
+    expect(t.handle.submitted).toHaveLength(0);
+  });
+
+  test("a second worker takes the unread request once and the original never gets it", async () => {
+    const t = await blocked();
+    const other = "agy:other";
+    t.store.addWorker({ worker_id: "w2", harness: "antigravity", cwd: t.project,
+      permissions: { harness: "antigravity", mode: "default" }, env: [] }, OP, "t");
+    await t.server.tick();
+    const sibling = t.adapter.last;
+    expect(sibling).not.toBe(t.handle);
+    sibling.emit({ type: "session", session_id: "native-2" });
+    t.register(other, sibling, "native-2");
+    const transfer = { agent_id: asker, request_id: t.request_id, to: other };
+    await expect(t.service.handOffRequest({ ...transfer, agent_id: "claude:outsider" })).rejects.toThrow();
+    await t.service.handOffRequest(transfer);
+    await expect.poll(() => sibling.submitted.length).toBe(1);
+    const text = sibling.submitted[0]!.text;
+    expect(text).toContain(t.request_id);
+    expect(t.status()).toMatchObject({ agent_id: other, received_at: null, replied: false, waiting_ms: 0 });
+    t.service.acknowledgeNativeDelivery({ agent_id: other, token: /ack: tt ack (\S+)/.exec(text)![1]!,
+      harness_session_id: "harness:native-2", host_id: HOST });
+    expect(t.status()?.received_at).toBeTruthy();
+    expect(await t.service.askRoom(t.request)).toMatchObject({ request_id: t.request_id, deduplicated: true });
+    t.endTurn();
+    await t.server.tick();
+    await expect.poll(() => t.inputs()[0]).toBe("rejected");
+    expect(sibling.submitted).toHaveLength(1);
+    expect(t.handle.submitted).toHaveLength(0);
+  });
+});
+
+test("ten batches behind a 43-minute tool reach the liaison only once at the next step", async () => {
+  const t = await setup();
+  const minute = 60_000;
+  // The turn has work waiting two minutes before it enters a long tool.
+  await t.send("before tool");
+  t.advance(2 * minute);
+  t.handle.emit({ type: "activity", native_turn_id: "long", kind: "tool_started", activity_id: "job", detail: { tool: "Bash" } });
+  for (let burst = 0; burst < 8; burst++) {
+    // New events can reserve a separate server batch five minutes after the last.
+    t.advance((burst ? 5 : 3) * minute);
+    for (let i = 0; i < (burst ? 3 : 2); i++) {
+      t.service.sendMessage({ agent_id: OP, room_id: t.roomId, to_agent_id: WORKER, body: `burst ${burst} item ${i}` });
+    }
+    await t.service.flushWakes();
+  }
+  t.advance(5 * minute);
+  const start = performance.now();
+  const request = await t.service.askRoom({ agent_id: "claude:guest", room_id: t.roomId, to: "room", body: "report back" });
+  const admitted = performance.now();
+  expect(t.inputs()).toEqual(Array(10).fill("journalled"));
+  const status = () => t.service.getRequestReplies({ request_id: request.request_id }).recipient_status[0]!;
+  expect(status().received_at).toBeNull();
+  expect(t.handle.submitted).toHaveLength(0);
+  if (process.env.TT_DRILL_METRICS) await pause(250);
+  const text = await t.step();
+  const shown = performance.now();
+  expect(text).toContain(request.request_id);
+  expect(text?.match(/tt ack /g)).toHaveLength(10);
+  expect(new Set(text?.match(/burst \d+ item \d+/g)).size).toBe(23);
+  expect(status().received_at).toBeNull();
+  t.ack(text!);
+  expect(status()).toMatchObject({ received_at: expect.any(String), replied: false });
+  const received = performance.now();
+  expect(await t.step()).toBeNull();
+  t.endTurn();
+  await expect.poll(t.inputs).toEqual(Array(10).fill("rejected"));
+  expect(t.handle.submitted).toHaveLength(0);
+  if (process.env.TT_DRILL_METRICS) console.log(JSON.stringify({ kind: "liaison", load: os.loadavg()[0],
+    admission: admitted - start, shown: shown - start, receipt: received - start, peak: 10, remaining: 0 }));
 });

@@ -1,4 +1,5 @@
 import type { PathRoom, RequestRepliesResult } from "../types.js";
+import { durationLabel } from "../server/worker-attention.js";
 import { readAllStdin, rejectTextWithStdin } from "./handoff.js";
 import { deriveCliIdentity } from "./identity.js";
 import { printResult } from "./output.js";
@@ -79,7 +80,8 @@ export async function readReplies(runtime: Runtime, parsed: ParsedCommand, reque
     lines.push("Recipients:", ...result.recipient_status.map((status) => {
       const delivery = status.delivery
         ? [status.delivery.state ?? status.delivery.status, status.delivery.error_detail].filter(Boolean).join(" ") : "unknown";
-      return `  ${status.agent_id}: ${status.in_room ? "" : "left the room; "}delivery ${delivery}; ${
+      const age = status.waiting_ms === undefined ? "" : ` (waiting ${durationLabel(status.waiting_ms)})`;
+      return `  ${status.agent_id}: ${status.in_room ? "" : "left the room; "}delivery ${delivery}${age}; ${
         status.received_at ? `received ${status.received_at}` : "no receipt on record"}; ${status.replied ? "replied" : "no reply yet"}`;
     }));
     if (result.return_deliveries && result.return_deliveries.length > 0) {
