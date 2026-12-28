@@ -578,7 +578,7 @@ test.skipIf(process.platform === "win32")("failed ps refresh skips live probes a
     socketPath: path.join(dir, "intake.sock"),
     bridge: {
       fence: () => ({ status: "ok" }),
-      recover: () => false,
+      recover: () => ({ recovered: [], refused: [] }),
       sessionStarted: () => {},
       lostSessions: () => [],
       isEnrolled: () => true
@@ -649,7 +649,7 @@ test.skipIf(process.platform === "win32")("failed ps refresh skips live probes a
     while (Date.now() < deadline) {
       const i1 = store.inputForBatch("batch-failed-refresh-1")?.state;
       const i2 = store.inputForBatch("batch-failed-refresh-2")?.state;
-      if (i1 && i1 !== "journalled" && i2 && i2 !== "journalled") break;
+      if (i1 === "completed" && i2 === "completed") break;
       await new Promise(resolve => setTimeout(resolve, 25));
     }
     expect(store.latestGeneration("w-idle-1")?.state).not.toBe("unknown");
