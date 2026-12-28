@@ -303,6 +303,9 @@ describe("tt to a supervised worker", () => {
       await server.tick();
       await until(() => adapter.last.submitted.length === 2);
       expect(adapter.last.submitted[1].text).toBe(`[talking-stick] Steer from ${OP}\n  ${heldDeliverySteerText(token)}\n[/talking-stick]`);
+      // Journalled as a reminder, not an instruction: finishing it says nothing about earlier work.
+      expect(store.db.prepare("SELECT source FROM inputs WHERE input_id = ?").get(adapter.last.submitted[1].input_id))
+        .toEqual({ source: "ack_reminder" });
       handle.emit({ type: "turn_started", native_turn_id: "t-steer", input_id: adapter.last.submitted[1].input_id });
       const result = await steerPromise;
       expect(result).toMatchObject({ room_id: roomId, worker_id: "w1", token, status: "accepted", how: "next_turn", generation: 1 });
