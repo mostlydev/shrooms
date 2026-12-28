@@ -982,6 +982,10 @@ export class TalkingStickCommands {
     return this.service.replyToRequestAndWake({ ...input, agent_id: identity.agent_id, process_metadata: identity.process_metadata });
   }
 
+  handOffRequest(identity: DerivedIdentity, input: { request_id: string; to: string }) {
+    return this.service.handOffRequest({ ...input, agent_id: identity.agent_id });
+  }
+
   getRequestReplies(input: RequestRepliesInput): RequestRepliesResult {
     return this.service.getRequestReplies(input);
   }

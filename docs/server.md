@@ -173,10 +173,11 @@ held:
 
 Codex can take room messages into a running turn. An Antigravity worker is shown
 them by its installed hook before each model step. Claude, Grok and OpenCode
-workers get them only when the turn ends. If one of those is busy and the request
-cannot wait, ask another member and say that the first request is still queued,
-because the busy worker reads it later. Interrupting the worker also frees its
-queue, but cancels its current turn.
+workers get them only when the turn ends. If one of those is busy and a visitor or
+keeper request cannot wait, move it with `tt msg handoff <request-id> --to <agent>`.
+That works only while the busy worker cannot have received it. For any other
+message, ask another member and say that the first one is still queued.
+Interrupting the worker also frees its queue, but cancels its current turn.
 
 ### Tool time and waiting input
 

@@ -408,7 +408,7 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
     needsRuntime: true,
     startupMaintenance: true,
     internal: false,
-    usage: "tt msg <send|recv|reply> [...]",
+    usage: "tt msg <send|recv|reply|handoff> [...]",
     description: "Send or receive transient messages on a room's event stream; reply answers a visitor's question.",
     handler: ({ runtime, parsed }) => handleMsgCommand(requireRuntime(runtime), parsed)
   },

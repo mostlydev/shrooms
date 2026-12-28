@@ -25,7 +25,7 @@ export async function handleMsgCommand(
 ): Promise<void> {
   const [subcommand, ...rest] = parsed.positionals;
   if (!subcommand) {
-    throw new Error("Usage: tt msg <send|recv|reply> [...]. See `tt --help` for details.");
+    throw new Error("Usage: tt msg <send|recv|reply|handoff> [...]. See `tt --help` for details.");
   }
 
   const subParsed: ParsedCommand = {
@@ -43,6 +43,9 @@ export async function handleMsgCommand(
       return;
     case "reply":
       await replyToRequest(runtime, subParsed, rest[0], rest.slice(1));
+      return;
+    case "handoff":
+      await handOffRequest(runtime, subParsed);
       return;
     default:
       throw new Error(`Unknown msg subcommand: ${subcommand}`);
@@ -202,4 +205,12 @@ async function handleMsgRecvCommand(
 
 function shortEventId(eventId: string): string {
   return eventId.slice(0, 8);
+}
+
+async function handOffRequest(runtime: Runtime, parsed: ParsedCommand): Promise<void> {
+  const [requestId, ...extra] = parsed.positionals;
+  const to = getStringOption(parsed, "to");
+  if (!requestId || extra.length || !to) throw new Error("Usage: tt msg handoff <request-id> --to <agent>");
+  const result = await runtime.commands.handOffRequest(deriveCliIdentity(parsed), { request_id: requestId, to });
+  printResult(parsed, result, () => `Moved request ${result.request_id} from ${result.from_agent_id} to ${result.to_agent_id}.`);
 }

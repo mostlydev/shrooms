@@ -690,6 +690,15 @@ interface RoomReceiverRow {
   heartbeat_at: string;
 }
 
+export interface HandOffRequestResult {
+  request_id: string;
+  room_id: string;
+  from_agent_id: AgentId;
+  to_agent_id: AgentId;
+  event_seq: number;
+  delivery: MessageDelivery;
+}
+
 interface NoteRow {
   note_id: string;
   room_id: string;
@@ -6465,6 +6474,73 @@ export class TalkingStickService {
     ]);
     return { ...base, deduplicated: false, ...stored, ...this.singleDeliveryFields(deliveries), deliveries,
       ...(notified ? { held: notified } : {}) };
+  }
+
+  /**
+   * Moves a visitor's request to another member while it is certain the first
+   * one never received it. One transaction settles that and addresses the
+   * second, so a request is never live for both. The request keeps its ID.
+   */
+  async handOffRequest(input: { agent_id: AgentId; request_id: string; to: string }): Promise<HandOffRequestResult> {
+    const moved = this.writeTransaction(() => {
+      const request = this.requireVisitorRequest(input.request_id);
+      const roomId = request.room_id;
+      const recipients = JSON.parse(request.recipients_json) as AgentId[];
+      const [from] = recipients;
+      if (input.agent_id !== request.requester_agent_id && input.agent_id !== from && !input.agent_id.startsWith("human:")) {
+        throw new ProtocolError("not_authorized", "Only its sender, its recipient or the operator can hand off this request.");
+      }
+      const agents = this.getMembers(roomId).filter(member => !isObserverMember(member) && !member.agent_id.startsWith("human:"));
+      const exact = agents.filter(member => member.agent_id === input.to);
+      const matches = exact.length ? exact : agents.filter(member =>
+        member.display_name === input.to || member.agent_id.startsWith(`${input.to}:`));
+      if (matches.length !== 1) {
+        throw new ProtocolError(matches.length ? "ambiguous_recipient" : "unknown_recipient",
+          matches.length ? `${input.to} matches several agents in this room.` : `No agent named ${input.to} is in this room.`,
+          { candidates: matches.map(member => member.agent_id) });
+      }
+      const to = matches[0].agent_id;
+      if (recipients.length !== 1) {
+        throw new ProtocolError("handoff_refused", "This request went to several members, so another one can already answer it.");
+      }
+      if (to === from) throw new ProtocolError("handoff_refused", `${from} already has this request.`);
+      const refuse = (why: string): never => {
+        throw new ProtocolError("handoff_refused", `${why} Ask ${from} about it instead of giving the same work to two members.`);
+      };
+      if (this.db.prepare("SELECT 1 FROM visitor_replies WHERE request_id = ? LIMIT 1").get(request.request_id)) {
+        refuse("This request was already answered.");
+      }
+      const receipt = this.db.prepare<[string, string, number], { consumed_at: string | null }>(
+        "SELECT consumed_at FROM native_event_receipts WHERE room_id = ? AND agent_id = ? AND event_seq = ?").get(roomId, from, request.event_seq);
+      if (!receipt || receipt.consumed_at) refuse(`${from} may have read this request.`);
+      // A batch is provably unread only while the server holds it: not being
+      // written, never shown by a hook, and not handed to a harness's own queue.
+      const offered = this.db.prepare(`SELECT 1 FROM native_delivery_batches b
+        WHERE b.room_id = ? AND b.agent_id = ? AND EXISTS (SELECT 1 FROM json_each(b.event_seqs_json) WHERE value = ?)
+          AND (b.delivery_mode IS NOT NULL OR b.created_at IS NOT NULL OR b.source != 'native' OR NOT EXISTS (
+            SELECT 1 FROM member_wake_endpoints w WHERE w.room_id = b.room_id AND w.agent_id = b.agent_id
+              AND w.transport = 'server' AND w.harness_session_id = b.harness_session_id AND w.host_id = b.host_id))
+        UNION ALL SELECT 1 FROM interrupt_deliveries WHERE room_id = ? AND agent_id = ? AND event_seq = ? LIMIT 1`)
+        .get(roomId, from, request.event_seq, roomId, from, request.event_seq);
+      if (offered) refuse(`This request may already have reached ${from}.`);
+      const timestamp = this.now().toISOString();
+      // The server's write fence and the hook both leave out a consumed event.
+      this.db.prepare("UPDATE native_event_receipts SET consumed_at = ? WHERE room_id = ? AND agent_id = ? AND event_seq = ?")
+        .run(timestamp, roomId, from, request.event_seq);
+      const original = this.mapEvent(this.getEventBySeq(request.event_seq)!).payload as { body: string; keeper_alias?: string;
+        traffic_source_keeper?: { inbox: string; alias: string; cross_group?: boolean } };
+      const body = `${original.body.trimEnd()}\n\n(Moved from ${from}, who had not received it. First sent as #${request.event_seq}.)`;
+      const sent = this.sendMessageLocked({ agent_id: request.requester_agent_id, room_id: roomId, body, to_agent_id: to },
+        body, "normal", timestamp, "visitor", { request_id: request.request_id, keeper_alias: original.keeper_alias,
+          traffic_source_keeper: original.traffic_source_keeper });
+      // Now addressed to one member, who answers it whoever the liaison is.
+      this.db.prepare("UPDATE visitor_requests SET event_seq = ?, recipients_json = ?, scope = 'direct' WHERE request_id = ?")
+        .run(sent.event_seq, JSON.stringify([to]), request.request_id);
+      return { roomId, from, to, eventSeq: sent.event_seq };
+    });
+    await this.flushWakes(moved.roomId, moved.to);
+    return { request_id: input.request_id, room_id: moved.roomId, from_agent_id: moved.from, to_agent_id: moved.to,
+      event_seq: moved.eventSeq, delivery: this.describeDelivery(moved.roomId, moved.to, moved.eventSeq, "normal") };
   }
 
   // A member's answer to a visitor's question, recorded in the question's
