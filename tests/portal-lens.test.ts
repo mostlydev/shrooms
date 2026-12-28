@@ -2739,7 +2739,7 @@ test("lens New keeper binds server harness to suggestions and custom model, rese
     Object.defineProperty(node, "textContent", {
       get() {
         const ch = node.children as Array<{ textContent: string }>;
-        return ch.length ? ch.map(c => c.textContent).join("") : String(node._text);
+        return String(node._text) + ch.map(c => c.textContent).join("");
       },
       set(v: string) { node._text = String(v); node.children = []; }
     });
@@ -3178,4 +3178,153 @@ test("G65/G66 lens persists staged model drafts across reload, flags fence/catal
   await third.flush();
   expect(third.calls.filter(c => c.name === "models.preview")).toHaveLength(0);
   expect(String(third.ids.page!.textContent)).toContain("changed while page reloaded");
+});
+
+test("G66 Lens renders staggered recovery summary, queue position, rejoining, overdue attention, and distinguishes stopped, unknown, and orphan seats", async () => {
+  const createNode = (tag: string) => {
+    const node: Record<string, unknown> = {
+      tag, children: [] as unknown[], className: "", attrs: {} as Record<string, string>,
+      hidden: false, disabled: false, title: "", type: "", value: "", checked: false, id: "", _text: "",
+      listeners: {} as Record<string, Array<(event?: unknown) => void>>
+    };
+    node.classList = { add() {}, remove() {}, toggle() {} };
+    node.setAttribute = (k: string, v: string) => { (node.attrs as Record<string, string>)[k] = v; };
+    node.getAttribute = (k: string) => (node.attrs as Record<string, string>)[k];
+    node.focus = () => {};
+    node.appendChild = (child: unknown) => { (node.children as unknown[]).push(child); return child; };
+    node.addEventListener = (t: string, fn: (event?: unknown) => void) => {
+      const map = node.listeners as Record<string, Array<(event?: unknown) => void>>;
+      (map[t] = map[t] || []).push(fn);
+    };
+    Object.defineProperty(node, "textContent", {
+      get() {
+        const ch = node.children as Array<{ textContent: string }>;
+        return String(node._text) + ch.map(c => c.textContent).join("");
+      },
+      set(v: string) { node._text = String(v); node.children = []; }
+    });
+    return node;
+  };
+  const walkNodes = (n: Record<string, unknown>): Array<Record<string, unknown>> =>
+    [n, ...((n.children as Array<Record<string, unknown>>) || []).flatMap(walkNodes)];
+
+  const ids: Record<string, Record<string, unknown>> = {
+    standing: createNode("p"), status: createNode("p"), step: createNode("button"),
+    stand: createNode("button"), models: createNode("button"), page: createNode("main"), "theme-bar": createNode("footer")
+  };
+  const room = {
+    id: "room-rec", name: "alpha", path: "/tmp/alpha", state: "open", keeper: null, stick_holder: null,
+    recovery: { total: 3, queued: 1, starting: 0, retrying: 0, rejoining: 2, overdue: 1, next_at: "2026-12-28T20:35:00.000Z" },
+    agents: [
+      {
+        id: "codex:q1", harness: "codex", display_name: "codex-q", state: "recovering", worker_id: null, pairing: "recovering",
+        recovery: { phase: "queued", ahead: 4, next_at: "2026-12-28T20:35:00.000Z", since: "2026-12-28T20:33:00.000Z", conversation: "same", cause: null, action: null },
+        menu: []
+      },
+      {
+        id: "claude:rj1", harness: "claude", display_name: "claude-rj", state: "recovering", worker_id: null, pairing: "recovering",
+        recovery: { phase: "rejoining", ahead: 0, next_at: null, since: "2026-12-28T20:33:10.000Z", conversation: "same", cause: null, action: null },
+        menu: []
+      },
+      {
+        id: "grok:od1", harness: "grok", display_name: "grok-od", state: "lost", worker_id: null, pairing: "recovering",
+        recovery: { phase: "rejoining", ahead: 0, next_at: null, since: "2026-12-28T20:29:00.000Z", conversation: "same", cause: null, action: null, overdue: true },
+        menu: []
+      },
+      { id: "claude:st1", harness: "claude", display_name: "claude-stop", state: "lost", worker_id: null, pairing: "unlinked", unlinked_reason: "stopped", menu: [] },
+      { id: "codex:uk1", harness: "codex", display_name: "codex-unk", state: "lost", worker_id: null, pairing: "unlinked", unlinked_reason: "server_unavailable", menu: [] },
+      { id: "grok:or1", harness: "grok", display_name: "grok-orph", state: "lost", worker_id: null, pairing: "unlinked", unlinked_reason: "orphan", menu: [] }
+    ],
+    goals: [], blockers: [], menu: [], management_menu: [],
+    management_workers: [
+      { id: "w-stop-1", harness: "claude", desired: "stopped", category: "stopped", menu: [{ action: "worker.resume", args: { worker_id: "w-stop-1" }, label: "Start", enabled: true }] }
+    ],
+    counts: { agents: 6, working: 0, held: 0, stale: 0, folder_missing: 0, lost: 4, open_goals: 0, open_blockers: 0 }
+  };
+  const state = {
+    rooms: new Map([["room-rec", room]]),
+    archived_rooms: [], keepers: new Map(), needs: [], workers: new Map(),
+    workers_problem: null, starting_keepers: [], keeper_menu: [], model_targets: []
+  };
+  let emitChange: (s: unknown) => void = () => {};
+  const context = vm.createContext({
+    document: { activeElement: null, getElementById: (id: string) => ids[id] ?? null, createElement: createNode, addEventListener: () => {} },
+    window: { confirm: () => true, addEventListener: () => {}, location: { search: "", pathname: "/", hash: "" }, history: { replaceState: () => {} } },
+    navigator: {},
+    Date, Map, Set, Array, Object, JSON, Promise, String, Number, Boolean, URLSearchParams, setTimeout, clearTimeout
+  });
+  context.window.document = context.document;
+  context.window.navigator = context.navigator;
+  vm.runInContext(fs.readFileSync(path.resolve("themes/portal.js"), "utf8"), context);
+  const sharedPortal = context.RoomsPortal as Record<string, unknown>;
+  context.RoomsPortal = {
+    ...sharedPortal,
+    actions: () => [{ name: "worker.resume", confirm: false }],
+    act: async () => ({ ok: true, result: {} }),
+    connect: (handlers: { onChange: (s: unknown) => void }) => {
+      emitChange = handlers.onChange;
+      return { state, messages: () => [], keeperMessages: () => [], loadMessages: async () => [], loadKeeperMessages: async () => [], closeKeeperMessages: () => {}, stop: () => {} };
+    }
+  };
+  context.window.RoomsPortal = context.RoomsPortal;
+  vm.runInContext(fs.readFileSync(path.join(themeDir, "labels.js"), "utf8"), context);
+  vm.runInContext(fs.readFileSync(path.join(themeDir, "app.js"), "utf8"), context);
+  emitChange(state);
+  await new Promise(r => setImmediate(r));
+
+  const nodes = walkNodes(ids.page!);
+  // Room-level recovering summary shows counts without inventing an ETA.
+  const summaryNode = nodes.find(n => (n.attrs as Record<string, string>)["data-room-recovery-summary"] === "true");
+  expect(summaryNode).toBeDefined();
+  expect(String(summaryNode!.textContent)).toContain("Recovering 3 seats");
+  expect(String(summaryNode!.textContent)).toContain("1 queued");
+  expect(String(summaryNode!.textContent)).toContain("2 rejoining");
+  expect(String(summaryNode!.textContent)).toContain("1 stalled");
+  expect(String(summaryNode!.textContent)).not.toMatch(/\bmin(ute)?s?\b/i);
+
+  const listItems = nodes.filter(n => n.tag === "li");
+  const findRow = (needle: string) => listItems.find(li => String(li.textContent).includes(needle))!;
+
+  // Queued recovering seat: shows queue position, NOT unlinked, NO worker-id authority.
+  const qRow = findRow("q1");
+  expect((qRow.attrs as Record<string, string>)["data-pairing"]).toBe("recovering");
+  expect((qRow.attrs as Record<string, string>)["data-recovery-phase"]).toBe("queued");
+  expect((qRow.attrs as Record<string, string>)["data-recovery-ahead"]).toBe("4");
+  expect((qRow.attrs as Record<string, string>)["data-recovery-next-at"]).toBe("2026-12-28T20:35:00.000Z");
+  expect((qRow.attrs as Record<string, string>)["data-worker-id"]).toBeUndefined();
+  expect(String(qRow.textContent)).toContain("4 ahead");
+  expect(String(qRow.textContent)).not.toContain("unlinked");
+
+  // Rejoining seat & overdue rejoining seat.
+  const rjRow = findRow("rj1");
+  expect((rjRow.attrs as Record<string, string>)["data-recovery-phase"]).toBe("rejoining");
+  expect(String(rjRow.textContent)).toContain("Rejoining room");
+  expect(String(rjRow.textContent)).not.toContain("unlinked");
+
+  const odRow = findRow("od1");
+  expect((odRow.attrs as Record<string, string>)["data-recovery-overdue"]).toBe("true");
+  expect(String(odRow.textContent)).toContain("Rejoining stalled — needs attention");
+
+  // Distinct stopped, unknown, and genuine orphan seats.
+  expect(String(findRow("st1").textContent)).toContain("stopped");
+  expect(String(findRow("st1").textContent)).not.toContain("unlinked");
+  expect(String(findRow("uk1").textContent)).toContain("unknown");
+  expect(String(findRow("uk1").textContent)).not.toContain("unlinked");
+  expect(String(findRow("or1").textContent)).toContain("unlinked");
+
+  // Management worker keeps its independently authorized Start button and category hook.
+  const stopW = findRow("w-stop-1");
+  expect((stopW.attrs as Record<string, string>)["data-worker-category"]).toBe("stopped");
+  expect(String(stopW.textContent)).toContain("Start");
+
+  // Transition to paired clears room recovery summary.
+  room.recovery = undefined as unknown as typeof room.recovery;
+  room.agents = [
+    { id: "codex:q1", harness: "codex", display_name: "codex-q", state: "idle", worker_id: "w-q1", pairing: "paired", menu: [] } as unknown as (typeof room.agents)[number]
+  ];
+  emitChange(state);
+  await new Promise(r => setImmediate(r));
+  const afterNodes = walkNodes(ids.page!);
+  expect(afterNodes.find(n => (n.attrs as Record<string, string>)["data-room-recovery-summary"] === "true")).toBeUndefined();
+  expect(String(ids.page!.textContent)).toContain("codex · idle");
 });

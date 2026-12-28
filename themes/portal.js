@@ -688,6 +688,11 @@
     if (daemonRunning === false) {
       return "Server stopped — waiting to start" + (convNote ? " (" + convNote + ")" : "");
     }
+    if (phase === "rejoining") {
+      return recovery.overdue === true
+        ? "Rejoining stalled — needs attention"
+        : "Rejoining room";
+    }
     if (phase === "starting") {
       return "Starting" + (conv === "same" ? " (resuming chat)" : convNote ? " (" + convNote + ")" : "");
     }
@@ -701,6 +706,27 @@
         (convNote ? " · " + convNote : "");
     }
     return "";
+  }
+
+  /**
+   * Formats a room-level recovery summary across recovering seats.
+   * Shows queue counts and phases honestly without inventing time estimates.
+   */
+  function formatRoomRecoverySummary(summary, daemonRunning) {
+    if (!summary || typeof summary !== "object") return "";
+    var total = typeof summary.total === "number" && summary.total > 0 ? summary.total : 0;
+    if (total === 0) return "";
+    var seatWord = total === 1 ? "seat" : "seats";
+    if (daemonRunning === false) {
+      return "Server stopped — " + total + " " + seatWord + " waiting to start";
+    }
+    var parts = [];
+    if (summary.queued > 0) parts.push(summary.queued + " queued");
+    if (summary.starting > 0) parts.push(summary.starting + " starting");
+    if (summary.retrying > 0) parts.push(summary.retrying + " retrying");
+    if (summary.rejoining > 0) parts.push(summary.rejoining + " rejoining");
+    if (summary.overdue > 0) parts.push(summary.overdue + " stalled (needs attention)");
+    return "Recovering " + total + " " + seatWord + (parts.length ? " · " + parts.join(" · ") : "");
   }
 
   function takeHandoff() {
@@ -3300,6 +3326,7 @@
     clearState: clearState,
     listState: listState,
     formatRecoverySummary: formatRecoverySummary,
+    formatRoomRecoverySummary: formatRoomRecoverySummary,
     safeLinkHref: safeLinkHref,
     senderTone: senderTone,
     harnessTone: harnessTone,

@@ -2117,3 +2117,206 @@ test("keeper.remote_control menu disables uncertain re-enable, pending updates, 
     reason: "Not supported for this harness"
   });
 });
+
+test("G66 staggered recovery classifies verified recovering seats (active + lost_room_members) as read-only recovering with bounded rejoining overdue, and distinguishes orphan, stopped, blocked, and unknown without inferring authority", () => {
+  const { dataDir, makeRoomFolder } = fixture();
+  const service = new TalkingStickService({
+    dataDir, hostId: HOST, now: () => new Date(AT),
+    processLivenessChecker: metadata => (metadata.harness_pid !== null && metadata.harness_pid !== undefined && metadata.harness_pid >= 401 && metadata.harness_pid <= 409) ? "gone" : "alive"
+  });
+  cleanup.push(() => service.close());
+  const roomDir = makeRoomFolder("staggered-recovery");
+  const pathsObj = serverPaths(prepareServerRoot(dataDir).dir);
+  const store = new ServerStore(pathsObj.database);
+  cleanup.push(() => store.close());
+
+  const regManaged = (roomId: string, agentId: string, workerId: string, sessionId: string) => {
+    service.registerNativeWakeEndpoint({
+      room_id: roomId,
+      agent_id: agentId,
+      transport: "server",
+      address: `${pathsObj.legacySocket}#${workerId}@1`,
+      secret: `sec-${workerId}`,
+      harness_session_id: `harness:${sessionId}`,
+      host_id: HOST
+    });
+  };
+
+  // 1. Active room member (codex) whose old process died (pid 401 -> gone) and worker is queued with next_at.
+  const jCodex = service.joinPath({
+    context_path: roomDir,
+    agent_id: "codex:rec1",
+    process_metadata: { ...member("sess-codex-rec", 401), harness_name: "codex", display_name: "codex" }
+  });
+  const roomId = jCodex.room_id;
+  regManaged(roomId, "codex:rec1", "w-codex-rec", "sess-codex-rec");
+
+  // 2. Lost room member (claude after SessionEnd, pid 409 -> gone) whose worker is starting -> rejoining -> paired.
+  const jClaude = service.joinPath({
+    context_path: roomDir,
+    agent_id: "claude:rec2",
+    process_metadata: { ...member("sess-claude-rec", 409), harness_name: "claude", display_name: "claude" }
+  });
+  regManaged(roomId, "claude:rec2", "w-claude-rec", "sess-claude-rec");
+  expect(service.recordSessionLifecycle({
+    harness: "claude", sessionId: "sess-claude-rec", pid: 409, processStartedAt: AT, event: "SessionEnd"
+  })).toBe(1);
+
+  // 3. Managed member whose worker was intentionally stopped -> unlinked_reason "stopped", NEVER "recovering" or "orphan".
+  service.joinPath({
+    context_path: roomDir,
+    agent_id: "grok:stop1",
+    process_metadata: { ...member("sess-grok-stop", 402), harness_name: "grok", display_name: "grok" }
+  });
+  regManaged(roomId, "grok:stop1", "w-grok-stop", "sess-grok-stop");
+
+  // 4. Managed member whose worker is held/blocked -> unlinked_reason "blocked", NEVER "recovering".
+  service.joinPath({
+    context_path: roomDir,
+    agent_id: "codex:held1",
+    process_metadata: { ...member("sess-codex-held", 403), harness_name: "codex", display_name: "codex" }
+  });
+  regManaged(roomId, "codex:held1", "w-codex-held", "sess-codex-held");
+
+  // 5. Genuine orphan (managed member whose worker was removed or session does not match any worker, even with matching display name & path!).
+  service.joinPath({
+    context_path: roomDir,
+    agent_id: "claude:orphan1",
+    process_metadata: { ...member("sess-orphan-missing", 404), harness_name: "claude", display_name: "claude" }
+  });
+  regManaged(roomId, "claude:orphan1", "w-orphan-gone", "sess-orphan-missing");
+
+  // Server workers:
+  // w-codex-rec: ended generation, queued with next_start_at in future.
+  store.addWorker({ worker_id: "w-codex-rec", harness: "codex", cwd: roomDir, permissions: { harness: "codex", sandbox: "workspace-write", approval: "never" }, env: [] }, OPERATOR, AT);
+  store.recordGeneration({ worker_id: "w-codex-rec", generation: 1, pid: 401, process_started_at: AT, pgid: 401, session_id: "sess-codex-rec", state: "idle", started_at: AT });
+  store.endGeneration("w-codex-rec", 1, AT, { reason: "restarted", code: 0, signal: null });
+  const nextAt = new Date(AT_MS + 9_000).toISOString();
+  store.db.prepare("UPDATE workers SET next_start_at = ? WHERE worker_id = ?").run(nextAt, "w-codex-rec");
+
+  // w-claude-rec: currently starting generation 2 (same session).
+  store.addWorker({ worker_id: "w-claude-rec", harness: "claude", cwd: roomDir, permissions: { harness: "claude", mode: "default" }, env: [] }, OPERATOR, AT);
+  store.recordGeneration({ worker_id: "w-claude-rec", generation: 2, pid: 502, process_started_at: AT, pgid: 502, session_id: "sess-claude-rec", state: "starting", started_at: AT });
+
+  // w-grok-stop: intentionally stopped.
+  store.addWorker({ worker_id: "w-grok-stop", harness: "grok", cwd: roomDir, permissions: { harness: "grok", mode: "default" }, env: [] }, OPERATOR, AT);
+  store.recordGeneration({ worker_id: "w-grok-stop", generation: 1, pid: 402, process_started_at: AT, pgid: 402, session_id: "sess-grok-stop", state: "idle", started_at: AT });
+  store.endGeneration("w-grok-stop", 1, AT, { reason: "stopped", code: 0, signal: null });
+  store.db.prepare("UPDATE workers SET desired = 'stopped' WHERE worker_id = ?").run("w-grok-stop");
+
+  // w-codex-held: held/blocked.
+  store.addWorker({ worker_id: "w-codex-held", harness: "codex", cwd: roomDir, permissions: { harness: "codex", sandbox: "workspace-write", approval: "never" }, env: [] }, OPERATOR, AT);
+  store.recordGeneration({ worker_id: "w-codex-held", generation: 1, pid: 403, process_started_at: AT, pgid: 403, session_id: "sess-codex-held", state: "idle", started_at: AT });
+  store.endGeneration("w-codex-held", 1, AT, { reason: "crashed", code: 1, signal: null });
+  store.hold("w-codex-held", "auth_required", AT);
+
+  // Unmatched worker with same harness + cwd as claude:orphan1 but DIFFERENT session -> must NEVER link by display name/path!
+  store.addWorker({ worker_id: "w-claude-other", harness: "claude", cwd: roomDir, permissions: { harness: "claude", mode: "default" }, env: [] }, OPERATOR, AT);
+  store.recordGeneration({ worker_id: "w-claude-other", generation: 1, pid: 509, process_started_at: AT, pgid: 509, session_id: "sess-completely-different", state: "starting", started_at: AT });
+
+  // Stage 1: queued + starting.
+  const snap1 = buildPortalSnapshot(service, { kind: "ready", daemon: "running", workers: readServerWorkers(store.db, AT_MS) }, OPERATOR, new Date(AT_MS));
+  const room1 = snap1.rooms.find(r => r.id === roomId)!;
+  const byId1 = new Map(room1.agents.map(a => [a.id, a]));
+
+  // Verified recovering seats: read-only (worker_id: null, menu: []), state: "recovering".
+  // Their underlying workers remain reachable in management_workers with authorized controls, counted ONCE in room.recovery!
+  expect(byId1.get("codex:rec1")).toMatchObject({
+    state: "recovering",
+    pairing: "recovering",
+    worker_id: null,
+    menu: [],
+    recovery: { phase: "queued", next_at: nextAt, conversation: "same" }
+  });
+  expect((byId1.get("codex:rec1") as { recovery?: { ahead: number } }).recovery?.ahead).toBeGreaterThanOrEqual(1);
+  expect(byId1.get("claude:rec2")).toMatchObject({
+    state: "recovering",
+    pairing: "recovering",
+    worker_id: null,
+    menu: [],
+    recovery: { phase: "starting", ahead: 0, conversation: "same" }
+  });
+  const mgmt1 = new Map(room1.management_workers.map(w => [w.id, w]));
+  expect(mgmt1.get("w-codex-rec")).toMatchObject({ category: "recovering", recovery: { phase: "queued" } });
+  expect(mgmt1.get("w-codex-rec")!.menu.some(m => m.action === "worker.stop")).toBe(true);
+  expect(mgmt1.get("w-claude-rec")).toMatchObject({ category: "recovering", recovery: { phase: "starting" } });
+  expect(mgmt1.get("w-claude-rec")!.menu.some(m => m.action === "worker.stop")).toBe(true);
+  // Room recovery summary counts each recovering worker exactly ONCE (2 matched seats + 1 unmatched starting worker = 3).
+  expect(room1.recovery).toMatchObject({ total: 3, queued: 1, starting: 2, rejoining: 0, overdue: 0, next_at: nextAt });
+  // Recovering seats do NOT produce alarming lost_agent needs while normal.
+  expect(snap1.needs.some(n => n.kind === "lost_agent" && (n.subject_id === "codex:rec1" || n.subject_id === "claude:rec2"))).toBe(false);
+
+  // Stopped, blocked, and genuine orphan are cleanly distinguished and never inferred as recovering or paired!
+  expect(byId1.get("grok:stop1")).toMatchObject({ pairing: "unlinked", unlinked_reason: "stopped", worker_id: null, menu: [] });
+  expect(byId1.get("codex:held1")).toMatchObject({ pairing: "unlinked", unlinked_reason: "blocked", worker_id: null, menu: [] });
+  expect(byId1.get("claude:orphan1")).toMatchObject({ pairing: "unlinked", unlinked_reason: "orphan", worker_id: null, menu: [] });
+  // Independently authorized management controls stay intact on management_workers with truthful categories!
+  expect(mgmt1.get("w-grok-stop")).toMatchObject({ category: "stopped" });
+  expect(mgmt1.get("w-grok-stop")!.menu.some(m => m.action === "worker.resume")).toBe(true);
+  expect(mgmt1.get("w-codex-held")).toMatchObject({ category: "blocked" });
+  expect(mgmt1.get("w-claude-other")).toMatchObject({ category: "recovering", recovery: { phase: "starting" } });
+  expect(mgmt1.get("w-claude-other")!.menu.some(m => m.action === "worker.stop")).toBe(true);
+
+  // Stage 2: Server unavailable -> NEVER guesses recovering or orphan; reports server_unavailable!
+  const snapUnavail = buildPortalSnapshot(service, { kind: "unavailable", reason: "database" }, OPERATOR, new Date(AT_MS));
+  const roomUnavail = snapUnavail.rooms.find(r => r.id === roomId)!;
+  expect(roomUnavail.agents.find(a => a.id === "codex:rec1")).toMatchObject({ pairing: "unlinked", unlinked_reason: "server_unavailable", worker_id: null });
+  expect(roomUnavail.agents.find(a => a.id === "claude:rec2")).toMatchObject({ pairing: "unlinked", unlinked_reason: "server_unavailable", worker_id: null });
+
+  // Stage 3: w-claude-rec generation 2 transitions from starting -> idle (spawned, waiting to tt join -> "rejoining").
+  store.updateGeneration("w-claude-rec", 2, { state: "idle" });
+  const snapRejoin = buildPortalSnapshot(service, { kind: "ready", daemon: "running", workers: readServerWorkers(store.db, AT_MS + 10_000) }, OPERATOR, new Date(AT_MS + 10_000));
+  const roomRejoin = snapRejoin.rooms.find(r => r.id === roomId)!;
+  expect(roomRejoin.agents.find(a => a.id === "claude:rec2")).toMatchObject({
+    state: "recovering",
+    pairing: "recovering",
+    worker_id: null,
+    menu: [],
+    recovery: { phase: "rejoining", ahead: 0, conversation: "same" }
+  });
+  expect(roomRejoin.recovery).toMatchObject({ rejoining: 1, overdue: 0 });
+
+  // Stage 4: Bounded rejoining — past RESTART_RECOVERY_MS (180s), claude:rec2 becomes overdue -> state "lost" + needs attention,
+  // while w-claude-rec STILL retains its authorized Stop control in management_workers (and is counted ONCE in room.recovery)!
+  // Meanwhile, an unmatched idle worker (w-claude-other) past RESTART_RECOVERY_MS becomes genuine "unlinked" and is NOT counted as recovering!
+  store.updateGeneration("w-claude-other", 1, { state: "idle" });
+  const overdueNow = AT_MS + 185_000;
+  const snapOverdue = buildPortalSnapshot(service, { kind: "ready", daemon: "running", workers: readServerWorkers(store.db, overdueNow) }, OPERATOR, new Date(overdueNow));
+  const roomOverdue = snapOverdue.rooms.find(r => r.id === roomId)!;
+  expect(roomOverdue.agents.find(a => a.id === "claude:rec2")).toMatchObject({
+    state: "lost",
+    pairing: "recovering",
+    worker_id: null,
+    menu: [],
+    recovery: { phase: "rejoining", overdue: true }
+  });
+  const stalledWorker = roomOverdue.management_workers.find(w => w.id === "w-claude-rec")!;
+  expect(stalledWorker).toMatchObject({ category: "recovering", recovery: { phase: "rejoining", overdue: true } });
+  expect(stalledWorker.menu.some(m => m.action === "worker.stop")).toBe(true);
+  const orphanWorker = roomOverdue.management_workers.find(w => w.id === "w-claude-other")!;
+  expect(orphanWorker.category).toBe("unlinked");
+  expect("recovery" in orphanWorker ? orphanWorker.recovery : undefined).toBeUndefined();
+  // Only codex:rec1 (queued) and claude:rec2 (rejoining overdue) are counted — w-claude-other is NOT counted, and matched workers are NOT double-counted!
+  expect(roomOverdue.recovery).toMatchObject({ total: 2, queued: 1, starting: 0, rejoining: 1, overdue: 1 });
+  expect(snapOverdue.needs.some(n => n.kind === "lost_agent" && n.subject_id === "claude:rec2")).toBe(true);
+
+  // Stage 5: claude:rec2 reports SessionStart and rejoins with generation 2's live PID (502 -> alive) -> transitions cleanly to paired with live controls, and leaves management_workers!
+  service.recordSessionLifecycle({
+    harness: "claude", sessionId: "sess-claude-rec", pid: 502, processStartedAt: AT, event: "SessionStart"
+  });
+  service.joinPath({
+    context_path: roomDir,
+    agent_id: "claude:rec2",
+    recover: true,
+    recovery_credentials: jClaude.recovery_credential ? { [roomId]: jClaude.recovery_credential } : undefined,
+    process_metadata: { ...member("sess-claude-rec", 502), harness_name: "claude", display_name: "claude" }
+  });
+  const snapPaired = buildPortalSnapshot(service, { kind: "ready", daemon: "running", workers: readServerWorkers(store.db, AT_MS + 12_000) }, OPERATOR, new Date(AT_MS + 12_000));
+  const roomPaired = snapPaired.rooms.find(r => r.id === roomId)!;
+  expect(roomPaired.agents.find(a => a.id === "claude:rec2")).toMatchObject({
+    pairing: "paired",
+    worker_id: "w-claude-rec"
+  });
+  expect(roomPaired.agents.find(a => a.id === "claude:rec2")!.menu.some(m => m.action === "worker.stop")).toBe(true);
+  expect(roomPaired.management_workers.map(w => w.id)).not.toContain("w-claude-rec");
+});

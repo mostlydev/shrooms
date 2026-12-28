@@ -12,7 +12,7 @@
   "use strict";
 
   // ── Constants ─────────────────────────────────────────────────────────
-  var KNOWN_AGENT_STATES = { working: true, idle: true, stick: true, held: true, lost: true, restarting: true };
+  var KNOWN_AGENT_STATES = { working: true, idle: true, stick: true, held: true, lost: true, restarting: true, recovering: true };
   var KNOWN_ROOM_STATES = { open: true, down: true, moving: true };
   // A distinct silhouette for each kind. Color is secondary to shape.
   var NEED_KINDS = {
@@ -2113,6 +2113,8 @@
     if (recovery.cause) node.setAttribute("data-recovery-cause", str(recovery.cause));
     if (recovery.conversation) node.setAttribute("data-recovery-conversation", str(recovery.conversation));
     if (typeof recovery.ahead === "number") node.setAttribute("data-recovery-ahead", String(recovery.ahead));
+    if (recovery.next_at) node.setAttribute("data-recovery-next-at", str(recovery.next_at));
+    if (recovery.overdue === true) node.setAttribute("data-recovery-overdue", "true");
   }
 
   function applySettingsAttrs(node, modelSnap, requestedModel, requestedEffort) {
@@ -8913,7 +8915,7 @@
   }
 
   function memberOrbStateText(agent, state) {
-    if ((state === "working" || state === "lost" || state === "restarting" || (state === "stick" && str(agent && agent.doing))) && agent.since) {
+    if ((state === "working" || state === "lost" || state === "restarting" || state === "recovering" || (state === "stick" && str(agent && agent.doing))) && agent.since) {
       var age = ago(agent.since);
       if (age) return state + " " + age;
     }
@@ -8923,7 +8925,7 @@
   function memberActivityKind(agent, state) {
     if (state === "held") return "held";
     if (state === "lost") return "lost";
-    if (state === "restarting") return "restarting";
+    if (state === "restarting" || state === "recovering") return "restarting";
     if (state === "unknown") return "unknown";
     var doing = str(agent && agent.doing);
     if (state === "working" || (state === "stick" && doing)) {
@@ -15294,17 +15296,6 @@
             }
           }
         }
-        var seatRecovery = workerRecoveryOf(seatWorkerId);
-        if (seatRecovery) {
-          applyRecoveryAttrs(seat, seatRecovery);
-          var seatRecText = typeof Portal.formatRecoverySummary === "function"
-            ? Portal.formatRecoverySummary(seatRecovery, isServerRunningForRecovery()) : "";
-          if (seatRecText) {
-            var recEl = el("span", "member-recovery-status", seatRecText);
-            applyRecoveryAttrs(recEl, seatRecovery);
-            seat.appendChild(recEl);
-          }
-        }
         var modelInfo = compactModelSummary(agent.model || null, label, seatWorkerId);
         var modelKey = "focus-model:worker:" + seatWorkerId;
         var modelStatus = el("span", "member-model-status" +
@@ -15317,6 +15308,19 @@
         modelStatus.setAttribute("aria-label", modelInfo.ariaLabel);
         keep(modelStatus, modelKey);
         seat.appendChild(modelStatus);
+      }
+      var seatRecovery = (agent.recovery && typeof agent.recovery === "object")
+        ? agent.recovery
+        : (seatWorkerId ? workerRecoveryOf(seatWorkerId) : null);
+      if (seatRecovery) {
+        applyRecoveryAttrs(seat, seatRecovery);
+        var seatRecText = typeof Portal.formatRecoverySummary === "function"
+          ? Portal.formatRecoverySummary(seatRecovery, isServerRunningForRecovery()) : "";
+        if (seatRecText) {
+          var recEl = el("span", "member-recovery-status", seatRecText);
+          applyRecoveryAttrs(recEl, seatRecovery);
+          seat.appendChild(recEl);
+        }
       }
       focusLayer.appendChild(seat);
     });
@@ -16474,6 +16478,10 @@
 
   function unlinkedWorkerLabel(worker) {
     if (!worker) return "Unlinked";
+    if (worker.recovery && typeof Portal.formatRecoverySummary === "function") {
+      var recText = Portal.formatRecoverySummary(worker.recovery, isServerRunningForRecovery());
+      if (recText) return recText;
+    }
     if (worker.status_label) return str(worker.status_label);
     if (worker.hold_reason) return "Held: " + str(worker.hold_reason);
     if (worker.desired === "stopped") return worker.running ? "Stopping" : "Stopped";
@@ -16485,29 +16493,96 @@
 
   function memberPairingLabel(agent) {
     if (!agent) return "";
+    if (agent.pairing === "recovering") {
+      var rec = agent.recovery && typeof agent.recovery === "object" ? agent.recovery : null;
+      if (rec && rec.overdue === true) return "Needs attention";
+      if (!isServerRunningForRecovery()) return "Server stopped";
+      if (rec && rec.phase === "rejoining") return "Rejoining";
+      if (rec && rec.phase === "starting") return "Starting";
+      if (rec && rec.phase === "retrying") return "Retrying";
+      if (rec && typeof rec.ahead === "number" && rec.ahead > 0) return "Queued · " + rec.ahead + " ahead";
+      return "Recovering";
+    }
     if (agent.pairing === "foreign" && agent.hosted_by && agent.hosted_by.room_name) {
       return "Hosted in " + str(agent.hosted_by.room_name);
     }
     if (agent.pairing === "external" || (agent.model && /^External session\b/.test(str(agent.model.unsupported_reason)))) {
       return "External";
     }
-    if (agent.pairing === "unlinked") return "Unlinked";
+    if (agent.pairing === "unlinked") {
+      if (agent.unlinked_reason === "stopped") return "Stopped";
+      if (agent.unlinked_reason === "paused") return "Paused";
+      if (agent.unlinked_reason === "blocked") return "Blocked";
+      if (agent.unlinked_reason === "server_unavailable" || agent.unlinked_reason === "ambiguous" || agent.unlinked_reason === "liveness_unknown") {
+        return "Unknown";
+      }
+      return "Unlinked";
+    }
     if (agentState(agent) === "lost") return "Disconnected";
     if (agentState(agent) === "restarting") return "Restarting";
+    if (agentState(agent) === "recovering") return "Recovering";
     return "Model unavailable";
+  }
+
+  function computeRoomRecoverySummary(room, agents, mgmtWorkers) {
+    if (room && room.recovery && typeof room.recovery === "object" && room.recovery.total > 0) {
+      return room.recovery;
+    }
+    var summary = { total: 0, queued: 0, starting: 0, retrying: 0, rejoining: 0, overdue: 0, next_at: null };
+    var add = function (rec) {
+      if (!rec || typeof rec !== "object" || rec.phase === "blocked") return;
+      summary.total += 1;
+      if (rec.phase === "queued") summary.queued += 1;
+      else if (rec.phase === "starting") summary.starting += 1;
+      else if (rec.phase === "retrying") summary.retrying += 1;
+      else if (rec.phase === "rejoining") summary.rejoining += 1;
+      if (rec.overdue === true) summary.overdue += 1;
+      if (rec.next_at && (!summary.next_at || Date.parse(rec.next_at) < Date.parse(summary.next_at))) {
+        summary.next_at = rec.next_at;
+      }
+    };
+    agents.forEach(function (a) { if (a && a.pairing === "recovering" && a.recovery) add(a.recovery); });
+    mgmtWorkers.forEach(function (w) { if (w && (w.category === "recovering" || (w.recovery && w.recovery.phase !== "blocked")) && w.recovery) add(w.recovery); });
+    return summary.total > 0 ? summary : null;
+  }
+
+  function managementWorkerBucket(worker) {
+    if (!worker || typeof worker !== "object") return "unlinked";
+    if (worker.category) return str(worker.category);
+    if (worker.hold_reason || (worker.recovery && worker.recovery.phase === "blocked")) return "blocked";
+    if (worker.recovery && worker.recovery.phase !== "blocked") return "recovering";
+    if (worker.desired === "stopped") return "stopped";
+    if (worker.desired === "paused") return "paused";
+    return "unlinked";
   }
 
   function membersBlock(room, picker) {
     var agents = orderedSeats(room);
+    var mgmtWorkers = list(room.management_workers);
     var section = el("section", "s-block room-members-pane");
     if (picker) section.appendChild(picker);
-    if (!agents.length && !list(room.management_workers).length) {
+    var roomRec = computeRoomRecoverySummary(room, agents, mgmtWorkers);
+    if (roomRec && typeof Portal.formatRoomRecoverySummary === "function") {
+      var roomRecText = Portal.formatRoomRecoverySummary(roomRec, isServerRunningForRecovery());
+      if (roomRecText) {
+        var recBanner = el("div", "room-recovery-summary" + (roomRec.overdue > 0 ? " is-overdue" : ""), roomRecText);
+        recBanner.setAttribute("data-room-recovery-summary", "true");
+        recBanner.setAttribute("data-recovering-count", String(roomRec.total));
+        if (roomRec.next_at) recBanner.setAttribute("data-recovery-next-at", str(roomRec.next_at));
+        section.appendChild(recBanner);
+      }
+    }
+    if (!agents.length && !mgmtWorkers.length) {
       section.appendChild(emptyNote("No agents in this room."));
     }
     var holder = stickHolder(room);
     agents.forEach(function (agent) {
       var state = agentState(agent);
       var hold = agent.hold || null;
+      var rowWorker = workerFor(agent);
+      var agentRecovery = (agent.recovery && typeof agent.recovery === "object")
+        ? agent.recovery
+        : (rowWorker && rowWorker.recovery ? rowWorker.recovery : null);
       var row = el("button", "member-row" + (ui.memberId === agent.id ? " is-selected" : ""));
       row.type = "button";
       row.title = Portal.memberDetail(agent);
@@ -16520,11 +16595,22 @@
       nameCol.appendChild(el("span", "row-name", Portal.memberLabel(agent, room)));
       var activity = !hold && memberLine(agent);
       var queued = queuedOf(agent);
-      var statusSub = state === "lost"
-        ? (stalledRestartLine(agent) || "Disconnected")
-        : hold
-          ? (memberLine(agent) || memberOrbStateText(agent, state))
-          : (activity || memberOrbStateText(agent, state));
+      var recoveryLine = agent.pairing === "recovering" && agentRecovery && typeof Portal.formatRecoverySummary === "function"
+        ? Portal.formatRecoverySummary(agentRecovery, isServerRunningForRecovery())
+        : "";
+      var statusSub = recoveryLine
+        ? recoveryLine
+        : agent.pairing === "unlinked" && agent.unlinked_reason === "stopped"
+          ? "Stopped"
+          : agent.pairing === "unlinked" && agent.unlinked_reason === "paused"
+            ? "Paused"
+            : agent.pairing === "unlinked" && agent.unlinked_reason === "blocked" && agentRecovery && typeof Portal.formatRecoverySummary === "function"
+              ? Portal.formatRecoverySummary(agentRecovery, isServerRunningForRecovery())
+              : state === "lost"
+                ? (stalledRestartLine(agent) || "Disconnected")
+                : hold
+                  ? (memberLine(agent) || memberOrbStateText(agent, state))
+                  : (activity || memberOrbStateText(agent, state));
       if (holder && holder.id === agent.id && state !== "stick") {
         statusSub = statusSub + " · holds stick";
       }
@@ -16532,7 +16618,6 @@
       if (!hold && agent.last_turn_error_label) {
         statusSub = statusSub + " · last turn failed: " + str(agent.last_turn_error_label);
       }
-      var rowWorker = workerFor(agent);
       if (agent.auto_interrupt_stalled || (rowWorker && rowWorker.auto_interrupt_stalled)) {
         statusSub = statusSub + " · auto-interrupt";
       }
@@ -16543,6 +16628,9 @@
       var target = { kind: "member", room: room.id, id: agent.id, label: Portal.memberLabel(agent, room) };
       wireManagement(row, target);
       var line = el("div", "management-member" + (ui.memberId === agent.id ? " is-selected" : ""));
+      if (agent.pairing) line.setAttribute("data-pairing", str(agent.pairing));
+      if (agent.unlinked_reason) line.setAttribute("data-unlinked-reason", str(agent.unlinked_reason));
+      if (agentRecovery) applyRecoveryAttrs(line, agentRecovery);
       line.appendChild(row);
       var rowControls = el("div", "member-row-tools");
       var rowRoleState = room.roles && room.roles.members ? room.roles.members[agent.id] : null;
@@ -16607,23 +16695,45 @@
       line.appendChild(rowControls);
       section.appendChild(line);
     });
-    var unlinked = list(room.management_workers);
-    if (unlinked.length > 0) {
-      section.appendChild(el("div", "unlinked-workers-label", "Unlinked workers"));
-      unlinked.forEach(function (worker) {
-        var line = el("div", "management-member is-unlinked-worker" + (worker.desired === "stopped" ? " is-stopped" : ""));
-        var info = el("div", "row-left");
-        info.appendChild(harnessMark({ harness: worker.harness || "" }));
-        var col = el("span", "row-name-col");
-        col.appendChild(el("span", "row-name", str(worker.id)));
-        col.appendChild(el("span", "row-state", unlinkedWorkerLabel(worker) + (worker.auto_interrupt_stalled ? " · auto-interrupt" : "")));
-        info.appendChild(col);
-        line.appendChild(info);
-        var target = { kind: "worker", room: room.id, id: worker.id, label: worker.id };
-        wireManagement(line, target);
-        var trigger = managementTrigger(target);
-        if (trigger) line.appendChild(trigger);
-        section.appendChild(line);
+    if (mgmtWorkers.length > 0) {
+      var groupsOrder = [
+        { key: "recovering", heading: "Recovering workers" },
+        { key: "blocked", heading: "Blocked workers" },
+        { key: "stopped", heading: "Stopped workers" },
+        { key: "paused", heading: "Paused workers" },
+        { key: "unknown", heading: "Worker status unknown" },
+        { key: "unlinked", heading: "Unlinked workers" }
+      ];
+      var grouped = new Map();
+      mgmtWorkers.forEach(function (worker) {
+        var bucket = managementWorkerBucket(worker);
+        if (!grouped.has(bucket)) grouped.set(bucket, []);
+        grouped.get(bucket).push(worker);
+      });
+      groupsOrder.forEach(function (grp) {
+        var items = grouped.get(grp.key);
+        if (!items || !items.length) return;
+        section.appendChild(el("div", "unlinked-workers-label", grp.heading));
+        items.forEach(function (worker) {
+          var line = el("div", "management-member is-unlinked-worker" +
+            (worker.desired === "stopped" ? " is-stopped" : "") +
+            (grp.key === "recovering" ? " is-recovering-worker" : ""));
+          line.setAttribute("data-worker-id", str(worker.id));
+          line.setAttribute("data-worker-category", grp.key);
+          if (worker.recovery) applyRecoveryAttrs(line, worker.recovery);
+          var info = el("div", "row-left");
+          info.appendChild(harnessMark({ harness: worker.harness || "" }));
+          var col = el("span", "row-name-col");
+          col.appendChild(el("span", "row-name", str(worker.id)));
+          col.appendChild(el("span", "row-state", unlinkedWorkerLabel(worker) + (worker.auto_interrupt_stalled ? " · auto-interrupt" : "")));
+          info.appendChild(col);
+          line.appendChild(info);
+          var target = { kind: "worker", room: room.id, id: worker.id, label: worker.id };
+          wireManagement(line, target);
+          var trigger = managementTrigger(target);
+          if (trigger) line.appendChild(trigger);
+          section.appendChild(line);
+        });
       });
     }
     return section;

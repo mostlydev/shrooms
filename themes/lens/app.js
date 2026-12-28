@@ -1,6 +1,6 @@
 (() => {
   const labels = globalThis.lensLabels;
-  const KNOWN_AGENT_STATES = new Set(["working", "idle", "stick", "held", "lost"]);
+  const KNOWN_AGENT_STATES = new Set(["working", "idle", "stick", "held", "lost", "restarting", "recovering"]);
   const KNOWN_ROOM_STATES = new Set(["open", "down", "moving"]);
 
   const standingEl = document.getElementById("standing");
@@ -412,6 +412,30 @@
     if (recovery.cause) node.setAttribute("data-recovery-cause", String(recovery.cause));
     if (recovery.conversation) node.setAttribute("data-recovery-conversation", String(recovery.conversation));
     if (typeof recovery.ahead === "number") node.setAttribute("data-recovery-ahead", String(recovery.ahead));
+    if (recovery.next_at) node.setAttribute("data-recovery-next-at", String(recovery.next_at));
+    if (recovery.overdue === true) node.setAttribute("data-recovery-overdue", "true");
+  }
+
+  function lensRoomRecoverySummary(room, members, mgmtWorkers) {
+    if (room && room.recovery && typeof room.recovery === "object" && room.recovery.total > 0) {
+      return room.recovery;
+    }
+    const summary = { total: 0, queued: 0, starting: 0, retrying: 0, rejoining: 0, overdue: 0, next_at: null };
+    const add = (rec) => {
+      if (!rec || typeof rec !== "object" || rec.phase === "blocked") return;
+      summary.total += 1;
+      if (rec.phase === "queued") summary.queued += 1;
+      else if (rec.phase === "starting") summary.starting += 1;
+      else if (rec.phase === "retrying") summary.retrying += 1;
+      else if (rec.phase === "rejoining") summary.rejoining += 1;
+      if (rec.overdue === true) summary.overdue += 1;
+      if (rec.next_at && (!summary.next_at || Date.parse(rec.next_at) < Date.parse(summary.next_at))) {
+        summary.next_at = rec.next_at;
+      }
+    };
+    for (const a of members) { if (a && a.pairing === "recovering" && a.recovery) add(a.recovery); }
+    for (const w of mgmtWorkers) { if (w && (w.category === "recovering" || (w.recovery && w.recovery.phase !== "blocked")) && w.recovery) add(w.recovery); }
+    return summary.total > 0 ? summary : null;
   }
 
   const KEEP_SENTINEL = "__keep__";
@@ -2158,14 +2182,30 @@
 
     const modelSnap = syncModelDrift();
     article.appendChild(text("h2", "", "Here"));
+    const members = agentsIn(room);
+    const mgmtWorkers = room.management_workers || [];
+    const roomRec = lensRoomRecoverySummary(room, members, mgmtWorkers);
+    if (roomRec) {
+      const portalRec = portalApi();
+      const roomRecText = portalRec && typeof portalRec.formatRoomRecoverySummary === "function"
+        ? portalRec.formatRoomRecoverySummary(roomRec, lensServerRunning()) : "";
+      if (roomRecText) {
+        const recP = text("p", "muted room-recovery-summary", roomRecText);
+        recP.setAttribute("data-room-recovery-summary", "true");
+        recP.setAttribute("data-recovering-count", String(roomRec.total));
+        if (roomRec.next_at) recP.setAttribute("data-recovery-next-at", String(roomRec.next_at));
+        article.appendChild(recP);
+      }
+    }
     const agents = document.createElement("ul");
     agents.className = "agents";
-    const members = agentsIn(room);
-    if (members.length === 0 && !(room.management_workers || []).length) agents.appendChild(text("li", "muted", "No agents."));
+    if (members.length === 0 && !mgmtWorkers.length) agents.appendChild(text("li", "muted", "No agents."));
     for (const agent of members) {
       const item = document.createElement("li");
       item.setAttribute("data-room-id", String(room.id));
       if (agent.worker_id) item.setAttribute("data-worker-id", String(agent.worker_id));
+      if (agent.pairing) item.setAttribute("data-pairing", String(agent.pairing));
+      if (agent.unlinked_reason) item.setAttribute("data-unlinked-reason", String(agent.unlinked_reason));
       const label = text("span", "", memberName(agent, room));
       label.title = portalNames() ? portalNames().memberDetail(agent) : "";
       const agentState = safeEnum(agent.state, KNOWN_AGENT_STATES);
@@ -2179,16 +2219,26 @@
       if (agent.last_turn_error_label) item.appendChild(text("span", "muted", ` · last turn failed: ${agent.last_turn_error_label}`));
       const pairedWorker = agent.worker_id && state.workers && typeof state.workers.get === "function"
         ? state.workers.get(agent.worker_id) : null;
-      if (pairedWorker && pairedWorker.recovery) {
-        applyLensRecoveryAttrs(item, pairedWorker.recovery);
+      const agentRecovery = (agent.recovery && typeof agent.recovery === "object")
+        ? agent.recovery
+        : (pairedWorker && pairedWorker.recovery) || null;
+      if (agentRecovery) {
+        applyLensRecoveryAttrs(item, agentRecovery);
         const portal = portalApi();
         const recText = portal && typeof portal.formatRecoverySummary === "function"
-          ? portal.formatRecoverySummary(pairedWorker.recovery, lensServerRunning()) : "";
+          ? portal.formatRecoverySummary(agentRecovery, lensServerRunning()) : "";
         if (recText) {
           const recSpan = text("span", "muted", ` · ${recText}`);
-          applyLensRecoveryAttrs(recSpan, pairedWorker.recovery);
+          applyLensRecoveryAttrs(recSpan, agentRecovery);
           item.appendChild(recSpan);
         }
+      } else if (agent.pairing === "unlinked" && agent.unlinked_reason) {
+        const reasonLabel = agent.unlinked_reason === "stopped" ? "stopped"
+          : agent.unlinked_reason === "paused" ? "paused"
+          : agent.unlinked_reason === "blocked" ? "blocked"
+          : agent.unlinked_reason === "orphan" ? "unlinked"
+          : "unknown";
+        item.appendChild(text("span", "muted", ` · ${reasonLabel}`));
       }
       if (agent.auto_interrupt_stalled || (pairedWorker && pairedWorker.auto_interrupt_stalled)) {
         item.appendChild(text("span", "muted", " · auto-interrupt"));
@@ -2196,7 +2246,7 @@
       appendManagement(item, room.id + ":member:" + agent.id, agent.menu);
       agents.appendChild(item);
     }
-    for (const worker of room.management_workers || []) {
+    for (const worker of mgmtWorkers) {
       const liveW = state.workers && typeof state.workers.get === "function" ? state.workers.get(worker.id) : null;
       const wRecovery = worker.recovery || (liveW && liveW.recovery) || null;
       const portal = portalApi();
@@ -2209,6 +2259,7 @@
       const item = text("li", worker.desired === "stopped" ? "management-stopped" : "", workerText);
       item.setAttribute("data-room-id", String(room.id));
       item.setAttribute("data-worker-id", String(worker.id));
+      if (worker.category) item.setAttribute("data-worker-category", String(worker.category));
       if (wRecovery) applyLensRecoveryAttrs(item, wRecovery);
       appendManagement(item, room.id + ":worker:" + worker.id, worker.menu);
       agents.appendChild(item);
