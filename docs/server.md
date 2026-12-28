@@ -876,6 +876,10 @@ histories intact but cannot run this new adapter. Preserve CODEX_HOME when retai
     also records the host boot it started in. After a reboot nothing from an earlier boot can still
     run, so the server ends that generation (`host_rebooted`) and resumes the saved conversation, even
     when the interrupted start never recorded a process.
+  - Until a worker that should run is live again, `tt server status --json` and the portal snapshot give it a
+    `recovery` record, read from the server's own state: `phase` (`queued`, `starting`, `retrying` or
+    `blocked`), `since`, `next_at`, `ahead` (starts before it), `conversation` (`same`, `new` or `none`),
+    `cause` and `action`. It is null once the worker is live, and for a stopped or paused worker.
   - A start intent with no recorded child stays held because the server cannot prove it exited.
     A resume or restart request cannot bypass that check.
   - The server never runs a second copy of a worker, or adopts a process it didn't record.

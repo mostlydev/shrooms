@@ -45,6 +45,7 @@ import { openSqlite } from "../sqlite.js";
 import { ageMs, durationLabel, waitingLabel } from "../server/worker-attention.js";
 import { handleServerTurnCommand } from "./server-turn-commands.js";
 import { formatWorkerTurn } from "./worker-turn-format.js";
+import { recoveryLabel } from "../server/recovery.js";
 import { folderMissing, hasUnrestrictedPermissions, readRoomPresence, readServerDaemonStatus, readServerWorkers, withRoomStaleness,
   workerTotals, type ServerWorkerStatus, type WorkerTotals } from "../server/snapshot.js";
 import { formatTurnErrorLabel, holdRemedy, isAuthHold, staleLabel, staleRemedy } from "../server/hold-remedy.js";
@@ -1216,6 +1217,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
           `${w.folder_missing ? " · folder missing" : ""}` +
           `${w.stale_reason && w.stale_reason !== "folder_missing" ? ` · stale: ${staleLabel(w.stale_reason, w.hold_boot_count)}` : w.stale ? " · stale" : ""}` +
           `${w.restart_pending ? " · restart pending" : ""}` +
+          `${w.recovery ? recoveryLabel(w.recovery) : ""}` +
           `${w.generation?.turn ? ` · ${formatWorkerTurn(now, w.generation.turn)}` : ""}` +
           `${w.model_silence_at ? ` · model silent ${durationLabel(ageMs(w.model_silence_at, now.getTime()))}` : ""}` +
           `${w.auto_interrupt_stalled ? " · auto-interrupt" : ""}` +
