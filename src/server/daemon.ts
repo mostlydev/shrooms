@@ -852,7 +852,7 @@ export class Server {
     const inputId = this.newId();
     this.store.transaction(() => {
       this.store.journalInput({ input_id: inputId, worker_id: workerId, generation: handle.generation,
-        mode, source: "steer", created_at: this.at() });
+        mode, source: isHeldReminder ? "ack_reminder" : "steer", created_at: this.at() });
       this.store.linkSteerInput(request.request_id, inputId, how);
     });
     const who = request.keeper_alias ? `keeper ${request.keeper_alias}` : request.actor;
