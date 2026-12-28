@@ -880,6 +880,8 @@ histories intact but cannot run this new adapter. Preserve CODEX_HOME when retai
     `recovery` record, read from the server's own state: `phase` (`queued`, `starting`, `retrying` or
     `blocked`), `since`, `next_at`, `ahead` (starts before it), `conversation` (`same`, `new` or `none`),
     `cause` and `action`. It is null once the worker is live, and for a stopped or paused worker.
+  - When several workers are due together, keepers start first, then workers with unread room messages,
+    then the rest by id. A worker that fails to start waits out its own retry while the others go on.
   - A start intent with no recorded child stays held because the server cannot prove it exited.
     A resume or restart request cannot bypass that check.
   - The server never runs a second copy of a worker, or adopts a process it didn't record.

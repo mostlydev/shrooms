@@ -28,6 +28,7 @@ import type { HeldWorkerDigestEntry, HeldWorkerNotice, RoomBridge } from "./room
 import { resolveBundledSkillPath } from "../skill-install.js";
 import { keeperRemoteTitle, keeperServerLine } from "../keeper-open.js";
 import { checkWorkerExecutable, executableFailure } from "./executable.js";
+import { compareStartOrder, startRank } from "./start-order.js";
 import { isFromEarlierBoot, parseHostBootId, terminateKnownProcess, type ProcessInspector, type ProcessSignaler } from "../process-utils.js";
 import { displayText, safeDetail } from "./approval-detail.js";
 import { ENROLMENT_TURN_MS, MEMBERSHIP_RECOVERY_MS, sharedHostBlocks, sharingGenerations } from "./membership-gc.js";
@@ -1924,7 +1925,16 @@ export class Server {
       if (this.handles.has(worker.worker_id) || this.pendingStarts.has(worker.worker_id) ||
           this.starting.has(worker.worker_id) || this.stopping.has(worker.worker_id)) return false;
       return true;
-    }).sort((a, b) => a.worker_id.localeCompare(b.worker_id));
+    });
+    if (waiting.length > 1) {
+      const unread = this.bridge?.sessionsWithUnread?.() ?? new Set<string>();
+      const ranks = new Map(waiting.map(worker => [worker.worker_id, startRank({
+        keeper: Boolean((JSON.parse(worker.spec_json) as WorkerSpec).keeper),
+        session_id: worker.fresh_next ? null : this.store.latestGeneration(worker.worker_id)?.session_id ?? null
+      }, unread)]));
+      waiting.sort((a, b) => compareStartOrder({ worker_id: a.worker_id, rank: ranks.get(a.worker_id)! },
+        { worker_id: b.worker_id, rank: ranks.get(b.worker_id)! }));
+    }
     const due = waiting.filter(worker => !worker.next_start_at || Date.parse(worker.next_start_at) <= now);
     if (due.length === 0) return;
     const room = Math.max(0, limit - inflight);

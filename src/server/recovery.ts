@@ -1,4 +1,5 @@
 import { isFromEarlierBoot } from "../process-utils.js";
+import { compareStartOrder, type StartRank } from "./start-order.js";
 
 /**
  * What stands between a worker that should run and a live conversation. It is
@@ -35,6 +36,8 @@ export interface RecoveryInput {
   held_at: string | null;
   retry_cause: string | null;
   remedy: string | null;
+  /** Its place among workers due at the same time, as the server ranks them. */
+  rank: StartRank;
 }
 
 /** Recovery for every worker at once, since each one's place depends on the others. */
@@ -63,15 +66,15 @@ export function workerRecoveries(workers: readonly RecoveryInput[], hostBootId: 
       action: blocked ? worker.remedy : null
     });
   }
-  // The server starts one worker at a time: first the one already starting, then by due time, then by id.
+  // The server starts one worker at a time: first the one already starting, then by due time, then in start order.
   const order = workers.filter((worker) => {
     const phase = found.get(worker.worker_id)?.phase;
     return phase !== undefined && phase !== "blocked";
   }).map((worker) => {
     const recovery = found.get(worker.worker_id)!;
-    return { recovery, id: worker.worker_id,
+    return { recovery, worker_id: worker.worker_id, rank: worker.rank,
       at: recovery.phase === "starting" ? -1 : recovery.next_at ? Date.parse(recovery.next_at) : 0 };
-  }).sort((a, b) => a.at - b.at || a.id.localeCompare(b.id));
+  }).sort((a, b) => a.at - b.at || compareStartOrder(a, b));
   order.forEach((entry, index) => { entry.recovery.ahead = entry.recovery.phase === "starting" ? 0 : index; });
   return found;
 }
