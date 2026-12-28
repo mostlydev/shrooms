@@ -442,6 +442,9 @@ export class OpencodeWorkerHandle implements WorkerHandle {
             quarantine: error.reason === "wrong_auth_mode" ? "wrong_auth_mode" : "protocol_error"
           };
         }
+        if (error instanceof Error && error.name === "TimeoutError") {
+          return { status: "rejected", error: "OpenCode did not confirm its subscription in time, so the model was not changed." };
+        }
         return { status: "rejected", error: message };
       }
 
