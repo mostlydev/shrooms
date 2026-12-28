@@ -139,6 +139,7 @@ import {
   formatKeeperDigestText,
   formatNativeEventText,
   newDeliveryToken,
+  appendEnvelopeNote,
   NATIVE_EVENT_MAX_COUNT,
   NATIVE_EVENT_TEXT_MAX_BYTES,
   type NativeWakeRequest,
@@ -993,6 +994,10 @@ const HOOK_RETRY_MS = 60_000;
 const HOOK_TEXT_MAX_BYTES = 8_000;
 const repeatNotice = (token: string): string =>
   `[talking-stick] You may have been shown this during your last turn. If you already handled it, only run tt ack ${token}.`;
+const GOAL_REPORT_INTERVAL_MS = 45 * 60_000;
+/** The one member who reports on a request, however many it went to. */
+const goalReporter = (request: Pick<VisitorRequestRow, "recipients_json">): AgentId =>
+  (JSON.parse(request.recipients_json) as AgentId[])[0];
 const HELD_UNCERTAIN_MODES = new Set(["steering", "uncertain", "recovering", "recovery_uncertain"]);
 
 interface SteeringBatch {
@@ -4268,6 +4273,90 @@ export class TalkingStickService {
         completion_criterion: criterion
       } });
     return this.getGoal({ room_id: room.room_id, goal_id: `G${id}` });
+  }
+
+  /**
+   * Ties an open goal to the keeper request it came from, so its worker is
+   * reminded to report while it runs. It shares nothing by itself: the keeper
+   * receives only what members write. Handing off the request moves the
+   * reminder, because the request's own recipient is the one reminded.
+   */
+  followGoal(input: { room_id: string; agent_id: string; goal_id: string; request_id: string | null; process_metadata?: ProcessMetadata }): { goal_id: string; request_id: string | null } {
+    assertNonEmpty(input.agent_id, "agent_id");
+    return this.writeTransaction(() => {
+      const goal = this.getGoal(input);
+      const id = goal.goal_id.slice(1);
+      const linked = this.db.prepare<[string, string], { request_id: string }>(
+        "SELECT request_id FROM goal_requests WHERE room_id = ? AND goal_id = ?").get(goal.room_id, id);
+      const authorize = (requestId: string): VisitorRequestRow => {
+        const request = this.requireVisitorRequest(requestId);
+        if (request.room_id !== goal.room_id || !request.return_keeper_inbox) {
+          throw new ProtocolError("invalid_input", "Follow a keeper's request made in this goal's room.");
+        }
+        // The same agent ID in another session is not the keeper that asked.
+        const keeper = input.agent_id === request.requester_agent_id &&
+          this.verifiedRegisteredKeeper(input)?.inbox === request.return_keeper_inbox;
+        if (!keeper && !input.agent_id.startsWith("human:") &&
+            (input.agent_id !== goalReporter(request) || !this.getMember(goal.room_id, input.agent_id))) {
+          throw new ProtocolError("not_authorized", "Only the member that request went to, its keeper or the operator can change this.");
+        }
+        return request;
+      };
+      if (linked) authorize(linked.request_id);
+      if (input.request_id === null) {
+        this.db.prepare("DELETE FROM goal_requests WHERE room_id = ? AND goal_id = ?").run(goal.room_id, id);
+        return { goal_id: goal.goal_id, request_id: null };
+      }
+      if (goal.status !== "open") throw new ProtocolError("goal_closed", `${goal.goal_id} is already ${goal.status}.`);
+      authorize(input.request_id);
+      if (linked?.request_id !== input.request_id) {
+        this.db.prepare(`INSERT INTO goal_requests (room_id, goal_id, request_id, linked_by, linked_at) VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT (room_id, goal_id) DO UPDATE SET request_id = excluded.request_id, linked_by = excluded.linked_by,
+            linked_at = excluded.linked_at, reminded_at = NULL`)
+          .run(goal.room_id, id, input.request_id, input.agent_id, this.now().toISOString());
+      }
+      return { goal_id: goal.goal_id, request_id: input.request_id };
+    });
+  }
+
+  /**
+   * Adds one line to an envelope that is going out anyway, when a keeper has
+   * heard nothing about a followed goal for a while. It never causes a wake,
+   * and one request with several goals is one line. A line that does not fit
+   * leaves the reminder due. A delivery shown again, by a hook instead of the
+   * server, keeps the line it carried. Must run inside a write transaction.
+   */
+  private addReportReminder(roomId: string, agentId: AgentId, text: string, token: string, maxBytes: number): string {
+    const now = this.now();
+    const before = new Date(now.getTime() - GOAL_REPORT_INTERVAL_MS).toISOString();
+    const due = this.db.prepare<[string], VisitorRequestRow & { goal_id: number; last_report: string; reminded_at: string | null; reminded_token: string | null }>(`
+      SELECT r.*, l.goal_id, l.reminded_at, l.reminded_token, MAX(l.linked_at, COALESCE((SELECT MAX(e.created_at) FROM visitor_replies v
+        JOIN room_events e ON e.event_seq = v.event_seq WHERE v.request_id = r.request_id), '')) AS last_report
+      FROM goal_requests l JOIN visitor_requests r ON r.request_id = l.request_id AND r.room_id = l.room_id
+      JOIN room_goals g ON g.room_id = l.room_id AND g.id = l.goal_id
+      WHERE l.room_id = ? AND g.status = 'open' ORDER BY last_report, l.goal_id`).all(roomId)
+      .filter(row => goalReporter(row) === agentId && row.last_report <= before &&
+        (!row.reminded_at || row.reminded_at <= before || row.reminded_token === token));
+    const [first] = due;
+    if (!first) return text;
+    const goals = due.filter(row => row.request_id === first.request_id);
+    const named = goals.slice(0, 3).map(goal => `G${goal.goal_id}`).join(", ") +
+      (goals.length > 3 ? ` and ${goals.length - 3} more` : "");
+    const minutes = Math.floor((now.getTime() - Date.parse(first.last_report)) / 60_000);
+    const noted = appendEnvelopeNote(text, `Reminder: the keeper has heard nothing on ${named} for ${minutes} min. ` +
+      `If something merged, missed its target or is blocked, say so in a few lines: tt msg reply ${first.request_id} --stdin. If not, send nothing.`, maxBytes);
+    if (!noted) {
+      this.returnReportReminder(token);
+      return text;
+    }
+    for (const goal of goals) this.db.prepare("UPDATE goal_requests SET reminded_at = ?, reminded_token = ? WHERE room_id = ? AND goal_id = ?")
+      .run(now.toISOString(), token, roomId, goal.goal_id);
+    return noted;
+  }
+
+  /** A hook had no room for the line this delivery carried. Nobody has seen it, so it is due again. */
+  private returnReportReminder(token: string): void {
+    this.db.prepare("UPDATE goal_requests SET reminded_at = NULL, reminded_token = NULL WHERE reminded_token = ?").run(token);
   }
 
   closeGoal(input: { operator?: boolean; room_id: string; agent_id: string; goal_id: string; status: GoalOutcome; evidence: string; process_metadata?: ProcessMetadata }): RoomGoal {
@@ -12958,7 +13047,7 @@ export class TalkingStickService {
   }
 
   private prepareNativeEnvelope(roomId: string, agentId: string, exactSeqs?: number[],
-    token = this.newDeliveryToken(), managed = false): string | null {
+    token = this.newDeliveryToken(), managed = false, maxBytes = NATIVE_EVENT_TEXT_MAX_BYTES): string | null {
     const member = this.getMember(roomId, agentId);
     if (!member) return null;
     // Every wake path, hooks and interrupts included, leaves out messages
@@ -13034,7 +13123,7 @@ export class TalkingStickService {
         WHERE room_id = ? AND agent_id = ? AND transport = 'server' AND batch_id = ?`)
         .run(includedRows.filter(row => row.event_type !== "worker_approval_denied").at(-1)?.event_seq ?? null, roomId, agentId, token);
     }
-    return text;
+    return text && this.addReportReminder(roomId, agentId, text, token, maxBytes);
   }
 
   // Hooks run inside an already active harness. This is receipt preparation,
@@ -13131,7 +13220,7 @@ export class TalkingStickService {
         selected.push(row);
       }
       const text = selected.length > 0
-        ? this.prepareNativeEnvelope(room.room_id, member.agent_id, selected.map(row => row.event_seq), token)
+        ? this.prepareNativeEnvelope(room.room_id, member.agent_id, selected.map(row => row.event_seq), token, false, HOOK_TEXT_MAX_BYTES)
         : null;
       if (!text) {
         // An oversized event stays unread. Reserve only its pull notification,
@@ -13182,11 +13271,13 @@ export class TalkingStickService {
       if (bytes + size > HOOK_TEXT_MAX_BYTES) {
         if (shown.length) break;
         shown.push(`[talking-stick] Room messages are waiting that exceed hook capacity. Run tt wait --in ${room.room_id} --json to read them.`);
+        this.returnReportReminder(batch.token);
         this.markServerBatchShown(batch.token, now);
         break;
       }
-      shown.push(text!);
-      bytes += size;
+      const noted = this.addReportReminder(room.room_id, member.agent_id, text!, batch.token, HOOK_TEXT_MAX_BYTES - bytes);
+      shown.push(noted);
+      bytes += Buffer.byteLength(noted, "utf8") + 2; // the blank line before the next one
       this.markServerBatchShown(batch.token, now);
     }
     if (!shown.length) return null;

@@ -135,6 +135,51 @@ describe("a supervised Antigravity worker in a long turn", () => {
     expect(t.handle.submitted[0].text).toMatch(/^\[talking-stick\] room /);
   });
 
+  const followedGoal = async (t: Awaited<ReturnType<typeof setup>>) => {
+    const keeper = "codex:keeper";
+    const endpoint = { transport: "codex_queue" as const, address: "keeper", secret: null,
+      harness_session_id: "harness:keeper", host_id: HOST, pid: 21, process_started_at: "start" };
+    t.service.registerKeeper({ alias: "boss", agent_id: keeper, endpoint });
+    const { request_id } = await t.service.askRoom({ agent_id: keeper, room_id: t.roomId, to: [WORKER], body: "ship it",
+      return_address: endpoint, process_metadata: { host_id: HOST, pid: 21, process_started_at: "start",
+        session_kind: "harness_cli", display_name: "codex", harness_name: "codex", harness_session_id: "harness:keeper",
+        harness_host_id: HOST, harness_pid: 21, harness_process_started_at: "start" } });
+    t.ack((await t.step())!);
+    const { goal_id } = t.service.addGoal({ room_id: t.roomId, agent_id: WORKER, brief: "Ship", completion_criterion: "Shipped" });
+    t.service.followGoal({ room_id: t.roomId, agent_id: WORKER, goal_id, request_id });
+    t.advance(50 * 60_000);
+  };
+
+  test("sees a goal's report reminder in the message its hook shows, once", async () => {
+    const t = await setup();
+    await followedGoal(t);
+    await t.send("status?");
+    const text = await t.step();
+    expect(text).toContain("status?");
+    expect(text!.match(/Reminder: the keeper has heard nothing on G1/g)).toHaveLength(1);
+    t.advance(61_000);
+    const again = await t.step();
+    expect(again).toContain("Reminder");
+    t.ack(again!);
+    await t.send("next");
+    expect(await t.step()).not.toContain("Reminder");
+  });
+
+  test.each([["fills", 3_930], ["is too large for", 4_090]])("gets the reminder later when a message %s its hook", async (_, size) => {
+    const t = await setup();
+    await followedGoal(t);
+    t.service.sendMessage({ agent_id: OP, room_id: t.roomId, to_agent_id: WORKER, body: "x".repeat(3_850) });
+    await t.send("y".repeat(size));
+    const full = await t.step();
+    expect(full!.includes("y".repeat(size))).toBe(size === 3_930);
+    expect(full).not.toContain("Reminder");
+    expect(Buffer.byteLength(full!)).toBeLessThanOrEqual(8_000);
+    const [{ token }] = t.service.db.prepare("SELECT token FROM native_delivery_batches WHERE acknowledged_at IS NULL").all() as Array<{ token: string }>;
+    t.ack(`ack: tt ack ${token}`);
+    await t.send("second");
+    expect((await t.step())!.match(/Reminder: the keeper has heard nothing on G1/g)).toHaveLength(1);
+  });
+
   test("shows nothing at the end of a turn, to another conversation, or to another process", async () => {
     const t = await setup();
     await t.send("private");

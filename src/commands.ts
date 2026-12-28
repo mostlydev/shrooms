@@ -318,6 +318,10 @@ export class TalkingStickCommands {
     return this.service.dependency({ ...input, agent_id: identity.agent_id, process_metadata: identity.process_metadata });
   }
 
+  followGoal(identity: DerivedIdentity, input: Omit<Parameters<TalkingStickService["followGoal"]>[0], "agent_id">) {
+    return this.service.followGoal({ ...input, agent_id: identity.agent_id, process_metadata: identity.process_metadata });
+  }
+
   closeGoal(identity: DerivedIdentity, input: Omit<Parameters<TalkingStickService["closeGoal"]>[0], "agent_id">) {
     return this.service.closeGoal({ ...input, agent_id: identity.agent_id, process_metadata: identity.process_metadata });
   }

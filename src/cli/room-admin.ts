@@ -708,6 +708,8 @@ export const GOAL_USAGE = [
   "tt goal show <G<N> | SG<N>> [--in ROOM]",
   "tt goal confirm <G<N>...|all> [--in ROOM]",
   "tt goal edit <G<N>> [<brief> | --stdin] [--done-when CRITERION] [--in ROOM]",
+  "tt goal follow <G<N>> <request-id> [--in ROOM]",
+  "tt goal unfollow <G<N>> [--in ROOM]",
   "tt goal close <G<N>> <done|failed|withdrawn> <evidence or reason> [--in ROOM] [--stdin]",
   "tt goal close <SG<N>> <done|failed|withdrawn> <evidence or reason> [--force] [--stdin]"
 ].join("\n");
@@ -757,7 +759,7 @@ function formatSetGoal(goal: SetGoalWithRollup, detail: boolean, surfaceOpenChil
 
 export async function handleGoalCommand(runtime: Runtime, parsed: ParsedCommand): Promise<void> {
   const [action, ...args] = parsed.positionals;
-  if (!action || !["add", "list", "show", "close", "confirm", "edit"].includes(action)) throw new Error(GOAL_USAGE);
+  if (!action || !["add", "list", "show", "close", "confirm", "edit", "follow", "unfollow"].includes(action)) throw new Error(GOAL_USAGE);
   if (hasOption(parsed, "in") && !getStringOption(parsed, "in")) throw new Error("--in needs a room.");
   if (hasOption(parsed, "set") && !getStringOption(parsed, "set")) throw new Error("--set needs a saved set name.");
   if (hasOption(parsed, "set-goal") && !getStringOption(parsed, "set-goal")) throw new Error("--set-goal needs a set goal id like SG1.");
@@ -800,6 +802,15 @@ export async function handleGoalCommand(runtime: Runtime, parsed: ParsedCommand)
     const room_id = briefTarget(runtime, parsed, undefined).room_id;
     const confirmed = runtime.commands.confirmGoals(identity, { room_id, goal_ids: args });
     printResult(parsed, { room_id, confirmed }, () => formatReconfirmed(confirmed));
+    return;
+  }
+  if (action === "follow" || action === "unfollow") {
+    const [goalId, requestId, ...extra] = args;
+    if (!goalId || isSetGoalId(goalId) || setName || extra.length || Boolean(requestId) !== (action === "follow")) throw new Error(GOAL_USAGE);
+    const followed = runtime.commands.followGoal(identity, { room_id: briefTarget(runtime, parsed, undefined).room_id,
+      goal_id: goalId, request_id: requestId ?? null });
+    printResult(parsed, followed, () => followed.request_id
+      ? `${followed.goal_id} follows request ${followed.request_id}.` : `${followed.goal_id} follows no request.`);
     return;
   }
   if (action === "edit") {

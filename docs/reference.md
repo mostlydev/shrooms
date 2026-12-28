@@ -104,6 +104,8 @@ tt goal add <brief> --done-when CRITERION --set <set> [--stdin]
 tt goal list [--all] [--in ROOM | --set <set>]
 tt goal show <G<N> | SG<N>> [--in ROOM]
 tt goal edit <G<N>> [<brief> | --stdin] [--done-when CRITERION] [--in ROOM]
+tt goal follow <G<N>> <request-id> [--in ROOM]             # remind its worker to report to the keeper who asked
+tt goal unfollow <G<N>> [--in ROOM]
 tt goal close <G<N>> <done|failed|withdrawn> <evidence or reason> [--in ROOM] [--stdin]
 tt goal close <SG<N>> <done|failed|withdrawn> <evidence or reason> [--force] [--stdin]
 tt handoff [--in ROOM]                                    # request a room handoff story from live agents (each other live agent if run by a member)

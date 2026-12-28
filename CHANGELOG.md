@@ -15,6 +15,8 @@ changes will be called out under **Breaking changes**.
 
 - `tt msg handoff <request-id> --to <agent>` moves a visitor's or keeper's request that is still waiting behind a busy member's turn. It keeps the request ID and refuses once the first member may have received it, so only one member gets the work.
 
+- `tt goal follow <G<N>> <request-id>` ties a room goal to the keeper request it came from. If that keeper hears nothing for 45 minutes, the next envelope its worker receives asks for a short report on anything that merged, missed its target or is blocked. It never wakes anyone by itself and forwards no transcripts.
+
 - Server status and the portal snapshot say where each returning worker is: waiting its turn and how many start before it, starting, trying again and why, or blocked with the fix, and whether it reopens the same conversation.
 
 ### Fixed
