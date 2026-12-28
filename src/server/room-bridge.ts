@@ -12,6 +12,7 @@ import type { DesiredState, GenerationRow, HoldReason, SteerMode, SteerOutcome }
 import { holdRemedy, removeRemedy, staleLabel, staleReason, type StaleReason } from "./hold-remedy.js";
 import { sanitizeRpcFailure, type Harness, type InterruptOutcome, type SanitizedRpcFailure } from "./adapter.js";
 import { displayText } from "./approval-detail.js";
+import { sessionsWithUnread } from "./start-order.js";
 import { durationLabel, type WorkerAttentionNotice } from "./worker-attention.js";
 
 // What the server asks of the room. It never writes presence or model
@@ -22,6 +23,8 @@ export interface RoomBridge {
   acceptWorkerView?: TalkingStickService["acceptWorkerView"];
   outstandingWork?(queue: WorkerQueue): ReturnType<typeof outstandingWork>;
   noticeAttention?(input: WorkerAttentionNotice): boolean | void;
+  /** Native sessions with unread room messages, which start ahead of quiet ones. */
+  sessionsWithUnread?(): ReadonlySet<string>;
   /** Verifies that a worker's room is open, non-moving, non-closing, and not shared/foreign for this live process. */
   workerAttentionRoomSafe?(input: {
     cwd: string;
@@ -275,6 +278,7 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
   return {
     workerTurnRoom: input => service.workerTurnRoom(input),
     outstandingWork: queue => outstandingWork(service.db, queue),
+    sessionsWithUnread: () => sessionsWithUnread(service.db),
     acceptWorkerView: (read, ctx) => service.acceptWorkerView(read, ctx),
     fence: (input) => service.fenceManagedBatch(input),
     flushServerEndpointWake: (input) => service.flushServerEndpointWakes(input),

@@ -95,14 +95,14 @@ test("a lost conversation is blocked with its fix and is never replaced by a new
 test("the place in line puts the start under way first, then due time, then id", () => {
   const row = (worker_id: string, extra: Partial<RecoveryInput> = {}): RecoveryInput => ({ worker_id, desired: "running",
     hold_reason: null, folder_missing: false, next_start_at: null, fresh_next: 0, configured_session: null,
-    created_at: "2026-12-28T18:00:00.000Z", generation: null, held_at: null, retry_cause: null, remedy: null, ...extra });
+    created_at: "2026-12-28T18:00:00.000Z", generation: null, held_at: null, retry_cause: null, remedy: null, rank: 2, ...extra });
   const later = (ms: number) => new Date(T0 + ms).toISOString();
   const found = workerRecoveries([
-    row("a", { next_start_at: later(9_000) }), row("b", { next_start_at: later(3_000) }), row("c"),
+    row("a", { next_start_at: later(9_000) }), row("b", { next_start_at: later(3_000) }), row("c"), row("k", { rank: 0 }),
     row("z", { generation: { state: "starting", session_id: null, started_at: later(0), ended_at: null, host_boot_id: null, exit_reason: null } }),
     row("held", { hold_reason: "auth_required", remedy: "sign in" })
   ], null, T0);
-  expect(Object.fromEntries([...found].map(([id, entry]) => [id, entry.ahead]))).toEqual({ z: 0, c: 1, b: 2, a: 3, held: 0 });
+  expect(Object.fromEntries([...found].map(([id, entry]) => [id, entry.ahead]))).toEqual({ z: 0, k: 1, c: 2, b: 3, a: 4, held: 0 });
   expect(found.get("held")).toMatchObject({ phase: "blocked", conversation: "none", action: "sign in" });
   expect(found.get("c")!.conversation).toBe("new");
 });

@@ -16,6 +16,7 @@ import { holdKind, holdRemedy, staleReason, type StaleReason } from "./hold-reme
 import { holdsSeat, LATEST_PANE_HANDOFF_SQL, parsePaneHandoff } from "./pane-handoff.js";
 import { workerRecoveries, type WorkerRecovery } from "./recovery.js";
 import { inspectServerState } from "./root.js";
+import { sessionsWithUnread, startRank } from "./start-order.js";
 import { serverPaths, systemProcessLiveness } from "./run.js";
 import { DEFAULT_MODEL_SILENCE_NOTICE_MS, longToolOverdue, modelSilenceOverdue, queuedInputOverdue } from "./worker-attention.js";
 import {
@@ -311,6 +312,7 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?:
       })
     };
   });
+  const unread = sessionsWithUnread(roomDb);
   const recoveries = workerRecoveries(rows.map((row, index) => {
     const worker = workers[index]!;
     const spec = JSON.parse(row.spec_json) as WorkerSpec;
@@ -321,6 +323,7 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?:
       created_at: row.created_at,
       generation: row.generation === null ? null : { state: row.generation_state!, session_id: row.session_id,
         started_at: row.started_at!, ended_at: row.ended_at, host_boot_id: row.host_boot_id, exit_reason: jsonText(row.exit_json, "reason") },
+      rank: startRank({ keeper: Boolean(spec.keeper), session_id: row.fresh_next ? null : row.session_id }, unread),
       held_at: worker.hold_reason ? latestAudit.get(row.worker_id, "hold")?.at ?? null : null,
       retry_cause: retrying ? jsonText(latestAudit.get(row.worker_id, "start_retry")?.detail, "kind") : null,
       remedy: worker.start_remedy ?? (worker.hold_reason ? holdRemedy(row.worker_id, worker.hold_reason, spec.harness)
