@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createProcessEvidence } from "../../server-process-evidence.js";
+import type { ProcessInspector } from "../../process-utils.js";
 import { AuthModeError, StartProtocolError, TransientStartError, WorkerExecutableError, type Capabilities, type HarnessAdapter,
   type SpawnedProcess, type WorkerHandle, type WorkerSpec } from "../adapter.js";
 import { spawnManagedProcess, workerEnvironment } from "./process.js";
@@ -16,6 +17,7 @@ export interface GrokAdapterOptions {
   requestTimeoutMs?: number;
   /** The GROK_HOME to run in; the user's own (GROK_HOME, else ~/.grok) by default. */
   home?: string;
+  processInspector?: ProcessInspector;
 }
 
 /** The native `grok` executable: an explicit absolute path, or the first on PATH, resolved. */
@@ -69,7 +71,8 @@ export class GrokAdapter implements HarnessAdapter {
       recordViewTurn: turn => { if (evidence) evidence.recordViewTurn(turn); },
       name: "Grok", resumeEchoesSession: false, journalPermissions: false,
       requestTimeoutMs: this.options.requestTimeoutMs,
-      modelProtocol: "grok"
+      modelProtocol: "grok",
+      processInspector: this.options.processInspector
     });
     try {
       const child = await spawnManagedProcess({

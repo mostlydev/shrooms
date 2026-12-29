@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import Hjson from "hjson";
 import { createProcessEvidence } from "../../server-process-evidence.js";
+import type { ProcessInspector } from "../../process-utils.js";
 import {
   AuthModeError, StartProtocolError, TransientStartError, WorkerExecutableError,
   type Capabilities, type HarnessAdapter, type SpawnedProcess,
@@ -16,6 +17,7 @@ export interface AntigravityAdapterOptions {
   argsPrefix?: string[];
   startTimeoutMs?: number;
   requestTimeoutMs?: number;
+  processInspector?: ProcessInspector;
 }
 
 export function resolveAntigravityExecutable(env: NodeJS.ProcessEnv): string {
@@ -94,7 +96,8 @@ export class AntigravityAdapter implements HarnessAdapter {
       recordViewTurn: turn => { if (evidence) evidence.recordViewTurn(turn); },
       name: "Antigravity", resumeEchoesSession: true, journalPermissions: true,
       requestTimeoutMs: this.options.requestTimeoutMs,
-      modelProtocol: "antigravity"
+      modelProtocol: "antigravity",
+      processInspector: this.options.processInspector
     });
     try {
       const child = await spawnManagedProcess({

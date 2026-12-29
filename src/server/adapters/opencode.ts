@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createProcessEvidence } from "../../server-process-evidence.js";
+import type { ProcessInspector } from "../../process-utils.js";
 import { AuthModeError, StartProtocolError, type Capabilities, type HarnessAdapter, type SpawnedProcess, type WorkerHandle, type WorkerModelCatalog, type WorkerModelOption, type WorkerSpec } from "../adapter.js";
 import { OPENCODE_STOCK_OAUTH_PROVIDERS, openCodePermissionEnv, parseOpenCodeModelRef,
   readOpenCodeServerGateSurface, resolveOpenCodeV2Executable, verifyOpenCodeSubscriptionRoute,
@@ -76,6 +77,7 @@ export interface OpencodeAdapterOptions {
   startTimeoutMs?: number;
   requestTimeoutMs?: number;
   ackTimeoutMs?: number;
+  processInspector?: ProcessInspector;
 }
 
 export class OpencodeAdapter implements HarnessAdapter {
@@ -150,6 +152,7 @@ export class OpencodeAdapter implements HarnessAdapter {
         startTimeoutMs: this.options.startTimeoutMs,
         requestTimeoutMs: this.options.requestTimeoutMs,
         ackTimeoutMs: this.options.ackTimeoutMs,
+        processInspector: this.options.processInspector,
         cwd, generation, env: { ...env, ...openCodePermissionEnv(spec.permissions) },
         resumeSessionId: spec.resume_session_id, signal,
         onSpawn: (spawned) => {
