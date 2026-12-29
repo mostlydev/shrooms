@@ -220,6 +220,37 @@ test("an earlier removal says nothing about a later worker of the same name, eve
   expect(f.view(room)).toMatchObject({ lost: ["claude:later"], count: 1 });
 });
 
+test("a session end that arrives after the replacement joined does not bring the notice back", () => {
+  const f = setup();
+  f.addWorker("w1");
+  const room = f.run("w1", 1, 501, "old");
+  f.die("w1", 1, 501);
+  f.run("w1", 2, 502, "new");
+  expect(f.view(room).lost).toEqual([]);
+  f.advance(1_000);
+  expect(f.sessionEnd("old", 501)).toBe(1);
+  expect(f.view(room)).toMatchObject({ lost: [], count: 0 });
+  expect(f.view(room).agents.get("claude:old")).toMatchObject({ retired: { reason: "replaced", by: "claude:new" } });
+  expect(f.view(room).agents.get("claude:new")).toMatchObject({ state: "idle" });
+});
+
+test("an archived room reports nobody as lost, and a restored one only real losses", () => {
+  const f = setup();
+  f.addWorker("w1");
+  f.addWorker("w2");
+  const room = f.run("w1", 1, 501, "old");
+  f.run("w2", 1, 601, "vanished");
+  f.die("w1", 1, 501);
+  f.run("w1", 2, 502, "new");
+  f.die("w2", 1, 601);
+  f.store.hold("w2", "crash_loop", f.at());
+  const archive = (at: string | null) => f.service.db.prepare("UPDATE path_rooms SET archived_at = ? WHERE room_id = ?").run(at, room);
+  archive(f.at());
+  expect(f.view(room).lost).toEqual([]);
+  archive(null);
+  expect(f.view(room)).toMatchObject({ lost: ["claude:vanished"], count: 1 });
+});
+
 test("blockers, holds and other losses stay while an obsolete notice goes", () => {
   const f = setup();
   f.addWorker("w1");
