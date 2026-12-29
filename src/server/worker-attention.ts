@@ -30,8 +30,18 @@ export function noticeThreshold(raw: string | undefined, fallback: number): numb
   return value;
 }
 
-export function ageMs(at: string | null | undefined, now: number): number {
-  return at ? Math.max(0, now - Date.parse(at)) : 0;
+/** Tells silence apart from time the computer slept, when nothing could have made progress. */
+export interface AwakeTime {
+  asleepBetween(from: number, to: number): number;
+  /** True shortly after waking, while workers may still be reconnecting. */
+  settling(now: number): boolean;
+}
+
+/** Time since `at`, leaving out any time spent asleep when `awake` is given. */
+export function ageMs(at: string | null | undefined, now: number, awake?: Pick<AwakeTime, "asleepBetween"> | null): number {
+  if (!at) return 0;
+  const from = Date.parse(at);
+  return Math.max(0, now - from - (awake?.asleepBetween(from, now) ?? 0));
 }
 
 /** A tool needs attention only when it has been open AND silent for the threshold. */
@@ -39,10 +49,11 @@ export function longToolOverdue(
   toolStartedAt: string | null | undefined,
   lastProgressAt: string | null | undefined,
   thresholdMs: number | null | undefined,
-  now: number
+  now: number,
+  awake?: AwakeTime | null
 ): boolean {
-  if (!toolStartedAt || !lastProgressAt || thresholdMs === null || thresholdMs === undefined) return false;
-  return ageMs(toolStartedAt, now) >= thresholdMs && ageMs(lastProgressAt, now) >= thresholdMs;
+  if (!toolStartedAt || !lastProgressAt || thresholdMs === null || thresholdMs === undefined || awake?.settling(now)) return false;
+  return ageMs(toolStartedAt, now, awake) >= thresholdMs && ageMs(lastProgressAt, now, awake) >= thresholdMs;
 }
 
 /** Queued input needs attention only when it has waited AND the busy worker has been silent for the threshold. */
@@ -50,10 +61,11 @@ export function queuedInputOverdue(
   oldestQueuedAt: string | null | undefined,
   lastProgressAt: string | null | undefined,
   thresholdMs: number | null | undefined,
-  now: number
+  now: number,
+  awake?: AwakeTime | null
 ): boolean {
-  if (!oldestQueuedAt || !lastProgressAt || thresholdMs === null || thresholdMs === undefined) return false;
-  return ageMs(oldestQueuedAt, now) >= thresholdMs && ageMs(lastProgressAt, now) >= thresholdMs;
+  if (!oldestQueuedAt || !lastProgressAt || thresholdMs === null || thresholdMs === undefined || awake?.settling(now)) return false;
+  return ageMs(oldestQueuedAt, now, awake) >= thresholdMs && ageMs(lastProgressAt, now, awake) >= thresholdMs;
 }
 
 /** A busy worker's model phase needs silence attention only when no tool or permission is active and genuine progress has been silent for the threshold. */
@@ -62,10 +74,11 @@ export function modelSilenceOverdue(
   lastProgressAt: string | null | undefined,
   phase: string | null | undefined,
   thresholdMs: number | null | undefined,
-  now: number
+  now: number,
+  awake?: AwakeTime | null
 ): boolean {
-  if (phase !== "model" || !turnStartedAt || !lastProgressAt || thresholdMs === null || thresholdMs === undefined) return false;
-  return ageMs(lastProgressAt, now) >= thresholdMs;
+  if (phase !== "model" || !turnStartedAt || !lastProgressAt || thresholdMs === null || thresholdMs === undefined || awake?.settling(now)) return false;
+  return ageMs(lastProgressAt, now, awake) >= thresholdMs;
 }
 
 export function durationLabel(ms: number): string {

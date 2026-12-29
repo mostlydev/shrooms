@@ -11,14 +11,15 @@ import { builtinAdapters } from "./adapters/index.js";
 import { Server, SERVER_CONTROL_CAPABILITIES, acquireServerOwnerLock, readServerOwnerLock, type ProcessLivenessReader } from "./daemon.js";
 import { startIntakeServer } from "./intake.js";
 import { createRoomBridge } from "./room-bridge.js";
-import { ServerStore, serverDatabasePath } from "./state.js";
+import { AWAKE_HEARTBEAT_MS, AwakeClock } from "./awake-clock.js";
+import { ServerStore, readAsleepSpans, serverDatabasePath } from "./state.js";
 import { workerStateDirectory, prepareServerRoot, pruneKnownSocketPaths, readKnownSocketPaths, recordLastSocketPath } from "./root.js";
 import { resolveBindSocketPath } from "./socket-path.js";
 
 // The server daemon: one per data directory, in the foreground. launchd
 // keeps it running when installed; tt server run starts it by hand.
 
-import { DEFAULT_QUEUE_NOTICE_MS, DEFAULT_TOOL_NOTICE_MS, noticeThreshold } from "./worker-attention.js";
+import { DEFAULT_QUEUE_NOTICE_MS, DEFAULT_TOOL_NOTICE_MS, durationLabel, noticeThreshold } from "./worker-attention.js";
 
 export const TICK_INTERVAL_MS = 30_000;
 export const MAINTENANCE_STEP_TIMEOUT_MS = 10_000;
@@ -185,7 +186,16 @@ export async function runServer(options: RunServerOptions): Promise<void> {
       timer = setTimeout(() => { void runTick(); }, 0);
     };
     const env = options.env ?? process.env;
-    const server = new Server({ store, adapters, processLiveness: liveness, childProcessLiveness: childLiveness,
+    const awake = new AwakeClock(readAsleepSpans(store.db), (span) => {
+      log(`asleep or not running for ${durationLabel(span.to - span.from)}; not counted as worker silence`);
+      try { store.recordAsleep(span); } catch { log("sleep could not be recorded for status readers"); }
+    });
+    const mark = () => { awake.observe(Date.now()); };
+    mark();
+    const heartbeat = setInterval(mark, AWAKE_HEARTBEAT_MS);
+    cleanups.push(() => clearInterval(heartbeat));
+    service.useAwakeTime(awake);
+    const server = new Server({ awake, store, adapters, processLiveness: liveness, childProcessLiveness: childLiveness,
       ...(asyncInspector ? { processSnapshotOk: () => asyncInspector.lastRefreshOk() } : {}),
       hostBootId, requestTick,
       toolNoticeMs: noticeThreshold(env.TT_SERVER_LONG_TOOL_MS, DEFAULT_TOOL_NOTICE_MS),

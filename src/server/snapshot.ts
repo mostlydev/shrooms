@@ -18,6 +18,8 @@ import { workerRecoveries, type WorkerRecovery } from "./recovery.js";
 import { inspectServerState } from "./root.js";
 import { sessionsWithUnread, startRank } from "./start-order.js";
 import { serverPaths, systemProcessLiveness } from "./run.js";
+import { AwakeClock } from "./awake-clock.js";
+import { readAsleepSpans } from "./state.js";
 import { DEFAULT_MODEL_SILENCE_NOTICE_MS, longToolOverdue, modelSilenceOverdue, queuedInputOverdue } from "./worker-attention.js";
 import {
   MEMBERSHIP_STOP_REASON_SQL, parseTurnErrorInfo, parseTurnOutcome, parseWorkerModelCatalog, parseWorkerModelChange,
@@ -101,6 +103,7 @@ export interface WorkerTurnStatus {
 }
 
 export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?: SqliteDatabase) {
+  const awake = new AwakeClock(readAsleepSpans(db));
   // A reader can be newer than the server that last opened this database;
   // until that server migrates it, nobody has counted held startups.
   const workerColumns = new Set(db.prepare<[], { name: string }>("SELECT name FROM pragma_table_info('workers')").all().map((column) => column.name));
@@ -286,12 +289,12 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now(), roomDb?:
       queued_inputs: row.queued_inputs,
       waiting_steers: row.waiting_steers,
       oldest_queued_at: row.oldest_queued_at,
-      ...(turn && longToolOverdue(row.tool_started_at, row.last_progress_at ?? row.last_model_activity_at, row.tool_notice_ms, now)
+      ...(turn && longToolOverdue(row.tool_started_at, row.last_progress_at ?? row.last_model_activity_at, row.tool_notice_ms, now, awake)
         ? { long_tool_at: row.tool_started_at! } : {}),
       ...(turn && !spec.keeper && row.generation_state === "busy" &&
-        modelSilenceOverdue(row.turn_started_at, row.last_progress_at ?? row.last_model_activity_at, row.turn_phase, DEFAULT_MODEL_SILENCE_NOTICE_MS, now)
+        modelSilenceOverdue(row.turn_started_at, row.last_progress_at ?? row.last_model_activity_at, row.turn_phase, DEFAULT_MODEL_SILENCE_NOTICE_MS, now, awake)
         ? { model_silence_at: (row.last_progress_at ?? row.last_model_activity_at)! } : {}),
-      ...(turn && queuedInputOverdue(oldest, row.last_progress_at ?? row.last_model_activity_at, row.queue_notice_ms, now)
+      ...(turn && queuedInputOverdue(oldest, row.last_progress_at ?? row.last_model_activity_at, row.queue_notice_ms, now, awake)
         ? { overdue_queue_at: oldest! } : {}),
       uncertain_inputs: row.uncertain_inputs,
       received_unfinished_inputs: row.received_unfinished_inputs,

@@ -11,12 +11,13 @@ import { TalkingStickCommands } from "../src/commands.js";
 import type { DerivedIdentity } from "../src/identity.js";
 import { buildPortalSnapshot } from "../src/portal-model.js";
 import type { Capabilities, Harness, HarnessAdapter, InputMode, InputOutcome, InterruptOutcome, WorkerEvent, WorkerHandle, WorkerSpec } from "../src/server/adapter.js";
+import { AWAKE_HEARTBEAT_MS, AwakeClock, WAKE_SETTLE_MS } from "../src/server/awake-clock.js";
 import { Server } from "../src/server/daemon.js";
 import { createRoomBridge } from "../src/server/room-bridge.js";
 import { prepareServerRoot } from "../src/server/root.js";
-import { serverPaths } from "../src/server/run.js";
+import { runServer, serverPaths } from "../src/server/run.js";
 import { readServerWorkers } from "../src/server/snapshot.js";
-import { ServerStore, serverDatabasePath } from "../src/server/state.js";
+import { ServerStore, readAsleepSpans, serverDatabasePath } from "../src/server/state.js";
 import { DEFAULT_MODEL_SILENCE_NOTICE_MS, modelSilenceOverdue } from "../src/server/worker-attention.js";
 import { TalkingStickService } from "../src/service.js";
 
@@ -147,6 +148,7 @@ function createSetup(options: {
   controlTimeoutMs?: number;
   fixedSessionId?: string | null;
   assignKeeper?: boolean;
+  sleepAware?: boolean;
   omitRoomSafeCheck?: boolean;
   wrapRoomSafe?: (orig: NonNullable<ReturnType<typeof createRoomBridge>["workerAttentionRoomSafe"]>) => NonNullable<ReturnType<typeof createRoomBridge>["workerAttentionRoomSafe"]>;
 } = {}) {
@@ -233,7 +235,18 @@ function createSetup(options: {
     : options.wrapRoomSafe && baseBridge.workerAttentionRoomSafe
       ? { ...baseBridge, workerAttentionRoomSafe: options.wrapRoomSafe(baseBridge.workerAttentionRoomSafe) }
       : baseBridge;
+  const awake = new AwakeClock([], span => store.recordAsleep(span));
+  awake.observe(now);
+  room.useAwakeTime(awake);
+  /** Time passes with the server running and marking it. */
+  const run = (ms: number) => {
+    for (let left = ms; left > 0; left -= AWAKE_HEARTBEAT_MS) {
+      now += Math.min(left, AWAKE_HEARTBEAT_MS);
+      awake.observe(now);
+    }
+  };
   const server = new Server({
+    ...(options.sleepAware ? { awake } : {}),
     store,
     adapters: { [harness]: adapter },
     stateDir,
@@ -368,6 +381,7 @@ function createSetup(options: {
     clock,
     at,
     advance,
+    run,
     view,
     portal
   };
@@ -1275,5 +1289,156 @@ describe("G10 model-silence notices and opt-in bounded auto-interrupt", () => {
     const operatorOut = await runChatToggle(false);
     expect(operatorOut).toContain("opt-in bounded stall auto-interrupt enabled");
     expect(readServerWorkers(store.db, Date.now()).find(w => w.worker_id === "w-room")?.auto_interrupt_stalled).toBe(true);
+  });
+});
+
+describe("computer sleep is not worker silence", () => {
+  const SLEEP = 190 * MINUTES;
+  const queue = (f: ReturnType<typeof createSetup>, generation: number) => f.store.journalInput({
+    input_id: "q-sleep", worker_id: f.worker_id, generation, mode: "start_turn", source: "tt_envelope", created_at: f.at()
+  });
+
+  test("a healthy turn is not reported or interrupted after hours asleep, and a real stall afterwards still is", async () => {
+    const f = createSetup({ sleepAware: true, autoInterrupt: true, handleBehavior: { interruptOutcome: "interrupted" } });
+    const live = await f.boot();
+    const h = f.getHandle();
+    await f.server.submit(f.worker_id, "work", "start_turn", "operator");
+    const turn = h.activeTurn!;
+    queue(f, live.generation);
+    f.run(4 * MINUTES);
+    f.advance(SLEEP);
+    // The first check runs before any heartbeat or worker event.
+    await f.server.noticeWorkerAttention();
+    expect(f.wakes).toEqual([]);
+    expect(h.interruptArgs).toEqual([]);
+    expect(f.view().workers[0]).not.toHaveProperty("model_silence_at");
+    expect(f.view().workers[0]).not.toHaveProperty("overdue_queue_at");
+    expect(f.portal().needs.filter(need => need.subject_id === f.worker_id)).toEqual([]);
+
+    // The worker carries on a minute after waking.
+    f.run(MINUTES);
+    h.emit({ type: "activity", native_turn_id: turn, kind: "text", detail: { text: "back" } });
+    f.run(5 * MINUTES - AWAKE_HEARTBEAT_MS);
+    await f.server.noticeWorkerAttention();
+    expect(h.interruptArgs).toEqual([]);
+
+    // Five waking minutes without progress is a real stall.
+    f.run(AWAKE_HEARTBEAT_MS);
+    await f.server.noticeWorkerAttention();
+    expect(h.interruptArgs).toEqual([turn]);
+    expect(f.wakes[0]).toContain("no model activity for 5m");
+  });
+
+  test("a turn that was stalling before sleep is reported once the wait after waking ends, with waking time only", async () => {
+    const f = createSetup({ sleepAware: true });
+    await f.boot();
+    f.getHandle().emit({ type: "turn_started", native_turn_id: "t" });
+    f.run(4 * MINUTES);
+    f.advance(SLEEP);
+    await f.server.noticeWorkerAttention();
+    f.run(WAKE_SETTLE_MS - AWAKE_HEARTBEAT_MS);
+    await f.server.noticeWorkerAttention();
+    expect(f.wakes).toEqual([]);
+    f.run(AWAKE_HEARTBEAT_MS);
+    await f.server.noticeWorkerAttention();
+    expect(f.wakes).toHaveLength(1);
+    expect(f.wakes[0]).toContain("no model activity for 6m");
+    expect(f.view().workers[0].model_silence_at).toBeTruthy();
+  });
+
+  test("a tool and queued input need their full waking time", async () => {
+    const f = createSetup({ sleepAware: true });
+    const live = await f.boot();
+    const h = f.getHandle();
+    h.emit({ type: "turn_started", native_turn_id: "t" });
+    h.emit({ type: "activity", native_turn_id: "t", kind: "tool_started", activity_id: "build", detail: { tool: "build" } });
+    f.run(10 * MINUTES);
+    f.advance(SLEEP);
+    f.run(3 * MINUTES);
+    await f.server.noticeWorkerAttention();
+    expect(f.wakes).toEqual([]);
+    expect(f.view().workers[0]).not.toHaveProperty("long_tool_at");
+    queue(f, live.generation);
+    f.run(15 * MINUTES);
+    await f.server.noticeWorkerAttention();
+    expect(f.wakes).toHaveLength(1);
+    expect(f.wakes[0]).toContain("1 waiting · oldest 15m");
+    // The first mark after waking ends the sleep, so up to one interval more is needed.
+    f.run(2 * MINUTES + AWAKE_HEARTBEAT_MS);
+    await f.server.noticeWorkerAttention();
+    expect(f.view().workers[0].long_tool_at).toBeTruthy();
+    const notices = f.room.db.prepare<[], { payload_json: string }>("SELECT payload_json FROM room_events ORDER BY event_seq").all();
+    expect(notices.filter(row => row.payload_json?.includes("has been running a tool for 30m"))).toHaveLength(1);
+  });
+
+  test("brief wakes during a long sleep do not add up to a stall before the worker can recover", async () => {
+    const f = createSetup({ sleepAware: true, autoInterrupt: true });
+    await f.boot();
+    await f.server.submit(f.worker_id, "work", "start_turn", "operator");
+    for (let i = 0; i < 12; i++) {
+      f.advance(15 * MINUTES);
+      await f.server.noticeWorkerAttention();
+      f.run(45_000);
+      await f.server.noticeWorkerAttention();
+    }
+    expect(f.getHandle().interruptArgs).toEqual([]);
+    expect(f.wakes).toEqual([]);
+  });
+
+  test("the record survives a server restart and ignores short delays and clock corrections", () => {
+    const f = createSetup();
+    const clock = new AwakeClock(readAsleepSpans(f.store.db), span => f.store.recordAsleep(span));
+    const start = f.clock().getTime();
+    for (const at of [start, start + 20_000, start + 10_000, start + 15_000]) expect(clock.observe(at)).toBeNull();
+    clock.observe(start + 15_000 + SLEEP);
+    const reopened = new AwakeClock(readAsleepSpans(f.store.db));
+    expect(reopened.asleepBetween(start, start + SLEEP + MINUTES)).toBe(SLEEP);
+    expect(reopened.asleepBetween(start + 15_000 + SLEEP, start + 2 * SLEEP)).toBe(0);
+    expect(reopened.settling(start + 15_000 + SLEEP)).toBe(true);
+    expect(reopened.settling(start + 15_000 + SLEEP + WAKE_SETTLE_MS)).toBe(false);
+  });
+
+  test("an idle room's check and its escalation count waking time only", async () => {
+    const f = createSetup({ sleepAware: true });
+    await f.boot();
+    f.room.addGoal({ room_id: f.room_id, agent_id: "human:operator", brief: "finish it", completion_criterion: "done" });
+    await f.server.checkIdleRooms();
+    f.run(5 * MINUTES);
+    f.advance(SLEEP);
+    expect(await f.server.checkIdleRooms()).toEqual({ woke: 0, escalated: 0, silent: 0 });
+    f.run(9 * MINUTES);
+    expect((await f.server.checkIdleRooms()).woke).toBe(0);
+    f.run(MINUTES);
+    expect((await f.server.checkIdleRooms()).woke).toBe(1);
+  });
+
+  test("the running server notices a jump in time and keeps it for status readers", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "tt-asleep-"));
+    cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+    const dataDir = path.join(root, "data");
+    fs.mkdirSync(dataDir);
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-28T22:20:00.000Z") });
+    cleanups.push(() => { vi.useRealTimers(); });
+    const lines: string[] = [];
+    const until = async (text: string) => {
+      for (let i = 0; i < 1_000 && !lines.some(line => line.includes(text)); i++) await new Promise(resolve => setTimeout(resolve, 10));
+      expect(lines.join("\n")).toContain(text);
+    };
+    const stop = new AbortController();
+    const env = { TT_SERVER_STATE_DIR: path.join(root, "server"), TALKING_STICK_DISABLE_SKILL_SYNC: "1" };
+    const running = runServer({ dataDir, adapters: {}, signal: stop.signal, tickIntervalMs: 20, env, log: line => lines.push(line),
+      processLiveness: () => "alive" });
+    try {
+      await until("server running");
+      vi.setSystemTime(new Date("2026-12-29T01:30:00.000Z"));
+      await until("asleep or not running for 3h10m");
+      const store = new ServerStore(serverPaths(prepareServerRoot(dataDir, env).dir).database);
+      try {
+        expect(readAsleepSpans(store.db)).toEqual([{ from: Date.parse("2026-12-28T22:20:00.000Z"), to: Date.parse("2026-12-29T01:30:00.000Z") }]);
+      } finally { store.close(); }
+    } finally {
+      stop.abort();
+      await running;
+    }
   });
 });
