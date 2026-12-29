@@ -9591,14 +9591,18 @@ test("G54.1 Focus seats replace outside activity captions with static glyphs + e
 
   // Honest observed vs configured vs pending vs unknown labels (focus-model is read-only compact status with target & timing!).
   expect(t.byKey("focus-model:worker:w-agy")!.tag).toBe("span");
-  expect(t.byKey("focus-model:worker:w-agy")!._text).toBe("gemini-2.5-pro · high");
-  expect(t.byKey("focus-model:worker:w-claude")!._text).toContain("claude-opus-4-6 · unknown · → ");
+  expect(t.byKey("focus-model:worker:w-agy")!.textContent).toBe("gemini-2.5-pro · high");
+  expect(t.byKey("focus-model:worker:w-claude")!.textContent).toContain("claude-opus-4-6 · → ");
+  expect(t.byKey("focus-model:worker:w-claude")!.textContent).not.toContain("· unknown");
+  expect(t.byKey("focus-model:worker:w-claude")!.title).toContain("effort unknown");
   expect(t.byKey("focus-model:worker:w-claude")!.className).toContain("is-pending");
-  expect(t.byKey("focus-model:worker:w-codex")!._text).toBe("gpt-5.4 · unknown");
-  expect(t.byKey("focus-model:worker:w-codex")!._text).not.toContain("xhigh");
-  expect(t.byKey("focus-model:worker:w-grok")!._text).toBe("Model unknown");
-  expect(t.byKey("focus-model:worker:w-grok")!._text).not.toContain("grok-4-configured");
-  expect(t.byKey("focus-model:worker:w-open")!._text).toContain("Model → ");
+  expect(t.byKey("focus-model:worker:w-codex")!.textContent).toBe("gpt-5.4");
+  expect(t.byKey("focus-model:worker:w-codex")!.textContent).not.toContain("xhigh");
+  expect(t.byKey("focus-model:worker:w-codex")!.textContent).not.toContain("· unknown");
+  expect(t.byKey("focus-model:worker:w-codex")!.title).toContain("effort unknown");
+  expect(t.byKey("focus-model:worker:w-grok")!.textContent).toBe("Model unknown");
+  expect(t.byKey("focus-model:worker:w-grok")!.textContent).not.toContain("grok-4-configured");
+  expect(t.byKey("focus-model:worker:w-open")!.textContent).toContain("Model → ");
   expect(t.byKey("focus-model:worker:w-open")!.className).toContain("is-pending");
 
   // Tap/click on member orb highlights only WITHOUT opening detail, model popover, or mutating composer; explicit Details shows full info.
@@ -9624,7 +9628,7 @@ test("G54.1 Focus seats replace outside activity captions with static glyphs + e
   expect(compose.value).toBe("keep my draft");
   expect(findAll([t.byKey("member:agy:1111aaaa")!], hasClass("activity-glyph"))[0]!.className).toBe("activity-glyph is-generating");
   expect(findAll([t.byKey("member:agy:1111aaaa")!], hasClass("member-state-text"))[0]!._text).toBe("12m");
-  expect(t.byKey("focus-model:worker:w-agy")!._text).toBe("gpt-5.4 · medium");
+  expect(t.byKey("focus-model:worker:w-agy")!.textContent).toBe("gpt-5.4 · medium");
 });
 
 test("G54.1 inline worker-keyed model popover from Focus, Members, and keeper header preserves selection, drafts, camera, focus return, and header stability", async () => {
@@ -10171,12 +10175,14 @@ test("G54.1 discriminating click-time guards, bidirectional draft key, alias-onl
     expect(stickOrb.attributes.get("aria-label")).toContain(`stick ${stickAge}`);
     expect(stickOrb.title).toContain(`stick ${stickAge}`);
 
-    // (c) Observed effort: plain thread_effort="high" (no source field) shows high; decoys & contradictory source stay unknown!
+    // (c) Observed effort: plain thread_effort="high" (no source field) shows high; decoys & contradictory source omit invented effort on pill and state effort unknown in detail!
     expect(t.byKey("focus-model:worker:w-a")!.textContent).toContain("high");
-    expect(t.byKey("focus-model:worker:w-b")!.textContent).toContain("unknown");
+    expect(t.byKey("focus-model:worker:w-b")!.textContent).toBe("shared-fast");
     expect(t.byKey("focus-model:worker:w-b")!.textContent).not.toContain("high");
-    expect(t.byKey("focus-model:worker:w-c")!.textContent).toContain("unknown");
+    expect(t.byKey("focus-model:worker:w-b")!.title).toContain("effort unknown");
+    expect(t.byKey("focus-model:worker:w-c")!.textContent).toBe("shared-fast");
     expect(t.byKey("focus-model:worker:w-c")!.textContent).not.toContain("high");
+    expect(t.byKey("focus-model:worker:w-c")!.title).toContain("effort unknown");
 
     // (a) Members tab at narrow 390px: working member shows tool line and held member shows hold once in .row-state (no duplicated .row-note).
     await t.click(t.byKey("tab-members")!);
@@ -10850,8 +10856,8 @@ test("G54 Members model popover: busy workers queue through plans, compound and 
   expect(calls[0]!.args.edit).toEqual({ model: "model-y", expected: { worker_id: "w-busy", fence: "fence-busy-1", room_id: "room-busy" } });
   // #597 closes the popover on durable admission and updates the row/orb summary; reopening shows the queued receipt above the list.
   expect(pop().hidden).toBe(true);
-  expect(t.byKey("row-model:worker:w-busy")!._text).toContain("→ Model Y (next turn)");
-  expect(t.byKey("focus-model:worker:w-busy")!._text).toContain("→ Model Y (next turn)");
+  expect(t.byKey("row-model:worker:w-busy")!.textContent).toContain("→ Model Y (next turn)");
+  expect(t.byKey("focus-model:worker:w-busy")!.textContent).toContain("→ Model Y (next turn)");
   await openPop();
   const note = findAll([pop()], hasClass("model-pop-feedback"))[0]!;
   expect(note.textContent).toBe("Queued (next turn).");
@@ -13498,8 +13504,8 @@ test("G54 single room model control per session, outside-click/Escape menu dismi
   expect(calls.filter((c) => c.name === "models.apply")).toHaveLength(1);
   expect(pop.hidden).toBe(true);
   expect(t.dom.document.activeElement).toBe(t.byKey("row-model:worker:w-codex-1"));
-  expect(t.byKey("row-model:worker:w-codex-1")!._text).toContain("→ Sol Medium (next turn)");
-  expect(t.byKey("focus-model:worker:w-codex-1")!._text).toContain("→ Sol Medium (next turn)");
+  expect(t.byKey("row-model:worker:w-codex-1")!.textContent).toContain("→ Sol Medium (next turn)");
+  expect(t.byKey("focus-model:worker:w-codex-1")!.textContent).toContain("→ Sol Medium (next turn)");
 
   // 4. Lost response on models.apply reconciles via models.result and frees UI cleanly!
   calls.length = 0;
@@ -13509,8 +13515,8 @@ test("G54 single room model control per session, outside-click/Escape menu dismi
   await sleep(30);
   expect(calls.map((c) => c.name)).toEqual(["models.preview", "models.apply", "models.result"]);
   expect(pop.hidden).toBe(true);
-  expect(t.byKey("row-model:worker:w-claude-1")!._text).toContain("→ Opus (when idle)");
-  expect(t.byKey("focus-model:worker:w-claude-1")!._text).toContain("→ Opus (when idle)");
+  expect(t.byKey("row-model:worker:w-claude-1")!.textContent).toContain("→ Opus (when idle)");
+  expect(t.byKey("focus-model:worker:w-claude-1")!.textContent).toContain("→ Opus (when idle)");
   applyMode = "ok";
 
   // 5. Route switch during slow preview cancels before models.apply!
@@ -13544,9 +13550,9 @@ test("G54 single room model control per session, outside-click/Escape menu dismi
       })
     })
   });
-  expect(t.byKey("row-model:worker:w-codex-1")!._text).toContain("switch failed");
+  expect(t.byKey("row-model:worker:w-codex-1")!.textContent).toContain("switch failed");
   expect(t.byKey("row-model:worker:w-codex-1")!.className).toContain("is-failed");
-  expect(t.byKey("focus-model:worker:w-codex-1")!._text).toContain("switch failed");
+  expect(t.byKey("focus-model:worker:w-codex-1")!.textContent).toContain("switch failed");
   void resolveSlow;
 });
 
@@ -16610,4 +16616,586 @@ test("Orrery compose auto-grow regrows on panel resize, preserves wrapping empty
   finder.value = "room-a";
   for (const fn of finder.listeners.change ?? []) fn({});
   expect(sheetBody.scrollTop).toBe(0);
+});
+
+test("G70 model popover effort visibility, pending lock, unknown/unsupported states, suffix-preserving map pills, and Settings staged-choice effort conflicts", async () => {
+  const base = fixtureSnapshot();
+  const longChoices = [
+    ...Array.from({ length: 10 }, (_, i) => ({
+      id: `openai/gpt-6.3-astra-build-0${i}`,
+      label: `openai/gpt-6.3-astra-build-0${i}`,
+      applies_live: true,
+      settings: [{
+        id: "effort",
+        label: "Effort",
+        kind: "ordered",
+        writable: true,
+        values: [
+          { id: "low", label: "Low" },
+          { id: "medium", label: "Medium" },
+          { id: "high", label: "High" }
+        ]
+      }]
+    })),
+    {
+      id: "openai/gpt-6.3-astra-spark",
+      label: "openai/gpt-6.3-astra-spark",
+      applies_live: true,
+      settings: [{
+        id: "effort",
+        label: "Effort",
+        kind: "ordered",
+        writable: true,
+        values: [
+          { id: "low", label: "Low" },
+          { id: "high", label: "High" }
+        ]
+      }]
+    },
+    {
+      id: "openai/gpt-6.3-astra-mini",
+      label: "openai/gpt-6.3-astra-mini",
+      applies_live: true,
+      efforts: []
+    },
+    {
+      id: "openai/gpt-6.3-choice-eff",
+      label: "openai/gpt-6.3-choice-eff",
+      applies_live: true,
+      settings: [{
+        id: "effort",
+        label: "Effort",
+        kind: "choice",
+        writable: true,
+        values: [
+          { id: "fast", label: "Fast" },
+          { id: "deep", label: "Deep" }
+        ]
+      }]
+    },
+    {
+      id: "openai/gpt-6.3-readonly-eff",
+      label: "openai/gpt-6.3-readonly-eff",
+      applies_live: true,
+      settings: [{
+        id: "effort",
+        label: "Effort",
+        kind: "ordered",
+        writable: false,
+        current_id: "fixed",
+        values: [{ id: "fixed", label: "Fixed" }]
+      }]
+    },
+    {
+      id: "openai/gpt-6.3-restart-only",
+      label: "openai/gpt-6.3-restart-only",
+      applies_live: false
+    }
+  ];
+
+  const makeModel = (workerId: string, thread: string | null, extra: Record<string, unknown> = {}) => ({
+    worker_id: workerId,
+    supported: true,
+    fence: `fence-${workerId}`,
+    thread,
+    thread_source: thread ? "observed" : null,
+    thread_effort: null,
+    thread_effort_source: null,
+    configured: null,
+    configured_effort: null,
+    default_model: null,
+    choices: longChoices,
+    modes: [
+      { mode: "next_turn", label: "Next turn", enabled: true, requires_confirmation: false },
+      { mode: "restart_same_session", label: "Restart", enabled: true, requires_confirmation: true, warning: "Restarts the worker in the same session." }
+    ],
+    catalog: {
+      digest: "dig-g70",
+      timing: "next_turn",
+      refresh_mode: "live",
+      refresh_status: "fresh",
+      capabilities: { timing: "next_turn", refresh_mode: "live", effort: "turn", reset: "native" }
+    },
+    ...extra
+  });
+
+  const roomG70 = {
+    ...base.rooms[0]!,
+    id: "room-g70",
+    name: "G70 Room",
+    agents: [
+      { ...base.rooms[0]!.agents[0]!, id: "codex:spark", display_name: "spark", worker_id: "w-spark", state: "idle", model: makeModel("w-spark", "openai/gpt-6.3-astra-spark") },
+      { ...base.rooms[0]!.agents[0]!, id: "codex:mini", display_name: "mini", worker_id: "w-mini", state: "idle", model: makeModel("w-mini", "openai/gpt-6.3-astra-mini") },
+      { ...base.rooms[0]!.agents[0]!, id: "codex:choice", display_name: "choice", worker_id: "w-choice", state: "idle", model: makeModel("w-choice", "openai/gpt-6.3-choice-eff") },
+      { ...base.rooms[0]!.agents[0]!, id: "codex:ro", display_name: "ro", worker_id: "w-ro", state: "idle", model: makeModel("w-ro", "openai/gpt-6.3-readonly-eff") },
+      { ...base.rooms[0]!.agents[0]!, id: "codex:unk", display_name: "unk", worker_id: "w-unk", state: "idle", model: makeModel("w-unk", null) },
+      {
+        ...base.rooms[0]!.agents[0]!,
+        id: "codex:queued",
+        display_name: "queued",
+        worker_id: "w-queued",
+        state: "working",
+        model: makeModel("w-queued", "openai/gpt-6.3-astra-spark", {
+          change: {
+            request_id: "q".repeat(64),
+            revision: 2,
+            mode: "next_turn",
+            requested_model: "openai/gpt-6.3-astra-mini",
+            target_model: "openai/gpt-6.3-astra-mini",
+            previous_model: "openai/gpt-6.3-astra-spark",
+            status: "queued",
+            error: null
+          }
+        })
+      }
+    ]
+  };
+
+  const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const t = await loadTheme({
+    width: 1280,
+    snapshot: { ...base, rooms: [roomG70], needs: [] } as unknown as ReturnType<typeof fixtureSnapshot>,
+    actions: () => [
+      { name: "worker.set_model", confirm: false },
+      { name: "models.preview", confirm: false },
+      { name: "models.apply", confirm: false },
+      { name: "models.batch_preview", confirm: false },
+      { name: "models.batch_apply", confirm: false },
+      { name: "models.refresh", confirm: false }
+    ],
+    act: async (rawName: unknown, rawArgs: unknown) => {
+      const name = String(rawName);
+      const args = (rawArgs || {}) as Record<string, unknown>;
+      calls.push({ name, args });
+      if (name === "models.preview") {
+        return { ok: true, result: { confirmation: "conf-g70", targets: [{ worker: (args.scope as { worker?: string })?.worker, timing: "next_turn", reason: null }] } };
+      }
+      if (name === "models.batch_preview") {
+        const items = (args.items as Array<{ worker_id: string }>) || [];
+        return { ok: true, result: { items: items.map(it => ({ worker_id: it.worker_id, status: "ready", confirmation: `conf-${it.worker_id}`, timing: "next_turn", reason: null })) } };
+      }
+      return { ok: true, result: { id: "act-1", results: [] } };
+    }
+  });
+
+  await t.click(t.byKey("room:room-g70")!);
+
+  // 1. Two-span map pills: preserve distinguishing suffixes, omit " · unknown", separate "effort unknown" vs "effort not supported".
+  const sparkPill = t.byKey("focus-model:worker:w-spark")!;
+  const miniPill = t.byKey("focus-model:worker:w-mini")!;
+  expect(sparkPill.textContent).toBe("openai/gpt-6.3-astra-spark");
+  expect(miniPill.textContent).toBe("openai/gpt-6.3-astra-mini");
+  expect(sparkPill.textContent).not.toContain("· unknown");
+  expect(miniPill.textContent).not.toContain("· unknown");
+  expect(findAll([sparkPill], hasClass("model-pill-tail"))[0]!.textContent).toBe("-spark");
+  expect(findAll([miniPill], hasClass("model-pill-tail"))[0]!.textContent).toBe("-mini");
+  expect(sparkPill.title).toContain("effort unknown");
+  expect(miniPill.title).toContain("effort not supported");
+
+  await t.click(t.byKey("tab-members")!);
+  const pop = () => findAll(t.roots(), hasClass("model-popover"))[0]!;
+
+  // 2. Long list + ordered effort: named "Effort for ...", unobserved effort does not infer first value as observed, full titles on choices.
+  await t.click(t.byKey("row-model:worker:w-spark")!);
+  expect(pop().textContent).toContain("Effort for openai/gpt-6.3-astra-spark");
+  const sparkSlider = t.byKey("model-pop:w-spark:setting:effort")!;
+  expect(sparkSlider.attributes.get("data-effort-observed")).toBe("false");
+  expect(sparkSlider.attributes.get("aria-valuetext")).toBe("unknown");
+  expect(t.byKey("model-pop:w-spark:setting:effort:low")!.className).not.toContain("is-chosen");
+  expect(t.byKey("model-pop:w-spark:choice:openai/gpt-6.3-astra-spark")!.title).toBe("openai/gpt-6.3-astra-spark");
+  expect(t.byKey("model-pop:w-spark:choice:openai/gpt-6.3-astra-mini")!.title).toBe("openai/gpt-6.3-astra-mini");
+
+  // 3. No effort -> explicit "Not supported by <X>" (never empty, never borrows another choice).
+  await t.click(t.byKey("row-model:worker:w-mini")!);
+  expect(pop().textContent).toContain("Not supported by openai/gpt-6.3-astra-mini");
+  expect(t.byKey("model-pop:w-mini:setting:effort")).toBeUndefined();
+
+  // 4. Choice-type effort renders inside .model-pop-settings with model name.
+  await t.click(t.byKey("row-model:worker:w-choice")!);
+  expect(pop().textContent).toContain("Effort for openai/gpt-6.3-choice-eff");
+  expect(t.byKey("model-pop:w-choice:setting:effort:deep")).toBeDefined();
+
+  // 5. Read-only effort stays strictly read-only.
+  await t.click(t.byKey("row-model:worker:w-ro")!);
+  const roNodes = findAll([pop()], hasClass("model-pop-readonly"));
+  expect(roNodes).toHaveLength(1);
+  expect(roNodes[0]!.textContent).toContain("Effort for openai/gpt-6.3-readonly-eff");
+  expect(roNodes[0]!.textContent).toContain("read-only");
+
+  // 6. Unknown model: never borrows choices[0]'s effort!
+  await t.click(t.byKey("row-model:worker:w-unk")!);
+  expect(pop().textContent).toContain("Effort unavailable: model unknown");
+  expect(t.byKey("model-pop:w-unk:setting:effort")).toBeUndefined();
+
+  // 7. Queued model switch disables effort and sends ZERO POSTs.
+  calls.length = 0;
+  await t.click(t.byKey("row-model:worker:w-queued")!);
+  expect(pop().textContent).toContain("Available after the switch to openai/gpt-6.3-astra-mini, or cancel it.");
+  const qSlider = t.byKey("model-pop:w-queued:setting:effort")!;
+  const qHigh = t.byKey("model-pop:w-queued:setting:effort:high")!;
+  expect(qSlider.disabled).toBe(true);
+  expect(qHigh.disabled).toBe(true);
+  for (const fn of qSlider.listeners.change ?? []) fn({});
+  for (const fn of qHigh.listeners.click ?? []) fn({ stopPropagation() {} });
+  await sleep(20);
+  expect(calls).toHaveLength(0);
+
+  // 8. Restart confirmation reachable at 360x480 short viewport (no clipping, confirm focused).
+  const shortT = await loadTheme({
+    width: 360,
+    globals: { innerHeight: 480 },
+    snapshot: { ...base, rooms: [roomG70], needs: [] } as unknown as ReturnType<typeof fixtureSnapshot>,
+    actions: () => [
+      { name: "worker.set_model", confirm: false },
+      { name: "models.preview", confirm: false },
+      { name: "models.apply", confirm: false }
+    ],
+    act: async () => ({ ok: true, result: {} })
+  });
+  await shortT.click(shortT.byKey("room:room-g70")!);
+  await shortT.click(shortT.byKey("tab-members")!);
+  await shortT.click(shortT.byKey("row-model:worker:w-spark")!);
+  await shortT.click(shortT.byKey("model-pop:w-spark:choice:openai/gpt-6.3-restart-only")!);
+  expect(shortT.byKey("model-pop:w-spark:confirm")).toBeDefined();
+  expect(shortT.dom.document.activeElement).toBe(shortT.byKey("model-pop:w-spark:confirm"));
+  await shortT.click(shortT.byKey("model-pop:w-spark:cancel-confirm")!);
+
+  // 9. Settings: staged model with incompatible/unsupported/read-only effort keeps draft, flags conflict, excludes from Apply (0 POSTs), and clears cleanly.
+  await t.click(t.byKey("settings-gear")!);
+  calls.length = 0;
+  const sparkRowId = "room:room-g70:agent:codex:spark";
+  // Stage effort=high on w-spark (supported by spark).
+  await t.click(t.byKey(`settings:cell:${sparkRowId}:effort`)!);
+  const settingsPop = findAll(t.roots(), hasClass("settings-popover"))[0]!;
+  expect(findAll([settingsPop], hasClass("settings-pop-summary"))[0]!.textContent).toContain("openai/gpt-6.3-astra-spark");
+  expect(t.byKey("settings-pop:effort-slider")!.attributes.get("data-effort-observed")).toBe("false");
+  await t.click(t.byKey("settings-pop:effort:high")!);
+  await sleep(25);
+  expect(t.byKey(`settings:cell:${sparkRowId}:effort`)!.textContent).toContain("High");
+
+  // Switch staged model to w-mini (no effort supported): must keep staged effort, mark conflict, exclude from Apply!
+  calls.length = 0;
+  await t.click(t.byKey(`settings:cell:${sparkRowId}:model`)!);
+  const listBefore = findAll([settingsPop], hasClass("settings-pop-list"))[0]!;
+  listBefore.scrollTop = 90;
+  await t.pushFrame("room", roomG70);
+  await sleep(20);
+  expect(findAll([settingsPop], hasClass("settings-pop-list"))[0]!.scrollTop).toBe(90);
+  await t.click(t.byKey("settings-pop:model:openai/gpt-6.3-astra-mini")!);
+  await sleep(30);
+  const effCellAfter = t.byKey(`settings:cell:${sparkRowId}:effort`)!;
+  expect(effCellAfter.className).toContain("is-conflict");
+  expect(effCellAfter.textContent).toContain("incompatible");
+  expect(calls.filter(c => c.name === "models.preview" || c.name === "models.batch_preview")).toHaveLength(0);
+  expect(t.byKey("settings:apply")!.disabled).toBe(true);
+
+  // Switch staged model to choice-eff (disjoint effort values fast/deep): still incompatible with staged "high"!
+  await t.click(t.byKey(`settings:cell:${sparkRowId}:model`)!);
+  await t.click(t.byKey("settings-pop:model:openai/gpt-6.3-choice-eff")!);
+  await sleep(30);
+  expect(t.byKey(`settings:cell:${sparkRowId}:effort`)!.className).toContain("is-conflict");
+  expect(t.byKey("settings:apply")!.disabled).toBe(true);
+
+  // Switch staged model to readonly-eff: still incompatible with staged "high"!
+  await t.click(t.byKey(`settings:cell:${sparkRowId}:model`)!);
+  await t.click(t.byKey("settings-pop:model:openai/gpt-6.3-readonly-eff")!);
+  await sleep(30);
+  expect(t.byKey(`settings:cell:${sparkRowId}:effort`)!.className).toContain("is-conflict");
+  expect(t.byKey("settings:apply")!.disabled).toBe(true);
+
+  // Clear staged effort via Effort popover -> preserves staged model and unblocks preview/Apply!
+  await t.click(t.byKey(`settings:cell:${sparkRowId}:effort`)!);
+  await t.click(t.byKey("settings-pop:effort:clear")!);
+  await sleep(30);
+  expect(t.byKey(`settings:cell:${sparkRowId}:model`)!.textContent).toContain("openai/gpt-6.3-readonly-eff");
+  expect(t.byKey("settings:apply")!.disabled).toBe(false);
+});
+
+test("G70 never borrows default effort for an outside-catalog model and never displays incompatible stale effort after a model switch applies", async () => {
+  const base = fixtureSnapshot();
+  const catalogChoices = [
+    {
+      id: "m1-default",
+      label: "m1-default",
+      applies_live: true,
+      settings: [{
+        id: "effort",
+        label: "Effort",
+        kind: "ordered",
+        writable: true,
+        values: [
+          { id: "low", label: "Low" },
+          { id: "medium", label: "Medium" },
+          { id: "high", label: "High" }
+        ]
+      }]
+    },
+    {
+      id: "m30",
+      label: "m30",
+      applies_live: true,
+      settings: [{
+        id: "effort",
+        label: "Effort",
+        kind: "ordered",
+        writable: true,
+        values: [
+          { id: "low", label: "Low" },
+          { id: "medium", label: "Medium" },
+          { id: "high", label: "High" }
+        ]
+      }]
+    },
+    {
+      id: "m29-choice",
+      label: "m29-choice",
+      applies_live: true,
+      settings: [{
+        id: "effort",
+        label: "Effort",
+        kind: "choice",
+        writable: true,
+        values: [
+          { id: "fast", label: "Fast" },
+          { id: "deep", label: "Deep" }
+        ]
+      }]
+    },
+    {
+      id: "m28-ordered",
+      label: "m28-ordered",
+      applies_live: true,
+      settings: [{
+        id: "effort",
+        label: "Effort",
+        kind: "ordered",
+        writable: true,
+        values: [
+          { id: "minimal", label: "Minimal" },
+          { id: "max", label: "Max" }
+        ]
+      }]
+    }
+  ];
+
+  const mkModel = (workerId: string, overrides: Record<string, unknown>) => ({
+    worker_id: workerId,
+    supported: true,
+    fence: `fence-${workerId}`,
+    thread: null,
+    thread_source: null,
+    thread_effort: null,
+    thread_effort_source: null,
+    configured: null,
+    configured_effort: null,
+    default_model: "m1-default",
+    choices: catalogChoices,
+    modes: [{ mode: "next_turn", label: "Next turn", enabled: true, requires_confirmation: false }],
+    catalog: {
+      digest: "dig-g70-compat",
+      timing: "next_turn",
+      refresh_mode: "live",
+      refresh_status: "fresh",
+      capabilities: { timing: "next_turn", refresh_mode: "live", effort: "turn", reset: "native" }
+    },
+    ...overrides
+  });
+
+  const makeRoom = (w60Model: Record<string, unknown>, w62Model: Record<string, unknown>) => ({
+    ...base.rooms[0]!,
+    id: "room-compat",
+    name: "Compat Room",
+    agents: [
+      {
+        ...base.rooms[0]!.agents[0]!,
+        id: "codex:outside",
+        harness: "codex",
+        display_name: "outside",
+        worker_id: "w-61",
+        state: "idle",
+        model: mkModel("w-61", {
+          thread: "outside-catalog",
+          thread_source: "observed",
+          thread_effort: null,
+          configured: "m1-default"
+        })
+      },
+      {
+        ...base.rooms[0]!.agents[0]!,
+        id: "codex:sw",
+        harness: "codex",
+        display_name: "sw",
+        worker_id: "w-60",
+        state: "working",
+        model: w60Model
+      },
+      {
+        ...base.rooms[0]!.agents[0]!,
+        id: "codex:ord",
+        harness: "codex",
+        display_name: "ord",
+        worker_id: "w-62",
+        state: "idle",
+        model: w62Model
+      },
+      {
+        ...base.rooms[0]!.agents[0]!,
+        id: "codex:unobs",
+        harness: "codex",
+        display_name: "unobs",
+        worker_id: "w-63",
+        state: "idle",
+        model: mkModel("w-63", {
+          thread: null,
+          thread_source: null,
+          thread_effort: null,
+          configured: null,
+          default_model: "m1-default"
+        })
+      }
+    ]
+  });
+
+  // Start with w-60 pending m30 (high) -> m29-choice (fast/deep only)
+  const roomPending = makeRoom(
+    mkModel("w-60", {
+      thread: "m30",
+      thread_source: "observed",
+      thread_effort: "high",
+      thread_effort_source: "observed",
+      change: {
+        request_id: "c".repeat(64),
+        revision: 2,
+        mode: "next_turn",
+        requested_model: "m29-choice",
+        target_model: "m29-choice",
+        previous_model: "m30",
+        status: "queued",
+        error: null
+      }
+    }),
+    mkModel("w-62", {
+      thread: "m28-ordered",
+      thread_source: "observed",
+      thread_effort: "high",
+      thread_effort_source: "observed"
+    })
+  );
+
+  const compatCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const t = await loadTheme({
+    width: 1280,
+    snapshot: { ...base, rooms: [roomPending], needs: [] } as unknown as ReturnType<typeof fixtureSnapshot>,
+    actions: () => [
+      { name: "worker.set_model", confirm: false },
+      { name: "models.preview", confirm: false },
+      { name: "models.apply", confirm: false }
+    ],
+    act: async (name, args) => {
+      compatCalls.push({ name: String(name), args: args as Record<string, unknown> });
+      return { ok: true, result: {} };
+    }
+  });
+
+  await t.click(t.byKey("room:room-compat")!);
+  await t.click(t.byKey("tab-members")!);
+
+  // 1. Outside-catalog observed model with default_model=m1-default must NOT borrow m1-default's effort slider!
+  expect(t.byKey("row-model:worker:w-61")!.textContent).toBe("outside-catalog");
+  expect(t.byKey("focus-model:worker:w-61")!.textContent).toBe("outside-catalog");
+  await t.click(t.byKey("row-model:worker:w-61")!);
+  const pop = findAll(t.roots(), hasClass("model-popover"))[0]!;
+  expect(pop.textContent).toContain("outside-catalog");
+  expect(pop.textContent).toContain("not in the model list");
+  expect(pop.textContent).not.toContain("Effort for m1-default");
+  expect(findAll([pop], hasClass("model-pop-slider"))).toHaveLength(0);
+
+  // 1b. Unobserved model with known default_model=m1-default keeps effort disabled (0 POSTs) in popover!
+  compatCalls.length = 0;
+  await t.click(t.byKey("row-model:worker:w-63")!);
+  expect(pop.textContent).toContain("Select a model first to set effort");
+  expect(t.byKey("model-pop:w-63:setting:effort")!.disabled).toBe(true);
+  expect(t.byKey("model-pop:w-63:setting:effort:high")!.disabled).toBe(true);
+  await t.click(t.byKey("model-pop:w-63:setting:effort:high")!);
+  await sleep(20);
+  expect(compatCalls).toHaveLength(0);
+
+  // 2. While w-60 is queued m30 (high) -> m29-choice, high is still valid for observed m30.
+  expect(t.byKey("row-model:worker:w-60")!.textContent).toContain("m30 · high");
+  await t.click(t.byKey("row-model:worker:w-60")!);
+  expect(pop.textContent).toContain("Effort for m30");
+  expect(t.byKey("model-pop:w-60:setting:effort:high")!.disabled).toBe(true);
+
+  // 3. Switch applies to m29-choice while snapshot retains stale thread_effort="high" (incompatible with fast/deep).
+  const roomApplied = makeRoom(
+    mkModel("w-60", {
+      thread: "m29-choice",
+      thread_source: "observed",
+      thread_effort: "high",
+      thread_effort_source: "observed",
+      change: {
+        request_id: "c".repeat(64),
+        revision: 3,
+        mode: "next_turn",
+        requested_model: "m29-choice",
+        target_model: "m29-choice",
+        previous_model: "m30",
+        status: "applied",
+        error: null
+      }
+    }),
+    mkModel("w-62", {
+      thread: "m28-ordered",
+      thread_source: "observed",
+      thread_effort: "high",
+      thread_effort_source: "observed"
+    })
+  );
+  await t.pushFrame("room", roomApplied);
+  await sleep(25);
+
+  // Pills, Members trigger, and popover must NOT show stale "high" as m29-choice's effort!
+  expect(t.byKey("row-model:worker:w-60")!.textContent).toBe("m29-choice");
+  expect(t.byKey("focus-model:worker:w-60")!.textContent).toBe("m29-choice");
+  expect(t.byKey("row-model:worker:w-60")!.textContent).not.toContain("high");
+  expect(pop.textContent).toContain("Effort for m29-choice");
+  expect(t.byKey("model-pop:w-60:setting:effort:fast")!.className).not.toContain("is-current");
+  expect(t.byKey("model-pop:w-60:setting:effort:deep")!.className).not.toContain("is-current");
+  expect(findAll([pop], hasClass("model-pop-settings"))[0]!.textContent).not.toContain("high");
+
+  // 4. Ordered-effort model (m28-ordered: minimal/max) carrying stale thread_effort="high" shows neutral unknown slider.
+  expect(t.byKey("row-model:worker:w-62")!.textContent).toBe("m28-ordered");
+  expect(t.byKey("focus-model:worker:w-62")!.textContent).toBe("m28-ordered");
+  await t.click(t.byKey("row-model:worker:w-62")!);
+  const ordSlider = t.byKey("model-pop:w-62:setting:effort")!;
+  expect(ordSlider.attributes.get("data-effort-observed")).toBe("false");
+  expect(findAll([pop], hasClass("model-pop-setting-out"))[0]!.textContent).toBe("unknown");
+
+  // 5. Settings matches: outside-catalog has no effort button (Unavailable), unobserved+default stays non-editable until model staged,
+  //    m29-choice/m28-ordered show "unknown" (never "high"), group effort says "Effort for selected workers", and arrows use \u00a0▾.
+  compatCalls.length = 0;
+  await t.click(t.byKey("settings-gear")!);
+  expect(t.byKey("settings:cell:room:room-compat:agent:codex:outside:effort")).toBeUndefined();
+  expect(t.byKey("settings:cell:room:room-compat:agent:codex:unobs:effort")).toBeUndefined();
+  const grid = findAll(t.roots(), hasClass("settings-grid"))[0]!;
+  expect(grid.textContent).toContain("Unavailable");
+  expect(grid.textContent).toContain("Model unknown");
+  expect(t.byKey("settings:cell:codex:group:roles")!.textContent).toBe("All roles\u00a0▾");
+  // Staging a model on the unobserved row unlocks its Effort button cleanly!
+  await t.click(t.byKey("settings:cell:room:room-compat:agent:codex:unobs:model")!);
+  await t.click(t.byKey("settings-pop:model:m30")!);
+  await sleep(20);
+  expect(t.byKey("settings:cell:room:room-compat:agent:codex:unobs:effort")).toBeDefined();
+  // Group effort popover with mixed models reads "Effort for selected workers" (not "Effort for Mixed").
+  await t.click(t.byKey("settings:cell:codex:group:effort")!);
+  const grpPop = findAll(t.roots(), hasClass("settings-popover"))[0]!;
+  expect(grpPop.textContent).toContain("Effort for selected workers");
+  expect(grpPop.textContent).not.toContain("Effort for Mixed");
+  expect(t.byKey("settings:cell:room:room-compat:agent:codex:sw:effort")!.textContent).toContain("unknown");
+  expect(t.byKey("settings:cell:room:room-compat:agent:codex:sw:effort")!.textContent).not.toContain("high");
+  expect(t.byKey("settings:cell:room:room-compat:agent:codex:ord:effort")!.textContent).toContain("unknown");
+  expect(t.byKey("settings:cell:room:room-compat:agent:codex:ord:effort")!.textContent).not.toContain("high");
+  await t.click(t.byKey("settings:cell:room:room-compat:agent:codex:ord:effort")!);
+  expect(t.byKey("settings-pop:effort-slider")!.attributes.get("data-effort-observed")).toBe("false");
+  expect(findAll(t.roots(), hasClass("settings-popover"))[0]!.textContent).not.toContain("high");
 });
