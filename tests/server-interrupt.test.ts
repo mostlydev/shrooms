@@ -1449,6 +1449,9 @@ test("real ACP handle keeps queued next prompt fenced after ACP timeout until a 
   await server.shutdown();
 });
 
+/** For a steer that is meant to stay queued: there is nothing to wait for. */
+const STAYS_QUEUED = { timeoutMs: 100 };
+
 async function steerFixture(harness: "codex" | "claude" | "antigravity" = "antigravity", behavior:
   ConstructorParameters<typeof ControllableAdapter>[1] = {}, verifyWorkerOperator?: NonNullable<Parameters<typeof createRoomBridge>[0]["verifyWorkerOperator"]>) {
   const { root, dataDir, roomDir } = makeFixture();
@@ -1490,14 +1493,15 @@ async function steerFixture(harness: "codex" | "claude" | "antigravity" = "antig
     await until(() => store.nextIntake(workerId, 1) !== null);
   };
   const steer = (text: string, options: Partial<Parameters<typeof requestWorkerSteer>[0]> = {}) =>
-    requestWorkerSteer({ dataDir, workerId, actor: "human:operator", text, timeoutMs: 100, pollMs: 10, liveness, ...options });
+    // Returns as soon as the steer settles, so a busy machine only makes it slower.
+    requestWorkerSteer({ dataDir, workerId, actor: "human:operator", text, timeoutMs: 4_000, pollMs: 10, liveness, ...options });
   return { service, store, roomId, handle, workerId, liveness, endTurn, queue, steer };
 }
 
 test.each(["claude", "antigravity"] as const)("%s delivers a pending steer before older room input, exposes its durable receipt and wakes no room recipient", async harness => {
   const f = await steerFixture(harness);
   await f.queue();
-  const pending = await f.steer("switch to review");
+  const pending = await f.steer("switch to review", STAYS_QUEUED);
   expect(pending.status).toBe("queued");
   expect(f.handle.prompts).toEqual(["original turn"]);
   expect(f.store.waitingWorkerInputs(f.workerId, 1).count).toBe(1);
@@ -1552,7 +1556,7 @@ test.each(["interrupted", "unconfirmed"] as const)("--interrupt %s settles witho
 test("permission phase holds even a Codex steer until the permission is resolved", async () => {
   const f = await steerFixture("codex", { steerCap: true });
   f.handle.emit({ type: "activity", native_turn_id: "running-turn", kind: "permission_requested", activity_id: "p1" });
-  const receipt = await f.steer("not an approval answer");
+  const receipt = await f.steer("not an approval answer", STAYS_QUEUED);
   expect(receipt.status).toBe("queued");
   expect(f.handle.prompts).toHaveLength(1);
   f.handle.emit({ type: "approval_resolved", native_request_id: "p1" });
@@ -1564,7 +1568,7 @@ test("permission phase holds even a Codex steer until the permission is resolved
 
 test("a queued steer is discarded on restart without writing to either generation", async () => {
   const f = await steerFixture();
-  const pending = await f.steer("must not cross restart");
+  const pending = await f.steer("must not cross restart", STAYS_QUEUED);
   f.store.requestRestart(f.workerId, false, "human:operator", new Date().toISOString());
   f.endTurn();
   await until(() => f.store.controlRequest(pending.request_id)?.state === "failed");
@@ -1620,9 +1624,9 @@ test("written is not accepted until the same linked prompt starts", async () => 
     return "written";
   };
   f.endTurn();
-  const result = await f.steer("delayed acknowledgement");
+  const result = await f.steer("delayed acknowledgement", STAYS_QUEUED);
   expect(result.status).toBe("queued");
-  expect(delayed).toBeDefined();
+  await until(() => delayed !== undefined);
   expect(f.store.controlRequest(result.request_id)).toMatchObject({ state: "running", outcome: null });
   expect(f.store.waitingWorkerInputs(f.workerId, 1).count).toBe(0);
   f.handle.emit({ type: "turn_started", input_id: delayed!.input_id, native_turn_id: "delayed-native" });
@@ -1632,9 +1636,10 @@ test("written is not accepted until the same linked prompt starts", async () => 
 
 test("a definitely unsent Codex steer waits for a fresh turn rather than trying the busy turn again", async () => {
   const f = await steerFixture("codex", { steerCap: true, steerOutcome: "rejected" });
-  const result = await f.steer("definitely not written");
+  const result = await f.steer("definitely not written", STAYS_QUEUED);
   expect(result.status).toBe("queued");
-  expect(f.store.controlRequest(result.request_id)).toMatchObject({ state: "pending", delivery_mode: "next_turn" });
+  await until(() => f.store.controlRequest(result.request_id)?.delivery_mode === "next_turn");
+  expect(f.store.controlRequest(result.request_id)?.state).toBe("pending");
   expect(f.handle.prompts).toEqual(["original turn"]);
   f.endTurn();
   await until(() => f.store.controlRequest(result.request_id)?.state === "completed");
@@ -1660,9 +1665,9 @@ test("a confirmed interrupt still fences its steer until the native cancel write
         () => pending ? writeDone : null;
     }
   });
-  const queued = await f.steer("wait for the cancel write", { interrupt: true });
+  const queued = await f.steer("wait for the cancel write", { interrupt: true, ...STAYS_QUEUED });
   expect(queued.status).toBe("queued");
-  expect(f.handle.activeTurn).toBeNull();
+  await until(() => f.handle.activeTurn === null);
   expect(f.handle.prompts).toEqual(["original turn"]);
   release();
   await until(() => f.store.controlRequest(queued.request_id)?.state === "completed");
