@@ -1198,7 +1198,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
       const daemon = readServerDaemonStatus(paths.lock, liveness);
       const workers: typeof status.workers = daemon === "running" ? status.workers : status.workers.map(w => {
         if (!w.generation?.turn && !w.model_silence_at) return w;
-        const { model_silence_at: _silence, ...rest } = w;
+        const { model_silence_at: _silence, model_silence_asleep_ms: _asleep, ...rest } = w;
         if (!rest.generation?.turn) return rest;
         const { turn: _turn, ...generation } = rest.generation;
         return { ...rest, generation };
@@ -1219,7 +1219,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
           `${w.restart_pending ? " · restart pending" : ""}` +
           `${w.recovery ? recoveryLabel(w.recovery) : ""}` +
           `${w.generation?.turn ? ` · ${formatWorkerTurn(now, w.generation.turn)}` : ""}` +
-          `${w.model_silence_at ? ` · model silent ${durationLabel(ageMs(w.model_silence_at, now.getTime()))}` : ""}` +
+          `${w.model_silence_at ? ` · model silent ${durationLabel(ageMs(w.model_silence_at, now.getTime() - (w.model_silence_asleep_ms ?? 0)))}` : ""}` +
           `${w.auto_interrupt_stalled ? " · auto-interrupt" : ""}` +
           `${w.unrestricted ? " · unrestricted" : ""}${!w.down_room_id && !isAuthHold(w.hold_reason) && w.start_remedy ? ` · ${[w.start_error, w.start_remedy].filter(Boolean).join(" ")}` : ""}` +
           `${!w.hold_reason && w.last_turn_outcome === "error" && w.last_turn_error ? ` · last turn failed: ${formatTurnErrorLabel(w.last_turn_error)}` : ""}` +

@@ -1,3 +1,4 @@
+import type { AsleepSpan } from "./awake-clock.js";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -359,6 +360,13 @@ export interface ApprovalRow {
   answer_status: "pending" | "delivered" | "failed" | null;
 }
 
+/** Recorded sleep, oldest first. Empty for a database no current server has opened yet. */
+export function readAsleepSpans(db: SqliteDatabase): AsleepSpan[] {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'asleep_spans'").get()) return [];
+  return db.prepare<[], { started_ms: number; ended_ms: number }>("SELECT started_ms, ended_ms FROM asleep_spans ORDER BY started_ms")
+    .all().map(row => ({ from: row.started_ms, to: row.ended_ms }));
+}
+
 const MIGRATIONS: Array<{ id: number; up: string }> = [{
   id: 1,
   up: `CREATE TABLE workers (
@@ -626,6 +634,10 @@ const MIGRATIONS: Array<{ id: number; up: string }> = [{
   id: 24,
   up: `ALTER TABLE inputs ADD COLUMN received_at TEXT;
   CREATE INDEX inputs_uncertain ON inputs (worker_id) WHERE state = 'uncertain';`
+}, {
+  // When the computer slept, in epoch milliseconds, so silence is not counted for that time.
+  id: 25,
+  up: "CREATE TABLE asleep_spans (started_ms INTEGER PRIMARY KEY, ended_ms INTEGER NOT NULL);"
 }];
 
 export function serverDatabasePath(dataDir: string): string {
@@ -650,6 +662,14 @@ export class ServerStore {
         this.db.prepare("INSERT INTO schema_migrations (id, applied_at) VALUES (?, ?)").run(migration.id, new Date().toISOString());
       });
     }
+  }
+
+  saveAsleepSpans(spans: readonly AsleepSpan[]): void {
+    this.transaction(() => {
+      this.db.prepare("DELETE FROM asleep_spans").run();
+      const add = this.db.prepare("INSERT INTO asleep_spans (started_ms, ended_ms) VALUES (?, ?)");
+      for (const span of spans) add.run(span.from, span.to);
+    });
   }
 
   close(): void {

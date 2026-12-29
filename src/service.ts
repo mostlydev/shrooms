@@ -1,3 +1,4 @@
+import type { AwakeTime } from "./server/worker-attention.js";
 import { CanopyMailbox } from "./canopy.js";
 import { verifyWorkerView, type ObservedRead, type ViewContext } from "./worker-view.js";
 import { managedEvents } from "./managed-work.js";
@@ -1086,6 +1087,7 @@ export class TalkingStickService {
   private readonly keeperBatches = new KeeperBatchQueue();
   private readonly wakeJobs = new Map<Promise<unknown>, { room: string; agent: string }>();
   private readonly now: () => Date;
+  private awakeTime: Pick<AwakeTime, "asleepBetween"> | null = null;
   private readonly ownsDatabase: boolean;
   private readonly previousKeeperProcess: ProcessLivenessChecker;
   private readonly processLivenessChecker: ProcessLivenessChecker;
@@ -4321,6 +4323,13 @@ export class TalkingStickService {
     });
   }
 
+  /** The server's record of when the computer slept, so reminders do not count that time. */
+  useAwakeTime(awake: Pick<AwakeTime, "asleepBetween">): void { this.awakeTime = awake; }
+
+  private awakeAge(from: number, now: number): number {
+    return now - from - (this.awakeTime?.asleepBetween(from, now) ?? 0);
+  }
+
   /**
    * Adds one line to an envelope that is going out anyway, when a keeper has
    * heard nothing about a followed goal for a while. It never causes a wake,
@@ -4330,15 +4339,15 @@ export class TalkingStickService {
    */
   private addReportReminder(roomId: string, agentId: AgentId, text: string, token: string, maxBytes: number): string {
     const now = this.now();
-    const before = new Date(now.getTime() - GOAL_REPORT_INTERVAL_MS).toISOString();
+    const overdue = (at: string) => this.awakeAge(Date.parse(at), now.getTime()) >= GOAL_REPORT_INTERVAL_MS;
     const due = this.db.prepare<[string], VisitorRequestRow & { goal_id: number; last_report: string; reminded_at: string | null; reminded_token: string | null }>(`
       SELECT r.*, l.goal_id, l.reminded_at, l.reminded_token, MAX(l.linked_at, COALESCE((SELECT MAX(e.created_at) FROM visitor_replies v
         JOIN room_events e ON e.event_seq = v.event_seq WHERE v.request_id = r.request_id), '')) AS last_report
       FROM goal_requests l JOIN visitor_requests r ON r.request_id = l.request_id AND r.room_id = l.room_id
       JOIN room_goals g ON g.room_id = l.room_id AND g.id = l.goal_id
       WHERE l.room_id = ? AND g.status = 'open' ORDER BY last_report, l.goal_id`).all(roomId)
-      .filter(row => goalReporter(row) === agentId && row.last_report <= before &&
-        (!row.reminded_at || row.reminded_at <= before || row.reminded_token === token));
+      .filter(row => goalReporter(row) === agentId && overdue(row.last_report) &&
+        (!row.reminded_at || overdue(row.reminded_at) || row.reminded_token === token));
     const [first] = due;
     if (!first) return text;
     const goals = due.filter(row => row.request_id === first.request_id);
@@ -9275,7 +9284,7 @@ export class TalkingStickService {
       // Check continuous inactivity boundary (14:59 silent, 15:00 eligible).
       if (existing.woken_at === null) {
         const idleSinceMs = existing.idle_since_at ? Date.parse(existing.idle_since_at) : nowMs;
-        if (!Number.isFinite(idleSinceMs) || nowMs - idleSinceMs < checkIntervalMs) {
+        if (!Number.isFinite(idleSinceMs) || this.awakeAge(idleSinceMs, nowMs) < checkIntervalMs) {
           return { action: "none", reason: "below_threshold" };
         }
       }
@@ -9283,7 +9292,7 @@ export class TalkingStickService {
       // Valid durable wait disposition covering the exact current goals + open blockers -> silent 15m recheck.
       if (existing.wait_episode_key === episode.episode_key && episode.open_blockers.length > 0) {
         const lastEvalMs = existing.last_eval_at ? Date.parse(existing.last_eval_at) : 0;
-        if (Number.isFinite(lastEvalMs) && nowMs - lastEvalMs < checkIntervalMs) {
+        if (Number.isFinite(lastEvalMs) && this.awakeAge(lastEvalMs, nowMs) < checkIntervalMs) {
           return { action: "none", reason: "below_threshold" };
         }
         this.db.prepare("UPDATE room_idle_watch SET last_eval_at = ?, updated_at = ? WHERE room_id = ?")
@@ -9342,7 +9351,7 @@ export class TalkingStickService {
           return { action: "none", reason: "already_escalated" };
         }
         const wokenMs = Date.parse(existing.woken_at);
-        if (!Number.isFinite(wokenMs) || nowMs - wokenMs < graceMs) {
+        if (!Number.isFinite(wokenMs) || this.awakeAge(wokenMs, nowMs) < graceMs) {
           return { action: "none", reason: "within_grace" };
         }
         return escalateOnce("no_progress_after_wake", existing.woken_agent_id);

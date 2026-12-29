@@ -1111,7 +1111,7 @@ function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[], now: Date, arc
       (!workerAttentionSafe || workerAttentionSafe(worker.worker_id))
     );
     if (modelSilenceSafe) {
-      const age = durationLabel(ageMs(worker.model_silence_at!, now.getTime()));
+      const age = durationLabel(ageMs(worker.model_silence_at!, now.getTime() - (worker.model_silence_asleep_ms ?? 0)));
       const queuedSuffix = worker.queued_inputs ? ` with ${worker.queued_inputs} waiting` : "";
       attention.push({
         id: `model_silence:${worker.worker_id}`,
@@ -1123,9 +1123,10 @@ function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[], now: Date, arc
         informational: false
       });
     }
-    for (const [kind, at] of [["long_tool", worker.long_tool_at], ["queued_input", modelSilenceSafe ? undefined : worker.overdue_queue_at]] as const) {
+    for (const [kind, at, asleepMs] of [["long_tool", worker.long_tool_at, worker.long_tool_asleep_ms],
+      ["queued_input", modelSilenceSafe ? undefined : worker.overdue_queue_at, worker.overdue_queue_asleep_ms]] as const) {
       if (!at) continue;
-      const age = durationLabel(ageMs(at, now.getTime()));
+      const age = durationLabel(ageMs(at, now.getTime() - (asleepMs ?? 0)));
       const summary = kind === "long_tool" ? `${worker.worker_id} has run a tool for ${age}` :
         `${worker.worker_id} has ${worker.queued_inputs} waiting · oldest ${age}`;
       attention.push({ id: `${kind}:${worker.worker_id}`, kind, room_id: worker.room_id, subject_id: worker.worker_id,

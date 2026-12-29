@@ -23,6 +23,7 @@ import {
 } from "../room-idle.js";
 import { TurnLog, removeWorkerTurnLog, workerTurnLogPath, type TurnLogEvent } from "./turn-log.js";
 import { isRemovableUnverifiedStartingGenerations } from "./worker-control.js";
+import type { AwakeClock } from "./awake-clock.js";
 import { TurnObservation } from "./turn-activity.js";
 import type { HeldWorkerDigestEntry, HeldWorkerNotice, RoomBridge } from "./room-bridge.js";
 import { resolveBundledSkillPath } from "../skill-install.js";
@@ -159,6 +160,8 @@ export interface ServerOptions {
    * to each room's keeper as one digest per keeper instead of one notice per worker.
    */
   toolNoticeMs?: number;
+  /** Kept marked by the caller. Without one, silence is plain wall time. */
+  awake?: AwakeClock;
   queueNoticeMs?: number;
   roomIdleCheckIntervalMs?: number;
   roomIdleGraceMs?: number;
@@ -290,6 +293,7 @@ export class Server {
   /** The enrolment prompt sent to each worker's current process. */
   private readonly enrolmentInput = new Map<string, { handle: WorkerHandle; inputId: string }>();
   private readonly toolNoticeMs: number;
+  private readonly awake: AwakeClock | null;
   private readonly queueNoticeMs: number;
   private readonly roomIdleCheckIntervalMs: number;
   private readonly roomIdleGraceMs: number;
@@ -385,6 +389,7 @@ export class Server {
     this.startRetryBaseMs = Math.max(0, options.startRetryBaseMs ?? START_RETRY_BASE_MS);
     this.startRetryMaxMs = Math.max(this.startRetryBaseMs, options.startRetryMaxMs ?? START_RETRY_MAX_MS);
     this.retryJitter = options.retryJitter ?? Math.random;
+    this.awake = options.awake ?? null;
     this.toolNoticeMs = options.toolNoticeMs ?? DEFAULT_TOOL_NOTICE_MS;
     this.queueNoticeMs = options.queueNoticeMs ?? DEFAULT_QUEUE_NOTICE_MS;
     this.roomIdleCheckIntervalMs = Math.max(1, options.roomIdleCheckIntervalMs ?? DEFAULT_ROOM_IDLE_CHECK_MS);
@@ -1256,6 +1261,21 @@ export class Server {
     return queue;
   }
 
+  /** The time now, noting first whether the computer has just slept: a check can run before the next heartbeat. */
+  private awakeNow(): number {
+    const now = this.now().getTime();
+    this.awake?.observe(now);
+    return now;
+  }
+
+  private stillSilent(turn: TurnObservation): boolean {
+    return modelSilenceOverdue(turn.startedAt, turn.lastProgressAt, turn.phase, DEFAULT_MODEL_SILENCE_NOTICE_MS, this.awakeNow(), this.awake);
+  }
+
+  private settlingAfterSleep(): boolean {
+    return this.awake?.settling(this.awakeNow()) ?? false;
+  }
+
   private checkStallNoticeEligible(
     workerId: string,
     handle: WorkerHandle,
@@ -1273,9 +1293,7 @@ export class Server {
     if (scope?.expectedSessionId !== undefined && sessionId !== scope.expectedSessionId) return null;
     const turn = this.turnObservation.get(workerId);
     if (!turn || turn !== expectedObservation || turn.phase !== "model") return null;
-    if (!modelSilenceOverdue(turn.startedAt, turn.lastProgressAt, turn.phase, DEFAULT_MODEL_SILENCE_NOTICE_MS, this.now().getTime())) {
-      return null;
-    }
+    if (!this.stillSilent(turn)) return null;
     if (this.isBootstrapTurnRunning(workerId, handle.generation, turn.nativeId)) return null;
     if (this.bridge?.workerAttentionRoomSafe) {
       const safe = this.bridge.workerAttentionRoomSafe({
@@ -1287,6 +1305,7 @@ export class Server {
       });
       if (!safe) return null;
       if (scope?.expectedRoomId !== undefined && safe.room_id !== scope.expectedRoomId) return null;
+      if (!this.stillSilent(turn)) return null;
       return { spec, turn, roomId: safe.room_id };
     }
     if (scope?.expectedRoomId !== undefined) return null;
@@ -1328,9 +1347,7 @@ export class Server {
     if (!turn || turn !== input.expectedObservation || turn.phase !== "model") return null;
     const nativeId = turn.nativeId ?? this.activeTurn.get(workerId) ?? null;
     if (!nativeId || nativeId !== input.expectedNativeId) return null;
-    if (!modelSilenceOverdue(turn.startedAt, turn.lastProgressAt, turn.phase, DEFAULT_MODEL_SILENCE_NOTICE_MS, this.now().getTime())) {
-      return null;
-    }
+    if (!this.stillSilent(turn)) return null;
     if (this.isBootstrapTurnRunning(workerId, handle.generation, nativeId)) return null;
     const safe = this.bridge.workerAttentionRoomSafe({
       cwd: spec.cwd,
@@ -1340,6 +1357,8 @@ export class Server {
       process_started_at: handle.processStartedAt
     });
     if (!safe || safe.room_id !== input.expectedRoomId) return null;
+    // Last, with nothing between it and the cancel: the computer can sleep during any check above.
+    if (!this.stillSilent(turn)) return null;
     return { spec, turn, nativeId, roomId: safe.room_id };
   }
 
@@ -1348,7 +1367,8 @@ export class Server {
     const bridge = this.bridge;
     if (this.shuttingDown || !bridge?.noticeAttention) return;
     let foundAttention = false;
-    const now = this.now().getTime();
+    // Read afresh each time: the loop awaits, and the computer can sleep meanwhile.
+    const now = () => this.awakeNow();
     for (const [workerId, handle] of this.handles) {
       const worker = this.store.worker(workerId);
       if (!worker || worker.desired !== "running" || worker.hold_reason || worker.restart_next ||
@@ -1359,6 +1379,8 @@ export class Server {
       const spec = JSON.parse(worker.spec_json) as WorkerSpec;
       const { cwd, harness } = spec;
       const deliver = (notice: Omit<WorkerAttentionNotice, "worker_id" | "generation" | "cwd" | "harness" | "session_id" | "pid" | "process_started_at">): boolean => {
+        // What the server itself already did is still told; a worker's silence is not judged while it recovers.
+        if (!notice.auto_interrupt_outcome && this.settlingAfterSleep()) return false;
         const accepted = bridge.noticeAttention!({ worker_id: workerId, generation, cwd,
           harness, session_id: handle.sessionId(), pid: handle.pid, process_started_at: handle.processStartedAt, ...notice }) !== false;
         if (accepted) foundAttention = true;
@@ -1367,12 +1389,12 @@ export class Server {
       const turn = this.turnObservation.get(workerId);
       if (busy && turn) {
         const oldest = turn.oldestTool;
-        if (oldest && longToolOverdue(oldest.startedAt, turn.lastProgressAt, this.toolNoticeMs, now)) {
+        if (oldest && longToolOverdue(oldest.startedAt, turn.lastProgressAt, this.toolNoticeMs, now(), this.awake)) {
           deliver({
             kind: "long_tool",
             key: hashToken(JSON.stringify([turn.startedAt, turn.nativeId])),
             started_at: oldest.startedAt,
-            age_ms: ageMs(oldest.startedAt, now),
+            age_ms: ageMs(oldest.startedAt, now(), this.awake),
             title: oldest.label
           });
         }
@@ -1387,7 +1409,7 @@ export class Server {
       const currentlyModelSilent = Boolean(
         reported === "busy" && turn && !spec.keeper &&
         !this.isBootstrapTurnRunning(workerId, generation, turn.nativeId) &&
-        modelSilenceOverdue(turn.startedAt, turn.lastProgressAt, turn.phase, DEFAULT_MODEL_SILENCE_NOTICE_MS, now)
+        modelSilenceOverdue(turn.startedAt, turn.lastProgressAt, turn.phase, DEFAULT_MODEL_SILENCE_NOTICE_MS, now(), this.awake)
       );
       let emittedStallNotice = false;
       if (currentlyModelSilent && turn) {
@@ -1418,7 +1440,7 @@ export class Server {
           });
           if (!eligible) return false;
           const queueNow = this.waitingInputsForNotice(workerId, generation, handle, bridge);
-          const silentMs = ageMs(eligible.turn.lastProgressAt, this.now().getTime());
+          const silentMs = ageMs(eligible.turn.lastProgressAt, this.awakeNow(), this.awake);
           const outcome = outcomeOverride ?? episode.cancelOutcome;
           const accepted = deliver({
             kind: "model_silence",
@@ -1485,7 +1507,7 @@ export class Server {
               } else {
                 this.interrupting.add(workerId);
                 let dispatchLastProgressAt = afterProbe.turn.lastProgressAt;
-                let dispatchSilentMs = ageMs(dispatchLastProgressAt, this.now().getTime());
+                let dispatchSilentMs = ageMs(dispatchLastProgressAt, this.awakeNow(), this.awake);
                 let result: { outcome: InterruptOutcome; error: string | null; fenced?: boolean };
                 try {
                   result = await this.performInterrupt(
@@ -1495,8 +1517,11 @@ export class Server {
                     () => {
                       const verified = this.checkStallAutoInterruptFence({ ...fenceInput, ownsInterrupting: true });
                       if (!verified) return false;
+                      // This reading can itself be the first to notice a sleep.
+                      const dispatchAt = this.awakeNow();
+                      if (this.awake?.settling(dispatchAt)) return false;
                       dispatchLastProgressAt = verified.turn.lastProgressAt;
-                      dispatchSilentMs = ageMs(dispatchLastProgressAt, this.now().getTime());
+                      dispatchSilentMs = ageMs(dispatchLastProgressAt, dispatchAt, this.awake);
                       return true;
                     }
                   );
@@ -1571,7 +1596,7 @@ export class Server {
       const queue = this.store.waitingWorkerInputs(workerId, generation);
       // Consult receipts only when a raw queue would actually generate a notice.
       if (turn && queue.count && queue.count <= 128 && bridge.outstandingWork &&
-          queuedInputOverdue(queue.oldest_at, turn.lastProgressAt, this.queueNoticeMs, now)) {
+          queuedInputOverdue(queue.oldest_at, turn.lastProgressAt, this.queueNoticeMs, now(), this.awake)) {
         const token = this.deliveryTokens.get(workerId);
         if (token?.generation === generation) {
           const rows = this.store.db.prepare<[string, number], { waiting: string }>(`SELECT
@@ -1584,10 +1609,10 @@ export class Server {
           queue.oldest_at = work.oldest_outstanding_at;
         }
       }
-      const age = ageMs(queue.oldest_at, now);
+      const age = ageMs(queue.oldest_at, now(), this.awake);
       if (!queue.oldest_at) {
         this.queueEpisodes.delete(workerId);
-      } else if (busy && turn && queuedInputOverdue(queue.oldest_at, turn.lastProgressAt, this.queueNoticeMs, now)) {
+      } else if (busy && turn && queuedInputOverdue(queue.oldest_at, turn.lastProgressAt, this.queueNoticeMs, now(), this.awake)) {
         const previous = this.queueEpisodes.get(workerId);
         const key = previous?.generation === generation ? previous.key : hashToken(queue.oldest_at);
         this.queueEpisodes.set(workerId, { generation, key });
@@ -1604,7 +1629,7 @@ export class Server {
    */
   async checkOverdueKeeperBlockers(options?: { now?: Date; check_interval_ms?: number }) {
     const bridge = this.bridge;
-    if (this.shuttingDown || !bridge?.checkOverdueKeeperBlockers) {
+    if (this.shuttingDown || !bridge?.checkOverdueKeeperBlockers || this.settlingAfterSleep()) {
       return {
         checked_rooms: 0,
         reserved_checks: 0,
@@ -1633,7 +1658,7 @@ export class Server {
    */
   async checkIdleRooms(): Promise<{ woke: number; escalated: number; silent: number }> {
     const bridge = this.bridge;
-    if (this.shuttingDown || !bridge?.listIdleWatchRooms || !bridge.evaluateIdleRoom) {
+    if (this.shuttingDown || !bridge?.listIdleWatchRooms || !bridge.evaluateIdleRoom || this.settlingAfterSleep()) {
       return { woke: 0, escalated: 0, silent: 0 };
     }
     const candidates = bridge.listIdleWatchRooms();

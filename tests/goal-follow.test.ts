@@ -66,6 +66,17 @@ test("reminds the worker once per interval, on an envelope it was getting anyway
   expect(t.envelope()).toContain("for 92 min");
 });
 
+test("does not count time the computer slept", async () => {
+  const t = await setup();
+  const id = await t.ask();
+  t.service.useAwakeTime({ asleepBetween: (from, to) => to - from >= 180 * 60_000 ? 180 * 60_000 : 0 });
+  t.follow(t.goal(), id);
+  t.minutes(180 + 44);
+  expect(t.envelope()).not.toContain("Reminder");
+  t.minutes(2);
+  expect(t.envelope()).toContain("Reminder");
+});
+
 test("stays quiet after a report, a closed goal or an unfollow, and never tells another member", async () => {
   const t = await setup();
   const id = await t.ask();

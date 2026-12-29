@@ -32,6 +32,7 @@ changes will be called out under **Breaking changes**.
 - After a restart, a message its worker had acknowledged shows as "received, turn cut short" instead of "uncertain". A Codex keeper's reply stops showing `codex_turn_start_unconfirmed` once the keeper acknowledges it.
 - A busy Antigravity worker sees waiting room messages between the steps of its current turn instead of only after the turn ends, so a liaison in a long turn no longer leaves requests unread for an hour. It works through the installed Antigravity hook. Each message keeps its original delivery token, and one the worker acknowledges is not sent again at the end of the turn.
 - A busy Claude worker sees waiting room messages after its next tool call instead of only after the turn ends. It uses the interrupt hook that is already installed, and follows the same token, repeat and acknowledgement rules.
+- Time the computer spent asleep no longer counts as worker silence. After waking, workers get two minutes to carry on before a stalled model, long tool, waiting message or idle room is reported, and a healthy turn is no longer interrupted by `auto_interrupt_stalled`.
 - Claude Code's interrupt hook loads only what it needs, so a pending interrupt or room message no longer adds a full `tt` start to each tool call.
 
 ### Changed

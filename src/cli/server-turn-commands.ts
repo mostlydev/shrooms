@@ -111,6 +111,7 @@ export async function handleServerTurnCommand(parsed: ParsedCommand, root: Serve
         worker_id: worker,
         auto_interrupt_stalled: Boolean(snapshot.auto_interrupt_stalled),
         model_silence_at: modelSilenceAt,
+        ...(modelSilenceAt && snapshot.model_silence_asleep_ms ? { model_silence_asleep_ms: snapshot.model_silence_asleep_ms } : {}),
         turn: active ? { ...active, age_ms: Math.max(0, now.getTime() - Date.parse(active.started_at)),
           last_event_age_ms: Math.max(0, now.getTime() - Date.parse(active.last_event_at)) } : null,
         last_tool: lastTool,
@@ -121,7 +122,7 @@ export async function handleServerTurnCommand(parsed: ParsedCommand, root: Serve
           ? await sampleWorkerProcesses(snapshot.generation.pid, snapshot.generation_process_started_at, check) : null
       };
       printResult(parsed, result, () => [
-        `${worker} · ${active ? formatWorkerTurn(now, active) : "no active turn"}${modelSilenceAt ? ` · model silent ${durationLabel(ageMs(modelSilenceAt, now.getTime()))}` : ""}${snapshot.auto_interrupt_stalled ? " · auto-interrupt" : ""}`,
+        `${worker} · ${active ? formatWorkerTurn(now, active) : "no active turn"}${modelSilenceAt ? ` · model silent ${durationLabel(ageMs(modelSilenceAt, now.getTime() - (snapshot.model_silence_asleep_ms ?? 0)))}` : ""}${snapshot.auto_interrupt_stalled ? " · auto-interrupt" : ""}`,
         lastTool ? `Last tool: ${displayText(lastTool)}` : "No tool recorded.",
         `${snapshot.queued_inputs} queued${snapshot.waiting_steers ? ` · ${snapshot.waiting_steers} steer waiting` : ""}`,
         ...steerReceipts.map(row => `Steer ${displayText(row.request_id, 80)} · ${row.status ?? "unknown"}` +

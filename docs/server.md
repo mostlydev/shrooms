@@ -224,6 +224,14 @@ bounded tool title, when supplied by the harness, goes only in the designated
 keeper's delivery. Raw command arguments and tool output are not collected by
 this feature.
 
+Time the computer spends asleep does not count. The server marks the time every
+five seconds, and a gap of more than 30 seconds is taken as sleep and kept in its
+database for a week. For two minutes after such a gap it reports and interrupts
+nothing, so workers can reconnect. Idle room checks and goal report reminders
+leave sleep out too. Overdue blocker checks wait out the two minutes but keep
+their real age. A server that was itself stuck for that long looks the same as
+sleep, which can delay a notice but not cause one.
+
 By default, nothing stops, restarts, or interrupts a worker automatically on
 model silence: `model_silence` only notifies once per stalled turn (excluding
 keepers, bootstrap turns, held/stopping/unknown workers, active tools,

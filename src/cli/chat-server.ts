@@ -90,8 +90,12 @@ export interface HeadlessWorker {
   waiting_steers?: number;
   oldest_queued_at?: string | null;
   long_tool_at?: string;
+  long_tool_asleep_ms?: number;
   model_silence_at?: string;
+  /** Time asleep since `model_silence_at`, left out of the age shown; the other two likewise. */
+  model_silence_asleep_ms?: number;
   overdue_queue_at?: string;
+  overdue_queue_asleep_ms?: number;
   /** Idle with an unacknowledged delivery, so newer room work is held back from it. */
   held_delivery?: NonNullable<ServerWorkerStatus["held_delivery"]>;
   denied_requests: number;
@@ -468,8 +472,11 @@ export function routeHeadlessWorkers(snapshot: ServerSnapshot, lookups: Headless
       waiting_steers: worker.waiting_steers,
       oldest_queued_at: worker.outstanding_inputs === undefined ? worker.oldest_queued_at ?? null : worker.oldest_outstanding_at ?? null,
       ...(busy && worker.long_tool_at ? { long_tool_at: worker.long_tool_at } : {}),
+      ...(busy && worker.long_tool_asleep_ms ? { long_tool_asleep_ms: worker.long_tool_asleep_ms } : {}),
       ...(busy && worker.model_silence_at ? { model_silence_at: worker.model_silence_at } : {}),
+      ...(busy && worker.model_silence_asleep_ms ? { model_silence_asleep_ms: worker.model_silence_asleep_ms } : {}),
       ...(busy && worker.overdue_queue_at ? { overdue_queue_at: worker.overdue_queue_at } : {}),
+      ...(busy && worker.overdue_queue_asleep_ms ? { overdue_queue_asleep_ms: worker.overdue_queue_asleep_ms } : {}),
       ...(worker.held_delivery ? { held_delivery: worker.held_delivery } : {}),
       denied_requests: worker.denied_requests,
       uncertain_inputs: worker.uncertain_inputs,
@@ -565,7 +572,7 @@ export function headlessWhoLines(
     const where = worker.agent_id ? `joined as ${nameOf(worker.agent_id)}` : "not joined";
     const extras = [
       worker.turn ? (now ? formatWorkerTurn(now, worker.turn) : worker.turn.phase) : "",
-      worker.model_silence_at ? `model silent${now ? ` ${durationLabel(ageMs(worker.model_silence_at, now.getTime()))}` : ""}` : "",
+      worker.model_silence_at ? `model silent${now ? ` ${durationLabel(ageMs(worker.model_silence_at, now.getTime() - (worker.model_silence_asleep_ms ?? 0)))}` : ""}` : "",
       worker.auto_interrupt_stalled ? "auto-interrupt" : "",
       worker.folder_missing && worker.held ? "folder missing" : "",
       worker.stale_reason ? `stale: ${staleLabel(worker.stale_reason, worker.hold_boot_count)}` : "",
