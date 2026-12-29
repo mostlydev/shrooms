@@ -27,6 +27,7 @@ import {
   type DesiredState, type GenerationState, type HoldReason, type SanitizedTurnError, type TurnOutcome
 } from "./state.js";
 import { buildWorkerModelSnapshot } from "./worker-model.js";
+import { attachWorkerHistory, readWorkerHistory, type WorkerHistory } from "../portal/retired-seats.js";
 import { attachForeignHostedWorkers, readForeignHostedWorkerRecordsFromDb, type ForeignHostedWorkerRecord } from "../portal/foreign-hosted.js";
 
 interface WorkerStatusRow {
@@ -580,6 +581,7 @@ export function readServerSnapshot(dataDir: string, options: {
   const paths = serverPaths(state.root.dir);
   let workers: ServerWorkerStatus[];
   let foreignWorkers: ForeignHostedWorkerRecord[] | null = null;
+  let history: WorkerHistory | null = null;
   let settingsBatches: SettingsBatchStatus[] = [];
   try {
     const db = openSqlite(paths.database, { readonly: true, timeout: 25 });
@@ -592,6 +594,7 @@ export function readServerSnapshot(dataDir: string, options: {
       try {
         workers = readServerWorkers(db, Date.now(), roomDb);
         foreignWorkers = readForeignHostedWorkerRecordsFromDb(db);
+        try { history = readWorkerHistory(db); } catch { /* Without it, a lost member simply stays lost. */ }
         try { settingsBatches = recentSettingsBatches(batchReader(db), Date.now()); } catch { /* Progress is optional. */ }
       }
       finally { roomDb?.close(); }
@@ -617,9 +620,9 @@ export function readServerSnapshot(dataDir: string, options: {
   };
   const daemon = readServerDaemonStatus(paths.lock, liveness);
   const capabilities = daemon === "running" ? readLiveServerCapabilities(paths.lock, liveness) : [];
-  return attachForeignHostedWorkers(
+  return attachWorkerHistory(attachForeignHostedWorkers(
     { kind: "ready", daemon, workers, ...(capabilities.length ? { capabilities } : {}),
       ...(settingsBatches.length ? { settings_batches: settingsBatches } : {}) },
     foreignWorkers
-  );
+  ), history);
 }

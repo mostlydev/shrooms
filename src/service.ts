@@ -713,6 +713,11 @@ interface NoteRow {
 }
 
 const MAX_NOTE_BODY_BYTES = 16 * 1024;
+/** A server wake address names one run of a worker: `<socket>#<worker>@<generation>`. */
+function addressedWorker(address: string): string | null {
+  return /#([^#@]+)@\d+$/.exec(address)?.[1] ?? null;
+}
+
 const ENDED_MEMBER_GRACE_MS = 60 * 60 * 1000;
 
 // A recovery notice repeats at most this often while messages keep arriving.
@@ -14434,14 +14439,20 @@ export class TalkingStickService {
     harness_name: string;
     harness_session_id: string;
     harness_host_id: string;
+    harness_pid: number;
+    harness_process_started_at: string;
+    worker_id: string | null;
     managed: boolean;
   }> {
     return this.getLostMembers(roomId).map(lost => {
       let hadServerEndpoint = false;
+      let workerId: string | null = null;
       try {
-        const parsed = JSON.parse(lost.state_json) as { member_wake_endpoints?: Array<{ transport?: string }> };
+        const parsed = JSON.parse(lost.state_json) as { member_wake_endpoints?: Array<{ transport?: string; address?: string; harness_session_id?: string }> };
         hadServerEndpoint = Array.isArray(parsed?.member_wake_endpoints) &&
           parsed.member_wake_endpoints.some(ep => ep && ep.transport === "server");
+        const own = hadServerEndpoint ? parsed.member_wake_endpoints!.find(ep => ep?.transport === "server" && ep.harness_session_id === lost.session_id) : undefined;
+        workerId = own?.address ? addressedWorker(own.address) : null;
       } catch {
         hadServerEndpoint = false;
       }
@@ -14450,6 +14461,9 @@ export class TalkingStickService {
         harness_name: lost.harness_name,
         harness_session_id: lost.session_id,
         harness_host_id: lost.host_id,
+        harness_pid: lost.pid,
+        harness_process_started_at: lost.process_started_at,
+        worker_id: workerId,
         managed: hadServerEndpoint || this.isManagedRoomMember({
           room_id: lost.room_id,
           agent_id: lost.agent_id,
@@ -14457,6 +14471,12 @@ export class TalkingStickService {
         })
       };
     });
+  }
+
+  /** The server worker whose wake address this member's own session registered, or null. */
+  serverWorkerOf(member: Pick<RoomMember, "room_id" | "agent_id" | "harness_session_id">): string | null {
+    const endpoint = this.getNativeWakeEndpoint(member.room_id, member.agent_id, "server");
+    return endpoint && endpoint.harness_session_id === member.harness_session_id ? addressedWorker(endpoint.address) : null;
   }
 
   /** A stopped child can leave an enrollment row behind after its worker
@@ -14898,7 +14918,7 @@ export class TalkingStickService {
       .map(member => ({
         agent_id: member.agent_id,
         label: member.display_name || shortMemberLabel(member.agent_id),
-        worker_id: /#([^#@]+)@\d+$/.exec(this.getNativeWakeEndpoint(roomId, member.agent_id, "server")?.address ?? "")?.[1] ?? null
+        worker_id: addressedWorker(this.getNativeWakeEndpoint(roomId, member.agent_id, "server")?.address ?? "")
       }));
   }
 

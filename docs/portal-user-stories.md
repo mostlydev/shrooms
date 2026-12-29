@@ -168,7 +168,7 @@ As the operator I want to remove a server-started member and know that it stoppe
 1. Open the member’s menu, choose **Stop**, and confirm. Wait for it to stop.
 2. From the stopped worker’s menu choose **Remove** and confirm.
 
-- **Screen** — **Remove** is blocked while stopping. Once removed, the worker entry is gone and the room remains. An ended enrollment may still show as lost.
+- **Screen** — **Remove** is blocked while stopping. Once removed, the worker entry is gone and the room remains. Its member stays in the room for a while, marked as removed, and is not reported or counted as lost.
 - **Machine** — Prove the original process exited before removing its record. No sibling or external process is stopped.
 - **Obvious** — **No.** Stop, wait, then find Remove after the worker changes state. Wojtek said, “closing rooms. It's too cumbersome”. The [G17 Close room flow](#close-archive-restore-or-delete) should handle the whole room without a per-member hunt.
 - **Scripted try-pr** — [Portal management][manage], steps 1–3. [Worker-removal API test][server] verifies the stopped-only guard.
