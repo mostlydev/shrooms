@@ -47,9 +47,9 @@ function setup() {
     store.recordGeneration({ worker_id: worker, generation, pid, process_started_at: started, pgid: pid, session_id: session, state: "idle", started_at: at() });
     return join(worker, generation, pid, session, agent, dir);
   };
-  const join = (worker: string | null, generation: number, pid: number, session: string, agent = `claude:${session}`, dir = cwd) => {
-    const { room_id } = service.joinPath({ context_path: dir, agent_id: agent, process_metadata: { host_id: HOST, pid, process_started_at: started,
-      session_kind: "harness_cli", display_name: "claude", harness_name: "claude", harness_session_id: `harness:${session}`, harness_host_id: HOST,
+  const join = (worker: string | null, generation: number, pid: number, session: string, agent = `claude:${session}`, dir = cwd, host = HOST, harness = "claude") => {
+    const { room_id } = service.joinPath({ context_path: dir, agent_id: agent, process_metadata: { host_id: host, pid, process_started_at: started,
+      session_kind: "harness_cli", display_name: harness, harness_name: harness, harness_session_id: `harness:${session}`, harness_host_id: host,
       harness_pid: pid, harness_process_started_at: started } });
     if (worker) service.registerNativeWakeEndpoint({ room_id, agent_id: agent, transport: "server", address: `${paths.legacySocket}#${worker}@${generation}`,
       secret: `secret-${session}`, harness_session_id: `harness:${session}`, host_id: HOST });
@@ -265,4 +265,98 @@ test("blockers, holds and other losses stay while an obsolete notice goes", () =
   const view = f.view(room);
   expect(view.others).toEqual(expect.arrayContaining(["blocker", "held_worker"]));
   expect(view).toMatchObject({ lost: ["claude:held"], count: 1 });
+});
+
+/** The one session of a worker, resumed under a second name, and then lost for good. */
+function resumedAndLost(f: ReturnType<typeof setup>, between: () => void, after: () => void) {
+  f.addWorker("w1");
+  const room = f.run("w1", 1, 501, "same", "claude:one");
+  f.die("w1", 1, 501);
+  between();
+  f.run("w1", 2, 502, "same", "claude:two");
+  after();
+  f.die("w1", 2, 502);
+  f.store.hold("w1", "crash_loop", f.at());
+  f.reopen();
+  return room;
+}
+
+test.each(["a late session end", "a clock that went back"])("a resumed session lost for good is reported once, after %s", how => {
+  const f = setup();
+  const late = how === "a late session end";
+  const room = resumedAndLost(f, () => { if (!late) f.advance(-3_500); }, () => {
+    if (late) { f.advance(500); expect(f.sessionEnd("same", 501)).toBe(1); }
+  });
+  expect(f.view(room)).toMatchObject({ lost: ["claude:two"], count: 1 });
+  expect(f.view(room).agents.get("claude:one")).toMatchObject({ retired: { reason: "replaced", by: "claude:two" } });
+  expect(f.view(room).agents.get("claude:two")).not.toHaveProperty("retired");
+});
+
+test("a late session end does not turn a session joined by hand around", () => {
+  const f = setup();
+  const room = f.join(null, 0, 501, "same", "claude:one");
+  f.gone.add(501);
+  f.advance(1_000);
+  f.join(null, 0, 502, "same", "claude:two");
+  f.advance(500);
+  expect(f.sessionEnd("same", 501)).toBe(1);
+  expect(f.view(room)).toMatchObject({ lost: [], count: 0 });
+  f.gone.add(502);
+  expect(f.view(room)).toMatchObject({ lost: ["claude:two"], count: 1 });
+  // Without the date it joined, nothing says which came first.
+  f.service.db.prepare("UPDATE lost_room_members SET member_json = '{}'").run();
+  expect(f.view(room).lost.sort()).toEqual(["claude:one", "claude:two"]);
+});
+
+test("members never retire each other in a circle", () => {
+  const f = setup();
+  f.addWorker("w1");
+  const room = f.run("w1", 1, 501, "same", "claude:one");
+  f.die("w1", 1, 501);
+  f.advance(-10_000);
+  f.run("w1", 2, 502, "same", "claude:two");
+  f.die("w1", 2, 502);
+  f.join(null, 0, 503, "same", "claude:hand");
+  f.gone.add(503);
+  f.store.hold("w1", "crash_loop", f.at());
+  // By run, one came before two; by join time two came before hand, and hand before one.
+  const view = f.view(room);
+  expect(view.lost.length).toBeGreaterThan(0);
+  expect(view.agents.get("claude:one")).toMatchObject({ retired: { reason: "replaced", by: "claude:two" } });
+  expect(view.lost).toContain("claude:two");
+});
+
+test("a session end that arrives after its worker was removed does not bring the notice back", () => {
+  const f = setup();
+  f.addWorker("w1");
+  const room = f.run("w1", 1, 501, "removed");
+  requestWorkerControl(f.store, "stop", "w1", OPERATOR, f.at());
+  f.die("w1", 1, 501, "stopped");
+  removeStoppedWorker(f.store, path.dirname(f.paths.database), "w1", OPERATOR, f.at());
+  expect(f.view(room).lost).toEqual([]);
+  f.advance(1_000);
+  expect(f.sessionEnd("removed", 501)).toBe(1);
+  expect(f.view(room)).toMatchObject({ lost: [], count: 0 });
+});
+
+test.each([["another host", "other-host", "claude"], ["another harness", HOST, "codex"]])(
+  "a process with the same numbers on %s is not the worker's next one", (_, host, harness) => {
+    const f = setup();
+    f.addWorker("w1");
+    const room = f.run("w1", 1, 501, "old");
+    f.die("w1", 1, 501);
+    f.store.recordGeneration({ worker_id: "w1", generation: 2, pid: 502, process_started_at: "2026-12-29T09:00:00.000Z", pgid: 502,
+      session_id: "new", state: "starting", started_at: f.at() });
+    f.join(null, 0, 502, "new", `${harness}:elsewhere`, f.cwd, host, harness);
+    expect(f.view(room)).toMatchObject({ lost: ["claude:old"], count: 1 });
+  });
+
+test("a worker's earlier run never takes over from its last one, whatever the clock says", () => {
+  const f = setup();
+  const room = resumedAndLost(f, () => f.advance(-3_500), () => undefined);
+  // The earlier one cannot be checked, so it is not retired itself.
+  f.gone.delete(501);
+  f.unknown.add(501);
+  expect(f.view(room).lost).toContain("claude:two");
+  expect(f.view(room).agents.get("claude:two")).not.toHaveProperty("retired");
 });

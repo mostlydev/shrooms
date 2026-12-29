@@ -724,10 +724,10 @@ function withRetiredSeats<T extends PortalAgent>(agents: T[], read: GetRoomState
       worker_id: lostAgents.has(member.agent_id) ? service.serverWorkerOf(member) : null })),
     ...lostIdentities.filter(lost => !members.has(lost.agent_id) && lostRows.has(lost.agent_id)).map(lost => ({ agent_id: lost.agent_id,
       harness: normalizeHarness(lost.harness_name), host_id: lost.harness_host_id, session_id: lost.harness_session_id, pid: lost.harness_pid,
-      process_started_at: lost.harness_process_started_at, worker_id: lost.worker_id, since: lostRows.get(lost.agent_id)!.lost_at }))
+      process_started_at: lost.harness_process_started_at, worker_id: lost.worker_id, since: lost.joined_at }))
   ];
   const history = getWorkerHistory(server);
-  const retired = history ? retiredSeats({ lost: seats.filter(seat => lostAgents.has(seat.agent_id)), seats, history }) : new Map<string, SeatRetirement>();
+  const retired = history ? retiredSeats({ lost: seats.filter(seat => lostAgents.has(seat.agent_id)), seats, history, host_id: service.getHostId() }) : new Map<string, SeatRetirement>();
   for (const id of lostAgents) {
     // The server also stops a worker itself after losing it, and says so. Only a stop someone asked for ends the matter.
     const stopped = matched.get(id);

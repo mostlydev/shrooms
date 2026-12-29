@@ -14441,6 +14441,8 @@ export class TalkingStickService {
     harness_host_id: string;
     harness_pid: number;
     harness_process_started_at: string;
+    /** When it joined, before it was lost; null if the saved member does not say. */
+    joined_at: string | null;
     worker_id: string | null;
     managed: boolean;
   }> {
@@ -14456,6 +14458,11 @@ export class TalkingStickService {
       } catch {
         hadServerEndpoint = false;
       }
+      let joinedAt: string | null = null;
+      try {
+        const member = JSON.parse(lost.member_json) as { joined_at?: unknown } | null;
+        if (typeof member?.joined_at === "string") joinedAt = member.joined_at;
+      } catch { /* An unreadable date stays unknown. */ }
       return {
         agent_id: lost.agent_id,
         harness_name: lost.harness_name,
@@ -14463,6 +14470,7 @@ export class TalkingStickService {
         harness_host_id: lost.host_id,
         harness_pid: lost.pid,
         harness_process_started_at: lost.process_started_at,
+        joined_at: joinedAt,
         worker_id: workerId,
         managed: hadServerEndpoint || this.isManagedRoomMember({
           room_id: lost.room_id,
