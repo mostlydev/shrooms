@@ -4,6 +4,7 @@ import { workerRemovalFingerprint, workerStartFingerprint } from "./portal/worke
 import { DOWN_ROOM_WORKER_REASON, downRoomRecoveryCommand } from "./server/down-room-recovery.js";
 import { heldDeliveryLabel, heldDeliveryRemedy } from "./held-delivery.js";
 import { closeNote, isActiveRoomCloseWorker, roomCloseFingerprint, roomCloseWorkerScope } from "./portal/room-management.js";
+import { getWorkerHistory, retiredSeats, type Seat, type SeatRetirement } from "./portal/retired-seats.js";
 import { getForeignHostedWorkers, resolveForeignHostedMembers } from "./portal/foreign-hosted.js";
 import { buildPortalRoomRoles } from "./portal/room-roles.js";
 import { shortMemberLabel } from "./service.js";
@@ -190,6 +191,8 @@ interface PortalAgent {
   since: string | null;
   queued?: { unknown?: boolean; idle_only?: boolean; count: number; oldest_at: string | null };
   restart?: PortalRestart;
+  /** Lost, but known to be finished with: shown in the room, not reported or counted as lost. */
+  retired?: SeatRetirement;
 }
 
 interface PortalNeed {
@@ -702,6 +705,44 @@ function matchUnpairedSessionWorkers(
   return { recoveringByAgent, matchedUnlinked, ambiguousRecoveryAgents };
 }
 
+/** Marks the lost members known to be finished with. The stick or a turn left with one still needs someone, so that one stays lost. */
+function withRetiredSeats<T extends PortalAgent>(agents: T[], read: GetRoomStateResult,
+  lostIdentities: ReturnType<TalkingStickService["listLostMemberRecoveryIdentities"]>,
+  matched: ReturnType<typeof matchUnpairedSessionWorkers>["matchedUnlinked"],
+  server: ServerSnapshot, service: TalkingStickService): Array<T & { retired?: SeatRetirement }> {
+  if (server.kind !== "ready") return agents;
+  const members = new Map(read.members.map(member => [member.agent_id, member]));
+  const lostRows = new Map((read.lost_members ?? []).map(lost => [lost.agent_id, lost]));
+  const lostAgents = new Set(agents.filter(agent => agent.state === "lost" && agent.pairing === "unlinked" && !agent.restart &&
+    agent.id !== read.room.owner && agent.id !== read.room.reserved_for &&
+    (members.get(agent.id) ?? lostRows.get(agent.id))?.process_liveness === "gone").map(agent => agent.id));
+  if (!lostAgents.size) return agents;
+  const seats: Seat[] = [
+    ...read.members.filter(member => !human(member)).map(member => ({ agent_id: member.agent_id, harness: normalizeHarness(member.harness_name),
+      host_id: member.harness_host_id, session_id: member.harness_session_id, pid: member.harness_pid,
+      process_started_at: member.harness_process_started_at, since: member.joined_at,
+      worker_id: lostAgents.has(member.agent_id) ? service.serverWorkerOf(member) : null })),
+    ...lostIdentities.filter(lost => !members.has(lost.agent_id) && lostRows.has(lost.agent_id)).map(lost => ({ agent_id: lost.agent_id,
+      harness: normalizeHarness(lost.harness_name), host_id: lost.harness_host_id, session_id: lost.harness_session_id, pid: lost.harness_pid,
+      process_started_at: lost.harness_process_started_at, worker_id: lost.worker_id, since: lost.joined_at }))
+  ];
+  const history = getWorkerHistory(server);
+  const retired = history ? retiredSeats({ lost: seats.filter(seat => lostAgents.has(seat.agent_id)), seats, history, host_id: service.getHostId() }) : new Map<string, SeatRetirement>();
+  for (const id of lostAgents) {
+    // The server also stops a worker itself after losing it, and says so. Only a stop someone asked for ends the matter.
+    const stopped = matched.get(id);
+    if (!retired.has(id) && stopped?.reason === "stopped" && !stopped.worker.stop_reason && !stopped.worker.hold_reason &&
+        !stopped.worker.pane_handoff) retired.set(id, { reason: "stopped" });
+  }
+  const nameOf = (id: string) => members.get(id)?.display_name || shortMemberLabel(id);
+  return agents.map(agent => {
+    const retirement = retired.get(agent.id);
+    return retirement ? { ...agent, retired: retirement, doing: retirement.reason === "stopped" ? "Stopped"
+      : retirement.reason === "removed" ? "Worker removed"
+        : `${retirement.reason === "replaced" ? "Replaced by" : "Rejoined as"} ${nameOf(retirement.by!)}` } : agent;
+  });
+}
+
 function fastRoomPeek(service: TalkingStickService) {
   const cache = new Map<string, ReturnType<TalkingStickService["peekResolvedRoom"]>>();
   return (contextPath: string) => {
@@ -797,7 +838,7 @@ function buildRoomData(
     const matchedRecoveringWorkerIds = new Set<string>();
     const members = new Map(read.members.map(member => [member.agent_id, member]));
     const lostMembersById = new Map((read.lost_members ?? []).map(lost => [lost.agent_id, lost]));
-    const agentsWithMenus = agents.map(agent => {
+    const linkedAgents = agents.map(agent => {
       const record = agent.worker_id ? recordsById.get(agent.worker_id) : undefined;
       const member = members.get(agent.id);
       if (record) {
@@ -890,6 +931,7 @@ function buildRoomData(
           : { ...externalModelSnapshot(), unsupported_reason: "Worker link unavailable" }
       };
     });
+    const agentsWithMenus = withRetiredSeats(linkedAgents, read, lostIdentities, matchedUnlinked, server, service);
     const managementWorkers = records.filter(worker => !shownWorkers.has(worker.worker_id)).map(worker => {
       const isAmbiguousWorker = ambiguousWorkerIds.has(worker.worker_id);
       const isMatchedRecovering = matchedRecoveringWorkerIds.has(worker.worker_id);
@@ -1046,7 +1088,7 @@ function buildRoomData(
         // Over every worker routed to the room, joined or not, as the CLI's room totals count them.
         stale: roomWorkers.filter(worker => worker.stale_reason).length,
         folder_missing: roomWorkers.filter(worker => worker.folder_missing).length,
-        lost: agentsWithMenus.filter(agent => agent.state === "lost").length,
+        lost: agentsWithMenus.filter(agent => agent.state === "lost" && !agent.retired).length,
         open_goals: goals.filter(goal => goal.status === "open").length, open_blockers: blockers.length
       },
       last_message: message ? {
@@ -1091,7 +1133,7 @@ function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[], now: Date, arc
       });
     }
     for (const agent of room.agents) {
-      if (agent.state !== "lost") continue;
+      if (agent.state !== "lost" || agent.retired) continue;
       const deleteRemedy = room.ended_management_ids.includes(agent.id) &&
         room.management_menu.some(item => item.action === "room.close" && item.args.then === "delete" && item.enabled);
       lost.push({
