@@ -9223,7 +9223,8 @@
     var observedModel = (model.thread && model.thread_source === "observed")
       ? str(model.thread)
       : (model.last_turn ? str(model.last_turn) : "");
-    var observedEffort = observedEffortOf(model);
+    var resolvedForEffort = resolvedChoiceForModel(model);
+    var observedEffort = compatibleEffortValue(model, resolvedForEffort, observedEffortOf(model));
     var effortExplicit = hasExplicitEffortSchema(model);
     var change = model.change || null;
     var wid = workerId || (typeof model.worker_id === "string" ? model.worker_id : "");
@@ -9288,7 +9289,6 @@
       : isFailed
         ? (", switch failed" + (change && change.error ? ": " + str(change.error) : ""))
         : (change && change.status === "applied" ? ", applied" : "");
-    var resolvedForEffort = resolvedChoiceForModel(model);
     var effSettingForSummary = resolvedForEffort ? effortSettingForModel(model, resolvedForEffort) : null;
     var effortUnsupported = Boolean(
       (model.catalog && model.catalog.capabilities && model.catalog.capabilities.effort === "unsupported") ||
@@ -9448,16 +9448,37 @@
   function resolvedChoiceForModel(model) {
     if (!model) return null;
     var choices = list(model.choices);
-    var observed = (model.thread && model.thread_source === "observed") ? str(model.thread) : "";
+    var observed = (model.thread && model.thread_source === "observed")
+      ? str(model.thread)
+      : (model.last_turn ? str(model.last_turn) : "");
     var configured = model.configured ? str(model.configured) : "";
     var defId = model.default_model ? str(model.default_model) : "";
-    var candidates = [observed, configured, defId].filter(Boolean);
-    for (var i = 0; i < candidates.length; i += 1) {
-      var target = candidates[i];
-      var match = choices.find(function (c) { return str(c.id) === target || str(c.resolved_model) === target; });
-      if (match) return match;
+    // Stop on the highest-precedence known model ID; never fall through from an unmatched observed
+    // or configured model to a configured/default choice schema.
+    var target = observed || configured || defId;
+    if (!target) return null;
+    return choices.find(function (c) { return str(c.id) === target || str(c.resolved_model) === target; }) || null;
+  }
+
+  /** Returns rawEffort only when it is compatible with choice's declared effort schema (or no schema contradicts it). */
+  function compatibleEffortValue(model, choice, rawEffort) {
+    var eff = str(rawEffort).trim();
+    if (!eff) return "";
+    if (!choice) return eff;
+    var effSetting = effortSettingForModel(model, choice);
+    if (!effSetting) {
+      var explicitNoEffort = Boolean(
+        (model && model.catalog && model.catalog.capabilities && model.catalog.capabilities.effort === "unsupported") ||
+        (Array.isArray(choice.efforts) && choice.efforts.length === 0) ||
+        choiceDeclaresNoEffort(model, choice) ||
+        (model && model.catalog && !hasExplicitEffortSchema(model))
+      );
+      return explicitNoEffort ? "" : eff;
     }
-    return null;
+    if (Array.isArray(effSetting.values) && effSetting.values.length > 0) {
+      if (!effSetting.values.some(function (v) { return str(v.id) === eff; })) return "";
+    }
+    return eff;
   }
 
   function activeChoiceForModel(model) {
@@ -10861,6 +10882,7 @@
     var observedModelId = (model.thread && model.thread_source === "observed")
       ? str(model.thread)
       : (model.last_turn ? str(model.last_turn) : "");
+    var observedVerified = Boolean(model.thread && model.thread_source === "observed");
     var knownModelId = exactChoice
       ? str(exactChoice.id)
       : (observedModelId || (model.configured ? str(model.configured) : (model.default_model ? str(model.default_model) : "")));
@@ -10883,18 +10905,22 @@
         : (pendingSwitchTarget
           ? ("Available after the switch to " + pendingSwitchTarget + ", or cancel it.")
           : "Available after the pending change completes, or cancel it."))
-      : "";
+      : (!observedVerified
+        ? "Select a model first to set effort — current model is unknown."
+        : "");
     var activeSettings = exactChoice ? settingsForModel(model, exactChoice) : [];
     var hasEffortSetting = activeSettings.some(function (s) { return s && s.id === "effort"; });
     var settingsWrap = el("div", "model-pop-settings");
     var canPlanApply = Boolean(actionAvailable("models.preview") && actionAvailable("models.apply"));
-    if (!knownModelName) {
+    if (!exactChoice) {
       var unkBlock = el("div", "model-pop-setting");
       unkBlock.setAttribute("data-setting-id", "effort");
-      unkBlock.setAttribute("data-effort-state", "model-unknown");
+      unkBlock.setAttribute("data-effort-state", knownModelName ? "model-outside-catalog" : "model-unknown");
       var unkRow = el("div", "model-pop-effort-status");
       unkRow.appendChild(el("span", "model-pop-setting-label", "Effort"));
-      unkRow.appendChild(el("span", null, "Effort unavailable: model unknown"));
+      unkRow.appendChild(el("span", null, knownModelName
+        ? ("Effort unavailable: " + knownModelName + " is not in the model list")
+        : "Effort unavailable: model unknown"));
       unkBlock.appendChild(unkRow);
       settingsWrap.appendChild(unkBlock);
     } else {
@@ -10917,15 +10943,15 @@
           ? (str(setting.label || "Effort") + " for " + knownModelName)
           : str(setting.label || setting.id);
         var currentValId = isEffort
-          ? (observedEffortOf(model) || str(setting.current_id) || "")
+          ? compatibleEffortValue(model, exactChoice, observedEffortOf(model) || str(setting.current_id) || "")
           : str(setting.current_id);
-        var writableEffort = Boolean(isEffort && setting.writable === true && canPlanApply && !writeBlockedReason && !isPendingSwitch && values.length > 0);
+        var writableEffort = Boolean(isEffort && setting.writable === true && canPlanApply && !writeBlockedReason && !isPendingSwitch && observedVerified && values.length > 0);
         if (setting.kind === "ordered" && setting.writable === true && values.length > 0) {
           var currentIdx = values.findIndex(function (v) { return str(v.id) === currentValId; });
           var safeIdx = currentIdx >= 0 ? currentIdx : 0;
           var headRow = el("div", "model-pop-setting-head");
           headRow.appendChild(el("label", "model-pop-setting-label", settingTitle));
-          var outEl = el("output", "model-pop-setting-out", currentIdx >= 0 ? str(values[currentIdx].label || values[currentIdx].id) : (currentValId || "unknown"));
+          var outEl = el("output", "model-pop-setting-out", currentIdx >= 0 ? str(values[currentIdx].label || values[currentIdx].id) : "unknown");
           headRow.appendChild(outEl);
           sBlock.appendChild(headRow);
           var range = el("input", "model-pop-slider");
@@ -10960,7 +10986,9 @@
             }
             var liveState = modelViewState("worker:" + live.workerId, liveModel, live.workerId);
             if (liveState.pending || liveState.unknownAdmission) return;
-            var prevEff = liveModel.configured_effort !== undefined ? liveModel.configured_effort : (observedEffortOf(liveModel) || null);
+            var liveChoice = resolvedChoiceForModel(liveModel);
+            var rawPrevEff = liveModel.configured_effort !== undefined ? liveModel.configured_effort : (observedEffortOf(liveModel) || null);
+            var prevEff = rawPrevEff ? (compatibleEffortValue(liveModel, liveChoice, rawPrevEff) || null) : null;
             submitModelPlanInline(liveState, live, { effort: str(valObj.id) }, prevEff ? { effort: str(prevEff) } : null);
           };
           var syncPreview = function (idx) {
@@ -10968,6 +10996,7 @@
             if (!item) return;
             outEl.textContent = str(item.label || item.id);
             range.setAttribute("aria-valuetext", str(item.label || item.id));
+            range.setAttribute("data-effort-observed", "true");
             var p = values.length > 1 ? Math.round((idx / (values.length - 1)) * 100) : 0;
             range.style.setProperty("--done", p + "%");
             levelBtns.forEach(function (b, bIdx) { b.classList.toggle("is-chosen", bIdx === idx); });
@@ -13014,7 +13043,16 @@
     if (!row || row.isExternal || !row.modelSnapshot) return null;
     var choice = settingsRowChoice(row, draft);
     if (!choice) return null;
-    return settingsForModel(row.modelSnapshot, choice).find(function (s) { return s.id === "effort"; }) || null;
+    var eff = settingsForModel(row.modelSnapshot, choice).find(function (s) { return s.id === "effort"; }) || null;
+    if (!eff) return null;
+    // Server model-plan refuses effort-only changes when the current model is not observed;
+    // keep effort read-only until a model is staged alongside it.
+    var hasStagedModel = Boolean(draft && draft.model !== undefined);
+    var hasObservedModel = Boolean(row.modelSnapshot.thread && row.modelSnapshot.thread_source === "observed");
+    if (!hasStagedModel && !hasObservedModel) {
+      return Object.assign({}, eff, { writable: false, requires_model_first: true });
+    }
+    return eff;
   }
 
   /** Returns a clear reason when a row's staged effort is incompatible with its staged/current model. */
@@ -13075,20 +13113,21 @@
       if (row.configuredModel) return "cfg:" + row.configuredModel;
       return "unknown";
     }
+    var effChoice = settingsRowChoice(row, draft);
     var effSetting = settingsRowEffortSetting(row, draft);
     if (draft && draft.effort !== undefined) {
       var conflict = settingsStagedEffortConflict(row, draft);
       return (conflict ? "conflict:" : "staged:") + (draft.effort === null ? "default" : str(draft.effort));
     }
-    if (!effSetting) return "unsupported";
+    if (!effSetting) return effChoice ? "unsupported" : "unavailable";
+    var compatObs = compatibleEffortValue(row.modelSnapshot, effChoice, row.observedEffort);
+    var compatCfg = compatibleEffortValue(row.modelSnapshot, effChoice, row.configuredEffort);
     if (draft && draft.model !== undefined) {
-      if (row.observedEffort && effSetting.values && effSetting.values.some(function (v) { return str(v.id) === row.observedEffort; })) {
-        return "obs:" + row.observedEffort;
-      }
+      if (compatObs) return "obs:" + compatObs;
       return "unset";
     }
-    if (row.observedEffort) return "obs:" + row.observedEffort;
-    if (row.configuredEffort) return "cfg:" + row.configuredEffort;
+    if (compatObs) return "obs:" + compatObs;
+    if (compatCfg) return "cfg:" + compatCfg;
     return "unknown";
   }
 
@@ -13101,23 +13140,31 @@
     return "unknown";
   }
 
+  function settingsNoEffortLabel(row, draft) {
+    if (settingsRowChoice(row, draft)) return "Not supported";
+    var knownId = (draft && draft.model !== undefined)
+      ? (draft.model === null ? (row.modelSnapshot && row.modelSnapshot.default_model ? str(row.modelSnapshot.default_model) : "") : str(draft.model))
+      : (row.observedModel || row.configuredModel || "");
+    return knownId ? "Unavailable" : "Model unknown";
+  }
+
   function settingsDisplayedEffort(row, draft) {
+    var effChoice = settingsRowChoice(row, draft);
     var effSetting = settingsRowEffortSetting(row, draft);
     if (draft && draft.effort !== undefined) {
       var stagedText = draft.effort === null ? "Default" : settingValueLabel(effSetting, str(draft.effort));
       var conflict = settingsStagedEffortConflict(row, draft);
       return conflict ? (stagedText + " (incompatible)") : stagedText;
     }
-    if (!effSetting) return settingsRowChoice(row, draft) ? "Not supported" : "Model unknown";
+    if (!effSetting) return settingsNoEffortLabel(row, draft);
+    var compatObs = compatibleEffortValue(row.modelSnapshot, effChoice, row.observedEffort);
+    var compatCfg = compatibleEffortValue(row.modelSnapshot, effChoice, row.configuredEffort);
     if (draft && draft.model !== undefined) {
-      if (row.observedEffort && Array.isArray(effSetting.values) &&
-          effSetting.values.some(function (v) { return str(v.id) === row.observedEffort; })) {
-        return settingValueLabel(effSetting, row.observedEffort);
-      }
+      if (compatObs) return settingValueLabel(effSetting, compatObs);
       return "Not set";
     }
-    if (row.observedEffort) return settingValueLabel(effSetting, row.observedEffort);
-    if (row.configuredEffort) return "Pinned: " + settingValueLabel(effSetting, row.configuredEffort);
+    if (compatObs) return settingValueLabel(effSetting, compatObs);
+    if (compatCfg) return "Pinned: " + settingValueLabel(effSetting, compatCfg);
     return "unknown";
   }
 
@@ -13149,7 +13196,9 @@
       return firstRow.observedModel || firstRow.configuredModel || null;
     }
     if (d && d.effort !== undefined) return d.effort === null ? null : str(d.effort);
-    return firstRow.observedEffort || firstRow.configuredEffort || null;
+    var firstChoice = settingsRowChoice(firstRow, d);
+    return compatibleEffortValue(firstRow.modelSnapshot, firstChoice, firstRow.observedEffort) ||
+      compatibleEffortValue(firstRow.modelSnapshot, firstChoice, firstRow.configuredEffort) || null;
   }
 
   function settingsPendingChangeSummary(row) {
@@ -13539,7 +13588,8 @@
         : settingsGroupEffortSetting(group, st.drafts);
       var effModelSummary = row ? settingsDisplayedModel(row, rowDraft) : settingsGroupSummaryValue(group, st.drafts, "model");
       var effCurSummary = row ? settingsDisplayedEffort(row, rowDraft) : settingsGroupSummaryValue(group, st.drafts, "effort");
-      var effSumEl = el("div", "settings-pop-summary", "Model: " + effModelSummary + " · Effort: " + effCurSummary);
+      var effScopeLabel = row ? effModelSummary : "selected workers";
+      var effSumEl = el("div", "settings-pop-summary", (row ? "Model: " : "Models: ") + effModelSummary + " · Effort: " + effCurSummary);
       effSumEl.title = effSumEl.textContent;
       settingsPopoverEl.appendChild(effSumEl);
       var rowEffortConflict = row ? settingsStagedEffortConflict(row, rowDraft) : "";
@@ -13548,22 +13598,27 @@
       }
       var effVals = list(effSetting && effSetting.values);
       if (!effSetting || !effVals.length) {
-        settingsPopoverEl.appendChild(el("p", "role-pop-cap", "Effort is not supported for " + effModelSummary + "."));
+        settingsPopoverEl.appendChild(el("p", "role-pop-cap", "Effort is not supported for " + effScopeLabel + "."));
+      } else if (effSetting.requires_model_first) {
+        settingsPopoverEl.appendChild(el("p", "role-pop-cap", "Select a model first to set effort — current model is unknown."));
       } else if (!effSetting.writable || effSetting.kind === "unknown") {
-        settingsPopoverEl.appendChild(el("p", "role-pop-cap", str(effSetting.label || "Effort") + " is read-only for " + effModelSummary + "."));
+        settingsPopoverEl.appendChild(el("p", "role-pop-cap", str(effSetting.label || "Effort") + " is read-only for " + effScopeLabel + "."));
       } else if (effSetting.kind === "ordered") {
+        var rowEffChoice = row ? settingsRowChoice(row, rowDraft) : null;
+        var rowCompatObs = row ? compatibleEffortValue(row.modelSnapshot, rowEffChoice, row.observedEffort) : "";
+        var rowCompatCfg = row ? compatibleEffortValue(row.modelSnapshot, rowEffChoice, row.configuredEffort) : "";
         var curEffId = row
           ? (rowDraft?.effort !== undefined
             ? (rowDraft.effort === null ? null : str(rowDraft.effort))
             : (rowDraft && rowDraft.model !== undefined
-              ? (row.observedEffort && effVals.some(function (v) { return str(v.id) === row.observedEffort; }) ? row.observedEffort : null)
-              : (row.observedEffort || row.configuredEffort || null)))
+              ? (rowCompatObs || null)
+              : (rowCompatObs || rowCompatCfg || null)))
           : settingsGroupActiveValueId(group, st.drafts, "effort");
         var curIdx = curEffId !== null ? effVals.findIndex(function (v) { return str(v.id) === curEffId; }) : -1;
         var safeIdx = curIdx >= 0 ? curIdx : 0;
         var head = el("div", "model-pop-setting-head");
-        head.appendChild(el("label", "model-pop-setting-label", str(effSetting.label || "Effort") + " for " + effModelSummary));
-        var out = el("output", "model-pop-setting-out", curIdx >= 0 ? str(effVals[curIdx].label || effVals[curIdx].id) : (row ? (curEffId || "unknown") : "Mixed"));
+        head.appendChild(el("label", "model-pop-setting-label", str(effSetting.label || "Effort") + " for " + effScopeLabel));
+        var out = el("output", "model-pop-setting-out", curIdx >= 0 ? str(effVals[curIdx].label || effVals[curIdx].id) : (row ? "unknown" : "Mixed"));
         head.appendChild(out);
         settingsPopoverEl.appendChild(head);
         var slider = el("input", "model-pop-slider");
@@ -13572,7 +13627,7 @@
         slider.max = String(Math.max(0, effVals.length - 1));
         slider.step = "1";
         slider.value = String(safeIdx);
-        slider.setAttribute("aria-label", str(effSetting.label || "Effort") + " for " + effModelSummary);
+        slider.setAttribute("aria-label", str(effSetting.label || "Effort") + " for " + effScopeLabel);
         slider.setAttribute("aria-valuetext", curIdx >= 0 ? str(effVals[curIdx].label || effVals[curIdx].id) : "unknown");
         slider.setAttribute("data-effort-observed", curIdx >= 0 ? "true" : "false");
         slider.style.setProperty("--done", (curIdx >= 0 && effVals.length > 1 ? Math.round((safeIdx / (effVals.length - 1)) * 100) : 0) + "%");
@@ -13584,6 +13639,7 @@
           if (!v) return;
           out.textContent = str(v.label || v.id);
           slider.setAttribute("aria-valuetext", str(v.label || v.id));
+          slider.setAttribute("data-effort-observed", "true");
           slider.style.setProperty("--done", (effVals.length > 1 ? Math.round((idx / (effVals.length - 1)) * 100) : 0) + "%");
           lvlBtns.forEach(function (b, bIdx) { b.classList.toggle("is-chosen", bIdx === idx); });
         };
@@ -13636,6 +13692,9 @@
         settingsPopoverEl.appendChild(slider);
         settingsPopoverEl.appendChild(lvlWrap);
       } else {
+        var cEffHead = el("div", "model-pop-setting-head");
+        cEffHead.appendChild(el("span", "model-pop-setting-label", str(effSetting.label || "Effort") + " for " + effScopeLabel));
+        settingsPopoverEl.appendChild(cEffHead);
         popListEl = el("div", "settings-pop-list");
         effVals.forEach(function (v) {
           var btn = el("button", "role-pick");
@@ -15164,7 +15223,7 @@
       var roomRows = group.rows.filter(function (r) { return r.kind === "room_member"; });
       if (roomRows.length > 0) {
         var gRoleKey = "settings:cell:" + group.harness + ":group:roles";
-        var gRoleBtn = el("button", "settings-cell-btn", "All roles ▾");
+        var gRoleBtn = el("button", "settings-cell-btn", "All roles\u00a0▾");
         gRoleBtn.type = "button";
         gRoleBtn.setAttribute("aria-haspopup", "dialog");
         keep(gRoleBtn, gRoleKey);
@@ -15184,7 +15243,7 @@
       if (managedCount > 0) {
         var gModelKey = "settings:cell:" + group.harness + ":group:model";
         var gModelVal = settingsGroupSummaryValue(group, st.drafts, "model");
-        var gModelBtn = el("button", "settings-cell-btn", gModelVal + " ▾");
+        var gModelBtn = el("button", "settings-cell-btn", gModelVal + "\u00a0▾");
         gModelBtn.type = "button";
         gModelBtn.title = gModelVal;
         gModelBtn.setAttribute("aria-haspopup", "dialog");
@@ -15214,7 +15273,7 @@
       if (managedCount > 0 && (gEffSetting || gAnyStagedEffort)) {
         var gEffKey = "settings:cell:" + group.harness + ":group:effort";
         var gEffVal = settingsGroupSummaryValue(group, st.drafts, "effort");
-        var gEffBtn = el("button", "settings-cell-btn", gEffVal + " ▾");
+        var gEffBtn = el("button", "settings-cell-btn", gEffVal + "\u00a0▾");
         gEffBtn.type = "button";
         gEffBtn.title = gEffVal;
         gEffBtn.setAttribute("aria-haspopup", "dialog");
@@ -15285,7 +15344,7 @@
             var rEffRoles = d && d.roles !== null ? d.roles : r.inheritedRoles;
             var rRoleDirty = rowHasRoleEdit(d);
             var rRoleLabel = fullRoleText(r.roomObj, rEffRoles);
-            var rRoleBtn = el("button", "settings-cell-btn" + (rRoleDirty ? " is-dirty" : ""), rRoleLabel + " ▾");
+            var rRoleBtn = el("button", "settings-cell-btn" + (rRoleDirty ? " is-dirty" : ""), rRoleLabel + "\u00a0▾");
             rRoleBtn.type = "button";
             rRoleBtn.title = rRoleLabel;
             rRoleBtn.setAttribute("aria-haspopup", "dialog");
@@ -15314,7 +15373,7 @@
             var rModelKey = "settings:cell:" + r.rowId + ":model";
             var rModelDirty = Boolean(d && d.model !== undefined);
             var rModelLabel = settingsDisplayedModel(r, d);
-            var rModelBtn = el("button", "settings-cell-btn" + (rModelDirty ? " is-dirty" : ""), rModelLabel + " ▾");
+            var rModelBtn = el("button", "settings-cell-btn" + (rModelDirty ? " is-dirty" : ""), rModelLabel + "\u00a0▾");
             rModelBtn.type = "button";
             rModelBtn.title = rModelLabel;
             rModelBtn.setAttribute("aria-haspopup", "dialog");
@@ -15339,14 +15398,18 @@
           tdEff.setAttribute("data-col", "Effort");
           var rEffSetting = settingsRowEffortSetting(r, d);
           var rEffConflict = settingsStagedEffortConflict(r, d);
-          if (r.isExternal || (!rEffSetting && !rEffConflict)) {
-            var noEffText = r.isExternal ? "—" : (settingsRowChoice(r, d) ? "Not supported" : "Model unknown");
-            tdEff.appendChild(el("span", "settings-status", noEffText));
+          if (r.isExternal || (!rEffConflict && (!rEffSetting || rEffSetting.requires_model_first))) {
+            var noEffText = r.isExternal ? "—" : (rEffSetting && rEffSetting.requires_model_first ? "Model unknown" : settingsNoEffortLabel(r, d));
+            var noEffEl = el("span", "settings-status", noEffText);
+            if (rEffSetting && rEffSetting.requires_model_first) {
+              noEffEl.title = "Select a model first to set effort — current model is unknown.";
+            }
+            tdEff.appendChild(noEffEl);
           } else {
             var rEffKey = "settings:cell:" + r.rowId + ":effort";
             var rEffDirty = Boolean(d && d.effort !== undefined);
             var rEffLabel = settingsDisplayedEffort(r, d);
-            var rEffBtn = el("button", "settings-cell-btn" + (rEffConflict ? " is-conflict" : rEffDirty ? " is-dirty" : ""), rEffLabel + " ▾");
+            var rEffBtn = el("button", "settings-cell-btn" + (rEffConflict ? " is-conflict" : rEffDirty ? " is-dirty" : ""), rEffLabel + "\u00a0▾");
             rEffBtn.type = "button";
             rEffBtn.title = rEffConflict || rEffLabel;
             rEffBtn.setAttribute("aria-haspopup", "dialog");

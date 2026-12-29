@@ -5055,7 +5055,7 @@ body.is-placing-patch .orbit-group {
   line-height: 1.3;
   text-align: left;
   white-space: normal;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
   cursor: pointer;
 }
 .settings-cell-btn.is-dirty {
@@ -5148,9 +5148,23 @@ body.is-placing-patch .orbit-group {
     border-bottom: 0;
     min-width: 0;
   }
-  .settings-table td:first-child,
+  .settings-table td:first-child {
+    grid-column: 1 / -1;
+    order: 0;
+  }
+  .settings-table td[data-col="Model"] {
+    order: 1;
+  }
+  .settings-table td[data-col="Effort"] {
+    order: 2;
+  }
+  .settings-table td[data-col="Roles"] {
+    grid-column: 1 / -1;
+    order: 3;
+  }
   .settings-table td:last-child {
     grid-column: 1 / -1;
+    order: 4;
   }
   .settings-table td[data-col]::before {
     content: attr(data-col);

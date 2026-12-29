@@ -16910,3 +16910,292 @@ test("G70 model popover effort visibility, pending lock, unknown/unsupported sta
   expect(t.byKey(`settings:cell:${sparkRowId}:model`)!.textContent).toContain("openai/gpt-6.3-readonly-eff");
   expect(t.byKey("settings:apply")!.disabled).toBe(false);
 });
+
+test("G70 never borrows default effort for an outside-catalog model and never displays incompatible stale effort after a model switch applies", async () => {
+  const base = fixtureSnapshot();
+  const catalogChoices = [
+    {
+      id: "m1-default",
+      label: "m1-default",
+      applies_live: true,
+      settings: [{
+        id: "effort",
+        label: "Effort",
+        kind: "ordered",
+        writable: true,
+        values: [
+          { id: "low", label: "Low" },
+          { id: "medium", label: "Medium" },
+          { id: "high", label: "High" }
+        ]
+      }]
+    },
+    {
+      id: "m30",
+      label: "m30",
+      applies_live: true,
+      settings: [{
+        id: "effort",
+        label: "Effort",
+        kind: "ordered",
+        writable: true,
+        values: [
+          { id: "low", label: "Low" },
+          { id: "medium", label: "Medium" },
+          { id: "high", label: "High" }
+        ]
+      }]
+    },
+    {
+      id: "m29-choice",
+      label: "m29-choice",
+      applies_live: true,
+      settings: [{
+        id: "effort",
+        label: "Effort",
+        kind: "choice",
+        writable: true,
+        values: [
+          { id: "fast", label: "Fast" },
+          { id: "deep", label: "Deep" }
+        ]
+      }]
+    },
+    {
+      id: "m28-ordered",
+      label: "m28-ordered",
+      applies_live: true,
+      settings: [{
+        id: "effort",
+        label: "Effort",
+        kind: "ordered",
+        writable: true,
+        values: [
+          { id: "minimal", label: "Minimal" },
+          { id: "max", label: "Max" }
+        ]
+      }]
+    }
+  ];
+
+  const mkModel = (workerId: string, overrides: Record<string, unknown>) => ({
+    worker_id: workerId,
+    supported: true,
+    fence: `fence-${workerId}`,
+    thread: null,
+    thread_source: null,
+    thread_effort: null,
+    thread_effort_source: null,
+    configured: null,
+    configured_effort: null,
+    default_model: "m1-default",
+    choices: catalogChoices,
+    modes: [{ mode: "next_turn", label: "Next turn", enabled: true, requires_confirmation: false }],
+    catalog: {
+      digest: "dig-g70-compat",
+      timing: "next_turn",
+      refresh_mode: "live",
+      refresh_status: "fresh",
+      capabilities: { timing: "next_turn", refresh_mode: "live", effort: "turn", reset: "native" }
+    },
+    ...overrides
+  });
+
+  const makeRoom = (w60Model: Record<string, unknown>, w62Model: Record<string, unknown>) => ({
+    ...base.rooms[0]!,
+    id: "room-compat",
+    name: "Compat Room",
+    agents: [
+      {
+        ...base.rooms[0]!.agents[0]!,
+        id: "codex:outside",
+        harness: "codex",
+        display_name: "outside",
+        worker_id: "w-61",
+        state: "idle",
+        model: mkModel("w-61", {
+          thread: "outside-catalog",
+          thread_source: "observed",
+          thread_effort: null,
+          configured: "m1-default"
+        })
+      },
+      {
+        ...base.rooms[0]!.agents[0]!,
+        id: "codex:sw",
+        harness: "codex",
+        display_name: "sw",
+        worker_id: "w-60",
+        state: "working",
+        model: w60Model
+      },
+      {
+        ...base.rooms[0]!.agents[0]!,
+        id: "codex:ord",
+        harness: "codex",
+        display_name: "ord",
+        worker_id: "w-62",
+        state: "idle",
+        model: w62Model
+      },
+      {
+        ...base.rooms[0]!.agents[0]!,
+        id: "codex:unobs",
+        harness: "codex",
+        display_name: "unobs",
+        worker_id: "w-63",
+        state: "idle",
+        model: mkModel("w-63", {
+          thread: null,
+          thread_source: null,
+          thread_effort: null,
+          configured: null,
+          default_model: "m1-default"
+        })
+      }
+    ]
+  });
+
+  // Start with w-60 pending m30 (high) -> m29-choice (fast/deep only)
+  const roomPending = makeRoom(
+    mkModel("w-60", {
+      thread: "m30",
+      thread_source: "observed",
+      thread_effort: "high",
+      thread_effort_source: "observed",
+      change: {
+        request_id: "c".repeat(64),
+        revision: 2,
+        mode: "next_turn",
+        requested_model: "m29-choice",
+        target_model: "m29-choice",
+        previous_model: "m30",
+        status: "queued",
+        error: null
+      }
+    }),
+    mkModel("w-62", {
+      thread: "m28-ordered",
+      thread_source: "observed",
+      thread_effort: "high",
+      thread_effort_source: "observed"
+    })
+  );
+
+  const compatCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const t = await loadTheme({
+    width: 1280,
+    snapshot: { ...base, rooms: [roomPending], needs: [] } as unknown as ReturnType<typeof fixtureSnapshot>,
+    actions: () => [
+      { name: "worker.set_model", confirm: false },
+      { name: "models.preview", confirm: false },
+      { name: "models.apply", confirm: false }
+    ],
+    act: async (name, args) => {
+      compatCalls.push({ name: String(name), args: args as Record<string, unknown> });
+      return { ok: true, result: {} };
+    }
+  });
+
+  await t.click(t.byKey("room:room-compat")!);
+  await t.click(t.byKey("tab-members")!);
+
+  // 1. Outside-catalog observed model with default_model=m1-default must NOT borrow m1-default's effort slider!
+  expect(t.byKey("row-model:worker:w-61")!.textContent).toBe("outside-catalog");
+  expect(t.byKey("focus-model:worker:w-61")!.textContent).toBe("outside-catalog");
+  await t.click(t.byKey("row-model:worker:w-61")!);
+  const pop = findAll(t.roots(), hasClass("model-popover"))[0]!;
+  expect(pop.textContent).toContain("outside-catalog");
+  expect(pop.textContent).toContain("not in the model list");
+  expect(pop.textContent).not.toContain("Effort for m1-default");
+  expect(findAll([pop], hasClass("model-pop-slider"))).toHaveLength(0);
+
+  // 1b. Unobserved model with known default_model=m1-default keeps effort disabled (0 POSTs) in popover!
+  compatCalls.length = 0;
+  await t.click(t.byKey("row-model:worker:w-63")!);
+  expect(pop.textContent).toContain("Select a model first to set effort");
+  expect(t.byKey("model-pop:w-63:setting:effort")!.disabled).toBe(true);
+  expect(t.byKey("model-pop:w-63:setting:effort:high")!.disabled).toBe(true);
+  await t.click(t.byKey("model-pop:w-63:setting:effort:high")!);
+  await sleep(20);
+  expect(compatCalls).toHaveLength(0);
+
+  // 2. While w-60 is queued m30 (high) -> m29-choice, high is still valid for observed m30.
+  expect(t.byKey("row-model:worker:w-60")!.textContent).toContain("m30 · high");
+  await t.click(t.byKey("row-model:worker:w-60")!);
+  expect(pop.textContent).toContain("Effort for m30");
+  expect(t.byKey("model-pop:w-60:setting:effort:high")!.disabled).toBe(true);
+
+  // 3. Switch applies to m29-choice while snapshot retains stale thread_effort="high" (incompatible with fast/deep).
+  const roomApplied = makeRoom(
+    mkModel("w-60", {
+      thread: "m29-choice",
+      thread_source: "observed",
+      thread_effort: "high",
+      thread_effort_source: "observed",
+      change: {
+        request_id: "c".repeat(64),
+        revision: 3,
+        mode: "next_turn",
+        requested_model: "m29-choice",
+        target_model: "m29-choice",
+        previous_model: "m30",
+        status: "applied",
+        error: null
+      }
+    }),
+    mkModel("w-62", {
+      thread: "m28-ordered",
+      thread_source: "observed",
+      thread_effort: "high",
+      thread_effort_source: "observed"
+    })
+  );
+  await t.pushFrame("room", roomApplied);
+  await sleep(25);
+
+  // Pills, Members trigger, and popover must NOT show stale "high" as m29-choice's effort!
+  expect(t.byKey("row-model:worker:w-60")!.textContent).toBe("m29-choice");
+  expect(t.byKey("focus-model:worker:w-60")!.textContent).toBe("m29-choice");
+  expect(t.byKey("row-model:worker:w-60")!.textContent).not.toContain("high");
+  expect(pop.textContent).toContain("Effort for m29-choice");
+  expect(t.byKey("model-pop:w-60:setting:effort:fast")!.className).not.toContain("is-current");
+  expect(t.byKey("model-pop:w-60:setting:effort:deep")!.className).not.toContain("is-current");
+  expect(findAll([pop], hasClass("model-pop-settings"))[0]!.textContent).not.toContain("high");
+
+  // 4. Ordered-effort model (m28-ordered: minimal/max) carrying stale thread_effort="high" shows neutral unknown slider.
+  expect(t.byKey("row-model:worker:w-62")!.textContent).toBe("m28-ordered");
+  expect(t.byKey("focus-model:worker:w-62")!.textContent).toBe("m28-ordered");
+  await t.click(t.byKey("row-model:worker:w-62")!);
+  const ordSlider = t.byKey("model-pop:w-62:setting:effort")!;
+  expect(ordSlider.attributes.get("data-effort-observed")).toBe("false");
+  expect(findAll([pop], hasClass("model-pop-setting-out"))[0]!.textContent).toBe("unknown");
+
+  // 5. Settings matches: outside-catalog has no effort button (Unavailable), unobserved+default stays non-editable until model staged,
+  //    m29-choice/m28-ordered show "unknown" (never "high"), group effort says "Effort for selected workers", and arrows use \u00a0▾.
+  compatCalls.length = 0;
+  await t.click(t.byKey("settings-gear")!);
+  expect(t.byKey("settings:cell:room:room-compat:agent:codex:outside:effort")).toBeUndefined();
+  expect(t.byKey("settings:cell:room:room-compat:agent:codex:unobs:effort")).toBeUndefined();
+  const grid = findAll(t.roots(), hasClass("settings-grid"))[0]!;
+  expect(grid.textContent).toContain("Unavailable");
+  expect(grid.textContent).toContain("Model unknown");
+  expect(t.byKey("settings:cell:codex:group:roles")!.textContent).toBe("All roles\u00a0▾");
+  // Staging a model on the unobserved row unlocks its Effort button cleanly!
+  await t.click(t.byKey("settings:cell:room:room-compat:agent:codex:unobs:model")!);
+  await t.click(t.byKey("settings-pop:model:m30")!);
+  await sleep(20);
+  expect(t.byKey("settings:cell:room:room-compat:agent:codex:unobs:effort")).toBeDefined();
+  // Group effort popover with mixed models reads "Effort for selected workers" (not "Effort for Mixed").
+  await t.click(t.byKey("settings:cell:codex:group:effort")!);
+  const grpPop = findAll(t.roots(), hasClass("settings-popover"))[0]!;
+  expect(grpPop.textContent).toContain("Effort for selected workers");
+  expect(grpPop.textContent).not.toContain("Effort for Mixed");
+  expect(t.byKey("settings:cell:room:room-compat:agent:codex:sw:effort")!.textContent).toContain("unknown");
+  expect(t.byKey("settings:cell:room:room-compat:agent:codex:sw:effort")!.textContent).not.toContain("high");
+  expect(t.byKey("settings:cell:room:room-compat:agent:codex:ord:effort")!.textContent).toContain("unknown");
+  expect(t.byKey("settings:cell:room:room-compat:agent:codex:ord:effort")!.textContent).not.toContain("high");
+  await t.click(t.byKey("settings:cell:room:room-compat:agent:codex:ord:effort")!);
+  expect(t.byKey("settings-pop:effort-slider")!.attributes.get("data-effort-observed")).toBe("false");
+  expect(findAll(t.roots(), hasClass("settings-popover"))[0]!.textContent).not.toContain("high");
+});
