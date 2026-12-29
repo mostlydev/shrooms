@@ -133,3 +133,22 @@ test("the installed shell guard skips tt unless a Claude flag exists", () => {
   requestHookInterrupt("claude", SESSION, dir);
   expect(run()).toBe("called interrupt-hook claude\n");
 });
+
+test("the installed command stops a turn without loading the CLI or the room store", () => {
+  const dir = dataDir();
+  const loaded = path.join(dir, "loaded.txt");
+  const record = path.join(dir, "record.cjs");
+  fs.writeFileSync(record, `const fs = require("node:fs"); require("node:module").registerHooks({ load(url, context, next) {
+    fs.appendFileSync(${JSON.stringify(loaded)}, url + "\\n");
+    return next(url, context);
+  } });`);
+  expect(requestHookInterrupt("claude", SESSION, dir)).toBe("created");
+  const out = execFileSync(process.execPath, ["--require", record, path.resolve("dist/cli.js"), "interrupt-hook", "claude"], {
+    encoding: "utf8", input: JSON.stringify({ hook_event_name: "PreToolUse", session_id: SESSION }),
+    env: { ...process.env, TALKING_STICK_DATA_DIR: dir }
+  });
+  expect(JSON.parse(out)).toMatchObject({ continue: false });
+  const modules = fs.readFileSync(loaded, "utf8");
+  expect(modules).toContain("/interrupt-hook.js");
+  expect(modules).not.toMatch(/\/(cli-main|service|db|sqlite|registry)\.js/);
+});

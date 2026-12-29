@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
-import { runCli } from "../src/cli.js";
+import { runCli } from "../src/cli-main.js";
 import { TalkingStickCommands } from "../src/commands.js";
 import { resolveDatabasePath } from "../src/db.js";
 import { deriveHumanCliIdentity } from "../src/identity.js";
