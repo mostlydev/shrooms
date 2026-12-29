@@ -1432,6 +1432,29 @@ describe("computer sleep is not worker silence", () => {
     }
   });
 
+  test("sleep noticed only by the time read at dispatch still stops the cancel", async () => {
+    const f = createSetup({ sleepAware: true, autoInterrupt: true });
+    await f.boot();
+    await f.server.submit(f.worker_id, "work", "start_turn", "operator");
+    f.run(5 * MINUTES);
+    const server = f.server as unknown as { checkStallAutoInterruptFence(input: { ownsInterrupting?: boolean }): unknown };
+    const check = server.checkStallAutoInterruptFence.bind(f.server);
+    let slept = 0;
+    vi.spyOn(server, "checkStallAutoInterruptFence").mockImplementation(input => {
+      const verified = check(input);
+      if (verified && input.ownsInterrupting && !slept++) f.advance(SLEEP);
+      return verified;
+    });
+    await f.server.noticeWorkerAttention();
+    expect(slept).toBe(1);
+    expect(f.getHandle().interruptArgs).toEqual([]);
+    expect(f.wakes).toEqual([]);
+    // The same silence is still acted on once the worker has had its chance.
+    f.run(WAKE_SETTLE_MS);
+    await f.server.noticeWorkerAttention();
+    expect(f.getHandle().interruptArgs).toHaveLength(1);
+  });
+
   test("a message waiting since before sleep shows its waking age everywhere", async () => {
     const f = createSetup({ sleepAware: true });
     const live = await f.boot();

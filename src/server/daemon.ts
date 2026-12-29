@@ -1517,8 +1517,11 @@ export class Server {
                     () => {
                       const verified = this.checkStallAutoInterruptFence({ ...fenceInput, ownsInterrupting: true });
                       if (!verified) return false;
+                      // This reading can itself be the first to notice a sleep.
+                      const dispatchAt = this.awakeNow();
+                      if (this.awake?.settling(dispatchAt)) return false;
                       dispatchLastProgressAt = verified.turn.lastProgressAt;
-                      dispatchSilentMs = ageMs(dispatchLastProgressAt, this.awakeNow(), this.awake);
+                      dispatchSilentMs = ageMs(dispatchLastProgressAt, dispatchAt, this.awake);
                       return true;
                     }
                   );
