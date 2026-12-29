@@ -20,18 +20,30 @@ export const WAKE_SETTLE_MS = 2 * 60_000;
 export class AwakeClock implements AwakeTime {
   private last: number | null = null;
 
-  constructor(private readonly spans: AsleepSpan[] = [], private readonly record?: (span: AsleepSpan) => void) {}
+  constructor(private readonly spans: AsleepSpan[] = [], private readonly save?: (spans: readonly AsleepSpan[], slept: AsleepSpan | null) => void) {}
 
   /** Marks the server as running at `now`. Returns the span it slept through, if any. */
   observe(now: number): AsleepSpan | null {
     const last = this.last;
     this.last = now;
-    if (last === null || now - last <= ASLEEP_GAP_MS) return null;
+    const corrected = this.forgetAfter(now);
+    if (last === null || now - last <= ASLEEP_GAP_MS) {
+      if (corrected) this.save?.(this.spans, null);
+      return null;
+    }
     const span = { from: last, to: now };
     while (this.spans.length && this.spans[0]!.to < now - ASLEEP_KEEP_MS) this.spans.shift();
     this.spans.push(span);
-    this.record?.(span);
+    this.save?.(this.spans, span);
     return span;
+  }
+
+  /** When the clock is set back, the time after `now` has yet to happen: sleep recorded there must not hide it. */
+  private forgetAfter(now: number): boolean {
+    if (!this.spans.some(span => span.to > now)) return false;
+    this.spans.splice(0, this.spans.length, ...this.spans.filter(span => span.from < now)
+      .map(span => span.to > now ? { from: span.from, to: now } : span));
+    return true;
   }
 
   asleepBetween(from: number, to: number): number {

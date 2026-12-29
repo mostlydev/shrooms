@@ -235,7 +235,7 @@ function createSetup(options: {
     : options.wrapRoomSafe && baseBridge.workerAttentionRoomSafe
       ? { ...baseBridge, workerAttentionRoomSafe: options.wrapRoomSafe(baseBridge.workerAttentionRoomSafe) }
       : baseBridge;
-  const awake = new AwakeClock([], span => store.recordAsleep(span));
+  const awake = new AwakeClock([], spans => store.saveAsleepSpans(spans));
   awake.observe(now);
   room.useAwakeTime(awake);
   /** Time passes with the server running and marking it. */
@@ -1387,7 +1387,7 @@ describe("computer sleep is not worker silence", () => {
 
   test("the record survives a server restart and ignores short delays and clock corrections", () => {
     const f = createSetup();
-    const clock = new AwakeClock(readAsleepSpans(f.store.db), span => f.store.recordAsleep(span));
+    const clock = new AwakeClock(readAsleepSpans(f.store.db), spans => f.store.saveAsleepSpans(spans));
     const start = f.clock().getTime();
     for (const at of [start, start + 20_000, start + 10_000, start + 15_000]) expect(clock.observe(at)).toBeNull();
     clock.observe(start + 15_000 + SLEEP);
@@ -1396,6 +1396,62 @@ describe("computer sleep is not worker silence", () => {
     expect(reopened.asleepBetween(start + 15_000 + SLEEP, start + 2 * SLEEP)).toBe(0);
     expect(reopened.settling(start + 15_000 + SLEEP)).toBe(true);
     expect(reopened.settling(start + 15_000 + SLEEP + WAKE_SETTLE_MS)).toBe(false);
+  });
+
+  // Auto-interrupt checks the room when planning, before and after the probe, and at dispatch; a notice when planning and before sending.
+  test.each([[true, 4], [false, 2]])("sleep during any room check stops the cancel and the notice (auto-interrupt %s)", async (autoInterrupt, roomChecks) => {
+    let checks = 0;
+    let sleepOn = 0;
+    const f = createSetup({ sleepAware: true, autoInterrupt, wrapRoomSafe: orig => input => {
+      const safe = orig(input);
+      if (++checks === sleepOn) f.advance(SLEEP);
+      return safe;
+    } });
+    await f.boot();
+    await f.server.submit(f.worker_id, "work", "start_turn", "operator");
+    const h = f.getHandle();
+    for (sleepOn = 1; sleepOn <= roomChecks; sleepOn++) {
+      h.emit({ type: "activity", native_turn_id: h.activeTurn!, kind: "text", detail: { text: "progress" } });
+      f.run(5 * MINUTES);
+      checks = 0;
+      await f.server.noticeWorkerAttention();
+      expect(checks).toBeGreaterThanOrEqual(sleepOn);
+      expect(h.interruptArgs).toEqual([]);
+      expect(f.wakes).toEqual([]);
+      f.run(WAKE_SETTLE_MS);
+    }
+  });
+
+  test("sleep during a worker's probe reports nothing about its queue", async () => {
+    let sleep = false;
+    const f = createSetup({ sleepAware: true, autoInterrupt: true, handleBehavior: { onProbe: () => {
+      if (sleep) f.advance(SLEEP);
+      sleep = false;
+      return "alive";
+    } } });
+    const live = await f.boot();
+    await f.server.submit(f.worker_id, "work", "start_turn", "operator");
+    queue(f, live.generation);
+    f.run(16 * MINUTES);
+    sleep = true;
+    await f.server.noticeWorkerAttention();
+    expect(sleep).toBe(false);
+    expect(f.wakes).toEqual([]);
+    expect(f.getHandle().interruptArgs).toEqual([]);
+  });
+
+  test("a clock set back neither counts sleep twice nor hides the time that follows", () => {
+    const f = createSetup();
+    const clock = new AwakeClock([], spans => f.store.saveAsleepSpans(spans));
+    const start = f.clock().getTime();
+    const at = (minutes: number) => start + minutes * MINUTES;
+    for (const minutes of [0, 60, 30]) clock.observe(at(minutes));
+    for (const read of [clock, new AwakeClock(readAsleepSpans(f.store.db))]) {
+      expect(read.asleepBetween(at(0), at(30))).toBe(30 * MINUTES);
+      expect(read.asleepBetween(at(30), at(60))).toBe(0);
+    }
+    clock.observe(at(90));
+    for (const read of [clock, new AwakeClock(readAsleepSpans(f.store.db))]) expect(read.asleepBetween(at(0), at(90))).toBe(90 * MINUTES);
   });
 
   test("an idle room's check and its escalation count waking time only", async () => {

@@ -186,9 +186,9 @@ export async function runServer(options: RunServerOptions): Promise<void> {
       timer = setTimeout(() => { void runTick(); }, 0);
     };
     const env = options.env ?? process.env;
-    const awake = new AwakeClock(readAsleepSpans(store.db), (span) => {
-      log(`asleep or not running for ${durationLabel(span.to - span.from)}; not counted as worker silence`);
-      try { store.recordAsleep(span); } catch { log("sleep could not be recorded for status readers"); }
+    const awake = new AwakeClock(readAsleepSpans(store.db), (spans, slept) => {
+      if (slept) log(`asleep or not running for ${durationLabel(slept.to - slept.from)}; not counted as worker silence`);
+      try { store.saveAsleepSpans(spans); } catch { log("sleep could not be recorded for status readers"); }
     });
     const mark = () => { awake.observe(Date.now()); };
     mark();

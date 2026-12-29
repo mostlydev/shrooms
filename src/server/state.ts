@@ -1,4 +1,4 @@
-import { ASLEEP_KEEP_MS, type AsleepSpan } from "./awake-clock.js";
+import type { AsleepSpan } from "./awake-clock.js";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -664,9 +664,12 @@ export class ServerStore {
     }
   }
 
-  recordAsleep(span: AsleepSpan): void {
-    this.db.prepare("INSERT OR REPLACE INTO asleep_spans (started_ms, ended_ms) VALUES (?, ?)").run(Math.floor(span.from), Math.ceil(span.to));
-    this.db.prepare("DELETE FROM asleep_spans WHERE ended_ms < ?").run(Math.floor(span.to) - ASLEEP_KEEP_MS);
+  saveAsleepSpans(spans: readonly AsleepSpan[]): void {
+    this.transaction(() => {
+      this.db.prepare("DELETE FROM asleep_spans").run();
+      const add = this.db.prepare("INSERT INTO asleep_spans (started_ms, ended_ms) VALUES (?, ?)");
+      for (const span of spans) add.run(span.from, span.to);
+    });
   }
 
   close(): void {

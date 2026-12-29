@@ -1268,6 +1268,10 @@ export class Server {
     return now;
   }
 
+  private stillSilent(turn: TurnObservation): boolean {
+    return modelSilenceOverdue(turn.startedAt, turn.lastProgressAt, turn.phase, DEFAULT_MODEL_SILENCE_NOTICE_MS, this.awakeNow(), this.awake);
+  }
+
   private settlingAfterSleep(): boolean {
     return this.awake?.settling(this.awakeNow()) ?? false;
   }
@@ -1289,9 +1293,7 @@ export class Server {
     if (scope?.expectedSessionId !== undefined && sessionId !== scope.expectedSessionId) return null;
     const turn = this.turnObservation.get(workerId);
     if (!turn || turn !== expectedObservation || turn.phase !== "model") return null;
-    if (!modelSilenceOverdue(turn.startedAt, turn.lastProgressAt, turn.phase, DEFAULT_MODEL_SILENCE_NOTICE_MS, this.awakeNow(), this.awake)) {
-      return null;
-    }
+    if (!this.stillSilent(turn)) return null;
     if (this.isBootstrapTurnRunning(workerId, handle.generation, turn.nativeId)) return null;
     if (this.bridge?.workerAttentionRoomSafe) {
       const safe = this.bridge.workerAttentionRoomSafe({
@@ -1303,6 +1305,7 @@ export class Server {
       });
       if (!safe) return null;
       if (scope?.expectedRoomId !== undefined && safe.room_id !== scope.expectedRoomId) return null;
+      if (!this.stillSilent(turn)) return null;
       return { spec, turn, roomId: safe.room_id };
     }
     if (scope?.expectedRoomId !== undefined) return null;
@@ -1344,9 +1347,7 @@ export class Server {
     if (!turn || turn !== input.expectedObservation || turn.phase !== "model") return null;
     const nativeId = turn.nativeId ?? this.activeTurn.get(workerId) ?? null;
     if (!nativeId || nativeId !== input.expectedNativeId) return null;
-    if (!modelSilenceOverdue(turn.startedAt, turn.lastProgressAt, turn.phase, DEFAULT_MODEL_SILENCE_NOTICE_MS, this.awakeNow(), this.awake)) {
-      return null;
-    }
+    if (!this.stillSilent(turn)) return null;
     if (this.isBootstrapTurnRunning(workerId, handle.generation, nativeId)) return null;
     const safe = this.bridge.workerAttentionRoomSafe({
       cwd: spec.cwd,
@@ -1356,6 +1357,8 @@ export class Server {
       process_started_at: handle.processStartedAt
     });
     if (!safe || safe.room_id !== input.expectedRoomId) return null;
+    // Last, with nothing between it and the cancel: the computer can sleep during any check above.
+    if (!this.stillSilent(turn)) return null;
     return { spec, turn, nativeId, roomId: safe.room_id };
   }
 
@@ -1364,7 +1367,8 @@ export class Server {
     const bridge = this.bridge;
     if (this.shuttingDown || !bridge?.noticeAttention) return;
     let foundAttention = false;
-    const now = this.awakeNow();
+    // Read afresh each time: the loop awaits, and the computer can sleep meanwhile.
+    const now = () => this.awakeNow();
     for (const [workerId, handle] of this.handles) {
       const worker = this.store.worker(workerId);
       if (!worker || worker.desired !== "running" || worker.hold_reason || worker.restart_next ||
@@ -1375,6 +1379,8 @@ export class Server {
       const spec = JSON.parse(worker.spec_json) as WorkerSpec;
       const { cwd, harness } = spec;
       const deliver = (notice: Omit<WorkerAttentionNotice, "worker_id" | "generation" | "cwd" | "harness" | "session_id" | "pid" | "process_started_at">): boolean => {
+        // What the server itself already did is still told; a worker's silence is not judged while it recovers.
+        if (!notice.auto_interrupt_outcome && this.settlingAfterSleep()) return false;
         const accepted = bridge.noticeAttention!({ worker_id: workerId, generation, cwd,
           harness, session_id: handle.sessionId(), pid: handle.pid, process_started_at: handle.processStartedAt, ...notice }) !== false;
         if (accepted) foundAttention = true;
@@ -1383,12 +1389,12 @@ export class Server {
       const turn = this.turnObservation.get(workerId);
       if (busy && turn) {
         const oldest = turn.oldestTool;
-        if (oldest && longToolOverdue(oldest.startedAt, turn.lastProgressAt, this.toolNoticeMs, now, this.awake)) {
+        if (oldest && longToolOverdue(oldest.startedAt, turn.lastProgressAt, this.toolNoticeMs, now(), this.awake)) {
           deliver({
             kind: "long_tool",
             key: hashToken(JSON.stringify([turn.startedAt, turn.nativeId])),
             started_at: oldest.startedAt,
-            age_ms: ageMs(oldest.startedAt, now, this.awake),
+            age_ms: ageMs(oldest.startedAt, now(), this.awake),
             title: oldest.label
           });
         }
@@ -1403,7 +1409,7 @@ export class Server {
       const currentlyModelSilent = Boolean(
         reported === "busy" && turn && !spec.keeper &&
         !this.isBootstrapTurnRunning(workerId, generation, turn.nativeId) &&
-        modelSilenceOverdue(turn.startedAt, turn.lastProgressAt, turn.phase, DEFAULT_MODEL_SILENCE_NOTICE_MS, now, this.awake)
+        modelSilenceOverdue(turn.startedAt, turn.lastProgressAt, turn.phase, DEFAULT_MODEL_SILENCE_NOTICE_MS, now(), this.awake)
       );
       let emittedStallNotice = false;
       if (currentlyModelSilent && turn) {
@@ -1587,7 +1593,7 @@ export class Server {
       const queue = this.store.waitingWorkerInputs(workerId, generation);
       // Consult receipts only when a raw queue would actually generate a notice.
       if (turn && queue.count && queue.count <= 128 && bridge.outstandingWork &&
-          queuedInputOverdue(queue.oldest_at, turn.lastProgressAt, this.queueNoticeMs, now, this.awake)) {
+          queuedInputOverdue(queue.oldest_at, turn.lastProgressAt, this.queueNoticeMs, now(), this.awake)) {
         const token = this.deliveryTokens.get(workerId);
         if (token?.generation === generation) {
           const rows = this.store.db.prepare<[string, number], { waiting: string }>(`SELECT
@@ -1600,10 +1606,10 @@ export class Server {
           queue.oldest_at = work.oldest_outstanding_at;
         }
       }
-      const age = ageMs(queue.oldest_at, now, this.awake);
+      const age = ageMs(queue.oldest_at, now(), this.awake);
       if (!queue.oldest_at) {
         this.queueEpisodes.delete(workerId);
-      } else if (busy && turn && queuedInputOverdue(queue.oldest_at, turn.lastProgressAt, this.queueNoticeMs, now, this.awake)) {
+      } else if (busy && turn && queuedInputOverdue(queue.oldest_at, turn.lastProgressAt, this.queueNoticeMs, now(), this.awake)) {
         const previous = this.queueEpisodes.get(workerId);
         const key = previous?.generation === generation ? previous.key : hashToken(queue.oldest_at);
         this.queueEpisodes.set(workerId, { generation, key });
