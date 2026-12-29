@@ -3434,8 +3434,8 @@
       // Keep CSS vars aligned with the new viewport before measuring settledSheetRect / computeFocusCoreTarget.
       var topBarHNow = measureTopBarBottom();
       if (body && body.style) {
-        body.style.setProperty("--top-bar-h", px(topBarHNow));
-        body.style.setProperty("--focus-band-h", px(computeNarrowFocusBandH(view.h, topBarHNow)));
+        setBodyVarIfChanged("--top-bar-h", px(topBarHNow));
+        setBodyVarIfChanged("--focus-band-h", px(computeNarrowFocusBandH(view.h, topBarHNow)));
       }
       tr.fromWorldPt = tr.currentWorldPt ? { x: tr.currentWorldPt.x, y: tr.currentWorldPt.y } : { x: slot.x, y: slot.y };
       tr.worldPt = { x: slot.x, y: slot.y };
@@ -4792,7 +4792,7 @@
       : null;
     var capturedThread = ui.roomThread;
     var threadPos = capturedThread && capturedThread.node ? threadPosition(capturedThread) : null;
-    var sheetScrollTop = capturedThread && sheetBody ? (sheetBody.scrollTop || 0) : 0;
+    var sheetScrollTop = sheetBody ? (sheetBody.scrollTop || 0) : 0;
     var flyScrollTop = capturedThread && ui.roomFlyListEl ? (ui.roomFlyListEl.scrollTop || 0) : 0;
     return {
       topBarRect: topBarRect,
@@ -6437,20 +6437,18 @@
   function autoGrowTextarea(textarea) {
     if (!textarea || !textarea.style) return;
     var val = typeof textarea.value === "string" ? textarea.value : "";
-    if (!val) {
-      if (textarea._orreryAutoGrowKey !== "") {
-        textarea._orreryAutoGrowKey = "";
-        if (textarea.style.height !== "40px") textarea.style.height = "40px";
-      }
-      return;
-    }
-    var key = val + "|" + viewport().w;
+    var placeholder = !val && typeof textarea.placeholder === "string" ? textarea.placeholder : "";
+    var sendLabel = textarea === composeBody && composeSend ? str(composeSend.textContent) : "";
+    var hasSheet = body && body.classList && body.classList.contains("has-sheet") ? "1" : "0";
+    var key = [val, placeholder, sheetWidth(), viewport().w, hasSheet, sendLabel].join("\0");
     if (textarea._orreryAutoGrowKey === key) return;
-    textarea._orreryAutoGrowKey = key;
     textarea.style.height = "auto";
     var sh = typeof textarea.scrollHeight === "number" ? textarea.scrollHeight : 0;
     if (sh > 0) {
       textarea.style.height = Math.min(160, Math.max(40, sh + 2)) + "px";
+      textarea._orreryAutoGrowKey = key;
+    } else {
+      textarea._orreryAutoGrowKey = null;
     }
   }
 
@@ -18995,9 +18993,9 @@
       ui.composeNote = "";
       ui.completionDismissed = false;
     }
+    showComposeSend();
     autoGrowTextarea(composeBody);
     renderComposeDeliveries(view);
-    showComposeSend();
     updateCompletions();
   }
 
@@ -19643,7 +19641,8 @@
     var flyScroll = prevFlyList ? (metricsHasThread ? ui.renderMetrics.flyScrollTop : (prevFlyList.scrollTop || 0)) : 0;
     ui.roomFlyListEl = null;
     ui.roomFlyScope = null;
-    var sheetScroll = currentThread ? (metricsHasThread ? ui.renderMetrics.sheetScrollTop : sheetBody.scrollTop) : 0;
+    var prevSheetScroll = ui.renderMetrics ? ui.renderMetrics.sheetScrollTop : (sheetBody.scrollTop || 0);
+    var sheetScroll = currentThread ? prevSheetScroll : 0;
     sheetEl.hidden = !room && !alias;
     sheetEl.classList.toggle("is-room-chat", Boolean(room));
     if (!room) sheetEl.classList.remove("is-same-keeper");
@@ -19723,7 +19722,11 @@
           sheetBody.appendChild(pickerFly);
         }
       }
-      if (currentThread && sheetScroll > 0) sheetBody.scrollTop = sheetScroll;
+      if (!currentThread) {
+        if (prevSheetScroll > 0 || !ui.renderMetrics) sheetBody.scrollTop = 0;
+      } else if (sheetScroll > 0) {
+        sheetBody.scrollTop = sheetScroll;
+      }
       return;
     }
     renderRoomBadges(null);
@@ -19827,9 +19830,9 @@
     if (planned && planned.kind === "action") clearPassingNote(planned.name, planned.args);
     else if (ui.roomId) clearPassingNote("room.message", roomMessageArgs(ui.roomId, "", null));
     else if (ui.keeperAlias) clearPassingNote("keeper.message", keeperMessageArgs(ui.keeperAlias, ""));
+    showComposeSend();
     autoGrowTextarea(composeBody);
     updateCompletions();
-    showComposeSend();
     renderComposeDeliveries(view);
   }
   composeBody.addEventListener("input", composeEdited);
