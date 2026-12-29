@@ -1179,7 +1179,11 @@ describe("G10 model-silence notices and opt-in bounded auto-interrupt", () => {
     expect(JSON.parse(takeStdout())).toMatchObject({ worker: "w-room", auto_interrupt_stalled: true });
 
     // Record a busy model-silent generation and verify status, turn, and /who visibility.
-    const silentAt = new Date(Date.now() - 6 * MINUTES).toISOString();
+    // Silent for 6 waking minutes, with a long sleep in between.
+    const asleepMs = 190 * MINUTES;
+    const wokeAt = Date.now() - 5 * MINUTES;
+    store.saveAsleepSpans([{ from: wokeAt - asleepMs, to: wokeAt }]);
+    const silentAt = new Date(wokeAt - asleepMs - MINUTES).toISOString();
     store.recordGeneration({
       worker_id: "w-room",
       generation: 1,
@@ -1203,19 +1207,23 @@ describe("G10 model-silence notices and opt-in bounded auto-interrupt", () => {
 
     await handleServerCommand(parseCommand(["server", "status"]), { liveness: alwaysAlive });
     const statusText = takeStdout();
-    expect(statusText).toContain("model silent");
+    expect(statusText).toContain("model silent 6m");
     expect(statusText).toContain("auto-interrupt");
 
     await handleServerCommand(parseCommand(["server", "turn", "w-room", "--json"]), { liveness: alwaysAlive });
     const turnJson = JSON.parse(takeStdout());
     expect(turnJson.auto_interrupt_stalled).toBe(true);
-    expect(turnJson.model_silence_at).toBe(silentAt);
+    expect(turnJson).toMatchObject({ model_silence_at: silentAt, model_silence_asleep_ms: asleepMs });
+    await handleServerCommand(parseCommand(["server", "turn", "w-room", "--text"]), { liveness: alwaysAlive });
+    expect(takeStdout()).toContain("model silent 6m");
 
     // When the daemon is stopped, neither status nor turn claims live model silence.
     const alwaysGone = () => "gone" as const;
     await handleServerCommand(parseCommand(["server", "status", "--json"]), { liveness: alwaysGone });
     const stoppedStatus = JSON.parse(takeStdout());
-    expect(stoppedStatus.workers.find((w: { worker_id: string }) => w.worker_id === "w-room").model_silence_at).toBeUndefined();
+    const stoppedWorker = stoppedStatus.workers.find((w: { worker_id: string }) => w.worker_id === "w-room");
+    expect(stoppedWorker.model_silence_at).toBeUndefined();
+    expect(stoppedWorker.model_silence_asleep_ms).toBeUndefined();
     await handleServerCommand(parseCommand(["server", "turn", "w-room", "--json"]), { liveness: alwaysGone });
     const stoppedTurn = JSON.parse(takeStdout());
     expect(stoppedTurn.model_silence_at).toBeNull();
@@ -1236,7 +1244,7 @@ describe("G10 model-silence notices and opt-in bounded auto-interrupt", () => {
       }
     );
     const who = headlessWhoLines(routed.workers.filter(w => !w.keeper), id => id, new Date());
-    expect(who[0]).toContain("model silent");
+    expect(who[0]).toContain("model silent 6m");
     expect(who[0]).toContain("auto-interrupt");
 
     // Toggle off via shared chat helper.
@@ -1344,6 +1352,7 @@ describe("computer sleep is not worker silence", () => {
     expect(f.wakes).toHaveLength(1);
     expect(f.wakes[0]).toContain("no model activity for 6m");
     expect(f.view().workers[0].model_silence_at).toBeTruthy();
+    expect(f.portal().needs.find(need => need.kind === "model_silence")?.summary).toContain("no model activity for 6m");
   });
 
   test("a tool and queued input need their full waking time", async () => {
@@ -1367,6 +1376,7 @@ describe("computer sleep is not worker silence", () => {
     f.run(2 * MINUTES + AWAKE_HEARTBEAT_MS);
     await f.server.noticeWorkerAttention();
     expect(f.view().workers[0].long_tool_at).toBeTruthy();
+    expect(f.portal().needs.find(need => need.kind === "long_tool")?.summary).toContain("has run a tool for 30m");
     const notices = f.room.db.prepare<[], { payload_json: string }>("SELECT payload_json FROM room_events ORDER BY event_seq").all();
     expect(notices.filter(row => row.payload_json?.includes("has been running a tool for 30m"))).toHaveLength(1);
   });
@@ -1420,6 +1430,23 @@ describe("computer sleep is not worker silence", () => {
       expect(f.wakes).toEqual([]);
       f.run(WAKE_SETTLE_MS);
     }
+  });
+
+  test("a message waiting since before sleep shows its waking age everywhere", async () => {
+    const f = createSetup({ sleepAware: true });
+    const live = await f.boot();
+    const h = f.getHandle();
+    h.emit({ type: "turn_started", native_turn_id: "t" });
+    h.emit({ type: "activity", native_turn_id: "t", kind: "tool_started", activity_id: "build", detail: { tool: "build" } });
+    queue(f, live.generation);
+    f.run(10 * MINUTES);
+    f.advance(SLEEP);
+    f.run(6 * MINUTES);
+    await f.server.noticeWorkerAttention();
+    expect(f.wakes).toHaveLength(1);
+    const [, age] = /1 waiting · oldest (\d+m)/.exec(f.wakes[0]!) ?? [];
+    expect(["15m", "16m"]).toContain(age);
+    expect(f.portal().needs.find(need => need.kind === "queued_input")?.summary).toContain(`1 waiting · oldest ${age}`);
   });
 
   test("sleep during a worker's probe reports nothing about its queue", async () => {
