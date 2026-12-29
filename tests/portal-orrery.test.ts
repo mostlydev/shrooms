@@ -16478,3 +16478,136 @@ test("G66 Orrery renders staggered recovery summary, queue position, rejoining, 
   expect(afterNodes.find(n => n.attributes.get("data-room-recovery-summary") === "true")).toBeUndefined();
   expect(t.byKey("row-model:worker:w-codex-rec")).toBeDefined();
 });
+
+test("Orrery room switching reuses per-render layout metrics, skips unchanged root var writes, and refreshes stage on returning to Map", async () => {
+  const base = fixtureSnapshot();
+  const snap = { ...base, needs: [] };
+  const t = await loadTheme({ snapshot: snap });
+
+  // Open room A first so both Focus and stage layout are initialized.
+  await t.click(t.byKey("room:room-a")!);
+
+  const dockEl = t.dom.byId.get("needs")! as unknown as { getBoundingClientRect?: () => { top: number; bottom: number; height: number } };
+  let dockReads = 0;
+  let dockHeight = 48;
+  dockEl.getBoundingClientRect = () => { dockReads++; return { top: 720, bottom: 720 + dockHeight, height: dockHeight }; };
+
+  const bodyStyle = t.dom.document.body.style as unknown as { setProperty: (k: string, v: string) => void };
+  const origSetProperty = bodyStyle.setProperty.bind(bodyStyle);
+  const rootVarWrites: string[] = [];
+  bodyStyle.setProperty = (k: string, v: string) => {
+    if (k === "--top-bar-h" || k === "--focus-band-h" || k === "--sheet-w" || k === "--traffic-top" || k === "--traffic-bottom") {
+      rootVarWrites.push(`${k}=${v}`);
+    }
+    origSetProperty(k, v);
+  };
+
+  // Prime one room switch to settle all initial root vars, then measure the next room switch.
+  const finder = t.byKey("room-find")!;
+  finder.value = "room-b";
+  for (const fn of finder.listeners.change ?? []) fn({});
+  dockReads = 0;
+  rootVarWrites.length = 0;
+
+  finder.value = "room-a";
+  for (const fn of finder.listeners.change ?? []) fn({});
+
+  // Single clean measurement pass per openRoom, zero redundant root CSS custom property writes.
+  expect(dockReads).toBeLessThanOrEqual(1);
+  expect(rootVarWrites).toEqual([]);
+
+  // While focused on room-a, a live update to room-b does not tear down the hidden stage,
+  // and returning to Map immediately reflects the updated room name on the stage.
+  const roomB = base.rooms.find(r => r.id === "room-b")!;
+  await t.pushFrame("room", { ...roomB, name: "Beta Renamed" });
+  await sleep(60);
+  await t.click(t.byKey("back")!);
+  expect(t.dom.byId.get("stage")!.textContent).toContain("Beta Renamed");
+
+  // A dock height change on a later render still updates --traffic-bottom.
+  dockHeight = 160;
+  dockEl.getBoundingClientRect = () => { dockReads++; return { top: 600, bottom: 760, height: dockHeight }; };
+  await t.resize();
+  expect(rootVarWrites.some(w => w.startsWith("--traffic-bottom="))).toBe(true);
+});
+
+test("Orrery compose auto-grow regrows on panel resize, preserves wrapping empty placeholder, skips hidden cache, and resets sheetBody.scrollTop on room switch", async () => {
+  const base = fixtureSnapshot();
+  const snap = { ...base, needs: [] };
+  const t = await loadTheme({ snapshot: snap });
+
+  const composeBody = t.dom.byId.get("compose-body")!;
+  const boxHeight = () => (composeBody.style as unknown as { height?: string }).height;
+  let hiddenZero = true;
+  let scrollHeightReads = 0;
+  Object.defineProperty(composeBody, "scrollHeight", {
+    configurable: true,
+    get() {
+      scrollHeightReads += 1;
+      if (hiddenZero) return 0;
+      const sheetW = Number.parseInt(t.dom.document.body.styles.get("--sheet-w") || "444", 10);
+      const val = String(composeBody.value || "");
+      const placeholder = String((composeBody as unknown as { placeholder?: string }).placeholder || "");
+      if (!val) {
+        // Narrow panel wraps the room placeholder onto 2 lines (54px -> 56px); wide panel fits 1 line (38px -> 40px).
+        return placeholder.length > 24 && sheetW <= 380 ? 54 : 38;
+      }
+      // Long draft wraps taller in a narrow panel (145px -> 147px) and shorter in a wide panel (54px -> 56px).
+      return sheetW <= 380 ? 145 : 54;
+    }
+  });
+
+  // 1. First measured while hidden (scrollHeight === 0): must NOT freeze cache key.
+  await t.click(t.byKey("room:room-a")!);
+  expect(boxHeight()).toBe("auto");
+
+  // Once laid out in a narrow panel, empty box with wrapping placeholder measures 56px (not hardcoded 40px).
+  hiddenZero = false;
+  const grip = findAll([t.dom.byId.get("sheet")!], hasClass("sheet-grip"))[0]!;
+  const pressGrip = (key: string) => {
+    for (const fn of grip.listeners.keydown ?? []) fn({ key, preventDefault() {} });
+  };
+  pressGrip("End");
+  await sleep(30);
+  expect(boxHeight()).toBe("56px");
+
+  // Switching to another room with the same empty placeholder and narrow sheet width reuses cache (0 extra reads).
+  scrollHeightReads = 0;
+  const finder = t.byKey("room-find")!;
+  finder.value = "room-b";
+  for (const fn of finder.listeners.change ?? []) fn({});
+  expect(scrollHeightReads).toBe(0);
+  expect(boxHeight()).toBe("56px");
+
+  // 2. Long draft: narrow -> Home (wide) shrinks 147px -> 56px; wide -> End (narrow) regrows 56px -> 147px.
+  const typeDraft = (text: string) => {
+    composeBody.value = text;
+    for (const fn of composeBody.listeners.input ?? []) fn({});
+  };
+  typeDraft("some words ".repeat(20));
+  expect(boxHeight()).toBe("147px");
+  pressGrip("Home");
+  await sleep(30);
+  expect(boxHeight()).toBe("56px");
+  pressGrip("End");
+  await sleep(30);
+  expect(boxHeight()).toBe("147px");
+
+  // 3. Clearing back to empty in narrow panel restores wrapped placeholder height (56px), and widening shrinks to 40px.
+  typeDraft("");
+  expect(boxHeight()).toBe("56px");
+  pressGrip("Home");
+  await sleep(30);
+  expect(boxHeight()).toBe("40px");
+
+  // 4. sheetBody.scrollTop stays on same-room re-render and resets to 0 when switching to another room.
+  const sheetBody = t.dom.byId.get("sheet-body")!;
+  sheetBody.scrollTop = 120;
+  await t.pushFrame("room", { ...base.rooms.find(r => r.id === "room-b")! });
+  await sleep(30);
+  expect(sheetBody.scrollTop).toBe(120);
+
+  finder.value = "room-a";
+  for (const fn of finder.listeners.change ?? []) fn({});
+  expect(sheetBody.scrollTop).toBe(0);
+});
