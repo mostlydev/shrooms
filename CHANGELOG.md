@@ -35,6 +35,7 @@ changes will be called out under **Breaking changes**.
 - Time the computer spent asleep no longer counts as worker silence. After waking, workers get two minutes to carry on before a stalled model, long tool, waiting message or idle room is reported, and a healthy turn is no longer interrupted by `auto_interrupt_stalled`.
 - The portal stops reporting a lost member once its worker's next session has joined the room, the same session is back under another name, or someone stopped or removed its worker. The member stays in the room, marked with what happened, and is not counted as lost. Every other loss is still reported.
 - Claude Code's interrupt hook loads only what it needs, so a pending interrupt or room message no longer adds a full `tt` start to each tool call.
+- In Orrery, the model picker now scrolls only the model list so effort controls stay visible without scrolling, shows full readable model labels and suffixes in choices, triggers, map pills, and Settings, distinguishes unknown from unsupported effort, disables effort while a model switch is pending, and flags incompatible staged effort in Settings without submitting invalid previews.
 
 ### Changed
 
