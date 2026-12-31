@@ -11,35 +11,43 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+## [0.53.0] — 2026-12-31
+
+Full notes: [`docs/releases/0.53.0.md`](docs/releases/0.53.0.md).
+
 ### Added
 
+- Keepers can coordinate typed cross-room dependencies across local rooms with `tt dep` (`request`, `list`, `show`, `note`, `accept`, `decline`, `verify`, `clear`, `cancel`) and chat `/dep`, `/goals`, and `/blockers` links without crossing room write boundaries.
+- Operators can connect a native Claude or Codex keeper to an external Canopy mailbox with `tt keeper canopy` (`binding`, `sync`, `rebind`, `inbox`, `artifact`, `reply`, `reply-file`) and `/keeper canopy` for native keeper mail and size-limited attachments, encrypted in the local cache only (exiting 78 on 401 for supervisors; private field test, no standalone Canopy service is published or bundled).
 - `tt room replies` shows how long an unanswered request has waited for a receipt from its current recipient.
-
 - `tt msg handoff <request-id> --to <agent>` moves a visitor's or keeper's request that is still waiting behind a busy member's turn. It keeps the request ID and refuses once the first member may have received it, so only one member gets the work.
-
 - `tt goal follow <G<N>> <request-id>` ties a room goal to the keeper request it came from. If that keeper hears nothing for 45 minutes, the next envelope its worker receives asks for a short report on anything that merged, missed its target or is blocked. It never wakes anyone by itself and forwards no transcripts.
-
-- Server status and the portal snapshot say where each returning worker is: waiting its turn and how many start before it, starting, trying again and why, or blocked with the fix, and whether it reopens the same conversation.
-
-### Fixed
-
-- Building a source checkout no longer takes `tt` away while it compiles, which broke commands and hooks for several seconds. Each build is made separately, with its themes, checked, and switched to in one step. Running processes keep the build they started with, and `npm run build -- --rollback` goes back to the previous one.
-- A slow worker start no longer leaves the next worker waiting for the regular server poll or lets two starts share one recovery slot.
-
-- The rooms server no longer runs `git` for every worker in every room when it checks for idle rooms. On a busy machine that kept senders waiting past their limit, so messages that had arrived were shown as uncertain.
-- A message whose sender stopped waiting is shown as queued once the server finds it in its own journal. It is never sent again, and stays uncertain when there is no such record.
-- After a host reboot or power loss on macOS or Linux, a worker whose start was interrupted resumes its saved conversation instead of staying held, and an emptied, half-replaced or unverifiable server lock from the earlier boot no longer stops the server from starting. Stopped and paused workers stay as they were.
-- After a restart, a message its worker had acknowledged shows as "received, turn cut short" instead of "uncertain". A Codex keeper's reply stops showing `codex_turn_start_unconfirmed` once the keeper acknowledges it.
-- A busy Antigravity worker sees waiting room messages between the steps of its current turn instead of only after the turn ends, so a liaison in a long turn no longer leaves requests unread for an hour. It works through the installed Antigravity hook. Each message keeps its original delivery token, and one the worker acknowledges is not sent again at the end of the turn.
-- A busy Claude worker sees waiting room messages after its next tool call instead of only after the turn ends. It uses the interrupt hook that is already installed, and follows the same token, repeat and acknowledgement rules.
-- Time the computer spent asleep no longer counts as worker silence. After waking, workers get two minutes to carry on before a stalled model, long tool, waiting message or idle room is reported, and a healthy turn is no longer interrupted by `auto_interrupt_stalled`.
-- The portal stops reporting a lost member once its worker's next session has joined the room, the same session is back under another name, or someone stopped or removed its worker. The member stays in the room, marked with what happened, and is not counted as lost. Every other loss is still reported.
-- Claude Code's interrupt hook loads only what it needs, so a pending interrupt or room message no longer adds a full `tt` start to each tool call.
-- In Orrery, the model picker now scrolls only the model list so effort controls stay visible without scrolling, shows full readable model labels and suffixes in choices, triggers, map pills, and Settings, distinguishes unknown from unsupported effort, disables effort while a model switch is pending, and flags incompatible staged effort in Settings without submitting invalid previews.
+- Server status and the portal snapshot say where each returning worker is (`worker.recovery`): waiting its turn and how many start before it, starting, trying again and why, or blocked with the fix, and whether it reopens the same conversation.
 
 ### Changed
 
 - After a restart the server brings back keepers first, then workers with unread room messages, then the rest. It still starts one at a time.
+- Working room and member rings animate in Orrery, and headless macOS keeper approvals route to visible Chrome matching Orrery.
+
+### Fixed
+
+- Building a source checkout no longer takes `tt` away while it compiles, which broke commands and hooks for several seconds. Each build is made separately, with its themes, checked, and switched to in one step. Running processes keep the build they started with, and `npm run build -- --rollback` goes back to the previous one.
+- Daemon process probes run asynchronously off the synchronous tick loop, and wedged worker probes and maintenance sweeps are bounded.
+- A slow worker start no longer leaves the next worker waiting for the regular server poll or lets two starts share one recovery slot.
+- The rooms server no longer runs `git` for every worker in every room when it checks for idle rooms. On a busy machine that kept senders waiting past their limit, so messages that had arrived were shown as uncertain.
+- A message whose sender stopped waiting is shown as queued once the server finds it in its own journal. It is never sent again, and stays uncertain when there is no such record.
+- After a host reboot or power loss on macOS or Linux, a worker whose start was interrupted resumes its saved conversation instead of staying held, and an emptied, half-replaced or unverifiable server lock from the earlier boot no longer stops the server from starting. Stopped and paused workers stay as they were.
+- Workers stuck in `starting` without a recorded PID recover cleanly (preserving original SQLite errors on rollback failure and allowing removal of stopped workers whose last start never saved a PID, while a surviving child whose PID write failed stays held until recorded or gone), and process identity checks stay consistent across caller timezones.
+- Keeper notices and replies stay pending and retry with bounded backoff when a sandboxed sender cannot verify the keeper process (reporting unverifiable vs mismatched keepers separately), rejected recovery dispatches log sanitized summaries without halting other deliveries, Claude keeper replies keep arriving after process restarts, and keeper messages deliver directly while clearing fully acknowledged Codex batches.
+- After a restart, a message its worker had acknowledged shows as "received, turn cut short" instead of "uncertain", manual acknowledgement reminders record as reminders rather than instructions so they no longer clear a cut-short turn notice, and a Codex keeper's reply stops showing `codex_turn_start_unconfirmed` once the keeper acknowledges it.
+- A busy Antigravity worker sees waiting room messages between the steps of its current turn instead of only after the turn ends, so a liaison in a long turn no longer leaves requests unread for an hour. It works through the installed Antigravity hook. Each message keeps its original delivery token, and one the worker acknowledges is not sent again at the end of the turn.
+- A busy Claude worker sees waiting room messages after its next tool call instead of only after the turn ends. It uses the interrupt hook that is already installed, and follows the same token, repeat and acknowledgement rules.
+- Claude Code's interrupt hook loads only what it needs, so a pending interrupt or room message no longer adds a full `tt` start to each tool call.
+- Time the computer spent asleep no longer counts as worker silence. After waking, workers get two minutes to carry on before a stalled model, long tool, waiting message or idle room is reported, and a healthy turn is no longer interrupted by `auto_interrupt_stalled`.
+- Portal actions stay non-blocking without subprocess fan-out in fleet snapshots, focused Settings controls stay connected during message bursts, drafts persist across reloads, mid-flight Settings batches reconcile safely without blind replay, and Orrery room switches reduce forced layouts while keeping compose auto-grow accurate across panel resizes.
+- Orrery shows recovering seats with queue position, rejoining status, and overdue attention instead of alarming `Unlinked` labels while keeping genuine orphans, stopped workers, and authorized controls distinct.
+- The portal stops reporting a lost member once its worker's next session has joined the room, the same session is back under another name, or someone stopped or removed its worker. The member stays in the room, marked with what happened, and is not counted as lost. Every other loss is still reported.
+- In Orrery, the model picker scrolls only the model list so effort controls stay visible without scrolling (with outer-popover fallback scrolling only if fixed controls exceed a short viewport), wraps readable model labels in choices, triggers, and Settings, keeps distinguishing suffixes on long map pills while shortening the prefix, distinguishes unknown from unsupported effort, disables effort while a model switch is pending, and flags incompatible staged effort in Settings without submitting invalid previews.
 
 ## [0.52.0] — 2026-12-15
 
@@ -1863,6 +1871,7 @@ Initial alpha. Core room protocol, SQLite-backed persistence, multi-process
 contention coverage, MCP smoke coverage, human guardian flow, harness
 installers, and the portable `talking-stick` skill.
 
+[0.53.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.53.0
 [0.52.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.52.0
 [0.51.7]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.7
 [0.51.6]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.6
