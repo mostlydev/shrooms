@@ -128,7 +128,7 @@ rooms portal
 - Edit room roles and model/effort choices inline or across harnesses from the top-gear **Settings** grid.
 - Message a room, one member, or its keeper privately.
 - Start a room from the dashed plus on a ring, or add a headless member to an existing room.
-- Start a keeper on the rooms server, place its map patch, or open one in Claude, Codex, or Antigravity Desktop.
+- Start a keeper on the rooms server, place its map patch, or open one in Claude or Codex desktop.
 - Close or delete a whole room in one step, restore it, detach foreign-hosted members, and stop or remove workers.
 
 Run it from your own terminal. Orrery is the active portal theme. Lens is shelved for now and remains available only with `--theme lens`.
@@ -156,12 +156,7 @@ registered keeper and flags unreachable ones. To designate a registered keeper f
 
 > Released `v0.53.0` predates Antigravity Desktop keeper support; install from `master` (or the next release) to use it.
 
-Antigravity Desktop keepers use an App-hosted sidecar (`antigravity_app`) that delivers fixed, content-free inbox hints to a dedicated Desktop chat (distinct from Antigravity IDE and `agy` CLI).
-
-1. Write the sidecar manifest once (never edits `~/.gemini/config/config.json`):
-   ```sh
-   rooms keeper setup-antigravity
-   ```
+1. Write the sidecar manifest once (never edits `~/.gemini/config/config.json`): `rooms keeper setup-antigravity`
 2. In **Antigravity Desktop**, open **Automations**, find **Shrooms Keeper** under **Paused**, switch it on, and verify it shows **Up** under **Always on**:
 
    <p>
@@ -170,20 +165,11 @@ Antigravity Desktop keepers use an App-hosted sidecar (`antigravity_app`) that d
    <p>
      <img src="docs/images/antigravity-automations-enabled.png" width="750" alt="Antigravity Desktop Automations showing Shrooms Keeper enabled under Always on with an Up timer and blue toggle" />
    </p>
-3. Open a dedicated Antigravity Desktop chat outside any room and register a new alias:
-   ```sh
-   rooms keeper register <alias>
-   ```
-4. Complete the one-time verification code delivered privately to that chat:
-   ```sh
-   rooms keeper register <alias> --verify <code>
-   ```
-5. From your operator shell (or portal), designate the registered keeper for a room:
-   ```sh
-   rooms keeper set <alias> --in <room>
-   ```
 
-See the [Antigravity Desktop keeper guide](docs/keeper-antigravity.md) for security boundaries, catch-up vs. reachable states, and sandbox notes.
+3. In a dedicated Antigravity Desktop chat outside any room, run `rooms keeper register <alias>`, then run `rooms keeper register <alias> --verify <code>` using the one-time code delivered privately to that same chat (no relay).
+4. Designate rooms separately from your operator shell (`rooms keeper set <alias> --in <room>`) or the portal.
+
+Full setup, security, and sandbox details: [Antigravity Desktop keeper guide](docs/keeper-antigravity.md).
 
 ## Turns and room roles
 
