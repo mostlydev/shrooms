@@ -687,5 +687,51 @@ describe("G74: keeper_superseded hold prevents stale keeper takeover on daemon r
     await until(() => store3.worker("keeper-busy")!.hold_reason === "keeper_superseded" && busyHandle.stopped);
     expect(busyHandle.stopped).toBe(true);
     expect(busyHandle.submitted).toEqual([]);
+
+    // Case 4: alias transferred during an active bootstrap turn (with input_id) -> ends as keeper_superseded, NOT bootstrap_failed
+    const stateDir4 = makeTempDir("shrooms-g74-bootturn-state-");
+    const store4 = new ServerStore(path.join(stateDir4, "server.sqlite"));
+    cleanups.push(() => store4.close());
+    addClaudeKeeperWorker(store4, "keeper-boot-turn", workerCwd, "boot-turn-alias", false);
+    const adapter4 = new FakeAdapter("claude");
+    const server4 = new Server({
+      store: store4,
+      adapters: { claude: adapter4 },
+      bridge: baseBridge,
+      bootstrap: true,
+      processLiveness: () => "alive",
+      socketPath: path.join(stateDir4, "server4.sock"),
+      stateDir: stateDir4
+    });
+    cleanups.push(() => server4.shutdown());
+    server4.reconcileStartup();
+    await server4.tick();
+    const bootHandle = adapter4.handles[0];
+    bootHandle.emit({ type: "session", session_id: "boot-turn-sess" });
+    await server4.tick();
+    await until(() => bootHandle.submitted.length === 1);
+    const bootInputId = bootHandle.submitted[0].input_id;
+    bootHandle.emit({ type: "turn_started", native_turn_id: "work-boot", input_id: bootInputId });
+    // Foreign Desktop inbox acquires the alias while the bootstrap turn is running
+    insertKeeperInbox(service, {
+      inbox_id: "inbox-boot-turn-foreign",
+      alias: "boot-turn-alias",
+      agent_id: "agy:boot-desktop",
+      harness_session_id: "harness:boot-desktop-conv",
+      host_id: HOST,
+      pid: 79199,
+      process_started_at: "Sat Jan  1 00:00:00 2027",
+      transport: "antigravity_app",
+      address: "boot-desktop-conv"
+    });
+    await server4.tick();
+    // Active bootstrap turn is NOT cut off mid-turn
+    expect(bootHandle.stopped).toBe(false);
+    // Bootstrap turn completes without enrolling; checkBootstrap holds keeper_superseded (not bootstrap_failed)
+    bootHandle.emit({ type: "turn_completed", native_turn_id: "work-boot", outcome: "success" });
+    await server4.tick();
+    await until(() => store4.worker("keeper-boot-turn")!.hold_reason === "keeper_superseded" && bootHandle.stopped);
+    expect(store4.worker("keeper-boot-turn")!.hold_reason).toBe("keeper_superseded");
+    expect(bootHandle.submitted).toHaveLength(1);
   });
 });

@@ -3484,6 +3484,11 @@ export class Server {
             (event.outcome !== "success" || !this.completeEnrollment(workerId, handle))) {
             const live = this.store.worker(workerId);
             if (live) {
+              const liveSpec = JSON.parse(live.spec_json) as WorkerSpec;
+              if (liveSpec.keeper && this.checkKeeperAliasOwnership(workerId, liveSpec, handle).status === "superseded") {
+                void this.stopHandle(workerId, handle);
+                return;
+              }
               this.holdFailedBootstrap(
                 workerId,
                 handle,
