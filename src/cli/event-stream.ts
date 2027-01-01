@@ -70,7 +70,11 @@ export async function runEventStream(
 
   if (!follow) {
     const result = await runtime.commands.waitForEvents(waitInput);
-    writeEventLines(parsed, result.events, waitInput.target_agent_id === waitInput.agent_id ? waitInput.room_id : undefined);
+    const boundRoom =
+      waitInput.target_agent_id === "self" || waitInput.target_agent_id === waitInput.agent_id
+        ? waitInput.room_id
+        : undefined;
+    writeEventLines(parsed, result.events, boundRoom);
     return;
   }
 
@@ -220,7 +224,11 @@ async function followEvents(
         signal: stop.signal
       });
       if (result.events.length > 0) {
-        writeEventLines(parsed, result.events, input.target_agent_id === input.agent_id ? input.room_id : undefined);
+        const boundRoom =
+          input.target_agent_id === "self" || input.target_agent_id === input.agent_id
+            ? input.room_id
+            : undefined;
+        writeEventLines(parsed, result.events, boundRoom);
         cursor = result.cursor_event_seq;
       }
     }

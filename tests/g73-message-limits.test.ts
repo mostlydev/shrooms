@@ -385,6 +385,24 @@ describe("G73: storage, NUL preservation, bounded envelopes, and worker views", 
     expect(verifiedCtrl!.events[0].payload?.body_bytes).toBe(1500);
     expect(verifiedCtrl!.events[1].payload?.body).toBe("after control burst");
 
+    // Exact worker-view boundary sweep: every encoded row size from 7160..7175
+    // with a following small message must return >= 1 verified event and never stall.
+    const emptyEncodedBytes = Buffer.byteLength(JSON.stringify(baseEvent(26, "")), "utf8");
+    for (let targetBytes = 7160; targetBytes <= 7175; targetBytes += 1) {
+      const bodyLen = targetBytes - emptyEncodedBytes;
+      const ev = baseEvent(26, "x".repeat(bodyLen));
+      expect(Buffer.byteLength(JSON.stringify(ev), "utf8")).toBe(targetBytes);
+      const boundaryFrame = renderWorkerView("room-1", "codex:b", 0, [ev, baseEvent(27, "after")], ctx);
+      const verifiedBoundary = verifyWorkerView({ after: 0, frame: boundaryFrame }, ctx);
+      expect(verifiedBoundary, `encoded size ${targetBytes} must not stall`).toBeDefined();
+      expect(verifiedBoundary!.events.length).toBeGreaterThanOrEqual(1);
+      if (targetBytes <= 7166) {
+        expect(verifiedBoundary!.events[0].payload?.body_truncated).toBeUndefined();
+      } else {
+        expect(verifiedBoundary!.events[0].payload?.body_truncated).toBe(true);
+      }
+    }
+
     // Ordinary 3 KiB message must stay whole in renderWorkerView (not downgraded to preview)
     const normal3k = "N".repeat(3000);
     const normalFrame = renderWorkerView("room-1", "codex:b", 0, [baseEvent(25, normal3k)], ctx);
@@ -498,6 +516,24 @@ describe("G73: compiled CLI --stdin send and tt msg read (--raw, --output, --off
         { cwd: roomDir, env: { ...env, CLAUDECODE: "1" } }
       )
     ).toThrow();
+
+    // Compiled `tt msg recv --json` consumes receipts and must bound oversized bodies
+    const recvLines = runCli(
+      ["msg", "recv", "--after", String(sent.event_seq - 1), "--json"],
+      undefined,
+      "codex:cli-b"
+    )
+      .toString("utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    const recvBig = recvLines.find((ev) => ev.event_seq === sent.event_seq);
+    expect(recvBig).toBeDefined();
+    expect(recvBig.payload.body_truncated).toBe(true);
+    expect(recvBig.payload.body_bytes).toBe(bodyBuf.length);
+    expect(recvBig.payload.read_command).toContain(`tt msg read ${sent.event_seq} --in ${joinA.room_id}`);
+    expect(Buffer.byteLength(recvBig.payload.body, "utf8")).toBeLessThan(1024);
 
     // Paging with --offset / --limit reconstructs exact bytes
     let offset: number | null = 0;

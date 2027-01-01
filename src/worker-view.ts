@@ -31,7 +31,7 @@ export function readContext(env: NodeJS.ProcessEnv, session?: string | null): Vi
   } catch { /* Without managed evidence the view remains read-only. */ }
 }
 
-export const WORKER_VIEW_MAX_EVENT_BYTES = MAX_FRAME - 1024;
+export const WORKER_VIEW_MAX_EVENT_BYTES = MAX_FRAME - 1024 - 2;
 
 /**
  * Replaces an oversized or NUL-containing message body with a bounded preview
@@ -48,9 +48,11 @@ export function boundEventForCompactView(
   if (!payload || typeof payload.body !== "string" || payload.body.length === 0) return event;
   const rawBytes = Buffer.byteLength(payload.body, "utf8");
   const hasNul = hasEmbeddedNul(payload.body);
-  const encodedOverflow = maxEncodedEventBytes !== undefined &&
-    Buffer.byteLength(JSON.stringify(event), "utf8") > maxEncodedEventBytes;
-  if (!hasNul && rawBytes <= maxBodyBytes && !encodedOverflow) return event;
+  if (!hasNul && rawBytes <= maxBodyBytes) {
+    if (maxEncodedEventBytes === undefined || Buffer.byteLength(JSON.stringify(event), "utf8") <= maxEncodedEventBytes) {
+      return event;
+    }
+  }
   return {
     ...event,
     payload: {
