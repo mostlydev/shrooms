@@ -2443,6 +2443,9 @@
       if (detail && detail !== who) meta.title = detail;
       row.appendChild(meta);
       row.appendChild(text("div", "", item.body || ""));
+      const keeper = target && target.startsWith("keeper:") ? target.slice("keeper:".length) : null;
+      const full = globalThis.RoomsPortal.fullMessageButton(connection, keeper ? "keepers" : "rooms", keeper || room.id, item);
+      if (full) row.appendChild(full);
       list.appendChild(row);
     }
     section.appendChild(list);

@@ -9,8 +9,10 @@ import {
 import { projectWorkerViewEvent, verifyWorkerView, type ObservedRead, type ViewContext } from "./worker-view.js";
 import { managedEvents } from "./managed-work.js";
 import {
+  decodePreview,
   decodeSqliteTextColumn,
   isStorageSizeError,
+  previewSql,
   sliceUtf8Bytes
 } from "./message-limits.js";
 import { RoomMoveStore, type RoomMove, type RoomMovePlan } from "./room-move.js";
@@ -349,6 +351,19 @@ interface RoomEventRow {
   reason: string | null;
   created_at: string;
   payload_json: string | null;
+  /** The start of a long message body, when the read asked for previews. */
+  body_start?: Uint8Array | null;
+  body_size?: number | null;
+}
+
+/** The columns of a room event, with a long message body cut to `bytes` inside SQLite. */
+function eventColumns(bytes: number | undefined): string {
+  if (bytes === undefined) return "*";
+  const long = `event_type = 'message_sent' AND length(CAST(payload_json AS BLOB)) > ${Math.trunc(bytes)}`;
+  const body = previewSql("json_extract(payload_json, '$.body')", bytes);
+  return `event_seq, event_id, room_id, turn_id, event_type, from_agent_id, to_agent_id, handoff_json, reason, created_at,
+    CASE WHEN ${long} THEN json_remove(payload_json, '$.body') ELSE payload_json END AS payload_json,
+    CASE WHEN ${long} THEN ${body.start} END AS body_start, CASE WHEN ${long} THEN ${body.size} END AS body_size`;
 }
 
 interface VisitorRequestRow {
@@ -3622,14 +3637,14 @@ export class TalkingStickService {
   }
 
   /** Read one global page without refreshing a member or registering a receiver. */
-  getHostEvents(input: { after_event_seq: number; limit?: number }): RoomEvent[] {
+  getHostEvents(input: { after_event_seq: number; limit?: number; preview_bytes?: number }): RoomEvent[] {
     assertEventCursor(input.after_event_seq);
     const limit = input.limit ?? 100;
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) {
       throw new ProtocolError("invalid_input", "The event batch limit must be between 1 and 500.");
     }
     return this.db.prepare<[number, number], RoomEventRow>(
-      "SELECT * FROM room_events WHERE event_seq > ? ORDER BY event_seq LIMIT ?"
+      `SELECT ${eventColumns(input.preview_bytes)} FROM room_events WHERE event_seq > ? ORDER BY event_seq LIMIT ?`
     ).all(input.after_event_seq, limit).map(row => this.mapEvent(row));
   }
 
@@ -3641,6 +3656,8 @@ export class TalkingStickService {
     event_types?: EventType[];
     before_event_seq?: number;
     after_event_seq?: number;
+    /** Cuts longer message bodies to this many bytes and marks them. */
+    preview_bytes?: number;
   }): RoomEvent[] {
     assertNonEmpty(input.room_id, "room_id");
     this.requireRoom(input.room_id);
@@ -3657,7 +3674,7 @@ export class TalkingStickService {
     return this.db
       .prepare<unknown[], RoomEventRow>(
         `
-        SELECT *
+        SELECT ${eventColumns(input.preview_bytes)}
         FROM room_events
         WHERE room_id = ?${typeClause}${input.before_event_seq === undefined ? "" : " AND event_seq < ?"}${input.after_event_seq === undefined ? "" : " AND event_seq > ?"}
         ORDER BY event_seq DESC
@@ -7110,22 +7127,24 @@ export class TalkingStickService {
     ])).digest("hex");
   }
 
-  readKeeperConversation(alias: string, limit: number, before?: number): { inbox: string | null; messages: KeeperConversationMessage[] } {
+  readKeeperConversation(alias: string, limit: number, before?: number, previewBytes?: number): { inbox: string | null; messages: KeeperConversationMessage[] } {
     const keeper = this.keeperInbox(alias);
     if (!keeper) return { inbox: null, messages: [] };
     // Fence the page to the same keeper identity as its header even if a
     // different CLI process changes the registration between these reads.
-    const messages = this.listKeeperConversation({ keeper, limit, before }).reverse();
+    const messages = this.listKeeperConversation({ keeper, limit, before, preview_bytes: previewBytes }).reverse();
     return { inbox: this.keeperConversationInbox(keeper), messages };
   }
 
-  listKeeperConversation(input: { keeper?: Pick<KeeperInboxRow, "inbox_id" | "agent_id" | "harness_session_id" | "host_id">; after?: number; before?: number; limit: number }): KeeperConversationMessage[] {
+  listKeeperConversation(input: { keeper?: Pick<KeeperInboxRow, "inbox_id" | "agent_id" | "harness_session_id" | "host_id">; after?: number; before?: number; limit: number; preview_bytes?: number }): KeeperConversationMessage[] {
     if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'keeper_conversation_messages'").get()) return [];
     const byKeeper = input.keeper;
-    type MessageRow = Omit<KeeperConversationMessage, "inbox" | "body"> & { body_blob: Uint8Array | string } &
+    const body = input.preview_bytes === undefined ? null : previewSql("m.body", input.preview_bytes);
+    type MessageRow = Omit<KeeperConversationMessage, "inbox" | "body"> & { body: Uint8Array; body_size: number } &
       Pick<KeeperInboxRow, "inbox_id" | "agent_id" | "harness_session_id" | "host_id">;
     const rows = this.db.prepare<Array<string | number>, MessageRow>(`SELECT m.seq, i.alias, m.request_id,
-        m.direction, m.from_agent_id AS "from", CAST(m.body AS BLOB) AS body_blob, m.created_at AS at, m.delivery,
+        m.direction, m.from_agent_id AS "from", ${body?.start ?? "CAST(m.body AS BLOB)"} AS body,
+        length(CAST(m.body AS BLOB)) AS body_size, m.created_at AS at, m.delivery,
         i.inbox_id, i.agent_id, i.harness_session_id, i.host_id
       FROM keeper_conversation_messages m JOIN keeper_inboxes i ON i.inbox_id = m.inbox_id
         AND i.agent_id = m.keeper_agent_id AND i.harness_session_id = m.keeper_session_id AND i.host_id = m.keeper_host_id
@@ -7135,10 +7154,8 @@ export class TalkingStickService {
         ...(byKeeper ? [byKeeper.inbox_id, byKeeper.agent_id, byKeeper.harness_session_id, byKeeper.host_id] : [input.after ?? 0]),
         ...(byKeeper && input.before !== undefined ? [input.before] : []), input.limit
       );
-    return rows.map(({ inbox_id, agent_id, harness_session_id, host_id, body_blob, ...message }) => ({
-      ...message,
-      body: decodeSqliteTextColumn(body_blob),
-      inbox: this.keeperConversationInbox({ inbox_id, agent_id, harness_session_id, host_id })
+    return rows.map(({ inbox_id, agent_id, harness_session_id, host_id, body_size, ...message }) => ({
+      ...message, ...decodePreview(message.body, body_size), inbox: this.keeperConversationInbox({ inbox_id, agent_id, harness_session_id, host_id })
     }));
   }
 
@@ -18101,6 +18118,7 @@ export class TalkingStickService {
 
   private mapEvent(row: RoomEventRow): RoomEvent {
     const stored = row.payload_json ? JSON.parse(row.payload_json) as MessagePayload : null;
+    if (stored && row.body_start) Object.assign(stored, decodePreview(row.body_start, row.body_size!));
     const payload = row.event_type === "message_sent" || row.event_type === "down_requested" ||
       row.event_type.startsWith("room_") || row.event_type === "keeper_changed" ||
       row.event_type === "worker_held" || row.event_type === "worker_attention" ||

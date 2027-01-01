@@ -389,7 +389,6 @@ function fixtureSnapshot() {
     rev: 1,
     generated_at: minutesAgo(0),
     operator: { id: "human:operator" },
-    message_body_limit: { max_bytes: 4096, warn_bytes: 256 },
     keepers: [
       { alias: "keeper-one", inbox: "inbox-one", harness: "claude", reachable: true, rooms: ["room-a"], sets: [] },
       { alias: "keeper-two", inbox: "inbox-two", harness: "codex", reachable: false, rooms: [], sets: [] }
@@ -471,6 +470,7 @@ async function loadTheme(options: {
   keeperHistory?: KeeperHistory;
   olderKeeperHistory?: () => Promise<unknown>;
   roomHistory?: (query: URLSearchParams) => unknown;
+  roomMessage?: (url: string) => unknown;
   // Answers GET /api/v1/folders?q=...
   folders?: (query: string) => unknown;
   // An older shared client: connect() returns no keeper-thread functions.
@@ -511,6 +511,10 @@ async function loadTheme(options: {
           if (queued) deliver(queued); else readers.push(deliver);
         })
       }) } });
+    }
+    if (options.roomMessage && /^\/api\/v1\/rooms\/room-a\/messages\/\d+$/.test(url)) {
+      const answer = options.roomMessage(url);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(answer) });
     }
     if (url.startsWith("/api/v1/rooms/room-a/messages")) {
       const history = options.roomHistory?.(new URL(url, "http://localhost").searchParams);
@@ -3598,49 +3602,43 @@ test("Remove keeper asks once in plain words, and the keeper's sheet closes when
   expect(findAll([view.dom.byId.get("sheet-sub")!], hasClass("dot"))[0]!.className).toBe("dot dot-held");
 });
 
-test("Orrery shows the exact UTF-8 body limit and keeps oversized directed drafts", async () => {
+test("Orrery sends a long directed draft whole and shows only its start while it is on its way", async () => {
   const t = await themeWithActions();
   await t.click(t.byKey("room:room-a")!);
-  const limit = t.dom.byId.get("compose-limit")!;
-  const send = t.dom.byId.get("compose-send")!;
-  t.type("short note");
-  expect(limit.hidden).toBe(true);
-  const prefix = "é".repeat(2047) + "a";
-  t.type("@codex " + prefix);
-  expect(limit._text).toBe("4095/4096 bytes");
-  expect(send.disabled).toBe(false);
-  t.type("@codex " + prefix + "b");
-  expect(limit._text).toBe("4096/4096 bytes");
-  expect(send.disabled).toBe(false);
-  const over = "@codex " + prefix + "bc";
-  t.type(over);
-  expect(limit._text).toBe("1 byte over the 4096-byte limit");
-  expect(send.disabled).toBe(true);
-  expect(t.body.attributes.get("aria-invalid")).toBe("true");
+  const long = "é".repeat(40_000) + "end";
+  t.type("@codex " + long);
+  expect(t.dom.byId.get("compose-send")!.disabled).toBe(false);
   await t.submit();
-  expect(t.calls).toHaveLength(0);
-  expect(t.body.value).toBe(over);
-  t.type("@codex " + prefix + "b");
-  expect(t.body.attributes.get("aria-invalid")).toBe("false");
-  await t.submit();
-  expect(t.calls.at(-1)).toMatchObject({ name: "room.message", args: { to_agent_id: "codex:5e6f7a8b", body: prefix + "b" } });
+  expect(t.calls.at(-1)).toMatchObject({ name: "room.message", args: { to_agent_id: "codex:5e6f7a8b", body: long } });
+  const thread = t.byKey("room-messages")!.textContent;
+  expect(thread).toContain("Sending…");
+  expect(thread.length).toBeLessThan(10_000);
+  expect(t.body.value).toBe("");
+});
 
-  // Switching segmented destination preserves an over-limit draft and counts body bytes only.
-  const roomBtn = t.dom.byId.get("compose-room")!;
-  const keeperBtn = t.dom.byId.get("compose-private")!;
-  t.type(prefix + "bc");
-  expect(limit._text).toBe("1 byte over the 4096-byte limit");
-  expect(send.disabled).toBe(true);
-  await t.click(keeperBtn);
-  expect(t.body.value).toBe("/keeper message keeper-one " + prefix + "bc");
-  expect(limit._text).toBe("1 byte over the 4096-byte limit");
-  expect(send.disabled).toBe(true);
-  await t.click(keeperBtn);
-  expect(t.body.value).toBe("/keeper message keeper-one " + prefix + "bc");
-  await t.click(roomBtn);
-  expect(t.body.value).toBe(prefix + "bc");
-  expect(limit._text).toBe("1 byte over the 4096-byte limit");
-  expect(send.disabled).toBe(true);
+test("Orrery reads and copies the full text of a message the portal cut short", async () => {
+  const copied: string[] = [];
+  const full = Array.from({ length: 3000 }, (_, i) => "line " + i).join("\n") + "\n\n";
+  const asked: string[] = [];
+  const t = await loadTheme({
+    roomMessage: url => { asked.push(url); return { api: 1, message: { ...fixtureMessages()[0], seq: 3, body: full } }; }
+  });
+  (t.context as Record<string, unknown>).navigator = {
+    clipboard: { writeText: (text: string) => { copied.push(text); return Promise.resolve(); } }
+  };
+  await t.click(t.byKey("room:room-a")!);
+  await t.pushFrame("message", { room_id: "room-a",
+    message: { ...fixtureMessages()[0], seq: 3, body: full.slice(0, 200), body_bytes: 1_258_291, body_truncated: true } });
+  const open = t.byKey("full:rooms:room-a:3")!;
+  expect(open._text).toBe("Show all 1.2 MB");
+  await t.click(open);
+  const dialog = findAll([t.dom.document.body], n => n.tag === "dialog" && hasClass("snippet")(n))[0]!;
+  expect(dialog.textContent).toContain("1–200 of 3002");
+  await t.click(t.byKey("copy:room-a:3")!);
+  expect(copied).toEqual([full]);
+  expect(asked).toEqual(["/api/v1/rooms/room-a/messages/3", "/api/v1/rooms/room-a/messages/3"]);
+  // A whole message needs no reader.
+  expect(t.byKey("full:rooms:room-a:1")).toBeUndefined();
 });
 
 test("Orrery composer mirrors tt chat: @mention completion, multi-mentions, slash commands, orb clicks, and Escape seam", async () => {

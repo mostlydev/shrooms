@@ -1595,7 +1595,6 @@
   var composeBody = byId("compose-body");
   var composeSend = byId("compose-send");
   var composeReason = byId("compose-reason");
-  var composeLimit = byId("compose-limit");
   var composeScope = byId("compose-scope");
   var composeRoom = byId("compose-room");
   var composePrivate = byId("compose-private");
@@ -6440,6 +6439,12 @@
   function autoGrowTextarea(textarea) {
     if (!textarea || !textarea.style) return;
     var val = typeof textarea.value === "string" ? textarea.value : "";
+    // Far past full height already; measuring would lay all of it out again on every key.
+    if (val.length > 10000) {
+      textarea.style.height = "160px";
+      textarea._orreryAutoGrowKey = null;
+      return;
+    }
     var placeholder = !val && typeof textarea.placeholder === "string" ? textarea.placeholder : "";
     var sendLabel = textarea === composeBody && composeSend ? str(composeSend.textContent) : "";
     var hasSheet = body && body.classList && body.classList.contains("has-sheet") ? "1" : "0";
@@ -17793,10 +17798,11 @@
     return button;
   }
 
+  /** `value` is the text, or a function that fetches it. */
   function copyButton(value, key, label) {
     var button = readerButton("Copy", key, async function () {
       try {
-        await navigator.clipboard.writeText(value);
+        await navigator.clipboard.writeText(typeof value === "function" ? await value() : value);
         button.textContent = "Copied";
       } catch (error) {
         button.textContent = "Copy failed";
@@ -17873,7 +17879,8 @@
     var wrap = readerButton("Wrap", null, function () {
       wrap.setAttribute("aria-pressed", String(pre.classList.toggle("wrap")));
     });
-    wrap.setAttribute("aria-pressed", "false");
+    // Prose often comes as one long line per paragraph.
+    wrap.setAttribute("aria-pressed", String(pre.classList.toggle("wrap", language === "Message")));
     var close = readerButton("Close", null, function () { dialog.close(); });
     bar.append(el("strong", null, language), wrap, copyButton(lines.join("\n"), null, "Copy block"), close);
     var search = el("div", "reader-bar");
@@ -17968,6 +17975,32 @@
     return body;
   }
 
+  /** A message and its Copy button. A long one arrives cut; its full text opens in the reader. */
+  function messageParts(kind, id, message, room, linkKey) {
+    var text = str(message.body);
+    var full = message.body_truncated ? function () { return portal.fullMessage(kind, id, message.seq); } : null;
+    var copy = copyButton(full || text, "copy:" + (kind === "keepers" ? "keeper:" : "") + id + ":" + message.seq, "Copy message");
+    var body = messageBody(text, room, linkKey);
+    if (full) {
+      var key = "full:" + kind + ":" + id + ":" + message.seq;
+      var label = "Show all " + Portal.sizeLabel(message.body_bytes);
+      var open = readerButton(label, key, async function () {
+        open.disabled = true;
+        open.textContent = "Loading…";
+        try {
+          var lines = (await full()).split("\n");
+          open.textContent = label;
+          inspectCode(lines, "Message", false, key);
+        } catch (error) {
+          open.textContent = "Could not load it. Try again";
+        }
+        open.disabled = false;
+      });
+      body.appendChild(open);
+    }
+    return { copy: copy, body: body };
+  }
+
   /** A message row tinted for its sender. The operator's own keeps its filled look instead of a colour bar. */
   function messageRow(from, extra) {
     var mine = from.indexOf("human:") === 0;
@@ -18057,6 +18090,9 @@
     return actions;
   }
 
+  // A message on its way shows no more than the portal will show once it is stored.
+  var PENDING_PREVIEW = 4096;
+
   function inlinePendingRoomMessageRow(room, entry) {
     var from = str(data.operator || "human:operator");
     var bubble = messageRow(from);
@@ -18082,7 +18118,8 @@
       meta.appendChild(el("span", "compose-delivery-badge is-" + entry.status, badgeText));
     }
     bubble.appendChild(meta);
-    bubble.appendChild(messageBody(str((entry.args && entry.args.body) || entry.rawText), room, ""));
+    var sending = str((entry.args && entry.args.body) || entry.rawText);
+    bubble.appendChild(messageBody(sending.length > PENDING_PREVIEW ? sending.slice(0, PENDING_PREVIEW) + "…" : sending, room, ""));
     if (entry.reason && entry.status !== "sent") {
       bubble.appendChild(el("div", "compose-delivery-reason", entry.reason));
     }
@@ -18119,10 +18156,11 @@
         [from, to].filter(Boolean).join(" → "));
       meta.appendChild(who);
       meta.appendChild(el("span", "msg-time", clock(message.at)));
-      meta.appendChild(copyButton(str(message.body), "copy:" + room.id + ":" + message.seq, "Copy message"));
+      var parts = messageParts("rooms", room.id, message, room,
+        typeof message.seq === "number" ? "msg-link:room:" + room.id + ":" + message.seq : "");
+      meta.appendChild(parts.copy);
       bubble.appendChild(meta);
-      bubble.appendChild(messageBody(str(message.body), room,
-        typeof message.seq === "number" ? "msg-link:room:" + room.id + ":" + message.seq : ""));
+      bubble.appendChild(parts.body);
       section.appendChild(bubble);
     });
     pendingForRoom.forEach(function (entry) {
@@ -18508,11 +18546,12 @@
       var delivery = mine ? str(message.delivery) : "";
       if (delivery) when.appendChild(el("span", "msg-delivery" + (DELIVERY_WORDS[delivery] ? " is-" + delivery : ""), delivery));
       meta.appendChild(when);
-      meta.appendChild(copyButton(str(message.body), "copy:keeper:" + alias + ":" + message.seq, "Copy message"));
+      var parts = messageParts("keepers", alias, message, null,
+        typeof message.seq === "number" ? "msg-link:keeper:" + alias + ":" + message.seq : "");
+      meta.appendChild(parts.copy);
       bubble.setAttribute("data-message-seq", String(message.seq));
       bubble.appendChild(meta);
-      bubble.appendChild(messageBody(str(message.body), null,
-        typeof message.seq === "number" ? "msg-link:keeper:" + alias + ":" + message.seq : ""));
+      bubble.appendChild(parts.body);
       section.appendChild(bubble);
     });
     return section;
@@ -19140,20 +19179,6 @@
     if (typeof composeBody.focus === "function") composeBody.focus();
   }
 
-  function composeByteUsage(planned) {
-    var limit = data.message_body_limit;
-    if (!limit || !Number.isSafeInteger(limit.max_bytes) || limit.max_bytes <= 0 ||
-        !Number.isSafeInteger(limit.warn_bytes) || !planned || planned.kind !== "action" ||
-        (planned.name !== "room.message" && planned.name !== "keeper.message")) return null;
-    // Count the planned action body, not routing mentions or draft whitespace.
-    var bytes = new TextEncoder().encode(planned.args.body).length;
-    if (bytes < limit.max_bytes - limit.warn_bytes) return null;
-    var excess = bytes - limit.max_bytes;
-    return { over: excess > 0, label: excess > 0
-      ? excess + (excess === 1 ? " byte" : " bytes") + " over the " + limit.max_bytes + "-byte limit"
-      : bytes + "/" + limit.max_bytes + " bytes" };
-  }
-
   /** Shows on Send what a click would do with the words now in the box. */
   function showComposeSend() {
     var view = composeView();
@@ -19164,11 +19189,6 @@
       : Boolean(alias && actionAvailable("keeper.message") && keeperInbox(alias) !== "");
     var raw = str(composeBody.value);
     var planned = view ? planCompose(raw) : { kind: "empty" };
-    var usage = composeByteUsage(planned);
-    composeLimit.textContent = usage ? usage.label : "";
-    composeLimit.hidden = !usage;
-    composeLimit.classList.toggle("is-over-limit", Boolean(usage && usage.over));
-    composeBody.setAttribute("aria-invalid", usage && usage.over ? "true" : "false");
     showComposePrivate(room);
     composeBody.setAttribute("aria-label", composeAccessibleLabel(room, alias, planned));
     composeBody.placeholder = alias
@@ -19201,13 +19221,6 @@
       ? planned
       : (room ? { name: "room.message", args: roomMessageArgs(room.id, "", null) }
         : alias ? { name: "keeper.message", args: keeperMessageArgs(alias, "") } : null);
-    if (usage && usage.over) {
-      composeSend.disabled = true;
-      composeSend.title = usage.label;
-      composeSend.textContent = "Send";
-      composeReason.textContent = ui.composeMoved ? COMPOSE_MOVED_TEXT : ui.composeNote || "";
-      return;
-    }
     var sendable = canSend(actionPlan);
     composeSend.disabled = !sendable;
     composeSend.title = sendable ? "" : SEND_LATER;
@@ -20332,11 +20345,6 @@
     if (planned.kind === "command") {
       ui.composeMoved = false;
       runSlashCommand(planned.name, planned.args, draftKey, rawText);
-      return;
-    }
-    var usage = composeByteUsage(planned);
-    if (usage && usage.over) {
-      showComposeSend();
       return;
     }
     if (!canSend(planned)) {

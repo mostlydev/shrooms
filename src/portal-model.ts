@@ -1,5 +1,5 @@
 import { shutdownStatus } from "./portal/room-shutdown.js";
-import { MAX_MESSAGE_BODY_BYTES, MESSAGE_BODY_BYTE_WARNING } from "./message-limits.js";
+import { MESSAGE_PREVIEW_BYTES } from "./message-limits.js";
 import { workerRemovalFingerprint, workerStartFingerprint } from "./portal/worker-removal.js";
 import { DOWN_ROOM_WORKER_REASON, downRoomRecoveryCommand } from "./server/down-room-recovery.js";
 import { heldDeliveryLabel, heldDeliveryRemedy } from "./held-delivery.js";
@@ -1037,8 +1037,9 @@ function buildRoomData(
       service.roomCloseRefusal(room.room_id, false) ?? cannotStopDelete, `Delete ${name} and its history`,
       `${leaving}${discarded ? `${discarded} ${openGoals + openBlockers === 1 ? "is" : "are"} discarded. ` : ""}` +
       "Messages, notes, goals and blockers are deleted for good. Folder files stay.");
-    const [message] = service.getRecentRoomEvents({ room_id: room.room_id, limit: 1, event_types: ["message_sent"] });
-    const [activity] = service.getRecentRoomEvents({ room_id: room.room_id, limit: 1 });
+    const [message] = service.getRecentRoomEvents({ room_id: room.room_id, limit: 1, event_types: ["message_sent"],
+      preview_bytes: MESSAGE_PREVIEW_BYTES });
+    const [activity] = service.getRecentRoomEvents({ room_id: room.room_id, limit: 1, preview_bytes: MESSAGE_PREVIEW_BYTES });
     // The confirmation is for this shutdown; another one after it is a different question.
     const progress = room.lifecycle ? service.getRoomDown(room.room_id) : null;
     const downAttempt = progress?.phase === "down" ? progress.attempt_id : null;
@@ -1439,7 +1440,6 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
     rev: service?.getHostEventCursor() ?? 0,
     generated_at: now.toISOString(),
     operator: { id: operatorId },
-    message_body_limit: { max_bytes: MAX_MESSAGE_BODY_BYTES, warn_bytes: MESSAGE_BODY_BYTE_WARNING },
     needs: buildNeeds(rooms, routed, now, archived, ackReminderSupported, workerId => {
       const record = server.kind === "ready" ? server.workers.find(entry => entry.worker_id === workerId) : undefined;
       return record && peekRoom ? peekRoom(record.cwd).room?.room_id ?? null : null;

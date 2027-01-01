@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { MESSAGE_PREVIEW_BYTES, type MessagePreviewMarks } from "../message-limits.js";
 import { PORTAL_API, readPortalProfile, readPortalSnapshot } from "../portal-model.js";
 import type { KeeperConversationMessage, PortalTrafficItem, RoomEvent } from "../types.js";
 import { hasPortalTrafficAccess, hasPortalWorldAccess, type PortalDataSection } from "./theme.js";
 
 export type PortalSnapshot = ReturnType<typeof readPortalSnapshot>;
 
-export interface PortalMessage {
+export interface PortalMessage extends MessagePreviewMarks {
   seq: number;
   room_id: string;
   from: string | null;
@@ -89,6 +90,7 @@ export function eventToPortalMessage(event: RoomEvent): PortalMessage {
     recipients: event.payload?.recipients ?? null,
     at: event.created_at,
     body: event.payload?.body ?? "",
+    ...(event.payload?.body_truncated ? { body_bytes: event.payload.body_bytes, body_truncated: true } : {}),
     keeper_alias: event.payload?.keeper_alias ?? null,
     resolves: event.payload?.resolves ?? null,
     ...(event.payload?.client_request_id ? { client_request_id: event.payload.client_request_id } : {})
@@ -107,9 +109,7 @@ export function filterPortalSnapshot(
     launch,
     rev,
     generated_at: snapshot.generated_at,
-    operator: snapshot.operator,
-    // Protocol metadata, not a theme-gated data section.
-    message_body_limit: snapshot.message_body_limit
+    operator: snapshot.operator
   };
   // About the portal itself, not a room or worker: every theme receives it.
   if (portal !== undefined) out.portal = portal;
@@ -203,7 +203,7 @@ export class PortalStream {
     this.maxBuffer = Math.max(1, options.maxBuffer ?? DEFAULT_MAX_BUFFER);
     this.readSnapshotFn = options.readSnapshot ?? (() => readPortalSnapshot(options.dataDir));
     this.readRoomEventsFn = options.readRoomEvents ?? ((afterEventSeq, limit) =>
-      readPortalProfile(options.dataDir, service => service?.getHostEvents({ after_event_seq: afterEventSeq, limit }) ?? []));
+      readPortalProfile(options.dataDir, service => service?.getHostEvents({ after_event_seq: afterEventSeq, limit, preview_bytes: MESSAGE_PREVIEW_BYTES }) ?? []));
     this.readEventCursorFn = options.readEventCursor ?? (() =>
       readPortalProfile(options.dataDir, service => service?.getHostEventCursor() ?? 0));
   }
@@ -415,7 +415,7 @@ export class PortalStream {
     if (this.keeperMessageCursor === null) return false;
     const cursor = this.keeperMessageCursor;
     const messages: KeeperConversationMessage[] = readPortalProfile(this.options.dataDir, service =>
-      service?.listKeeperConversation({ after: cursor, limit: this.maxBuffer + 1 }) ?? []);
+      service?.listKeeperConversation({ after: cursor, limit: this.maxBuffer + 1, preview_bytes: MESSAGE_PREVIEW_BYTES }) ?? []);
     if (messages.length > this.maxBuffer) return true;
     // Aliases can be reassigned between polls. Publish the keeper's new
     // identity first so the client can fence and reopen its conversation.

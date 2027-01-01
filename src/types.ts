@@ -1,6 +1,7 @@
 import type { RoomDownPhase } from "./room-down.js";
 import type { RoomHandoffPointer } from "./room-handoff.js";
 import type { MessageAttachment } from "./attachments.js";
+import type { MessagePreviewMarks } from "./message-limits.js";
 import type { NativeWakeState, NativeWakeTransportName } from "./native-wake.js";
 export type AgentId = string;
 
@@ -200,14 +201,10 @@ export type EventType =
 
 export type DeliveryHint = "normal" | "interrupt";
 
-export interface MessagePayload {
+export interface MessagePayload extends MessagePreviewMarks {
   dependency_actor?: string;
   dependency_id?: string;
   body: string;
-  /** Total UTF-8 byte length when returned in a bounded preview (e.g. tt wait, worker view, portal). */
-  body_bytes?: number;
-  /** True when `body` in this response is a bounded preview of a larger or NUL-containing stored body. */
-  body_truncated?: boolean;
   /** Exact read command for retrieving the full stored body without acknowledging receipt. */
   read_command?: string;
   /** Open blockers to review when this room resumes or reopens. */
@@ -1474,7 +1471,7 @@ export interface HiddenRowsSummary {
   horizon_start_at: string | null;
 }
 
-export interface KeeperConversationMessage {
+export interface KeeperConversationMessage extends MessagePreviewMarks {
   seq: number;
   alias: string;
   inbox: string;
