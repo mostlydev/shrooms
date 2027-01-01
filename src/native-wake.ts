@@ -343,19 +343,7 @@ export function formatNativeEventText(input: {
 
     const eventLines = [eventHeader, ...bodyLines, ...metaLines];
     const eventBytes = eventLines.reduce((sum, line) => sum + Buffer.byteLength(line, "utf8") + 1, 0);
-    if (usedBytes + eventBytes > maxBytes) {
-      if (scopedEvents.length > 1) return null;
-      // Single event fallback: strip preview if needed so a single event never returns null.
-      if (typeof payload.body === "string" && payload.body.length > 0) {
-        const rawBytes = Buffer.byteLength(payload.body, "utf8");
-        const hasNul = hasEmbeddedNul(payload.body);
-        const readCmd = `tt msg read ${event.event_seq} --in ${input.room_id}`;
-        lines.push(eventHeader, ...formatMessageReferenceLines(readCmd, payload.body, rawBytes, hasNul, 0), ...metaLines);
-        lines.push(footerLine);
-        return lines.join("\n");
-      }
-      return null;
-    }
+    if (usedBytes + eventBytes > maxBytes) return null;
     lines.push(...eventLines);
     usedBytes += eventBytes;
   }

@@ -13653,7 +13653,7 @@ export class TalkingStickService {
       events: events.slice(0, count).sort((a, b) => a.event_seq - b.event_seq), maxBytes: envelopeBudget });
     let included = events.length;
     let text = format(included);
-    if (managed && !text && events.length > 1) {
+    if (managed && !text) {
       // Use the largest FIFO prefix that fits, rather than fencing unread
       // events under a body-free prompt with no ack token.
       included = 0;

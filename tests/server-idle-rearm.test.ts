@@ -1014,9 +1014,11 @@ test("busy ACP worker sees five journalled envelopes, two outstanding after audi
   const ctx = { endpoint: handle.spec.server_env!.TT_SERVER_ENDPOINT!, secret: handle.spec.server_env!.TT_SERVER_TOKEN!,
     session: "harness:native-1", turn: turnDigest("t1") };
   const large = { ...rows[0], payload: { ...rows[0].payload!, body: "x".repeat(8192) } };
-  expect(JSON.parse(renderWorkerView(roomId, agent, earlier, [large], ctx))).toEqual({
-    room_id: roomId, agent_id: agent, after: earlier, events: [], more: true, audit_only: true
-  });
+  const bounded = JSON.parse(renderWorkerView(roomId, agent, earlier, [large], ctx));
+  expect(bounded).toMatchObject({ after: earlier, more: false, events: [{ event_seq: urgent, payload: {
+    body_bytes: 8192, body_truncated: true, read_command: `tt msg read ${urgent} --in ${roomId} --output <file>`
+  } }] });
+  expect(large.payload.body.startsWith(bounded.events[0].payload.body.replace(/…$/, ""))).toBe(true);
   const frame = renderWorkerView(roomId, agent, earlier, rows, ctx);
   const command = "tt events --read --after " + earlier + " --json";
   const observe = (output: string, cmd = command, status = "completed") => {
