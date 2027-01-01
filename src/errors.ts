@@ -2,6 +2,7 @@ import type { RoomState, SetGoalChild } from "./types.js";
 
 export type ProtocolErrorCode =
   | "room_not_found"
+  | "event_not_found"
   | "room_archived"
   | "keeper_alias_in_use"
   | "keeper_approval_stale"
@@ -103,6 +104,9 @@ export interface ProtocolErrorDetails {
   reason?: string;
   room_id?: string;
   supplied?: number;
+  required_bytes?: number;
+  offset?: number;
+  limit?: number;
   after_note_id?: string;
   candidates?: string[];
   receiver_id?: string;

@@ -10,8 +10,6 @@ export interface ChatInputOptions {
   columns: number;
   onChange: () => void;
   onSubmit: (line: string) => void;
-  /** Returning false keeps the draft and cursor in place. */
-  canSubmit?: (line: string) => boolean;
   onScroll: (kind: "lines" | "pages", amount: number) => void;
   onClick?: (column: number, row: number) => void;
   onRightClick?: (column: number, row: number) => void;
@@ -454,7 +452,6 @@ export class ChatInputController {
 
   private writeKeys(text: string): void {
     this.markOperatorInput();
-    if ((text === "\r" || text === "\n") && this.options.canSubmit?.(this.rl.line) === false) return;
     this.completionDismissed = false;
     this.verticalColumn = undefined;
     this.selectedCompletion = 0;

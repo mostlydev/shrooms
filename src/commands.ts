@@ -1027,6 +1027,28 @@ export class TalkingStickCommands {
     return this.service.replyToKeeperConversation({ ...input, agent_id: identity.agent_id, process_metadata: identity.process_metadata });
   }
 
+  readMessageBody(
+    identity: DerivedIdentity,
+    input: { room_id: string; event_seq: number; offset?: number; limit?: number }
+  ) {
+    return this.service.readMessageBody({
+      ...input,
+      agent_id: identity.agent_id,
+      process_metadata: identity.process_metadata
+    });
+  }
+
+  readKeeperConversationMessage(
+    identity: DerivedIdentity,
+    input: { seq: number; offset?: number; limit?: number }
+  ) {
+    return this.service.readKeeperConversationMessage({
+      ...input,
+      agent_id: identity.agent_id,
+      process_metadata: identity.process_metadata
+    });
+  }
+
   replyToRequest(identity: DerivedIdentity, input: { request_id: string; body: string }): ReplyToRequestResult {
     return this.service.replyToRequest({ ...input, agent_id: identity.agent_id, process_metadata: identity.process_metadata });
   }

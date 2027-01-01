@@ -52,6 +52,7 @@ const BOOLEAN_FLAGS = new Set([
   "project",
   "yes",
   "quiet",
+  "raw",
   "replace",
   "restricted",
   "save",

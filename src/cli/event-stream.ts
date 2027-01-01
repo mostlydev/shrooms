@@ -1,4 +1,6 @@
 import { ProtocolError } from "../errors.js";
+import { WAIT_EVENT_BODY_MAX_BYTES } from "../message-limits.js";
+import { boundEventForCompactView } from "../worker-view.js";
 import type {
   AgentId,
   DerivedIdentity,
@@ -68,7 +70,11 @@ export async function runEventStream(
 
   if (!follow) {
     const result = await runtime.commands.waitForEvents(waitInput);
-    writeEventLines(parsed, result.events);
+    const boundRoom =
+      waitInput.target_agent_id === "self" || waitInput.target_agent_id === waitInput.agent_id
+        ? waitInput.room_id
+        : undefined;
+    writeEventLines(parsed, result.events, boundRoom);
     return;
   }
 
@@ -148,9 +154,13 @@ export function parseEventTypeFilter(
 
 export function writeEventLines(
   parsed: ParsedCommand,
-  events: RoomEvent[]
+  events: RoomEvent[],
+  boundToRoomId?: string
 ): void {
-  for (const event of events) {
+  for (const rawEvent of events) {
+    const event = boundToRoomId
+      ? boundEventForCompactView(rawEvent, boundToRoomId, WAIT_EVENT_BODY_MAX_BYTES)
+      : rawEvent;
     const line = shouldUseJson(parsed)
       ? JSON.stringify(event)
       : formatEventLine(event);
@@ -163,7 +173,10 @@ export function formatEventLine(event: RoomEvent): string {
     const target = event.to_agent_id ?? "room";
     const hint =
       event.payload?.delivery_hint === "interrupt" ? " [interrupt]" : "";
-    return `[${event.created_at}] ${event.from_agent_id ?? "-"} -> ${target}${hint}: ${event.payload?.body ?? ""}`;
+    const suffix = event.payload?.body_truncated && event.payload.read_command
+      ? ` [${event.payload.body_bytes} bytes · ${event.payload.read_command}]`
+      : "";
+    return `[${event.created_at}] ${event.from_agent_id ?? "-"} -> ${target}${hint}: ${event.payload?.body ?? ""}${suffix}`;
   }
   if (event.event_type === "invite" && event.invite) {
     const harness = event.invite.harness === "antigravity" ? "agy" : event.invite.harness;
@@ -211,7 +224,11 @@ async function followEvents(
         signal: stop.signal
       });
       if (result.events.length > 0) {
-        writeEventLines(parsed, result.events);
+        const boundRoom =
+          input.target_agent_id === "self" || input.target_agent_id === input.agent_id
+            ? input.room_id
+            : undefined;
+        writeEventLines(parsed, result.events, boundRoom);
         cursor = result.cursor_event_seq;
       }
     }

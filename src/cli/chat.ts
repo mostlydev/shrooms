@@ -1,4 +1,3 @@
-import { MAX_MESSAGE_BODY_BYTES, MESSAGE_BODY_BYTE_WARNING } from "../message-limits.js";
 import { readUpdateStatus, updateStatusLines } from "../update-status.js";
 import { randomUUID } from "node:crypto";
 import { chatManagementKey, renderChatManagement, type ChatManagementItem, type ChatManagementMenu } from "./chat-management.js";
@@ -1747,18 +1746,6 @@ export async function runChatSession(
     }
     return statuses;
   };
-  const draftMessageBytes = (line: string): number => {
-    const parsed = parseChatInput(line);
-    return parsed.kind === "send" ? Buffer.byteLength(images.take(parsed.body).body, "utf8") : 0;
-  };
-  const draftByteUsage = (line: string) => {
-    const bytes = draftMessageBytes(line);
-    if (bytes < MAX_MESSAGE_BODY_BYTES - MESSAGE_BODY_BYTE_WARNING) return undefined;
-    const over = bytes > MAX_MESSAGE_BODY_BYTES;
-    return { over, label: over ? `${bytes - MAX_MESSAGE_BODY_BYTES} B over ${MAX_MESSAGE_BODY_BYTES}`
-      : `${bytes}/${MAX_MESSAGE_BODY_BYTES} B` };
-  };
-  const canSubmitDraft = (line: string) => draftMessageBytes(line) <= MAX_MESSAGE_BODY_BYTES;
   const currentHint = () => {
     if (interruptHint && Date.now() >= interruptHint.until) interruptHint = null;
     return interruptHint?.text ?? hint;
@@ -1866,7 +1853,7 @@ export async function runChatSession(
     return {
       room_path: joined.canonical_path, room_keeper: roomKeeperBadge(), room_strip: roomStrip, panel: rolesPanelLines(), attention: viewAttention(), release: releaseStatus, transcript, format: formatContext(),
       status: { members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(), interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter() },
-      draft, draft_bytes: draftByteUsage(draft.line), hint: currentHint(), completions: editor?.completionVisible && unreadReview === null ? completionsFor(draft) : [],
+      draft, hint: currentHint(), completions: editor?.completionVisible && unreadReview === null ? completionsFor(draft) : [],
       completion_index: editor?.completionIndex ?? 0, ...dimensions()
     };
   };
@@ -1957,7 +1944,7 @@ export async function runChatSession(
         room_path: joined.canonical_path, room_keeper: roomKeeperBadge(), room_strip: roomStrip, panel: rolesPanelLines(), attention: pins, release: releaseStatus, transcript, format: formatContext(),
         status: { members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(),
           interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter() },
-        draft, draft_bytes: draftByteUsage(draft.line), hint: currentHint(),
+        draft, hint: currentHint(),
         completions: editor?.completionVisible && unreadReview === null ? completionsFor(draft) : [],
         completion_index: editor?.completionIndex ?? 0,
         ...dimensions()
@@ -2032,7 +2019,6 @@ export async function runChatSession(
             lifecycle: lifecycleFooter()
           },
           draft: editor?.draft ?? { line: "", cursor: 0 },
-          draft_bytes: draftByteUsage(editor?.draft.line ?? ""),
           hint: currentHint(),
           completions: editor?.completionVisible && unreadReview === null ? completionsFor(editor.draft) : [],
           completion_index: editor?.completionIndex ?? 0,
@@ -2173,7 +2159,7 @@ export async function runChatSession(
         const frame = renderInlinePanel({ room_path: joined.canonical_path, room_keeper: roomKeeperBadge(), room_strip: roomStrip, panel: rolesPanelLines(), attention: pins, release: releaseStatus, transcript, format: formatContext(),
         status: { members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(),
           interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter() },
-        draft, draft_bytes: draftByteUsage(draft.line), hint: currentHint(), completions: editor?.completionVisible && unreadReview === null ? completionsFor(draft) : [],
+        draft, hint: currentHint(), completions: editor?.completionVisible && unreadReview === null ? completionsFor(draft) : [],
         completion_index: editor?.completionIndex ?? 0, ...dimensions() });
         const height = Math.max(0, dimensions().rows - frame.lines.length);
         return { frame, visible: transcript.humanMessageRows(height, Math.max(1, dimensions().columns - 1), formatContext()).map(hit => hit.event_seq) };
@@ -2537,10 +2523,6 @@ export async function runChatSession(
     }
     redraw();
     const outgoing = images.take(body);
-    if (Buffer.byteLength(outgoing.body, "utf8") > MAX_MESSAGE_BODY_BYTES) {
-      print(`! Message body exceeds ${MAX_MESSAGE_BODY_BYTES} bytes.`);
-      return;
-    }
     void runtime.commands.sendMessageAndWake(identity, {
       room_id: roomId,
       body: outgoing.body,
@@ -4040,7 +4022,6 @@ export async function runChatSession(
           redraw();
         },
         onSubmit: submit,
-        canSubmit: canSubmitDraft,
         onClear: () => {
           hint = "type /quit to exit";
         },
@@ -4108,7 +4089,6 @@ export async function runChatSession(
           if (editor?.draft.line) interruptHint = null;
           drawComposer();
         },
-        canSubmit: canSubmitDraft,
         onSubmit: (line) => {
           eraseComposer();
           submit(line);

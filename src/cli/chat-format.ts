@@ -1,5 +1,6 @@
 import stringWidth from "string-width";
 import { isHumanDirected } from "../human-attention.js";
+import { hasEmbeddedNul, safeBodyPreview } from "../message-limits.js";
 import { describeAttachment, payloadAttachments } from "../attachments.js";
 import {
   HUMAN_CHAT_SESSION_KIND,
@@ -338,10 +339,16 @@ function formatCurrentChatEvent(event: RoomEvent, context: ChatFormatContext): s
   const to = event.to_agent_id;
 
   if (event.event_type === "message_sent") {
-    const body = sanitizeChatText(event.payload?.body ?? "").replace(
-      /\s+$/,
-      ""
-    );
+    const rawBody = event.payload?.body ?? "";
+    const rawBytes = Buffer.byteLength(rawBody, "utf8");
+    const hasNul = hasEmbeddedNul(rawBody);
+    const chatTruncated = hasNul || rawBytes > 8192;
+    const body = chatTruncated
+      ? safeBodyPreview(rawBody, 1024)
+      : sanitizeChatText(rawBody).trimEnd();
+    const truncatedNote = chatTruncated
+      ? paint(context, "2", `[${rawBytes} bytes${hasNul ? ", contains NUL" : ""} · read full body: tt msg read ${event.event_seq} --in ${event.room_id} --output msg-${event.event_seq}.txt]`)
+      : null;
     const payload = event.payload as { recipients?: unknown; sent_to?: unknown; request_id?: unknown; in_reply_to?: unknown } | null;
     const visitor = typeof payload?.request_id === "string" ? `${paint(context, "2", "visitor")} ` : "";
     const sender = event.payload?.keeper_alias ? paint(context, "2", `keeper ${sanitizeChatText(event.payload.keeper_alias)}`)
@@ -374,6 +381,7 @@ function formatCurrentChatEvent(event: RoomEvent, context: ChatFormatContext): s
     const images = payloadAttachments(event.payload).map((attachment, index) =>
       paint(context, themeStyle("path", context.color_mode), describeAttachment(attachment, index)));
     const lines = body.length > 0 ? styled.split("\n") : [];
+    if (truncatedNote) lines.push(truncatedNote);
     const rendered = [header, ...[...lines, ...images].map((line) => `  ${line}`)];
     const focused = context.focused_event === event.event_seq;
     if (context.color && (focused || isHumanDirected(event) && !context.human_acknowledged?.(event))) {

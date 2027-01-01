@@ -123,6 +123,33 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
     return;
   }
 
+  // Pure read-only message/keeper body retrieval and catch-up: never create
+  // rooms.sqlite, run migrations, startup maintenance, or flush unrelated wakes.
+  const isReadOnlyMessageRead =
+    (command.name === "msg" && parsed.positionals[0] === "read") ||
+    (command.name === "keeper" && parsed.positionals[0] === "read");
+  if (isReadOnlyMessageRead) {
+    const { createInboxReader } = await import("./cli/runtime.js");
+    const { resolveDatabasePath } = await import("./db.js");
+    const { ProtocolError } = await import("./errors.js");
+    const fs = await import("node:fs");
+    const dbPath = resolveDatabasePath();
+    try {
+      fs.statSync(dbPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        throw command.name === "keeper"
+          ? new ProtocolError("request_not_found", "No keeper message is available to this session.")
+          : new ProtocolError("room_not_found", "No room database exists in this profile.");
+      }
+      // Let createInboxReader surface EACCES/EPERM via wrapAntigravitySandboxError.
+    }
+    const runtime = createInboxReader();
+    try { await command.handler({ parsed, runtime, cliEntryUrl: CLI_ENTRY_URL }); }
+    finally { runtime.close(); }
+    return;
+  }
+
   // Catch-up must also work against an existing Desktop profile before an
   // upgrade. No migration, startup maintenance, or unrelated wake flush.
   if (command.name === "keeper" && (parsed.positionals[0] === "inbox" || parsed.positionals[0] === "notice")) {

@@ -116,15 +116,17 @@ test("normal wait consumption releases a hook reservation without native ack", a
   expect((await hook()).additionalContext).toContain("next message");
 });
 
-test("oversized events use a bounded pull notice and remain readable", async () => {
+test("oversized events use a bounded reference notice and remain readable", async () => {
   const { service, room, send, hook } = setup();
   // Every body line is indented in the envelope, so a message of many short
-  // lines renders well past the hook ceiling while staying under the 4 KB cap.
+  // lines renders well past the hook ceiling.
   const body = "a\n".repeat(2000);
   const sent = send(body);
   const output = await hook();
-  expect(output.additionalContext).toContain("exceeds hook capacity");
-  expect(output.additionalContext).not.toContain("tt ack");
+  expect(Buffer.byteLength(output.additionalContext, "utf8")).toBeLessThanOrEqual(8000);
+  expect(output.additionalContext).toContain(`tt msg read ${sent.event_seq} --in ${room.room_id}`);
+  expect(output.additionalContext).toContain("4000 bytes");
+  expect(output.additionalContext).toContain("ack: tt ack ");
   expect(await hook()).toBeNull();
   const read = await service.waitForEvents({ room_id: room.room_id, agent_id: "grok:test", after_event_seq: sent.event_seq - 1, max_wait_ms: 0 });
   expect(read.events?.map((event) => event.payload?.body)).toContain(body);

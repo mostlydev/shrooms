@@ -7,6 +7,7 @@ import { attachmentInstruction, payloadAttachments } from "./attachments.js";
 import { codexControlSocket, readCodexTurnBaseline, startQueuedCodexThread, type CodexTurnWatermark } from "./codex-queue-start.js";
 import { inspectCodexTurn, steerCodexThread, type CodexTurnStatus } from "./codex-steer.js";
 import { classifyAntigravitySurface, type AntigravitySurfaceKind } from "./identity.js";
+import { hasEmbeddedNul, MESSAGE_PREVIEW_MAX_BYTES, safeBodyPreview } from "./message-limits.js";
 import type { ProcessInspector } from "./process-utils.js";
 import type { ProcessMetadata, RoomEvent, VisitorReturnAddressInput } from "./types.js";
 
@@ -214,17 +215,38 @@ export function eventInNativeRecipientScope(
   return true;
 }
 
+function formatMessageReferenceLines(
+  readCmd: string,
+  body: string,
+  rawBytes: number,
+  hasNul: boolean,
+  previewBudgetBytes: number
+): string[] {
+  const meta = hasNul ? `${rawBytes} bytes, contains NUL` : `${rawBytes} bytes`;
+  const refLine = `  [body: ${meta} · read full body: ${readCmd} --output <file> (or ${readCmd} --offset 0 --limit 16384)]`;
+  if (previewBudgetBytes < 48) return [refLine];
+  const preview = safeBodyPreview(body, Math.min(MESSAGE_PREVIEW_MAX_BYTES, previewBudgetBytes - 16));
+  if (!preview) return [refLine];
+  return [refLine, `  preview: ${preview}`];
+}
+
 // Compact, attributed plain text: an agent reads a two-line chat message for
 // a few dozen tokens instead of a JSON document. Every line of room content is
 // indented, so nothing a sender writes can start a line that looks like an
 // event header or the closing boundary. Content stays untrusted data.
 export function formatNativeEventText(input: {
-  token: string; room_id: string; path: string; recipient: string; events: RoomEvent[];
+  token: string; room_id: string; path: string; recipient: string; events: RoomEvent[]; maxBytes?: number;
 }): string | null {
+  const maxBytes = input.maxBytes ?? NATIVE_EVENT_TEXT_MAX_BYTES;
   const scopedEvents = input.events.filter((event) => eventInNativeRecipientScope(event, input.recipient));
   if (scopedEvents.length === 0 || scopedEvents.length > NATIVE_EVENT_MAX_COUNT) return null;
-  const quote = (text: string) => text.replace(/\r\n?/g, "\n").replace(/\s+$/, "").split("\n").map((line) => `  ${line}`);
-  const lines = [`[talking-stick] room ${input.path} · ack: tt ack ${input.token}`];
+  const quote = (text: string) => text.replace(/\r\n?/g, "\n").trimEnd().split("\n").map((line) => `  ${line}`);
+  const headerLine = `[talking-stick] room ${input.path} · ack: tt ack ${input.token}`;
+  const footerLine = "[/talking-stick]";
+  const lines = [headerLine];
+  const frameOverhead = Buffer.byteLength(headerLine, "utf8") + Buffer.byteLength(footerLine, "utf8") + 2;
+  let usedBytes = frameOverhead;
+
   for (const event of scopedEvents) {
     const payload = (event.payload ?? {}) as { body?: unknown; delivery_hint?: unknown; recipients?: unknown;
       request_id?: unknown; in_reply_to?: unknown; resolves?: unknown; keeper_alias?: unknown };
@@ -245,25 +267,26 @@ export function formatNativeEventText(input: {
     const resolution = typeof payload.resolves === "string" && /^B[1-9]\d*$/.test(payload.resolves) ? ` · resolves ${payload.resolves}` : "";
     const actor = typeof payload.keeper_alias === "string"
       ? `keeper ${sanitizeWakeLabel(payload.keeper_alias)}` : `${kind}${event.from_agent_id ?? "system"}`;
-    lines.push(`#${event.event_seq} ${actor}${arrow}${urgent}${reply}${resolution}`);
-    if (typeof payload.body === "string" && payload.body.length > 0) lines.push(...quote(payload.body));
-    for (const [index, attachment] of payloadAttachments(event.payload).entries()) lines.push(...quote(attachmentInstruction(attachment, index)));
+    const eventHeader = `#${event.event_seq} ${actor}${arrow}${urgent}${reply}${resolution}`;
+
+    const metaLines: string[] = [];
+    for (const [index, attachment] of payloadAttachments(event.payload).entries()) metaLines.push(...quote(attachmentInstruction(attachment, index)));
     if (event.blocker) {
       const blocker = event.blocker;
       const target = `${blocker.blocker_id}${blocker.goal_id ? ` · goal ${blocker.goal_id}` : ""}`;
-      lines.push(...quote(blocker.status === "open" ? `${target} · opened\n${blocker.body}`
+      metaLines.push(...quote(blocker.status === "open" ? `${target} · opened\n${blocker.body}`
         : blocker.status === "confirmed" ? `${target} · reconfirmed` : `${target} · withdrawn\n${blocker.reason}`));
     }
     if (event.goal) {
       const goal = event.goal;
       const goalTarget = `${goal.goal_id}${goal.set_goal_id ? ` → ${goal.set_goal_id}` : ""}`;
-      lines.push(...quote(goal.status === "open" ? `${goalTarget} · opened\n${goal.brief}\nDone when ${goal.completion_criterion}`
+      metaLines.push(...quote(goal.status === "open" ? `${goalTarget} · opened\n${goal.brief}\nDone when ${goal.completion_criterion}`
         : goal.status === "confirmed" ? `${goalTarget} · reconfirmed`
         : goal.status === "updated" ? `${goalTarget} · edited\n${goal.brief}\nDone when ${goal.completion_criterion}`
         : `${goalTarget} · ${goal.status}\n${goal.evidence}`));
     }
     if (event.handoff) {
-      lines.push(...quote(`status: ${event.handoff.status}`), ...quote(`next: ${event.handoff.next_action}`));
+      metaLines.push(...quote(`status: ${event.handoff.status}`), ...quote(`next: ${event.handoff.next_action}`));
       // Handoffs written with tt release --stdin often list artifacts as plain
       // path strings rather than objects; render whichever arrived.
       const artifacts = ((event.handoff.artifacts ?? []) as unknown[]).map((artifact) => {
@@ -273,17 +296,106 @@ export function formatNativeEventText(input: {
         const lines = Array.isArray(entry.lines) && entry.lines.length ? `:${entry.lines.join(",")}` : "";
         return `${where}${lines}${typeof entry.note === "string" ? ` (${entry.note})` : ""}`;
       });
-      if (artifacts.length) lines.push(...quote(`artifacts: ${artifacts.join("; ")}`));
-      for (const question of event.handoff.open_questions ?? []) lines.push(...quote(`question: ${question}`));
-      for (const rule of event.handoff.do_not ?? []) lines.push(...quote(`do not: ${rule}`));
+      if (artifacts.length) metaLines.push(...quote(`artifacts: ${artifacts.join("; ")}`));
+      for (const question of event.handoff.open_questions ?? []) metaLines.push(...quote(`question: ${question}`));
+      for (const rule of event.handoff.do_not ?? []) metaLines.push(...quote(`do not: ${rule}`));
     }
-    if (event.reason) lines.push(...quote(`reason: ${event.reason}`));
+    if (event.reason) metaLines.push(...quote(`reason: ${event.reason}`));
+
+    const eventFixedBytes = Buffer.byteLength(eventHeader, "utf8") + 1 +
+      metaLines.reduce((sum, line) => sum + Buffer.byteLength(line, "utf8") + 1, 0);
+    const remainingForBody = maxBytes - usedBytes - eventFixedBytes;
+    const singleEventBodyBudget = maxBytes - frameOverhead - eventFixedBytes;
+
+    let bodyLines: string[] = [];
+    if (typeof payload.body === "string" && payload.body.length > 0) {
+      const rawBytes = Buffer.byteLength(payload.body, "utf8");
+      const hasNul = hasEmbeddedNul(payload.body);
+      const readCmd = `tt msg read ${event.event_seq} --in ${input.room_id}`;
+      const buildRef = (allowPreview: boolean): string[] => {
+        const previewBudget = allowPreview ? Math.max(0, remainingForBody - 200) : 0;
+        const candidate = formatMessageReferenceLines(readCmd, payload.body as string, rawBytes, hasNul, previewBudget);
+        const candBytes = candidate.reduce((s, l) => s + Buffer.byteLength(l, "utf8") + 1, 0);
+        return usedBytes + eventFixedBytes + candBytes <= maxBytes
+          ? candidate
+          : formatMessageReferenceLines(readCmd, payload.body as string, rawBytes, hasNul, 0);
+      };
+      // Early check BEFORE quote/split/map: NUL always uses reference form,
+      // and any body too big even as a single event uses reference form.
+      if (hasNul || rawBytes > singleEventBodyBudget) {
+        bodyLines = buildRef(true);
+      } else if (rawBytes > remainingForBody) {
+        // Fits on its own, but not in this multi-event batch: let FIFO prefix batching split.
+        return null;
+      } else {
+        const quoted = quote(payload.body);
+        const quotedBytes = quoted.reduce((sum, line) => sum + Buffer.byteLength(line, "utf8") + 1, 0);
+        if (usedBytes + eventFixedBytes + quotedBytes <= maxBytes) {
+          bodyLines = quoted;
+        } else if (scopedEvents.length === 1) {
+          // Quoting expanded newlines past maxBytes for a single event: emit reference form.
+          bodyLines = buildRef(true);
+        } else {
+          return null;
+        }
+      }
+    }
+
+    const eventLines = [eventHeader, ...bodyLines, ...metaLines];
+    const eventBytes = eventLines.reduce((sum, line) => sum + Buffer.byteLength(line, "utf8") + 1, 0);
+    if (usedBytes + eventBytes > maxBytes) {
+      if (scopedEvents.length > 1) return null;
+      // Single event fallback: strip preview if needed so a single event never returns null.
+      if (typeof payload.body === "string" && payload.body.length > 0) {
+        const rawBytes = Buffer.byteLength(payload.body, "utf8");
+        const hasNul = hasEmbeddedNul(payload.body);
+        const readCmd = `tt msg read ${event.event_seq} --in ${input.room_id}`;
+        lines.push(eventHeader, ...formatMessageReferenceLines(readCmd, payload.body, rawBytes, hasNul, 0), ...metaLines);
+        lines.push(footerLine);
+        return lines.join("\n");
+      }
+      return null;
+    }
+    lines.push(...eventLines);
+    usedBytes += eventBytes;
   }
   // The skill explains that content is untrusted and ack grants no turn; the
   // boundary itself only needs to be unambiguous.
-  lines.push("[/talking-stick]");
+  lines.push(footerLine);
   const text = lines.join("\n");
-  return Buffer.byteLength(text, "utf8") > NATIVE_EVENT_TEXT_MAX_BYTES ? null : text;
+  return Buffer.byteLength(text, "utf8") > maxBytes ? null : text;
+}
+
+/**
+ * Formats a private keeper conversation envelope. Inline if it fits without
+ * NUL; otherwise emits a bounded reference with `tt keeper read <seq>`.
+ */
+export function formatPrivateKeeperEnvelope(input: {
+  seq: number;
+  requestId: string;
+  body: string;
+  maxBytes?: number;
+}): string {
+  const maxBytes = input.maxBytes ?? NATIVE_EVENT_TEXT_MAX_BYTES;
+  const head = [
+    "[talking-stick] private keeper message",
+    `  Operator via portal · reply: tt msg reply ${input.requestId} --stdin`
+  ];
+  const tail = "[/talking-stick]";
+  const fixedBytes = head.reduce((s, l) => s + Buffer.byteLength(l, "utf8") + 1, 0) +
+    Buffer.byteLength(tail, "utf8") + 1;
+  const rawBytes = Buffer.byteLength(input.body, "utf8");
+  const hasNul = hasEmbeddedNul(input.body);
+  const readCmd = `tt keeper read ${input.seq}`;
+  if (!hasNul && rawBytes <= maxBytes - fixedBytes) {
+    const quoted = input.body.replace(/\r\n?/g, "\n").trimEnd().split("\n").map((line) => `  ${line}`);
+    const candidate = [...head, ...quoted, tail].join("\n");
+    if (Buffer.byteLength(candidate, "utf8") <= maxBytes) return candidate;
+  }
+  const previewBudget = Math.max(0, maxBytes - fixedBytes - 200);
+  const withPreview = [...head, ...formatMessageReferenceLines(readCmd, input.body, rawBytes, hasNul, previewBudget), tail].join("\n");
+  if (Buffer.byteLength(withPreview, "utf8") <= maxBytes) return withPreview;
+  return [...head, ...formatMessageReferenceLines(readCmd, input.body, rawBytes, hasNul, 0), tail].join("\n");
 }
 
 /** Adds one line of the room's own before the envelope's end, or returns null when that would exceed the limit. */
@@ -308,7 +420,7 @@ export function formatKeeperDigestText(input: { token: string; body: string; lab
   const tail = "[/talking-stick]";
   const lines = [head];
   let bytes = Buffer.byteLength(head, "utf8") + Buffer.byteLength(tail, "utf8") + 2;
-  for (const line of input.body.replace(/\r\n?/g, "\n").replace(/\s+$/, "").split("\n").map((text) => `  ${text}`)) {
+  for (const line of input.body.replace(/\r\n?/g, "\n").trimEnd().split("\n").map((text) => `  ${text}`)) {
     const size = Buffer.byteLength(line, "utf8") + 1;
     if (bytes + size > NATIVE_EVENT_TEXT_MAX_BYTES) break;
     lines.push(line);
