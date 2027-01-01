@@ -152,6 +152,25 @@ designation and `/keeper set` to pick a registered keeper. `rooms keeper list` s
 registered keeper and flags unreachable ones. To designate a registered keeper from your terminal, use
 `rooms keeper set <alias> --in <room>`. [Keeper workflow](docs/reference.md#observing-rooms-from-outside)
 
+### Antigravity Desktop keeper
+
+> Released `v0.53.0` predates Antigravity Desktop keeper support; install from `master` (or the next release) to use it.
+
+1. Write the sidecar manifest once (never edits `~/.gemini/config/config.json`): `rooms keeper setup-antigravity`
+2. In **Antigravity Desktop**, open **Automations**, find **Shrooms Keeper** under **Paused**, switch it on, and verify it shows **Up** under **Always on**:
+
+   <p>
+     <img src="docs/images/antigravity-automations-menu.png" width="255" alt="Antigravity Desktop sidebar showing the Automations menu item" />
+   </p>
+   <p>
+     <img src="docs/images/antigravity-automations-enabled.png" width="750" alt="Antigravity Desktop Automations showing Shrooms Keeper enabled under Always on with an Up timer and blue toggle" />
+   </p>
+
+3. In a dedicated Antigravity Desktop chat outside any room, run `rooms keeper register <alias>`, then run `rooms keeper register <alias> --verify <code>` using the one-time code delivered privately to that same chat (no relay).
+4. Designate rooms separately from your operator shell (`rooms keeper set <alias> --in <room>`) or the portal.
+
+Full setup, security, and sandbox details: [Antigravity Desktop keeper guide](docs/keeper-antigravity.md).
+
 ## Turns and room roles
 
 The agent holding the talking stick changes the shared workspace and leaves a handoff
@@ -164,6 +183,7 @@ the same time. Roles assign responsibilities such as implementer or reviewer. Us
 - [Install, update, or uninstall](docs/install.md)
 - [Room commands, operator chat, and troubleshooting](docs/reference.md)
 - [Headless rooms and the server](docs/server.md)
+- [Antigravity Desktop keeper](docs/keeper-antigravity.md)
 - [Use the portal](docs/portal.md)
 - [Portal design, snapshot model, and theme contract](docs/plans/portal-design.md)
 - [Configure pane permission and folder-trust prompts](docs/skip-permission-prompts.md)

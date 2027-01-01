@@ -14,7 +14,14 @@ Antigravity Desktop is kept distinct from **Antigravity IDE** and **Antigravity 
 
    This writes `~/.gemini/config/sidecars/shrooms-keeper/sidecar.json` pointing to the installed `rooms antigravity-sidecar` subcommand.
 
-2. In **Antigravity Desktop**, open **Automations** and enable **Shrooms Keeper**.
+2. In **Antigravity Desktop**, open **Automations**, find **Shrooms Keeper** under **Paused**, switch it on, and verify it shows **Up** under **Always on**:
+
+   <p>
+     <img src="images/antigravity-automations-menu.png" width="255" alt="Antigravity Desktop sidebar showing the Automations menu item" />
+   </p>
+   <p>
+     <img src="images/antigravity-automations-enabled.png" width="750" alt="Antigravity Desktop Automations showing Shrooms Keeper enabled under Always on with an Up timer and blue toggle" />
+   </p>
 
 3. Open a dedicated Antigravity Desktop chat outside any room and run:
 
