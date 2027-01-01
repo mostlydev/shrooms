@@ -1412,7 +1412,9 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
     const keeperWorker = run && server.kind === "ready"
       ? server.workers.find(entry => entry.worker_id === run.worker_id) : undefined;
     return {
-      alias: keeper.alias, inbox: keeper.conversation_inbox ?? null, harness: keeper.harness, reachable: keeper.reachable,
+      alias: keeper.alias, inbox: keeper.conversation_inbox ?? null, harness: keeper.harness,
+      transport: keeper.transport, reachable: keeper.reachable,
+      ...(keeper.delivery_state ? { delivery_state: keeper.delivery_state } : {}),
       rooms: keeper.rooms.map(room => room.room_id), sets: keeper.sets,
       ...(run ? { server: serverKeeperView(run) } : {}),
       model: keeperWorker?.model ?? externalModelSnapshot("External keeper — shrooms cannot inspect or switch its model."),

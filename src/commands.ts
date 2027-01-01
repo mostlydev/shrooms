@@ -55,7 +55,7 @@ import type {
   WaitForTurnResult,
   UnregisterReceiverResult
 } from "./types.js";
-import type { DerivedIdentity } from "./identity.js";
+import { classifyAntigravitySurface, type DerivedIdentity } from "./identity.js";
 
 export interface JoinPathCommandInput {
   context_path: string;
@@ -178,13 +178,57 @@ export interface WaitForEventsCommandInput extends WaitForEventsInput {}
 export class TalkingStickCommands {
   constructor(private readonly service = new TalkingStickService()) {}
 
-  registerKeeper(identity: DerivedIdentity, alias: string, options?: { allow_reattach?: boolean }) {
+  private detectKeeperEndpoint(identity: DerivedIdentity) {
     const endpoint = detectVisitorReturnAddress(process.env, identity);
-    if (!endpoint) throw new ProtocolError("invalid_input", "This session has no native inbox. Read room brief for updates.");
+    if (endpoint) return endpoint;
+    const harness = identity.agent_id.split(":", 1)[0];
+    if (harness === "agy" || harness === "antigravity" || process.env.ANTIGRAVITY_AGENT === "1" || process.env.ANTIGRAVITY_CONVERSATION_ID || process.env.ANTIGRAVITY_TRAJECTORY_ID) {
+      if (process.env.TT_SERVER_ENDPOINT?.trim() && process.env.TT_SERVER_TOKEN?.trim()) {
+        throw new ProtocolError("invalid_input", "A server-managed Antigravity worker cannot register as an Antigravity Desktop keeper.");
+      }
+      if (!process.env.ANTIGRAVITY_CONVERSATION_ID?.trim()) {
+        throw new ProtocolError("invalid_input", "Antigravity Desktop keeper registration requires ANTIGRAVITY_CONVERSATION_ID from a dedicated Antigravity Desktop chat.");
+      }
+      const surface = classifyAntigravitySurface(process.env);
+      if (surface === "ide") {
+        throw new ProtocolError("invalid_input", "Antigravity IDE sessions cannot register as an Antigravity Desktop keeper. Open a dedicated chat in Antigravity Desktop.");
+      }
+      if (surface === "cli") {
+        throw new ProtocolError("invalid_input", "Antigravity CLI (agy) sessions cannot register as an Antigravity Desktop keeper. Open a dedicated chat in Antigravity Desktop.");
+      }
+      if (surface !== "desktop") {
+        throw new ProtocolError("invalid_input", "Could not verify Antigravity Desktop process ancestry for this session. Run registration from a dedicated Antigravity Desktop chat.");
+      }
+    }
+    throw new ProtocolError("invalid_input", "This session has no native inbox. Read room brief for updates.");
+  }
+
+  registerKeeper(identity: DerivedIdentity, alias: string, options?: { allow_reattach?: boolean }) {
+    const endpoint = this.detectKeeperEndpoint(identity);
     return this.service.registerKeeper({
       alias,
       agent_id: identity.agent_id,
       endpoint,
+      ...(options?.allow_reattach !== undefined ? { allow_reattach: options.allow_reattach } : {})
+    });
+  }
+
+  createAntigravityKeeperChallenge(identity: DerivedIdentity, alias: string) {
+    const endpoint = this.detectKeeperEndpoint(identity);
+    return this.service.createAntigravityKeeperChallenge({
+      alias,
+      agent_id: identity.agent_id,
+      endpoint
+    });
+  }
+
+  verifyAntigravityKeeperChallenge(identity: DerivedIdentity, alias: string, code: string, options?: { allow_reattach?: boolean }) {
+    const endpoint = this.detectKeeperEndpoint(identity);
+    return this.service.verifyAntigravityKeeperChallenge({
+      alias,
+      agent_id: identity.agent_id,
+      endpoint,
+      code,
       ...(options?.allow_reattach !== undefined ? { allow_reattach: options.allow_reattach } : {})
     });
   }
@@ -205,7 +249,8 @@ export class TalkingStickCommands {
     return this.service.unregisterKeeper({ alias, agent_id: identity.agent_id,
       ...(expectedInbox === undefined ? {} : { expected_inbox: expectedInbox }),
       harness_session_id: identity.process_metadata.harness_session_id,
-      host_id: identity.process_metadata.harness_host_id ?? identity.process_metadata.host_id });
+      host_id: identity.process_metadata.harness_host_id ?? identity.process_metadata.host_id,
+      process_metadata: identity.process_metadata });
   }
 
   unregisterStaleKeeper(identity: DerivedIdentity, input: { alias: string; incarnation: string }) {

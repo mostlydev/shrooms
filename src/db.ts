@@ -1386,6 +1386,26 @@ const migrations: Migration[] = [
       PRIMARY KEY (room_id, goal_id),
       FOREIGN KEY (room_id, goal_id) REFERENCES room_goals(room_id, id) ON DELETE CASCADE
     );`
+  }, {
+    id: 72,
+    name: "antigravity_keeper_challenges",
+    up: `CREATE TABLE keeper_registration_challenges (
+      challenge_id TEXT PRIMARY KEY,
+      alias TEXT NOT NULL,
+      agent_id TEXT NOT NULL,
+      conversation_id TEXT NOT NULL,
+      harness_session_id TEXT NOT NULL,
+      host_id TEXT NOT NULL,
+      pid INTEGER NOT NULL,
+      process_started_at TEXT NOT NULL,
+      code TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      dispatched_at TEXT,
+      used_at TEXT
+    );
+    CREATE INDEX keeper_registration_challenges_lookup_idx
+      ON keeper_registration_challenges (alias, conversation_id, host_id, used_at);`
   }
 ];
 
@@ -1401,6 +1421,27 @@ export function resolveDatabasePath(options: OpenDatabaseOptions = {}): string {
   return path.join(dataDir, "rooms.sqlite");
 }
 
+export function wrapAntigravitySandboxError(error: unknown, dbPath: string): Error {
+  const err = error instanceof Error ? error : new Error(String(error));
+  const code = String((error as { code?: unknown })?.code ?? "");
+  const msg = err.message ?? "";
+  const isAntigravity = Boolean(process.env.ANTIGRAVITY_CONVERSATION_ID || process.env.ANTIGRAVITY_AGENT === "1");
+  const isBlocked =
+    code === "EACCES" ||
+    code === "EPERM" ||
+    code === "EROFS" ||
+    code === "SQLITE_CANTOPEN" ||
+    code === "SQLITE_READONLY" ||
+    code === "SQLITE_PERM" ||
+    /SQLITE_CANTOPEN|SQLITE_READONLY|SQLITE_PERM|unable to open database file|attempt to write a readonly database/i.test(msg);
+  if (isAntigravity && isBlocked) {
+    return new Error(
+      `Antigravity's sandbox blocked access to the rooms store (${dbPath}). Approve running this command outside the sandbox.`
+    );
+  }
+  return err;
+}
+
 export function openDatabase(options: OpenDatabaseOptions = {}): SqliteDatabase {
   const dbPath = resolveDatabasePath(options);
   const dataDir = path.dirname(dbPath);
@@ -1408,9 +1449,13 @@ export function openDatabase(options: OpenDatabaseOptions = {}): SqliteDatabase 
     throw new Error("Switch the installed worker service with `tt server install` before opening the room database.");
   }
   assertLocalFilesystem(path.dirname(dbPath), options.filesystemTypeOptions);
-  fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
-  try { fs.closeSync(fs.openSync(dbPath, "wx", 0o600)); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+  try {
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
+    try { fs.closeSync(fs.openSync(dbPath, "wx", 0o600)); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+  } catch (error) {
+    throw wrapAntigravitySandboxError(error, dbPath);
+  }
   if (process.platform !== "win32") {
     for (const filename of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
       try {
@@ -1418,18 +1463,23 @@ export function openDatabase(options: OpenDatabaseOptions = {}): SqliteDatabase 
           fs.chmodSync(filename, 0o600);
           process.stderr.write("Talking Stick restricted state file permissions to owner-only.\n");
         }
-      } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+      } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw wrapAntigravitySandboxError(error, dbPath); }
     }
   }
 
-  const db = openSqlite(dbPath);
+  let db: SqliteDatabase;
+  try {
+    db = openSqlite(dbPath);
+  } catch (error) {
+    throw wrapAntigravitySandboxError(error, dbPath);
+  }
   try {
     applyPragmas(db);
     migrate(db, dbPath);
     return db;
   } catch (error) {
     db.close();
-    throw error;
+    throw wrapAntigravitySandboxError(error, dbPath);
   }
 }
 

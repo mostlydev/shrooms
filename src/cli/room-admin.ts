@@ -1,3 +1,4 @@
+import { buildAntigravitySidecarManifest, installAntigravitySidecarManifest, sendAntigravityRegistrationChallenge } from "../antigravity-sidecar.js";
 import { bridgeConfig, CanopyUnavailable } from "../canopy.js";
 import { staleKeeperHint } from "./keeper-guidance.js";
 import { changeRoomArchive } from "../room-archive.js";
@@ -143,14 +144,21 @@ export const KEEPER_USAGE = [
   "tt keeper inbox [--limit 1..100] [--timeout 0..60s] [--json] (registered session only)",
   "tt keeper list | register <alias> | unregister <alias> | rename <alias> <new-alias>",
   "tt keeper start <alias> [--harness claude|codex] [--model <id>] [--restricted|--full] [--no-remote] | sign-in <alias> (private Codex, macOS only) | stop <alias> | restart <alias> | remote <alias> on|off",
-  "tt keeper open <alias> [--harness claude|codex] [--print]",
+  "tt keeper open <alias> [--harness claude|codex|antigravity] [--print]",
+  "tt keeper setup-antigravity [--print] [--json]",
   "tt keeper set <alias> [--in ROOM] | show [--in ROOM] | clear [--in ROOM]",
   "tt keeper set <alias> --set SET | show --set SET | clear --set SET"
 ].join("\n");
 
 function formatKeeper(inbox: RoomKeeperSummary | null): string {
   if (!inbox) return "No keeper designated.";
-  const process = inbox.reachable ? "process live" : "process unverified";
+  const process = inbox.reachable
+    ? "process live"
+    : inbox.delivery_state === "not_enabled"
+      ? "not enabled"
+      : inbox.delivery_state === "catch_up_only"
+        ? "catch-up only"
+        : "process unverified";
   const recoverable = inbox.recoverable_failed ?? 0;
   const manual = inbox.manual_failed ?? 0;
   const legacy = inbox.legacy_failed ?? 0;
@@ -370,6 +378,36 @@ ${item.external.body}`)
     return signInServerKeeper(resolveDataDir(), alias, identity.agent_id);
   }
   if (action === "open") return openKeeper(runtime, parsed, alias, rest);
+  if (action === "setup-antigravity") {
+    if (alias || rest.length) throw new Error("Usage: rooms keeper setup-antigravity [--print] [--json]");
+    for (const flag of parsed.options.keys()) {
+      if (!["print", "json", "text"].includes(flag)) throw new Error(`keeper setup-antigravity takes no --${flag}.`);
+    }
+    const isStandalone = path.basename(process.execPath).toLowerCase() !== "node" && !process.execPath.endsWith("node.exe");
+    const command = process.execPath;
+    const cliScript = process.argv[1] ? path.resolve(process.argv[1]) : null;
+    const args = isStandalone || !cliScript ? ["antigravity-sidecar"] : [cliScript, "antigravity-sidecar"];
+    const dataDir = resolveDataDir();
+    if (hasOption(parsed, "print")) {
+      const manifest = buildAntigravitySidecarManifest({ command, args, dataDir });
+      printResult(parsed, { dry_run: true, manifest }, () => [
+        "Preview of ~/.gemini/config/sidecars/shrooms-keeper/sidecar.json:",
+        JSON.stringify(manifest, null, 2),
+        "",
+        "Run without --print to write sidecar.json (never modifies config.json)."
+      ].join("\n"));
+      return;
+    }
+    const installed = installAntigravitySidecarManifest({ command, args, dataDir });
+    printResult(parsed, { path: installed.path, manifest: installed.manifest }, () => [
+      `Wrote Antigravity Desktop sidecar manifest at ${installed.path}.`,
+      "Next steps:",
+      "1. Open Antigravity Desktop > Automations and enable Shrooms Keeper (Shrooms never edits config.json).",
+      "2. Open a dedicated Antigravity Desktop chat outside any room and run: rooms keeper register <alias>",
+      "3. Complete the one-time verification code sent to that chat."
+    ].join("\n"));
+    return;
+  }
   if (action === "start" || action === "stop" || action === "restart") return serverKeeper(runtime, parsed, action, alias, rest);
   if (action === "remote") return serverKeeperRemote(runtime, parsed, alias, rest);
   if (action === "rename") return renameKeeperCommand(runtime, parsed, alias, rest);
@@ -382,8 +420,46 @@ ${item.external.body}`)
   if (action === "register") {
     if (hasOption(parsed, "in")) throw new Error("Register the inbox outside the room. Use keeper set to designate it for a room.");
     if (hasOption(parsed, "set")) throw new Error("Register the inbox on its own. Use keeper set <alias> --set <set> to designate it for a saved set.");
+    const verifyCode = hasOption(parsed, "verify") ? getStringOption(parsed, "verify") : undefined;
+    if (hasOption(parsed, "verify") && !verifyCode) throw new Error("--verify needs the one-time verification code sent to this chat.");
+    const detected = detectVisitorReturnAddress(process.env, identity);
+    if (detected?.transport === "antigravity_app" && !verifyCode) {
+      const challenge = runtime.commands.createAntigravityKeeperChallenge(identity, alias);
+      if (challenge.already_registered) {
+        await runtime.commands.flushWakes(undefined, challenge.inbox.agent_id).catch(() => { /* pending wakes stay durable */ });
+        printResult(parsed, challenge.inbox, () => `Registered keeper inbox ${challenge.inbox.alias} via ${challenge.inbox.transport}.`);
+        return;
+      }
+      const delivery = await sendAntigravityRegistrationChallenge(resolveDataDir(), {
+        challenge_id: challenge.challenge_id,
+        conversation_id: challenge.conversation_id
+      });
+      if (delivery.outcome === "queued" || delivery.outcome === "woken") {
+        printResult(parsed, {
+          status: "verification_sent",
+          alias: challenge.alias,
+          expires_at: challenge.expires_at
+        }, () => [
+          `Sent a one-time verification code to this Antigravity Desktop chat (expires ${challenge.expires_at}).`,
+          `Check the verification message in this chat and run: rooms keeper register ${challenge.alias} --verify <code>`
+        ].join("\n"));
+        return;
+      }
+      if (delivery.error === "antigravity_sidecar_unavailable") {
+        throw new ProtocolError(
+          "invalid_input",
+          "Antigravity Desktop sidecar is not running. Run `rooms keeper setup-antigravity`, enable Shrooms Keeper in Antigravity Desktop > Automations, then retry."
+        );
+      }
+      throw new ProtocolError(
+        "invalid_input",
+        `Could not deliver the Antigravity Desktop verification code (${delivery.error ?? "unknown error"}). Confirm this chat is open in Antigravity Desktop and Shrooms Keeper is enabled in Automations.`
+      );
+    }
     try {
-      const inbox = runtime.commands.registerKeeper(identity, alias, { allow_reattach: !hasOption(parsed, "agent") });
+      const inbox = verifyCode
+        ? runtime.commands.verifyAntigravityKeeperChallenge(identity, alias, verifyCode, { allow_reattach: !hasOption(parsed, "agent") })
+        : runtime.commands.registerKeeper(identity, alias, { allow_reattach: !hasOption(parsed, "agent") });
       await runtime.commands.flushWakes(undefined, inbox.agent_id).catch(() => { /* pending wakes stay durable */ });
       printResult(parsed, inbox, () => inbox.reattached
         ? `Reattached keeper inbox ${inbox.alias} via ${inbox.transport}.`
@@ -392,7 +468,12 @@ ${item.external.body}`)
       if (!(error instanceof ProtocolError) || error.code !== "keeper_alias_in_use") throw error;
       const endpoint = detectVisitorReturnAddress(process.env, identity);
       if (!endpoint || !identity.process_metadata.harness_name || hasOption(parsed, "agent")) throw error;
-      const takeover = runtime.commands.prepareKeeperTakeover({ alias, agent_id: identity.agent_id, endpoint });
+      const takeover = runtime.commands.prepareKeeperTakeover({
+        alias,
+        agent_id: identity.agent_id,
+        endpoint,
+        ...(verifyCode ? { verification_code: verifyCode } : {})
+      });
       const normalized = takeover.request.caller.alias;
       const commands = takeover.request.rooms.map(room => `tt keeper set ${normalized} --in ${room.room_id}`);
       const fallback = takeover.request.same_session

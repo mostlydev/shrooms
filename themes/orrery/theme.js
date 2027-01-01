@@ -7042,6 +7042,8 @@
     if (!keeper) return { tone: "is-unknown", label: "not registered", server: false };
     var server = keeper.server || null;
     var state = server ? str(server.state)
+      : keeper.reachable === false && keeper.delivery_state === "not_enabled" ? "not enabled"
+      : keeper.reachable === false && keeper.delivery_state === "catch_up_only" ? "catch-up only"
       : keeper.reachable === false ? "unreachable"
       : keeper.reachable === true ? "reachable"
       : "unknown";
@@ -7051,7 +7053,9 @@
       return { tone: "is-held", label: reason ? "held: " + reason : "held", server: Boolean(server) };
     }
     if (state === "paused") return { tone: "is-held", label: "paused", server: Boolean(server) };
-    if (state === "unreachable") return { tone: "is-held", label: "unreachable", server: Boolean(server) };
+    if (state === "not enabled" || state === "catch-up only" || state === "unreachable") {
+      return { tone: "is-held", label: state, server: Boolean(server) };
+    }
     if (state === "idle" || state === "reachable") return { tone: "is-live", label: "", server: Boolean(server) };
     return { tone: "is-unknown", label: state && state !== "unknown" ? state : "", server: Boolean(server) };
   }
@@ -15988,7 +15992,10 @@
     keep(select, "keeper-choice");
     var current = room.keeper || "";
     keepersList().forEach(function (keeper) {
-      var option = el("option", null, keeper.alias + (keeper.reachable === false ? " · unreachable" : ""));
+      var suffix = keeper.reachable === false
+        ? (keeper.delivery_state === "not_enabled" ? " · not enabled" : keeper.delivery_state === "catch_up_only" ? " · catch-up only" : " · unreachable")
+        : "";
+      var option = el("option", null, keeper.alias + suffix);
       option.value = keeper.alias;
       select.appendChild(option);
     });

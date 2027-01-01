@@ -1,4 +1,4 @@
-import { codexRecovery } from "./keeper-guidance.js";
+import { antigravityRecovery, codexRecovery } from "./keeper-guidance.js";
 import type { ChatModalKey } from "./chat-input.js";
 import { sanitizeChatText, type ChatFormatContext } from "./chat-format.js";
 import { textWidth, truncateStyled } from "./chat-view.js";
@@ -16,6 +16,8 @@ const PROCESS_MISMATCH = "process mismatch — needs attention";
 
 function keeperStatusText(keeper: KeeperListEntry): string {
   if (keeper.reachable) return "live";
+  if (keeper.delivery_state === "not_enabled") return "not enabled";
+  if (keeper.delivery_state === "catch_up_only") return "catch-up only";
   if (keeper.liveness_status === "unverified") return CANNOT_VERIFY;
   if (keeper.liveness_status === "process_mismatch") return PROCESS_MISMATCH;
   return UNREACHABLE;
@@ -372,6 +374,8 @@ export function renderKeeperPicker(picker: KeeperPicker, height: number, width: 
             : [codexRecovery(keeper.alias)]
           : !keeper.reachable && keeper.transport === "server_codex"
           ? [`server: check rooms keeper list and resume with rooms keeper restart ${keeper.alias}`]
+          : !keeper.reachable && keeper.transport === "antigravity_app"
+          ? [antigravityRecovery(keeper.alias, keeper.delivery_state)]
           : !keeper.reachable && keeper.transport === "claude_inbox"
           ? [`reattach: resume session and run rooms keeper register ${keeper.alias}`]
           : [])

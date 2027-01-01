@@ -1263,8 +1263,14 @@ test("keeper.open checks the name like the command, opens nothing itself and ret
   expect(fs.existsSync(path.join(homeDir, ".local", "share", "rooms-keepers"))).toBe(false);
   expect(service.listKeepers().map(keeper => keeper.alias)).toEqual(["taken"]);
 
+  // Antigravity Desktop returns pasteable instructions without launching a URL or creating a folder.
+  expect(await open({ alias: "night-keeper", harness: "agy" })).toEqual({ status: 200, body: { ok: true, result: {
+    alias: "night-keeper", harness: "antigravity", app: "Antigravity Desktop", line, opened: false,
+    reason: "Antigravity Desktop opens dedicated keeper chats manually" } } });
+  expect(fs.existsSync(path.join(homeDir, ".local", "share", "rooms-keepers"))).toBe(false);
+
   expect(await open({ alias: "taken", harness: "claude" })).toMatchObject({ status: 409, body: { ok: false, code: "keeper_alias_in_use" } });
-  for (const args of [{ alias: "a&q=x", harness: "claude" }, { alias: "lead", harness: "agy" }, { alias: "lead", harness: "grok" },
+  for (const args of [{ alias: "a&q=x", harness: "claude" }, { alias: "lead", harness: "opencode" }, { alias: "lead", harness: "grok" },
     { alias: "lead" }, { alias: "lead", harness: "claude", folder: "/tmp/x" }, { alias: "lead", harness: "claude", url: "x://y" }]) {
     expect(await open(args), JSON.stringify(args)).toMatchObject({ status: 400, body: { ok: false, code: "invalid_input" } });
   }

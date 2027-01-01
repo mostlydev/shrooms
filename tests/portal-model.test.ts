@@ -155,7 +155,7 @@ test("projects room, worker and keeper facts and ranks each kind of attention", 
     ] }, { action: "keeper.open", label: "New keeper", choices: [
       { args: { harness: "claude" }, label: "Claude desktop", enabled: true, reason: null },
       { args: { harness: "codex" }, label: "Codex desktop", enabled: true, reason: null },
-      { args: { harness: "antigravity" }, label: "Antigravity", enabled: false, reason: "No keeper inbox yet" }
+      { args: { harness: "antigravity" }, label: "Antigravity Desktop", enabled: true, reason: null }
     ] }],
     sets: [{ name: "sample", members: [{ path: alpha, room_id: room }, {path: beta, room_id: pendingRoom}],
       keeper_approval: { alias: "desk", status: "approved" } }],

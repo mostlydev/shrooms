@@ -2313,9 +2313,13 @@
     var server = keeper.server || null;
     var info = serverKeeperInfo(keeper);
     var state = server ? server.state : registered === false ? "starting"
-      : keeper.reachable === false ? "unreachable" : keeper.reachable === true ? "reachable" : "unknown";
+      : keeper.reachable === true ? "reachable"
+      : keeper.delivery_state === "not_enabled" ? "not enabled"
+      : keeper.delivery_state === "catch_up_only" ? "catch-up only"
+      : keeper.reachable === false ? "unreachable" : "unknown";
     var tone = state === "busy" || state === "working" ? "dot-working"
-      : state === "held" || state === "paused" || state === "unreachable" ? "dot-held"
+      : state === "held" || state === "paused" || state === "unreachable" || state === "not enabled" ? "dot-held"
+      : state === "catch-up only" ? "dot-unknown"
       : state === "idle" || state === "reachable" ? "" : "dot-unknown";
     var mark = doc.createElement("span");
     mark.className = "keeper-mark";
@@ -2948,7 +2952,8 @@
       var kTail = after.replace(/^\S*/, "");
       return keepers.filter(function (k) { return String(k.alias || "").toLowerCase().indexOf(kTyped) === 0; }).map(function (k) {
         var text = keeperArg[1] + k.alias + (/^\s/.test(kTail) ? "" : " ");
-        return { label: k.alias, description: k.reachable === false ? "keeper · unreachable" : "keeper", kind: "keeper", draft: { line: text + kTail, cursor: text.length } };
+        var kState = k.reachable === false ? (k.delivery_state === "not_enabled" ? "not enabled" : k.delivery_state === "catch_up_only" ? "catch-up only" : "unreachable") : "";
+        return { label: k.alias, description: kState ? "keeper · " + kState : "keeper", kind: "keeper", draft: { line: text + kTail, cursor: text.length } };
       });
     }
 
@@ -3006,7 +3011,8 @@
         if (keeperBlockedByRoom(alias, room) || toSeen[lower] || lower.indexOf(toTyped) !== 0) return;
         toSeen[lower] = true;
         var text = toArg[1] + alias + (/^\s/.test(toTail) ? "" : " ");
-        toOut.push({ label: alias, description: k.reachable === false ? "keeper · unreachable" : "keeper", kind: "keeper", draft: { line: text + toTail, cursor: text.length } });
+        var toState = k.reachable === false ? (k.delivery_state === "not_enabled" ? "not enabled" : k.delivery_state === "catch_up_only" ? "catch-up only" : "unreachable") : "";
+        toOut.push({ label: alias, description: toState ? "keeper · " + toState : "keeper", kind: "keeper", draft: { line: text + toTail, cursor: text.length } });
       });
       return toOut;
     }
@@ -3054,7 +3060,8 @@
       if (keeperBlockedByRoom(alias, room) || seen[lower] || lower.indexOf(typed) !== 0) return;
       seen[lower] = true;
       var text = head + alias + (/^[\s,.;:!?)-]/.test(tail) ? "" : " ");
-      var desc = k.alias === room.keeper ? (k.reachable === false ? "room keeper · unreachable" : "room keeper") : (k.reachable === false ? "keeper · unreachable" : "keeper");
+      var dState = k.reachable === false ? (k.delivery_state === "not_enabled" ? "not enabled" : k.delivery_state === "catch_up_only" ? "catch-up only" : "unreachable") : "";
+      var desc = k.alias === room.keeper ? (dState ? "room keeper · " + dState : "room keeper") : (dState ? "keeper · " + dState : "keeper");
       results.push({ label: mention[2] + alias, description: desc, kind: "keeper", draft: { line: text + tail, cursor: text.length } });
     });
     if (!seen.everyone && "everyone".indexOf(typed) === 0) {

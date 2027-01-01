@@ -38,6 +38,10 @@ export interface ProcessMetadata {
   harness_host_id?: string | null;
   harness_pid?: number | null;
   harness_process_started_at?: string | null;
+  /** Classified harness surface when applicable (e.g. desktop vs ide vs cli vs managed). */
+  harness_surface?: string | null;
+  /** True when Antigravity identity came from exact ANTIGRAVITY_CONVERSATION_ID (never TRAJECTORY_ID). */
+  exact_conversation_id?: boolean;
 }
 
 export type HandoffArtifactRole =
@@ -799,11 +803,14 @@ export type RoomBlockerEvent =
 
 export type KeeperTransport = VisitorReturnTransportName | "server_codex";
 
+export type KeeperDeliveryState = "reachable" | "catch_up_only" | "not_enabled";
+
 export interface KeeperInboxSummary {
   alias: string;
   agent_id: AgentId;
   transport: KeeperTransport;
   reachable: boolean;
+  delivery_state?: KeeperDeliveryState;
   reattached?: boolean;
 }
 
@@ -1105,7 +1112,7 @@ export interface AskRoomInput {
   process_metadata?: ProcessMetadata;
 }
 
-export type VisitorReturnTransportName = "claude_inbox" | "codex_queue";
+export type VisitorReturnTransportName = "claude_inbox" | "codex_queue" | "antigravity_app";
 
 export interface VisitorReturnAddressInput {
   transport: VisitorReturnTransportName;
