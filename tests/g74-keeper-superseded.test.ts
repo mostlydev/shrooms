@@ -353,4 +353,168 @@ describe("G74: keeper_superseded hold prevents stale keeper takeover on daemon r
     expect(adapter.handles).toHaveLength(2);
     expect(store.worker("keeper-outage")!.hold_reason).toBeNull();
   });
+
+  it("rechecks ownership after pendingControlWrite, recovers remote control after post-spawn outage, and defers when serverKeeperAlias throws", async () => {
+    const dataDir = makeTempDir("shrooms-g74-edge-data-");
+    const stateDir = makeTempDir("shrooms-g74-edge-state-");
+    const workerCwd = makeTempDir("shrooms-g74-edge-cwd-");
+    const service = new TalkingStickService({ dataDir, hostId: HOST });
+    const store = new ServerStore(path.join(stateDir, "server.sqlite"));
+    cleanups.push(() => { store.close(); service.close(); });
+
+    // Case 1: transfer while dispatchInput awaits pendingControlWrite()
+    addClaudeKeeperWorker(store, "keeper-ctrl-wait", workerCwd, "ctrl-alias", false);
+    let releaseControl!: () => void;
+    const controlBarrier = new Promise<void>((resolve) => { releaseControl = resolve; });
+    const adapter1 = new FakeAdapter("claude");
+    const origStart1 = adapter1.start.bind(adapter1);
+    adapter1.start = async (spec, generation, onSpawn, signal) => {
+      const h = await origStart1(spec, generation, onSpawn, signal);
+      h.pendingControlWrite = () => controlBarrier;
+      return h;
+    };
+    const server1 = new Server({
+      store,
+      adapters: { claude: adapter1 },
+      bridge: createRoomBridge(service, { dataDir, hostId: HOST }),
+      bootstrap: true,
+      processLiveness: () => "alive",
+      socketPath: path.join(stateDir, "server1.sock"),
+      stateDir
+    });
+    cleanups.push(() => server1.shutdown());
+    server1.reconcileStartup();
+    await server1.tick();
+    expect(adapter1.handles).toHaveLength(1);
+    adapter1.handles[0].emit({ type: "session", session_id: "ctrl-sess-1" });
+    await server1.tick();
+    expect(adapter1.handles[0].submitted).toEqual([]);
+    // Transfer alias while dispatchInput is awaiting pendingControlWrite
+    insertKeeperInbox(service, {
+      inbox_id: "inbox-ctrl-foreign",
+      alias: "ctrl-alias",
+      agent_id: "agy:desktop-ctrl",
+      harness_session_id: "harness:conv-ctrl",
+      host_id: HOST,
+      pid: 88881,
+      process_started_at: "Sat Jan  1 00:00:00 2027",
+      transport: "antigravity_app",
+      address: "conv-ctrl"
+    });
+    releaseControl();
+    await until(() => store.worker("keeper-ctrl-wait")!.hold_reason === "keeper_superseded");
+    expect(adapter1.handles[0].submitted).toEqual([]);
+    expect(store.worker("keeper-ctrl-wait")!.hold_reason).toBe("keeper_superseded");
+
+    // Case 2: fail ONLY the 2nd (post-spawn) keeperAliasOwner call, then recover -> remote control runs
+    const stateDir2 = makeTempDir("shrooms-g74-edge2-state-");
+    const store2 = new ServerStore(path.join(stateDir2, "server.sqlite"));
+    cleanups.push(() => store2.close());
+    addClaudeKeeperWorker(store2, "keeper-post-outage", workerCwd, "post-outage-alias", true);
+    const baseBridge = createRoomBridge(service, { dataDir, hostId: HOST });
+    let ownerCalls = 0;
+    let clock2 = new Date("2027-01-01T00:20:00.000Z");
+    const adapter2 = new FakeAdapter("claude");
+    const server2 = new Server({
+      store: store2,
+      adapters: { claude: adapter2 },
+      bridge: {
+        ...baseBridge,
+        keeperAliasOwner(input) {
+          ownerCalls += 1;
+          if (ownerCalls === 2) return "unavailable";
+          return baseBridge.keeperAliasOwner!(input);
+        }
+      },
+      bootstrap: true,
+      now: () => clock2,
+      processLiveness: () => "alive",
+      socketPath: path.join(stateDir2, "server2.sock"),
+      stateDir: stateDir2
+    });
+    cleanups.push(() => server2.shutdown());
+    server2.reconcileStartup();
+    await server2.tick();
+    // First spawn stopped on post-spawn unavailable and scheduled backoff (not held)
+    expect(adapter2.handles).toHaveLength(1);
+    expect(adapter2.handles[0].stopped).toBe(true);
+    expect(adapter2.handles[0].remoteCalls).toEqual([]);
+    expect(store2.worker("keeper-post-outage")!.hold_reason).toBeNull();
+    // After backoff clears, second spawn runs remote control AND bootstrap cleanly
+    clock2 = new Date(clock2.getTime() + 10_000);
+    await server2.tick();
+    expect(adapter2.handles).toHaveLength(2);
+    expect(adapter2.handles[1].remoteCalls).toHaveLength(1);
+    adapter2.handles[1].emit({ type: "session", session_id: "post-outage-sess-2" });
+    await server2.tick();
+    await until(() => adapter2.handles[1].submitted.length === 1);
+    expect(adapter2.handles[1].submitted).toHaveLength(1);
+
+    // Case 3: serverKeeperAlias throws once on renamed inbox + reused old alias -> defers instead of false hold
+    const stateDir3 = makeTempDir("shrooms-g74-edge3-state-");
+    const store3 = new ServerStore(path.join(stateDir3, "server.sqlite"));
+    cleanups.push(() => store3.close());
+    addClaudeKeeperWorker(store3, "keeper-rename-throw", workerCwd, "old-throw-alias", false);
+    seedPriorGeneration(store3, "keeper-rename-throw", {
+      generation: 1,
+      session_id: "rename-throw-sess",
+      pid: 75001,
+      process_started_at: "Sat Jan  1 00:00:00 2027"
+    });
+    insertKeeperInbox(service, {
+      inbox_id: "inbox-rt-mine",
+      alias: "new-throw-alias",
+      agent_id: "claude:rt-mine",
+      harness_session_id: "harness:rename-throw-sess",
+      host_id: HOST,
+      pid: 75001,
+      process_started_at: "Sat Jan  1 00:00:00 2027",
+      transport: "claude_inbox",
+      address: "/tmp/rt.sock"
+    });
+    insertKeeperInbox(service, {
+      inbox_id: "inbox-rt-foreign",
+      alias: "old-throw-alias",
+      agent_id: "agy:rt-other",
+      harness_session_id: "harness:rt-other-conv",
+      host_id: HOST,
+      pid: 75002,
+      process_started_at: "Sat Jan  1 00:00:00 2027",
+      transport: "antigravity_app",
+      address: "rt-other-conv"
+    });
+    let renameThrows = true;
+    let clock3 = new Date("2027-01-01T00:30:00.000Z");
+    const adapter3 = new FakeAdapter("claude");
+    const server3 = new Server({
+      store: store3,
+      adapters: { claude: adapter3 },
+      bridge: {
+        ...baseBridge,
+        serverKeeperAlias(processes) {
+          if (renameThrows) {
+            renameThrows = false;
+            throw new Error("transient sqlite busy");
+          }
+          return baseBridge.serverKeeperAlias!(processes);
+        }
+      },
+      bootstrap: true,
+      now: () => clock3,
+      processLiveness: () => "alive",
+      socketPath: path.join(stateDir3, "server3.sock"),
+      stateDir: stateDir3
+    });
+    cleanups.push(() => server3.shutdown());
+    server3.reconcileStartup();
+    await server3.tick();
+    // Deferred, NOT falsely held as keeper_superseded
+    expect(store3.worker("keeper-rename-throw")!.hold_reason).toBeNull();
+    expect(adapter3.handles).toHaveLength(0);
+    // Next tick after transient error resolves rename and starts cleanly
+    clock3 = new Date(clock3.getTime() + 10_000);
+    await server3.tick();
+    expect(store3.worker("keeper-rename-throw")!.hold_reason).toBeNull();
+    expect(adapter3.handles).toHaveLength(1);
+  });
 });

@@ -2129,8 +2129,8 @@ export class Server {
     spec: WorkerSpec,
     liveHandle?: WorkerHandle
   ): "ok" | "superseded" | "unavailable" {
-    const keeper = this.keeperOf(workerId);
-    if (!keeper || !this.bridge?.keeperAliasOwner) return "ok";
+    const rawKeeper = this.keeperSpec(workerId);
+    if (!rawKeeper || !this.bridge?.keeperAliasOwner) return "ok";
     const processes = [...this.store.generationProcesses(workerId)];
     if (liveHandle) {
       const sid = liveHandle.sessionId();
@@ -2138,12 +2138,27 @@ export class Server {
         processes.push({ session_id: sid, pid: liveHandle.pid, process_started_at: liveHandle.processStartedAt });
       }
     }
+    // Resolve own rename strictly first: if the rename lookup fails, treat
+    // ownership as unavailable rather than checking against a stale alias.
+    let alias = rawKeeper.alias;
+    if (this.bridge.serverKeeperAlias) {
+      let registered: string | null;
+      try {
+        registered = this.bridge.serverKeeperAlias(processes);
+      } catch {
+        return "unavailable";
+      }
+      if (registered && registered !== alias) {
+        this.store.renameKeeper(workerId, alias, registered, "server", this.at());
+        alias = registered;
+      }
+    }
     const expectedTransport: "claude_inbox" | "server_codex" =
       spec.harness === "codex" ? "server_codex" : "claude_inbox";
     let owner: "mine" | "absent" | "other" | "unavailable";
     try {
       owner = this.bridge.keeperAliasOwner({
-        alias: keeper.alias,
+        alias,
         expected_transport: expectedTransport,
         processes
       });
@@ -2157,7 +2172,7 @@ export class Server {
         const at = this.at();
         this.store.hold(workerId, "keeper_superseded", at);
         this.store.audit(at, "server", "keeper_superseded", workerId, {
-          alias: keeper.alias,
+          alias,
           ...(liveHandle ? { generation: liveHandle.generation } : {})
         });
       }
@@ -2783,7 +2798,10 @@ export class Server {
         return;
       }
       if (ownership === "unavailable") {
-        this.settleFreshResetWithoutThreadModel(worker.worker_id, generation, this.at());
+        // Stop this half-initialized generation and back off so the next start
+        // runs the full sequence (remote control + bootstrap) once lookup recovers.
+        await this.stopHandle(worker.worker_id, handle);
+        this.store.setNextStart(worker.worker_id, new Date(this.now().getTime() + 5_000).toISOString());
         return;
       }
       await this.enableKeeperRemote(worker.worker_id, this.keeperOf(worker.worker_id) ?? spec.keeper, handle, current.desired_version);
@@ -3099,7 +3117,17 @@ export class Server {
       // Registering twice from one session is harmless, so a failed attempt may be repeated by the next generation.
       if (!this.store.claimBootstrap(workerId, session, inputId, handle.generation, this.at(), { replaceAny: true })) return;
       const keeperVersion = worker.desired_version;
-      void this.dispatchInput(handle, workerId, inputId, keeperServerLine(keeper.alias), "start_turn").then((result) => {
+      let ownershipAtSubmit: "ok" | "superseded" | "unavailable" = "ok";
+      void this.dispatchInput(handle, workerId, inputId, keeperServerLine(keeper.alias), "start_turn", () => {
+        if (!spec) return true;
+        ownershipAtSubmit = this.checkKeeperAliasOwnership(workerId, spec, handle);
+        if (ownershipAtSubmit === "superseded") {
+          void this.stopHandle(workerId, handle);
+          return false;
+        }
+        return ownershipAtSubmit === "ok";
+      }).then((result) => {
+        if (ownershipAtSubmit !== "ok") return;
         if (result.outcome === "uncertain" && this.isCurrentBootstrapOwner(workerId, handle, keeperVersion) &&
             this.completeEnrollment(workerId, handle) &&
             this.store.completeEnrolledBootstrap(inputId, workerId, handle.generation, this.at())) {
@@ -4054,7 +4082,14 @@ export class Server {
     if (prompts.size === 0) this.inFlightPrompts.delete(workerId);
   }
 
-  private async dispatchInput(handle: WorkerHandle, workerId: string, inputId: string, text: string, mode: InputMode): Promise<{ input_id: string; outcome: InputOutcome }> {
+  private async dispatchInput(
+    handle: WorkerHandle,
+    workerId: string,
+    inputId: string,
+    text: string,
+    mode: InputMode,
+    beforeSend?: () => boolean
+  ): Promise<{ input_id: string; outcome: InputOutcome }> {
     const generation = handle.generation;
     // Serialize with any in-flight live control write (e.g. Claude set_model) so
     // prompt submission and model control never race on stdin.
@@ -4086,6 +4121,10 @@ export class Server {
         this.store.updateInput(inputId, workerId, generation, "rejected", this.at());
         return { input_id: inputId, outcome: "rejected" };
       }
+    }
+    if (beforeSend && !beforeSend()) {
+      this.store.updateInput(inputId, workerId, generation, "rejected", this.at());
+      return { input_id: inputId, outcome: "rejected" };
     }
     const version = this.stateVersion.get(workerId) ?? 0;
     const busy = (this.reportedState.get(workerId) ?? "idle") === "busy";
