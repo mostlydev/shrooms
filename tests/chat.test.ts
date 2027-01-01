@@ -2681,7 +2681,7 @@ test("a plain chat message is one room message that reports every agent", async 
   }
 });
 
-test.each([true, false])("shows the UTF-8 send limit and keeps an over-limit draft (inline=%s)", async inline => {
+test.each([true, false])("sends a draft over 4096 bytes whole (inline=%s)", async inline => {
   const { root, service } = setupService({ observerLiveness: "alive" });
   const { room_id } = service.joinPath({ agent_id: "agy:aa", context_path: root });
   const input = Object.assign(new PassThrough(), { setRawMode() {} });
@@ -2696,18 +2696,11 @@ test.each([true, false])("shows the UTF-8 send limit and keeps an over-limit dra
   const sent = () => service.getRoomEvents({ room_id, include_all: true }).filter(event => event.event_type === "message_sent");
   try {
     await until(() => bytes.includes("Talking Stick chat"));
-    const prefix = "é".repeat(2047) + "a";
-    input.write("\u001b[200~@agy " + prefix + "\u001b[201~");
-    await until(() => bytes.includes("4095/4096 B"));
-    input.write("b");
-    await until(() => bytes.includes("4096/4096 B"));
-    input.write("c");
-    await until(() => bytes.includes("1 B over 4096"));
+    const body = "é".repeat(3000) + "a";
+    input.write("\u001b[200~@agy " + body + "\u001b[201~");
     input.write("\r");
-    expect(sent()).toHaveLength(0);
-    input.write("\u007f\r");
     await until(() => sent().length === 1);
-    expect(sent()[0]).toMatchObject({ to_agent_id: "agy:aa", payload: { body: prefix + "b" } });
+    expect(sent()[0]).toMatchObject({ to_agent_id: "agy:aa", payload: { body } });
   } finally {
     input.end();
     await session;
