@@ -1,5 +1,4 @@
 import { PortalShutdown } from "./room-shutdown.js";
-import { MAX_MESSAGE_BODY_BYTES } from "../message-limits.js";
 import { confirmPortalHeadlessAccess } from "../headless-access.js";
 import { stopAndRemovePortalWorker, workerStartFingerprint, type WorkerRemoval } from "./worker-removal.js";
 import type { DerivedIdentity } from "../identity.js";
@@ -243,6 +242,14 @@ function string(args: Args, key: string, max = 256): string {
   return value;
 }
 
+/** A message's own text: any size and any characters, kept exactly as sent. */
+function messageBody(args: Args): string {
+  if (typeof args.body !== "string" || !args.body.length) {
+    throw new ProtocolError("invalid_input", "body must be a non-empty string.");
+  }
+  return args.body;
+}
+
 /** A full commit id and nothing else: the only shape an update action accepts for a commit. */
 function commit(args: Args, key: string): string {
   const value = string(args, key, 64);
@@ -388,7 +395,7 @@ function parseRequest(name: ActionName, value: unknown): Request {
     }
     case "blocker.answer": {
       const args = object(root.args, ["room_id", "blocker_id", "body"]);
-      input = { name, args: { room_id: scope(args), blocker_id: string(args, "blocker_id"), body: string(args, "body", 4096) } };
+      input = { name, args: { room_id: scope(args), blocker_id: string(args, "blocker_id"), body: messageBody(args) } };
       break;
     }
     case "room.message": {
@@ -420,7 +427,7 @@ function parseRequest(name: ActionName, value: unknown): Request {
         }
         deliveryHint = args.delivery_hint;
       }
-      input = { name, args: { room_id: scope(args), body: string(args, "body", MAX_MESSAGE_BODY_BYTES),
+      input = { name, args: { room_id: scope(args), body: messageBody(args),
         ...(args.to_agent_id === undefined ? {} : { to_agent_id: string(args, "to_agent_id") }),
         ...(toAgentIds === undefined ? {} : { to_agent_ids: toAgentIds }),
         ...(deliveryHint === undefined ? {} : { delivery_hint: deliveryHint }) } };
@@ -604,7 +611,7 @@ function parseRequest(name: ActionName, value: unknown): Request {
         name,
         args: {
           alias: string(args, "alias", 80),
-          body: string(args, "body", MAX_MESSAGE_BODY_BYTES),
+          body: messageBody(args),
           ...(args.inbox === undefined ? {} : { inbox: string(args, "inbox") })
         }
       };

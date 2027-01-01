@@ -1,8 +1,5 @@
+import { StringDecoder } from "node:string_decoder";
 import { ProtocolError } from "./errors.js";
-
-/** Legacy constant kept exported until portal themes drop message_body_limit. */
-export const MAX_MESSAGE_BODY_BYTES = 4096;
-export const MESSAGE_BODY_BYTE_WARNING = 256;
 
 /** Short safe preview size used in bounded wake/hook/wait reference notices. */
 export const MESSAGE_PREVIEW_MAX_BYTES = 512;
@@ -155,4 +152,32 @@ export function isStorageSizeError(error: unknown): boolean {
     return true;
   }
   return false;
+}
+
+/**
+ * What a portal list or stream shows of one message; its full text is read on
+ * request. Many long previews in one thread are slow to lay out.
+ */
+export const MESSAGE_PREVIEW_BYTES = 4 * 1024;
+
+/** Present only when `body` is a bounded preview (tt wait, worker view, portal) of a larger or NUL-containing stored body. */
+export interface MessagePreviewMarks {
+  /** Total UTF-8 byte length of the stored body. */
+  body_bytes?: number;
+  body_truncated?: boolean;
+}
+
+/**
+ * The start of a text column and its full size. Read as bytes, because text
+ * functions and some drivers stop at an embedded NUL.
+ */
+export function previewSql(text: string, bytes: number): { start: string; size: string } {
+  const blob = `CAST(${text} AS BLOB)`;
+  return { start: `substr(${blob}, 1, ${Math.max(1, Math.trunc(bytes))})`, size: `length(${blob})` };
+}
+
+/** Decodes a body's first bytes, leaving out a character the cut split. */
+export function decodePreview(start: Uint8Array, size: number): { body: string } & MessagePreviewMarks {
+  const body = new StringDecoder("utf8").write(Buffer.from(start));
+  return size > start.byteLength ? { body, body_bytes: size, body_truncated: true } : { body };
 }

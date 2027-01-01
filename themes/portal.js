@@ -250,7 +250,7 @@
     return {
       launch: null, rev: 0, operator: null, portal: null, needs: [], rooms: new Map(), archived_rooms: [], keepers: new Map(), workers: new Map(), available_sessions: [],
       sets: [], shared_goals: [], workers_problem: null, world: null, settings_batches: [], messages: new Map(), keeper_messages: new Map(), keeper_menu: [],
-      starting_keepers: [], message_body_limit: null,
+      starting_keepers: [],
       keeper_arrivals: new Map(), keeper_dropped: new Set(),
       traffic: [], traffic_loaded: false, traffic_has_more: false, traffic_next_before: null,
       traffic_seen: new Set(), traffic_motion_queue: [], traffic_error: null,
@@ -288,7 +288,6 @@
     state.launch = snapshot.launch || null;
     state.rev = snapshot.rev || 0;
     state.operator = snapshot.operator || null;
-    state.message_body_limit = snapshot.message_body_limit || null;
     state.portal = snapshot.portal || null;
     state.needs = snapshot.needs || [];
     state.archived_rooms = Array.isArray(snapshot.archived_rooms) ? snapshot.archived_rooms : [];
@@ -1112,6 +1111,12 @@
       return chunks.reverse().flat();
     }
 
+    /** The exact text of one message. Lists and the stream carry only the start of a long one. */
+    async function fullMessage(kind, id, seq) {
+      var data = await get("/api/v1/" + kind + "/" + encodeURIComponent(id) + "/messages/" + seq);
+      return data.message.body;
+    }
+
     async function loadMessages(roomId, limit) {
       var data = await get("/api/v1/rooms/" + encodeURIComponent(roomId) + "/messages?limit=" + (limit || 50));
       var rows = paging ? await catchUp("rooms", roomId, data, state.messages.get(roomId)) : data.messages || [];
@@ -1419,6 +1424,7 @@
     var portal = {
       state: state,
       loadMessages: loadMessages,
+      fullMessage: fullMessage,
       loadOlder: loadOlder,
       historyFailed: function (kind, id) { return historyErrors.has(historyKey(kind, id)); },
       hasOlder: function (kind, id) {
@@ -2487,6 +2493,59 @@
     return row;
   }
 
+  /** A message's size in words: "812 KB", "1.1 MB". */
+  function sizeLabel(bytes) {
+    return bytes < 1048576 ? Math.max(1, Math.round(bytes / 1024)) + " KB" : (bytes / 1048576).toFixed(1) + " MB";
+  }
+
+  /**
+   * The button a theme puts under a message the portal cut short. It reads the
+   * full text and shows it in a dialog, outside the list that redraws. Null
+   * for a message that is already whole. `kind` is "rooms" or "keepers".
+   */
+  function fullMessageButton(connection, kind, id, message) {
+    if (!message || !message.body_truncated) return null;
+    var doc = root.document;
+    var label = "Show all " + sizeLabel(message.body_bytes);
+    var button = doc.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.addEventListener("click", async function () {
+      button.disabled = true;
+      button.textContent = "Loading…";
+      try {
+        var full = await connection.fullMessage(kind, id, message.seq);
+        var dialog = doc.createElement("dialog");
+        dialog.setAttribute("aria-label", "Full message");
+        var body = doc.createElement("textarea");
+        body.readOnly = true;
+        body.rows = 24;
+        body.cols = 80;
+        body.value = full;
+        var copy = doc.createElement("button");
+        copy.type = "button";
+        copy.textContent = "Copy";
+        copy.addEventListener("click", function () {
+          root.navigator.clipboard.writeText(full).then(function () { copy.textContent = "Copied"; },
+            function () { copy.textContent = "Copy failed"; });
+        });
+        var close = doc.createElement("button");
+        close.type = "button";
+        close.textContent = "Close";
+        close.addEventListener("click", function () { dialog.close(); });
+        dialog.addEventListener("close", function () { dialog.remove(); });
+        dialog.append(body, doc.createElement("br"), copy, close);
+        doc.body.appendChild(dialog);
+        dialog.showModal();
+        button.textContent = label;
+      } catch (error) {
+        button.textContent = "Could not load it. Try again";
+      }
+      button.disabled = false;
+    });
+    return button;
+  }
+
   /** Use the same send path as the button, including the theme's submission guards. */
   function bindComposerSend(textarea, sendButton) {
     textarea.addEventListener("keydown", function (event) {
@@ -3339,6 +3398,8 @@
     harnessTone: harnessTone,
     mentionTone: mentionTone,
     bindComposerSend: bindComposerSend,
+    sizeLabel: sizeLabel,
+    fullMessageButton: fullMessageButton,
     parseChatInput: parseChatInput,
     resolveChatTargets: resolveChatTargets,
     memberMentionName: memberMentionName,

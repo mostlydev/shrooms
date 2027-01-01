@@ -1,3 +1,4 @@
+import { constants } from "node:buffer";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
@@ -9,11 +10,14 @@ import { installRoot } from "../installed-build.js";
 import { isPlainCheckout } from "../checkout-update.js";
 import { PortalUpdater } from "./update.js";
 import { listPortalFolders } from "./folders.js";
+import { MESSAGE_PREVIEW_BYTES } from "../message-limits.js";
 import { PORTAL_API, readPortalProfile } from "../portal-model.js";
 import { parsePortalTrafficCursor } from "../service.js";
+import type { KeeperConversationMessage } from "../types.js";
 import {
   eventToPortalMessage,
   PortalStream,
+  type PortalMessage,
   type PortalStreamEnvelope,
   type PortalStreamOptions
 } from "./stream.js";
@@ -33,6 +37,10 @@ const DEFAULT_UPDATE_CHECK_INTERVAL_MS = 15 * 60_000;
 const DEFAULT_UPDATE_CHECK_INITIAL_DELAY_MS = 2_000;
 const MAX_LAUNCH_BODY_BYTES = 4096;
 const MAX_ACTION_BODY_BYTES = 32 * 1024;
+/** These carry an operator's own words, so only the runtime's longest string bounds them. */
+const MESSAGE_ACTIONS: ReadonlySet<string> = new Set(["room.message", "keeper.message", "blocker.answer"]);
+/** A message longer than this, or of unstated length, is received alone, so several cannot fill memory together. */
+const LARGE_MESSAGE_BYTES = 1024 * 1024;
 const DEFAULT_MESSAGE_LIMIT = 50;
 const MAX_MESSAGE_LIMIT = 200;
 
@@ -238,9 +246,14 @@ function readBoundedBody(req: IncomingMessage, maxBytes: number): Promise<string
       chunks.push(chunk);
     });
     req.on("end", () => {
-      if (!exceeded) resolve(Buffer.concat(chunks).toString("utf8"));
+      if (exceeded) return;
+      try { resolve(Buffer.concat(chunks).toString("utf8")); } catch (error) { reject(error); }
     });
     req.on("error", reject);
+    // A sender that left while it waited its turn raises neither "end" nor "error".
+    const left = () => reject(new Error("The request ended before its body arrived."));
+    if (req.destroyed) left();
+    else req.on("close", left);
   });
 }
 
@@ -394,6 +407,14 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
       launchTimer = null;
     }
     removeLaunchFile();
+  };
+
+  let largeMessages: Promise<unknown> = Promise.resolve();
+  /** Runs large messages one at a time. A waiting request stays unread, so it holds no memory here. */
+  const inTurn = <T>(run: () => Promise<T>): Promise<T> => {
+    const turn = largeMessages.then(run);
+    largeMessages = turn.catch(() => {});
+    return turn;
   };
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -585,43 +606,49 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
           respond(actionFailure(415, "unsupported_media_type", "An action body must be application/json."), activeTheme);
           return;
         }
-        const body = await readBoundedBody(req, MAX_ACTION_BODY_BYTES);
-        if (body === null) {
-          respond(actionFailure(413, "body_too_large", "Action payload is too large."), activeTheme);
-          return;
-        }
-        // Recheck after awaiting the request body so an action whose body raced a
-        // theme switch cannot execute under the newly active theme's manifest.
-        const currentTheme = activeTheme;
-        if (expectedTheme && expectedTheme !== currentTheme.manifest.name) {
-          sendThemeChanged(currentTheme);
-          return;
-        }
-        let parsed: unknown;
-        try { parsed = JSON.parse(body); } catch {
-          respond(actionFailure(400, "invalid_input", "Invalid JSON action body."), currentTheme);
-          return;
-        }
-        const actionReply = await actions.run(actionName, parsed, allowedActionsFor(currentTheme));
-        if (actionReply.status === 200) {
-          const isReadOnlyAction =
-            actionName === "models.preview" ||
-            actionName === "models.batch_preview" ||
-            actionName === "models.result" ||
-            actionName === "models.batch_status" ||
-            actionName === "room.down.preview" ||
-            actionName === "portal.update.check";
-          if (!isReadOnlyAction && stream.subscriberCount > 0) {
-            // Return the durable action receipt immediately; push SSE snapshot diff once the response
-            // finishes or closes (including when the client drops the connection mid-request).
-            if (res.writableEnded || res.destroyed || res.closed) {
-              scheduleDeferredSync();
-            } else {
-              res.once("close", scheduleDeferredSync);
+        const isMessage = MESSAGE_ACTIONS.has(actionName);
+        const receive = async (): Promise<void> => {
+          const body = await readBoundedBody(req, isMessage ? constants.MAX_STRING_LENGTH : MAX_ACTION_BODY_BYTES);
+          if (body === null) {
+            respond(actionFailure(413, "body_too_large", isMessage ? "This message is too large for the portal to hold. Nothing was sent."
+              : "Action payload is too large."), activeTheme);
+            return;
+          }
+          // Recheck after awaiting the request body so an action whose body raced a
+          // theme switch cannot execute under the newly active theme's manifest.
+          const currentTheme = activeTheme;
+          if (expectedTheme && expectedTheme !== currentTheme.manifest.name) {
+            sendThemeChanged(currentTheme);
+            return;
+          }
+          let parsed: unknown;
+          try { parsed = JSON.parse(body); } catch {
+            respond(actionFailure(400, "invalid_input", "Invalid JSON action body."), currentTheme);
+            return;
+          }
+          const actionReply = await actions.run(actionName, parsed, allowedActionsFor(currentTheme));
+          if (actionReply.status === 200) {
+            const isReadOnlyAction =
+              actionName === "models.preview" ||
+              actionName === "models.batch_preview" ||
+              actionName === "models.result" ||
+              actionName === "models.batch_status" ||
+              actionName === "room.down.preview" ||
+              actionName === "portal.update.check";
+            if (!isReadOnlyAction && stream.subscriberCount > 0) {
+              // Return the durable action receipt immediately; push SSE snapshot diff once the response
+              // finishes or closes (including when the client drops the connection mid-request).
+              if (res.writableEnded || res.destroyed || res.closed) {
+                scheduleDeferredSync();
+              } else {
+                res.once("close", scheduleDeferredSync);
+              }
             }
           }
-        }
-        respond(actionReply, currentTheme);
+          respond(actionReply, currentTheme);
+        };
+        const large = isMessage && !(Number(req.headers["content-length"]) <= LARGE_MESSAGE_BYTES);
+        await (large ? inTurn(receive) : receive());
         return;
       }
 
@@ -699,6 +726,35 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
         return;
       }
 
+      const fullMessage = /^\/api\/v1\/(rooms|keepers)\/([^/]+)\/messages\/([1-9]\d*)$/.exec(rawPathname);
+      if (fullMessage) {
+        const ofRoom = fullMessage[1] === "rooms";
+        const reply = (status: number, body: unknown) => sendJson(res, status, body, { "X-Portal-Theme": currentTheme.manifest.name });
+        if (!currentTheme.allowedData.has(ofRoom ? "messages" : "keeper_messages")) {
+          reply(403, { ok: false, code: "undeclared_data", message: "Theme does not declare access to these messages." });
+          return;
+        }
+        let id: string;
+        try { id = decodeURIComponent(fullMessage[2]!); } catch {
+          reply(400, { ok: false, code: "invalid_input", message: "Malformed conversation name." });
+          return;
+        }
+        const seq = parseStrictNonNegativeInt(fullMessage[3]!);
+        let message: PortalMessage | KeeperConversationMessage | undefined;
+        try {
+          message = seq === null ? undefined : readPortalProfile(options.dataDir, service => ofRoom
+            ? service?.getRecentRoomEvents({ room_id: id, limit: 1, event_types: ["message_sent"],
+              after_event_seq: seq - 1, before_event_seq: seq + 1 }).map(eventToPortalMessage)[0]
+            // Only the alias's present inbox is read, so a reused name cannot reach an earlier conversation.
+            : service?.readKeeperConversation(id, 1, seq + 1).messages.find(found => found.seq === seq));
+        } catch (error) {
+          if (!isProtocolError(error) || error.code !== "room_not_found") throw error;
+        }
+        if (message) reply(200, { api: PORTAL_API, message });
+        else reply(404, { ok: false, code: "message_not_found", message: "That message is no longer here." });
+        return;
+      }
+
       const keeperMessages = /^\/api\/v1\/keepers\/([^/]+)\/messages$/.exec(rawPathname);
       if (keeperMessages) {
         if (!currentTheme.allowedData.has("keeper_messages")) {
@@ -724,7 +780,7 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
           return;
         }
         const conversation = readPortalProfile(options.dataDir, service =>
-          service?.readKeeperConversation(alias, limit + 1, before) ?? { inbox: null, messages: [] });
+          service?.readKeeperConversation(alias, limit + 1, before, MESSAGE_PREVIEW_BYTES) ?? { inbox: null, messages: [] });
         const hasMore = conversation.messages.length > limit;
         const messages = conversation.messages.slice(-limit);
         sendJson(res, 200, { api: PORTAL_API, alias, inbox: conversation.inbox, messages,
@@ -783,7 +839,8 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
               room_id: roomId,
               limit: limit + 1,
               event_types: ["message_sent"],
-              before_event_seq: before
+              before_event_seq: before,
+              preview_bytes: MESSAGE_PREVIEW_BYTES
             });
           });
           if (rows === null) {

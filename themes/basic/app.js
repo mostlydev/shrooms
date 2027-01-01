@@ -155,6 +155,8 @@
       body.textContent = msg.body || "";
       li.appendChild(meta);
       li.appendChild(body);
+      const full = portalClient.fullMessageButton(portal, "rooms", selectedRoomId, msg);
+      if (full) li.appendChild(full);
       messagesEl.appendChild(li);
     }
   }
