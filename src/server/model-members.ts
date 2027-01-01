@@ -16,7 +16,7 @@ export function modelEnvironment(dataDir: string, available: boolean): ModelEnvi
           SELECT m.room_id, m.agent_id AS id, m.harness_name AS harness, m.harness_session_id AS session, 0 AS keeper, NULL AS inbox
           FROM room_members m WHERE m.harness_name IS NOT NULL
           UNION ALL
-          SELECT k.room_id, i.agent_id, CASE i.transport WHEN 'claude_inbox' THEN 'claude' ELSE 'codex' END,
+          SELECT k.room_id, i.agent_id, CASE i.transport WHEN 'claude_inbox' THEN 'claude' WHEN 'antigravity_app' THEN 'antigravity' ELSE 'codex' END,
                  i.harness_session_id, 1, i.inbox_id FROM keeper_inboxes i LEFT JOIN room_keepers k ON k.inbox_id=i.inbox_id
         )
         SELECT r.room_id, r.canonical_path, seats.*, CASE

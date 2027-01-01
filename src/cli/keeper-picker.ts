@@ -1,4 +1,4 @@
-import { codexRecovery } from "./keeper-guidance.js";
+import { antigravityRecovery, codexRecovery } from "./keeper-guidance.js";
 import type { ChatModalKey } from "./chat-input.js";
 import { sanitizeChatText, type ChatFormatContext } from "./chat-format.js";
 import { textWidth, truncateStyled } from "./chat-view.js";
@@ -372,6 +372,8 @@ export function renderKeeperPicker(picker: KeeperPicker, height: number, width: 
             : [codexRecovery(keeper.alias)]
           : !keeper.reachable && keeper.transport === "server_codex"
           ? [`server: check rooms keeper list and resume with rooms keeper restart ${keeper.alias}`]
+          : !keeper.reachable && keeper.transport === "antigravity_app"
+          ? [antigravityRecovery(keeper.alias, keeper.delivery_state)]
           : !keeper.reachable && keeper.transport === "claude_inbox"
           ? [`reattach: resume session and run rooms keeper register ${keeper.alias}`]
           : [])

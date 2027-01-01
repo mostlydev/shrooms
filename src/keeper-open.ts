@@ -13,10 +13,14 @@ import { ProtocolError } from "./errors.js";
 
 const execFileAsync = promisify(execFile);
 
-export const KEEPER_OPEN_HARNESSES = ["claude", "codex"] as const;
+export const KEEPER_OPEN_HARNESSES = ["claude", "codex", "antigravity"] as const;
 export type KeeperOpenHarness = (typeof KEEPER_OPEN_HARNESSES)[number];
 
-const HARNESS_TITLES: Record<KeeperOpenHarness, string> = { claude: "Claude", codex: "Codex" };
+const HARNESS_TITLES: Record<KeeperOpenHarness, string> = {
+  claude: "Claude",
+  codex: "Codex",
+  antigravity: "Antigravity Desktop"
+};
 
 /** The same shape the service accepts when the session registers. */
 const ALIAS_PATTERN = /^[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -32,7 +36,7 @@ export function keeperOpenAlias(value: string): string {
 export function keeperOpenHarness(value: string | undefined): KeeperOpenHarness {
   const harness = (value ?? "claude").trim().toLowerCase();
   if (harness === "agy" || harness === "antigravity") {
-    throw new ProtocolError("invalid_input", "Antigravity sessions have no keeper inbox yet. Choose claude or codex.");
+    return "antigravity";
   }
   if (!(KEEPER_OPEN_HARNESSES as readonly string[]).includes(harness)) {
     throw new ProtocolError("invalid_input", `Choose one of ${KEEPER_OPEN_HARNESSES.join(", ")} for --harness.`);
@@ -41,16 +45,14 @@ export function keeperOpenHarness(value: string | undefined): KeeperOpenHarness 
 }
 
 /**
- * The apps a new keeper can start in, for a menu. Antigravity is listed and
- * switched off, so the reason is shown where the operator looks for it.
+ * The apps a new keeper can start in, for a menu.
  */
 export function keeperOpenChoices(platform: NodeJS.Platform = process.platform) {
   const pasted = platform === "darwin" ? {} : { effect: "Shows a line to paste" };
   return [
-    ...KEEPER_OPEN_HARNESSES.map(harness => ({
-      args: { harness }, label: `${HARNESS_TITLES[harness]} desktop`, enabled: true, reason: null as string | null, ...pasted
-    })),
-    { args: { harness: "antigravity" }, label: "Antigravity", enabled: false, reason: "No keeper inbox yet" as string | null }
+    { args: { harness: "claude" }, label: "Claude desktop", enabled: true, reason: null as string | null, ...pasted },
+    { args: { harness: "codex" }, label: "Codex desktop", enabled: true, reason: null as string | null, ...pasted },
+    { args: { harness: "antigravity" }, label: "Antigravity Desktop", enabled: true, reason: null as string | null, effect: "Shows a line to paste" }
   ];
 }
 
@@ -79,6 +81,7 @@ export function keeperRemoteTitle(alias: string): string {
 }
 
 export function keeperOpenUrl(harness: KeeperOpenHarness, alias: string, folder: string): string {
+  if (harness === "antigravity") return "";
   const line = encodeURIComponent(keeperOpenLine(alias));
   const dir = encodeURIComponent(folder);
   return harness === "claude"
@@ -151,6 +154,9 @@ export async function openKeeperSession(plan: KeeperOpenPlan, options: {
 } = {}): Promise<KeeperOpenOutcome> {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
+  if (plan.harness === "antigravity") {
+    return { opened: false, reason: "Antigravity Desktop opens dedicated keeper chats manually" };
+  }
   if (env.TT_DISABLE_KEEPER_OPEN === "1") return { opened: false, reason: "disabled by TT_DISABLE_KEEPER_OPEN" };
   // A rehearsal answers as if the app had opened and launches nothing.
   if (env.TT_KEEPER_OPEN_REHEARSAL === "1") return { opened: true };
@@ -189,6 +195,15 @@ export function keeperOpenLines(plan: KeeperOpenPlan, outcome: KeeperOpenOutcome
     return [
       `Opened a new ${plan.app} session for keeper ${plan.alias}. Press Enter there to register it.`,
       `Then check rooms keeper list, and designate it with rooms keeper set ${plan.alias} --in <room>.`
+    ];
+  }
+  if (plan.harness === "antigravity") {
+    return [
+      `To register an Antigravity Desktop keeper (${plan.alias}):`,
+      "1. Run `rooms keeper setup-antigravity` once, then enable Shrooms Keeper in Antigravity Desktop > Automations.",
+      "2. Open a dedicated Antigravity Desktop chat outside any room and paste this line:",
+      `  ${plan.line}`,
+      "3. Complete the one-time verification code sent to that chat, then designate it with `rooms keeper set " + plan.alias + " --in <room>`."
     ];
   }
   return [

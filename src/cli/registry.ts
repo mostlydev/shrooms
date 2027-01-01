@@ -7,6 +7,7 @@ import { runGrokInboxHookCommand } from "./grok-inbox-hook.js";
 import { runCodexInboxHookCommand } from "./codex-inbox-hook.js";
 import { runSessionHookCommand } from "./session-hook.js";
 import { runAntigravityHookCommand } from "./antigravity-hook.js";
+import { runAntigravitySidecarCommand } from "./antigravity-sidecar-cmd.js";
 import { runInterruptHookCommand } from "./interrupt-hook.js";
 import { DEP_USAGE, handleDependencyCommand, BLOCKER_USAGE, GOAL_USAGE, KEEPER_USAGE, briefTarget, handleBlockerCommand, handleGoalCommand, handleLiaisonCommand, handleKeeperCommand, handleRoomCommand } from "./room-admin.js";
 import { handleInviteCommand, ROOM_INVITE_USAGE } from "./room-invite.js";
@@ -105,6 +106,11 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
     name: "antigravity-hook", needsRuntime: false, startupMaintenance: false, internal: true,
     usage: "tt antigravity-hook <SessionStart|PreInvocation|Stop>", description: "Deliver room events inside an Antigravity conversation.",
     handler: ({ parsed }) => runAntigravityHookCommand(parsed.positionals[0])
+  },
+  {
+    name: "antigravity-sidecar", needsRuntime: false, startupMaintenance: false, internal: true,
+    usage: "tt antigravity-sidecar", description: "Run the Antigravity Desktop sidecar bridge for registered keeper chats.",
+    handler: () => runAntigravitySidecarCommand()
   },
   {
     name: "codex-inbox-hook", needsRuntime: false, startupMaintenance: false, internal: true,

@@ -556,6 +556,58 @@ function resolveSignalProcessRef(
   };
 }
 
+export type AntigravitySurfaceKind = "desktop" | "ide" | "cli" | "managed" | "unknown";
+
+/**
+ * Classifies whether the current process is running inside Antigravity Desktop
+ * (distinct from Antigravity IDE, agy CLI, or a server-managed worker).
+ * Ancestry alone never proves which conversation is calling; it only rejects
+ * non-Desktop contexts and provides clear diagnostics.
+ */
+export function classifyAntigravitySurface(
+  env: NodeJS.ProcessEnv = process.env,
+  parentPid: number = process.ppid,
+  inspector: ProcessInspector = createSystemProcessInspector()
+): AntigravitySurfaceKind {
+  if (env.TT_SERVER_ENDPOINT?.trim() && env.TT_SERVER_TOKEN?.trim()) return "managed";
+  let currentPid: number | null = parentPid;
+  const visited = new Set<number>();
+  let sawDesktop = false;
+  let sawIde = false;
+  let sawCli = false;
+  for (let hop = 0; hop < 20 && currentPid && currentPid > 1 && !visited.has(currentPid); hop += 1) {
+    visited.add(currentPid);
+    const info = inspector.inspect(currentPid);
+    if (!info) break;
+    const cmd = info.command ?? "";
+    const lower = cmd.toLowerCase();
+    if (
+      lower.includes("antigravity ide.app") ||
+      /--app_data_dir\s+antigravity-ide(?:\s|$)/.test(lower) ||
+      lower.includes(".gemini/antigravity-ide")
+    ) {
+      sawIde = true;
+    } else if (
+      /--app_data_dir\s+antigravity-cli(?:\s|$)/.test(lower) ||
+      lower.includes(".gemini/antigravity-cli") ||
+      /(?:^|\/|\s)agy(?:\s|$)/.test(lower)
+    ) {
+      sawCli = true;
+    } else if (
+      lower.includes("antigravity.app") ||
+      /--app_data_dir\s+antigravity(?:\s|$)/.test(lower) ||
+      (lower.includes("language_server") && lower.includes("--override_ide_name antigravity") && lower.includes("--subclient_type hub"))
+    ) {
+      sawDesktop = true;
+    }
+    currentPid = info.ppid && info.ppid !== currentPid ? info.ppid : null;
+  }
+  if (sawIde) return "ide";
+  if (sawCli && !sawDesktop) return "cli";
+  if (sawDesktop) return "desktop";
+  return "unknown";
+}
+
 function parsePositiveInteger(value: string | undefined): number | null {
   if (!value || !/^\d+$/.test(value.trim())) {
     return null;

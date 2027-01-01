@@ -70,24 +70,24 @@ describe("keeper open plan", () => {
     expect(() => keeperOpenLine("a b")).toThrow(/keeper alias/);
   });
 
-  test("refuses a name in use, an unknown app, Antigravity and a folder inside a room or the data folder", () => {
+  test("refuses a name in use, an unknown app, and a folder inside a room or the data folder", () => {
     expect(() => plan({ aliasTaken: alias => alias === "night-keeper" })).toThrow(expect.objectContaining({ code: "keeper_alias_in_use" }));
-    expect(() => plan({ harness: "grok" })).toThrow(/Choose one of claude, codex/);
-    expect(() => plan({ harness: "agy" })).toThrow(/no keeper inbox yet/);
+    expect(() => plan({ harness: "grok" })).toThrow(/Choose one of claude, codex, antigravity/);
+    expect(plan({ harness: "agy" }).harness).toBe("antigravity");
     expect(() => plan({ roomCovers: () => true })).toThrow(/inside a room/);
     expect(() => plan({ dataDir: "/home/op/.local/share/rooms-keepers/data" })).toThrow(/overlaps the rooms data folder/);
     expect(() => plan({ dataDir: "/home/op/.local" })).toThrow(/overlaps the rooms data folder/);
   });
 });
 
-test("the menu offers Claude and Codex, lists Antigravity switched off, and says when only the line is shown", () => {
+test("the menu offers Claude, Codex, and Antigravity Desktop, and says when only the line is shown", () => {
   expect(keeperOpenChoices("darwin")).toEqual([
     { args: { harness: "claude" }, label: "Claude desktop", enabled: true, reason: null },
     { args: { harness: "codex" }, label: "Codex desktop", enabled: true, reason: null },
-    { args: { harness: "antigravity" }, label: "Antigravity", enabled: false, reason: "No keeper inbox yet" }
+    { args: { harness: "antigravity" }, label: "Antigravity Desktop", enabled: true, reason: null, effect: "Shows a line to paste" }
   ]);
   expect(keeperOpenChoices("linux").map(choice => "effect" in choice ? choice.effect : null))
-    .toEqual(["Shows a line to paste", "Shows a line to paste", null]);
+    .toEqual(["Shows a line to paste", "Shows a line to paste", "Shows a line to paste"]);
 });
 
 describe("opening the keeper session", () => {

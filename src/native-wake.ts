@@ -2,12 +2,15 @@ import { queueKeeperBatch } from "./codex-keeper-queue.js";
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import net from "node:net";
+import { deliverAntigravityApp } from "./antigravity-sidecar.js";
 import { attachmentInstruction, payloadAttachments } from "./attachments.js";
 import { codexControlSocket, readCodexTurnBaseline, startQueuedCodexThread, type CodexTurnWatermark } from "./codex-queue-start.js";
 import { inspectCodexTurn, steerCodexThread, type CodexTurnStatus } from "./codex-steer.js";
+import { classifyAntigravitySurface, type AntigravitySurfaceKind } from "./identity.js";
+import type { ProcessInspector } from "./process-utils.js";
 import type { ProcessMetadata, RoomEvent, VisitorReturnAddressInput } from "./types.js";
 
-export type NativeWakeTransportName = "claude_inbox" | "codex_queue" | "server" | "cmux";
+export type NativeWakeTransportName = "claude_inbox" | "codex_queue" | "antigravity_app" | "server" | "cmux";
 export type NativeWakeReason = "message" | "interrupt" | "turn" | "room_update";
 export type NativeWakeState = "woken" | "queued" | "steered" | "ambiguous";
 
@@ -19,6 +22,7 @@ export const NATIVE_WAKE_TRANSPORTS: readonly NativeWakeTransportName[] = [
   "server",
   "claude_inbox",
   "codex_queue",
+  "antigravity_app",
   "cmux"
 ];
 
@@ -45,6 +49,9 @@ export interface NativeWakeRequest extends NativeWakeRegistration {
     acknowledged: () => boolean;
     canSkipStart: (allAcknowledged: () => boolean) => boolean;
   };
+  /** For antigravity_app: sidecar resolves destination & fixed hint itself from DB. */
+  keeper_notify?: { alias: string; inbox_id: string };
+  data_dir?: string;
   /** Persist and revalidate the exact target before any steering input is sent. */
   on_steer_target?(turnId: string): boolean;
   can_queue?(): boolean;
@@ -103,11 +110,12 @@ export function detectNativeWakeEndpoints(
   return endpoints;
 }
 
-// A visitor request only records a direct harness return address (claude_inbox
-// or codex_queue) from the asker's own environment, never a server endpoint.
+// A visitor request only records a direct harness return address (claude_inbox,
+// codex_queue, or antigravity_app) from the asker's own environment, never a server endpoint.
 export function detectVisitorReturnAddress(
   env: NodeJS.ProcessEnv,
-  identity: { agent_id: string; process_metadata?: Partial<ProcessMetadata> }
+  identity: { agent_id: string; process_metadata?: Partial<ProcessMetadata> },
+  options: { parentPid?: number; inspector?: ProcessInspector; surface?: AntigravitySurfaceKind } = {}
 ): VisitorReturnAddressInput | undefined {
   const metadata = identity.process_metadata;
   const endpoint = detectNativeWakeEndpoints(env, {
@@ -116,16 +124,41 @@ export function detectVisitorReturnAddress(
   }).find((candidate): candidate is NativeWakeRegistration & { transport: "claude_inbox" | "codex_queue" } =>
     candidate.transport === "claude_inbox" || candidate.transport === "codex_queue"
   );
-  if (!endpoint) return undefined;
-  return {
-    transport: endpoint.transport,
-    address: endpoint.address,
-    secret: endpoint.secret,
-    harness_session_id: metadata?.harness_session_id ?? null,
-    host_id: metadata?.harness_host_id ?? metadata?.host_id ?? null,
-    pid: metadata?.harness_pid ?? metadata?.pid ?? null,
-    process_started_at: metadata?.harness_process_started_at ?? metadata?.process_started_at ?? null
-  };
+  if (endpoint) {
+    return {
+      transport: endpoint.transport,
+      address: endpoint.address,
+      secret: endpoint.secret,
+      harness_session_id: metadata?.harness_session_id ?? null,
+      host_id: metadata?.harness_host_id ?? metadata?.host_id ?? null,
+      pid: metadata?.harness_pid ?? metadata?.pid ?? null,
+      process_started_at: metadata?.harness_process_started_at ?? metadata?.process_started_at ?? null
+    };
+  }
+  const harness = identity.agent_id.split(":", 1)[0];
+  const convId = env.ANTIGRAVITY_CONVERSATION_ID?.trim();
+  // Require exact ANTIGRAVITY_CONVERSATION_ID (never TRAJECTORY_ID or ANTIGRAVITY_AGENT alone)
+  // and explicit Desktop surface (rejecting managed workers, IDE, CLI, and ambiguous ancestry).
+  if (
+    (harness === "agy" || harness === "antigravity") &&
+    convId &&
+    !(env.TT_SERVER_ENDPOINT?.trim() && env.TT_SERVER_TOKEN?.trim()) &&
+    (metadata?.harness_session_id === convId || metadata?.harness_session_id === `harness:${convId}`)
+  ) {
+    const surface = options.surface ?? classifyAntigravitySurface(env, options.parentPid, options.inspector);
+    if (surface === "desktop") {
+      return {
+        transport: "antigravity_app",
+        address: convId,
+        secret: null,
+        harness_session_id: metadata?.harness_session_id ?? null,
+        host_id: metadata?.harness_host_id ?? metadata?.host_id ?? null,
+        pid: metadata?.harness_pid ?? metadata?.pid ?? null,
+        process_started_at: metadata?.harness_process_started_at ?? metadata?.process_started_at ?? null
+      };
+    }
+  }
+  return undefined;
 }
 
 export function formatNativeWakeText(input: {
@@ -297,6 +330,7 @@ export interface NativeWakeOptions {
   timeout_ms?: number;
   env?: NodeJS.ProcessEnv;
   codex_socket?: string;
+  data_dir?: string;
 }
 
 export function createSystemNativeWakeTransport(options: NativeWakeOptions = {}): NativeWakeTransport {
@@ -306,6 +340,17 @@ export function createSystemNativeWakeTransport(options: NativeWakeOptions = {})
     deliver(request) {
       if (request.transport === "claude_inbox") return deliverClaudeInbox(request, options);
       if (request.transport === "codex_queue") return deliverCodexQueue(request, options);
+      if (request.transport === "antigravity_app") {
+        const dataDir = request.data_dir ?? options.data_dir;
+        if (!dataDir || !request.keeper_notify?.alias || !request.keeper_notify?.inbox_id) {
+          return { outcome: "failed", error: "antigravity_sidecar_unavailable", local: true };
+        }
+        return deliverAntigravityApp(dataDir, request.keeper_notify, {
+          env: options.env,
+          timeoutMs: options.timeout_ms,
+          canSend: request.can_send
+        });
+      }
       if (request.transport === "server") return deliverServer(request, options);
       return { outcome: "failed", error: "unsupported_native_transport" };
     }

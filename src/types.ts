@@ -799,11 +799,14 @@ export type RoomBlockerEvent =
 
 export type KeeperTransport = VisitorReturnTransportName | "server_codex";
 
+export type KeeperDeliveryState = "reachable" | "catch_up_only" | "not_enabled";
+
 export interface KeeperInboxSummary {
   alias: string;
   agent_id: AgentId;
   transport: KeeperTransport;
   reachable: boolean;
+  delivery_state?: KeeperDeliveryState;
   reattached?: boolean;
 }
 
@@ -1105,7 +1108,7 @@ export interface AskRoomInput {
   process_metadata?: ProcessMetadata;
 }
 
-export type VisitorReturnTransportName = "claude_inbox" | "codex_queue";
+export type VisitorReturnTransportName = "claude_inbox" | "codex_queue" | "antigravity_app";
 
 export interface VisitorReturnAddressInput {
   transport: VisitorReturnTransportName;

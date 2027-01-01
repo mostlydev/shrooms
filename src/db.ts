@@ -1386,6 +1386,25 @@ const migrations: Migration[] = [
       PRIMARY KEY (room_id, goal_id),
       FOREIGN KEY (room_id, goal_id) REFERENCES room_goals(room_id, id) ON DELETE CASCADE
     );`
+  }, {
+    id: 72,
+    name: "antigravity_keeper_challenges",
+    up: `CREATE TABLE keeper_registration_challenges (
+      challenge_id TEXT PRIMARY KEY,
+      alias TEXT NOT NULL,
+      agent_id TEXT NOT NULL,
+      conversation_id TEXT NOT NULL,
+      harness_session_id TEXT NOT NULL,
+      host_id TEXT NOT NULL,
+      pid INTEGER NOT NULL,
+      process_started_at TEXT NOT NULL,
+      code TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      used_at TEXT
+    );
+    CREATE INDEX keeper_registration_challenges_lookup_idx
+      ON keeper_registration_challenges (alias, conversation_id, host_id, used_at);`
   }
 ];
 
@@ -1408,9 +1427,19 @@ export function openDatabase(options: OpenDatabaseOptions = {}): SqliteDatabase 
     throw new Error("Switch the installed worker service with `tt server install` before opening the room database.");
   }
   assertLocalFilesystem(path.dirname(dbPath), options.filesystemTypeOptions);
-  fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
-  try { fs.closeSync(fs.openSync(dbPath, "wx", 0o600)); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+  try {
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
+    try { fs.closeSync(fs.openSync(dbPath, "wx", 0o600)); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if ((code === "EACCES" || code === "EPERM") && (process.env.ANTIGRAVITY_CONVERSATION_ID || process.env.ANTIGRAVITY_AGENT === "1")) {
+      throw new Error(
+        `Antigravity's sandbox blocked access to the rooms store (${dbPath}). Approve running this command outside the sandbox.`
+      );
+    }
+    throw error;
+  }
   if (process.platform !== "win32") {
     for (const filename of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
       try {

@@ -552,7 +552,11 @@ ${items}
 function renderWarnings(request: KeeperApprovalRequest): string {
   const lines: string[] = [];
   if (request.same_session && request.previous) {
-    const subject = request.caller.transport === "codex_queue" ? "Codex thread" : "session";
+    const subject = request.caller.transport === "codex_queue"
+      ? "Codex thread"
+      : request.caller.transport === "antigravity_app"
+        ? "Antigravity Desktop chat"
+        : "session";
     const pidChange = request.previous.pid !== undefined
       ? `Previous process <code class="mono">PID ${escapeHtml(String(request.previous.pid))}</code> (gone) → <code class="mono">PID ${escapeHtml(String(request.caller.pid))}</code>.`
       : `Previous process is gone; requesting process is <code class="mono">PID ${escapeHtml(String(request.caller.pid))}</code>.`;
@@ -583,7 +587,11 @@ export function renderKeeperApprovalPage(
   options: { route: string; token: string; styleNonce: string }
 ): string {
   const { caller } = request;
-  const transport = caller.transport === "codex_queue" ? "Codex" : "Claude";
+  const transport = caller.transport === "codex_queue"
+    ? "Codex"
+    : caller.transport === "antigravity_app"
+      ? "Antigravity Desktop"
+      : "Claude";
   const body = `<h1>${escapeHtml(requestLabel(request))}</h1>
 ${renderWarnings(request)}
 <section class="section" aria-labelledby="session-heading">
