@@ -31,6 +31,8 @@ export function readContext(env: NodeJS.ProcessEnv, session?: string | null): Vi
   } catch { /* Without managed evidence the view remains read-only. */ }
 }
 
+export const WORKER_VIEW_MAX_EVENT_BYTES = MAX_FRAME - 1024;
+
 /**
  * Replaces an oversized or NUL-containing message body with a bounded preview
  * plus exact byte count and retrieval command so receipt-consuming views never
@@ -39,13 +41,16 @@ export function readContext(env: NodeJS.ProcessEnv, session?: string | null): Vi
 export function boundEventForCompactView(
   event: RoomEvent,
   roomId: string,
-  maxBodyBytes = WAIT_EVENT_BODY_MAX_BYTES
+  maxBodyBytes = WAIT_EVENT_BODY_MAX_BYTES,
+  maxEncodedEventBytes?: number
 ): RoomEvent {
   const payload = event.payload;
   if (!payload || typeof payload.body !== "string" || payload.body.length === 0) return event;
   const rawBytes = Buffer.byteLength(payload.body, "utf8");
   const hasNul = hasEmbeddedNul(payload.body);
-  if (!hasNul && rawBytes <= maxBodyBytes) return event;
+  const encodedOverflow = maxEncodedEventBytes !== undefined &&
+    Buffer.byteLength(JSON.stringify(event), "utf8") > maxEncodedEventBytes;
+  if (!hasNul && rawBytes <= maxBodyBytes && !encodedOverflow) return event;
   return {
     ...event,
     payload: {
@@ -58,10 +63,17 @@ export function boundEventForCompactView(
   };
 }
 
+/** Deterministic worker-view projection shared by renderWorkerView and acceptWorkerView. */
+export function projectWorkerViewEvent(event: RoomEvent, roomId: string): RoomEvent {
+  // Show any ordinary message whole if its encoded JSON fits in one frame;
+  // compact only when it contains NUL or cannot fit on its own.
+  return boundEventForCompactView(event, roomId, WORKER_VIEW_MAX_EVENT_BYTES, WORKER_VIEW_MAX_EVENT_BYTES);
+}
+
 export function renderWorkerView(room_id: string, agent_id: string, after: number, rows: RoomEvent[], ctx?: ViewContext) {
   const events: RoomEvent[] = [];
   for (const row of rows) {
-    const compact = boundEventForCompactView(row, room_id, 2048);
+    const compact = projectWorkerViewEvent(row, room_id);
     if (events.length === 16 || Buffer.byteLength(JSON.stringify([...events, compact])) > MAX_FRAME - 1024) break;
     events.push(compact);
   }

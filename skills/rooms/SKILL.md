@@ -134,7 +134,7 @@ Grok and Antigravity active-turn hooks can supply the same envelopes. Acknowledg
 **Large or NUL-containing messages.** Messages have no 4 KiB ceiling: send long messages as one logical message via `--stdin` (never split manually into multiple messages). When a stored body exceeds the wake, hook, or `tt wait` envelope budget (or contains embedded NUL bytes), the notification carries a compact reference (`#seq`, sender, `body_bytes`, safe preview, and exact read command) instead of dumping the full text. Read the exact stored body without triggering auto-ACK by following the supplied command:
 
 ```sh
-tt msg read <seq> --in <room> --output /tmp/msg.txt       # save exact UTF-8 bytes to a new 0600 file
+tt msg read <seq> --in <room> --output /tmp/msg-<seq>.txt       # save exact UTF-8 bytes to a new 0600 file
 tt msg read <seq> --in <room> --offset 0 --limit 16384 --json  # page through UTF-8 byte ranges until next_offset is null
 tt msg read <seq> --in <room> --raw                       # exact raw bytes to stdout (no added newline)
 ```

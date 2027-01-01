@@ -312,14 +312,18 @@ export function formatNativeEventText(input: {
       const rawBytes = Buffer.byteLength(payload.body, "utf8");
       const hasNul = hasEmbeddedNul(payload.body);
       const readCmd = `tt msg read ${event.event_seq} --in ${input.room_id}`;
+      const buildRef = (allowPreview: boolean): string[] => {
+        const previewBudget = allowPreview ? Math.max(0, remainingForBody - 200) : 0;
+        const candidate = formatMessageReferenceLines(readCmd, payload.body as string, rawBytes, hasNul, previewBudget);
+        const candBytes = candidate.reduce((s, l) => s + Buffer.byteLength(l, "utf8") + 1, 0);
+        return usedBytes + eventFixedBytes + candBytes <= maxBytes
+          ? candidate
+          : formatMessageReferenceLines(readCmd, payload.body as string, rawBytes, hasNul, 0);
+      };
       // Early check BEFORE quote/split/map: NUL always uses reference form,
       // and any body too big even as a single event uses reference form.
       if (hasNul || rawBytes > singleEventBodyBudget) {
-        const previewBudget = Math.max(0, remainingForBody - 200);
-        bodyLines = formatMessageReferenceLines(readCmd, payload.body, rawBytes, hasNul, previewBudget);
-        if (usedBytes + eventFixedBytes + bodyLines.reduce((s, l) => s + Buffer.byteLength(l, "utf8") + 1, 0) > maxBytes) {
-          bodyLines = formatMessageReferenceLines(readCmd, payload.body, rawBytes, hasNul, 0);
-        }
+        bodyLines = buildRef(true);
       } else if (rawBytes > remainingForBody) {
         // Fits on its own, but not in this multi-event batch: let FIFO prefix batching split.
         return null;
@@ -330,11 +334,7 @@ export function formatNativeEventText(input: {
           bodyLines = quoted;
         } else if (scopedEvents.length === 1) {
           // Quoting expanded newlines past maxBytes for a single event: emit reference form.
-          const previewBudget = Math.max(0, remainingForBody - 200);
-          bodyLines = formatMessageReferenceLines(readCmd, payload.body, rawBytes, hasNul, previewBudget);
-          if (usedBytes + eventFixedBytes + bodyLines.reduce((s, l) => s + Buffer.byteLength(l, "utf8") + 1, 0) > maxBytes) {
-            bodyLines = formatMessageReferenceLines(readCmd, payload.body, rawBytes, hasNul, 0);
-          }
+          bodyLines = buildRef(true);
         } else {
           return null;
         }

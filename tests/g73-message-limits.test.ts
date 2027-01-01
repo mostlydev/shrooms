@@ -11,6 +11,7 @@ import {
 } from "../src/native-wake.js";
 import { sliceUtf8Bytes } from "../src/message-limits.js";
 import { boundEventForCompactView, renderWorkerView, verifyWorkerView } from "../src/worker-view.js";
+import { formatChatEvent } from "../src/cli/chat-format.js";
 import { ProtocolError } from "../src/errors.js";
 
 const CLI_ENTRY = path.resolve(__dirname, "../dist/cli.js");
@@ -207,6 +208,35 @@ describe("G73: storage, NUL preservation, bounded envelopes, and worker views", 
           agent_id: "visitor:other"
         })
       ).toThrow(ProtocolError);
+
+      // Same requester joining the room and asking again can still read their own reply,
+      // while unrelated room members remain denied.
+      service.joinPath({ context_path: roomDir, agent_id: "visitor:v1" });
+      const askedAsMember = await service.askRoom({
+        room_id: joinedA.room_id,
+        agent_id: "visitor:v1",
+        to: ["codex:b"],
+        body: "Q2".repeat(15_000)
+      });
+      const repliedAsMember = service.replyToRequest({
+        request_id: askedAsMember.request_id,
+        agent_id: "codex:b",
+        body: "A2".repeat(15_000)
+      });
+      expect(
+        service.readMessageBody({
+          room_id: joinedA.room_id,
+          event_seq: repliedAsMember.event_seq,
+          agent_id: "visitor:v1"
+        }).body_bytes
+      ).toBe(30_000);
+      expect(() =>
+        service.readMessageBody({
+          room_id: joinedA.room_id,
+          event_seq: repliedAsMember.event_seq,
+          agent_id: "grok:c"
+        })
+      ).toThrow(ProtocolError);
     } finally {
       service.close();
     }
@@ -343,6 +373,40 @@ describe("G73: storage, NUL preservation, bounded envelopes, and worker views", 
     expect(verified!.events[0].payload?.body_bytes).toBe(1_100_000);
     expect(verified!.events[1].payload?.body).toBe("small follow-up");
 
+    // JSON-escaped expansion (1500 copies of U+0001 -> 9000+ bytes in JSON) must also compact cleanly
+    const ctrlFrame = renderWorkerView("room-1", "codex:b", 0, [
+      baseEvent(20, "\u0001".repeat(1500)),
+      baseEvent(21, "after control burst")
+    ], ctx);
+    const verifiedCtrl = verifyWorkerView({ after: 0, frame: ctrlFrame }, ctx);
+    expect(verifiedCtrl).toBeDefined();
+    expect(verifiedCtrl!.events.length).toBe(2);
+    expect(verifiedCtrl!.events[0].payload?.body_truncated).toBe(true);
+    expect(verifiedCtrl!.events[0].payload?.body_bytes).toBe(1500);
+    expect(verifiedCtrl!.events[1].payload?.body).toBe("after control burst");
+
+    // Ordinary 3 KiB message must stay whole in renderWorkerView (not downgraded to preview)
+    const normal3k = "N".repeat(3000);
+    const normalFrame = renderWorkerView("room-1", "codex:b", 0, [baseEvent(25, normal3k)], ctx);
+    const verifiedNormal = verifyWorkerView({ after: 0, frame: normalFrame }, ctx);
+    expect(verifiedNormal).toBeDefined();
+    expect(verifiedNormal!.events[0].payload?.body).toBe(normal3k);
+    expect(verifiedNormal!.events[0].payload?.body_truncated).toBeUndefined();
+
+    // tt chat formatChatEvent: no ReDoS on 32 KiB spaces + 'x' and bounds 1.1 MiB output
+    const tChat = Date.now();
+    const chatRendered = formatChatEvent(baseEvent(30, " ".repeat(32 * 1024) + "x"), {
+      color: false,
+      now: new Date("2027-01-01T00:00:00.000Z"),
+      self_agent_id: "codex:b",
+      name_of: (id) => id,
+      show_turn_events: false
+    });
+    expect(Date.now() - tChat).toBeLessThan(100);
+    expect(chatRendered).toContain("32769 bytes");
+    expect(chatRendered).toContain("tt msg read 30 --in room-1 --output msg-30.txt");
+    expect(chatRendered!.split("\n").length).toBeLessThan(20);
+
     // boundEventForCompactView bounds oversized/NUL events for tt wait
     const compact = boundEventForCompactView(baseEvent(12, "W".repeat(5000)), "room-1");
     expect(compact.payload?.body_truncated).toBe(true);
@@ -426,6 +490,15 @@ describe("G73: compiled CLI --stdin send and tt msg read (--raw, --output, --off
     ).toThrow();
     expect(fs.existsSync(deniedFile)).toBe(false);
 
+    // Spoofing operator identity via --agent human:op from a worker env must fail
+    expect(() =>
+      execFileSync(
+        process.execPath,
+        [CLI_ENTRY, "msg", "read", String(sent.event_seq), "--in", joinA.room_id, "--agent", "human:spoof", "--json"],
+        { cwd: roomDir, env: { ...env, CLAUDECODE: "1" } }
+      )
+    ).toThrow();
+
     // Paging with --offset / --limit reconstructs exact bytes
     let offset: number | null = 0;
     const chunks: Buffer[] = [];
@@ -445,5 +518,87 @@ describe("G73: compiled CLI --stdin send and tt msg read (--raw, --output, --off
     }
     expect(pages).toBe(4);
     expect(Buffer.concat(chunks).equals(bodyBuf)).toBe(true);
+  });
+
+  it("never creates rooms.sqlite on compiled tt msg read or tt keeper read in an empty profile", () => {
+    const emptyHome = makeTempDir("shrooms-g73-empty-home-");
+    const emptyData = makeTempDir("shrooms-g73-empty-data-");
+    const env: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH,
+      HOME: emptyHome,
+      TALKING_STICK_DATA_DIR: emptyData
+    };
+    expect(() =>
+      execFileSync(process.execPath, [CLI_ENTRY, "msg", "read", "1", "--in", "absent", "--json"], {
+        cwd: emptyHome,
+        env
+      })
+    ).toThrow();
+    expect(() =>
+      execFileSync(process.execPath, [CLI_ENTRY, "keeper", "read", "1", "--json"], {
+        cwd: emptyHome,
+        env
+      })
+    ).toThrow();
+    expect(fs.readdirSync(emptyData)).toEqual([]);
+  });
+
+  it("acceptWorkerView records receipt for compact oversized, NUL, and control-expanded frames", () => {
+    const dataDir = makeTempDir("shrooms-g73-wv-");
+    const roomDir = makeTempDir("shrooms-g73-wv-room-");
+    const service = new TalkingStickService({ dataDir });
+    try {
+      const host = os.hostname();
+      const joined = service.joinPath({
+        context_path: roomDir,
+        agent_id: "grok:w1",
+        process_metadata: {
+          harness_name: "grok",
+          harness_session_id: "harness:g-sess",
+          harness_host_id: host,
+          host_id: host
+        }
+      });
+      service.registerNativeWakeEndpoint({
+        room_id: joined.room_id,
+        agent_id: "grok:w1",
+        harness_session_id: "harness:g-sess",
+        host_id: host,
+        transport: "server",
+        address: "sock#w1@1",
+        secret: "sec-1"
+      });
+      service.joinPath({ context_path: roomDir, agent_id: "claude:sender" });
+      const sent1 = service.sendMessage({
+        room_id: joined.room_id,
+        agent_id: "claude:sender",
+        to_agent_id: "grok:w1",
+        body: "x\0🍄" + "y".repeat(3000)
+      });
+      const sent2 = service.sendMessage({
+        room_id: joined.room_id,
+        agent_id: "claude:sender",
+        to_agent_id: "grok:w1",
+        body: "\u0001".repeat(1500)
+      });
+      const events = service.getRoomEvents({ room_id: joined.room_id, after_event_seq: 0 })
+        .filter((e) => e.event_seq === sent1.event_seq || e.event_seq === sent2.event_seq);
+      const ctx = { endpoint: "sock#w1@1", secret: "sec-1", session: "harness:g-sess", turn: "b".repeat(64) };
+      const frame = renderWorkerView(joined.room_id, "grok:w1", 0, events, ctx);
+
+      // Tampering with preview in a frame must fail verification/acceptance
+      const parsedFrame = JSON.parse(frame);
+      parsedFrame.events[0].payload.body = "tampered preview";
+      expect(service.acceptWorkerView({ after: 0, frame: JSON.stringify(parsedFrame) }, ctx)).toBe(false);
+
+      expect(service.acceptWorkerView({ after: 0, frame }, ctx)).toBe(true);
+      const receipts = service.getMessageReceipts({
+        room_id: joined.room_id,
+        event_seqs: [sent1.event_seq, sent2.event_seq]
+      });
+      expect(receipts.map((r) => r.event_seq).sort((a, b) => a - b)).toEqual([sent1.event_seq, sent2.event_seq]);
+    } finally {
+      service.close();
+    }
   });
 });

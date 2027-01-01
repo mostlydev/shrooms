@@ -6,7 +6,7 @@ import {
   isAntigravitySidecarLiveSync,
   resolveAntigravityDeliveryState
 } from "./antigravity-sidecar.js";
-import { verifyWorkerView, type ObservedRead, type ViewContext } from "./worker-view.js";
+import { projectWorkerViewEvent, verifyWorkerView, type ObservedRead, type ViewContext } from "./worker-view.js";
 import { managedEvents } from "./managed-work.js";
 import {
   decodeSqliteTextColumn,
@@ -3704,7 +3704,7 @@ export class TalkingStickService {
       for (const event of events) {
         const row = this.getEventBySeq(event.event_seq);
         if (!row || row.room_id !== room || !this.isEventInWakeRecipientScope(row, agent) ||
-            JSON.stringify(this.mapEvent(row)) !== JSON.stringify(event)) return false;
+            JSON.stringify(projectWorkerViewEvent(this.mapEvent(row), room)) !== JSON.stringify(event)) return false;
       }
       this.recordDelivered(room, agent, events);
       return true;
@@ -6985,29 +6985,27 @@ export class TalkingStickService {
       "SELECT * FROM room_events WHERE room_id = ? AND event_seq = ?"
     ).get(input.room_id, input.event_seq);
 
-    if (!isOperator && !isDesignatedKeeper && !isMember) {
-      let visitorAuthorized = false;
-      if (row && row.payload_json) {
-        try {
-          const parsed = JSON.parse(row.payload_json) as { request_id?: unknown; in_reply_to?: unknown };
-          const reqId = typeof parsed.request_id === "string"
-            ? parsed.request_id
-            : typeof parsed.in_reply_to === "string" ? parsed.in_reply_to : null;
-          if (reqId) {
-            const req = this.db.prepare<[string, string], { requester_agent_id: string }>(
-              "SELECT requester_agent_id FROM visitor_requests WHERE request_id = ? AND room_id = ?"
-            ).get(reqId, input.room_id);
-            visitorAuthorized = Boolean(req && req.requester_agent_id === input.agent_id);
-          }
-        } catch {
-          visitorAuthorized = false;
-        }
+    const isRequestOwner = (): boolean => {
+      if (!row || !row.payload_json) return false;
+      try {
+        const parsed = JSON.parse(row.payload_json) as { request_id?: unknown; in_reply_to?: unknown };
+        const reqId = typeof parsed.request_id === "string"
+          ? parsed.request_id
+          : typeof parsed.in_reply_to === "string" ? parsed.in_reply_to : null;
+        if (!reqId) return false;
+        const req = this.db.prepare<[string, string], { requester_agent_id: string }>(
+          "SELECT requester_agent_id FROM visitor_requests WHERE request_id = ? AND room_id = ?"
+        ).get(reqId, input.room_id);
+        return Boolean(req && req.requester_agent_id === input.agent_id);
+      } catch {
+        return false;
       }
-      if (!visitorAuthorized) {
-        throw new ProtocolError("not_authorized", "Not authorized to read messages in this room.", {
-          room_id: input.room_id
-        });
-      }
+    };
+
+    if (!isOperator && !isDesignatedKeeper && !isMember && !isRequestOwner()) {
+      throw new ProtocolError("not_authorized", "Not authorized to read messages in this room.", {
+        room_id: input.room_id
+      });
     }
 
     if (!row) {
@@ -7016,7 +7014,12 @@ export class TalkingStickService {
       });
     }
 
-    if (isMember && !this.isEventInWakeRecipientScope(row, input.agent_id) && row.from_agent_id !== input.agent_id) {
+    if (
+      isMember &&
+      !this.isEventInWakeRecipientScope(row, input.agent_id) &&
+      row.from_agent_id !== input.agent_id &&
+      !isRequestOwner()
+    ) {
       throw new ProtocolError("not_authorized", "Not authorized to read a directed message addressed to other members.", {
         room_id: input.room_id
       });
@@ -13815,7 +13818,7 @@ export class TalkingStickService {
       if (!waiting.length) continue;
       const text = formatNativeEventText({ token: batch.token, room_id: room.room_id, path: room.canonical_path,
         recipient: member.agent_id, events: waiting.map(row => this.mapEvent(row)),
-        maxBytes: Math.max(512, HOOK_TEXT_MAX_BYTES - bytes) });
+        maxBytes: HOOK_TEXT_MAX_BYTES });
       // Oldest first: what does not fit waits for a later step, or the server.
       const size = text ? Buffer.byteLength(text, "utf8") : Infinity;
       if (bytes + size > HOOK_TEXT_MAX_BYTES) {

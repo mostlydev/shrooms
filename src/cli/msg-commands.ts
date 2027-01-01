@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { deriveCliIdentity } from "./identity.js";
+import { deriveCliIdentity, isOperatorShellIdentity } from "./identity.js";
 import { readAllStdin, rejectTextWithStdin } from "./handoff.js";
 import { attachFile } from "../attachments.js";
 import { resolveDataDir } from "../config.js";
@@ -159,7 +159,10 @@ async function handleMsgReadCommand(
   const eventSeq = Number(seqRaw);
   const sliceOpts = parseReadSliceOptions(parsed);
   const identity = deriveCliIdentity(parsed);
-  const room = briefTarget(runtime, parsed, roomSelector);
+  if (hasOption(parsed, "agent") && identity.agent_id.startsWith("human:") && !isOperatorShellIdentity(identity)) {
+    throw new ProtocolError("operator_only", "Operator identity cannot be spoofed with --agent; run from an operator terminal.");
+  }
+  const room = briefTarget(runtime, parsed, roomSelector, true);
   const result = runtime.commands.readMessageBody(identity, {
     room_id: room.room_id,
     event_seq: eventSeq,

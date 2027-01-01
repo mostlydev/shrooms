@@ -1746,8 +1746,6 @@ export async function runChatSession(
     }
     return statuses;
   };
-  const draftByteUsage = (_line: string): { over: boolean; label: string } | undefined => undefined;
-  const canSubmitDraft = (_line: string) => true;
   const currentHint = () => {
     if (interruptHint && Date.now() >= interruptHint.until) interruptHint = null;
     return interruptHint?.text ?? hint;
@@ -1855,7 +1853,7 @@ export async function runChatSession(
     return {
       room_path: joined.canonical_path, room_keeper: roomKeeperBadge(), room_strip: roomStrip, panel: rolesPanelLines(), attention: viewAttention(), release: releaseStatus, transcript, format: formatContext(),
       status: { members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(), interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter() },
-      draft, draft_bytes: draftByteUsage(draft.line), hint: currentHint(), completions: editor?.completionVisible && unreadReview === null ? completionsFor(draft) : [],
+      draft, hint: currentHint(), completions: editor?.completionVisible && unreadReview === null ? completionsFor(draft) : [],
       completion_index: editor?.completionIndex ?? 0, ...dimensions()
     };
   };
@@ -1946,7 +1944,7 @@ export async function runChatSession(
         room_path: joined.canonical_path, room_keeper: roomKeeperBadge(), room_strip: roomStrip, panel: rolesPanelLines(), attention: pins, release: releaseStatus, transcript, format: formatContext(),
         status: { members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(),
           interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter() },
-        draft, draft_bytes: draftByteUsage(draft.line), hint: currentHint(),
+        draft, hint: currentHint(),
         completions: editor?.completionVisible && unreadReview === null ? completionsFor(draft) : [],
         completion_index: editor?.completionIndex ?? 0,
         ...dimensions()
@@ -2021,7 +2019,6 @@ export async function runChatSession(
             lifecycle: lifecycleFooter()
           },
           draft: editor?.draft ?? { line: "", cursor: 0 },
-          draft_bytes: draftByteUsage(editor?.draft.line ?? ""),
           hint: currentHint(),
           completions: editor?.completionVisible && unreadReview === null ? completionsFor(editor.draft) : [],
           completion_index: editor?.completionIndex ?? 0,
@@ -2162,7 +2159,7 @@ export async function runChatSession(
         const frame = renderInlinePanel({ room_path: joined.canonical_path, room_keeper: roomKeeperBadge(), room_strip: roomStrip, panel: rolesPanelLines(), attention: pins, release: releaseStatus, transcript, format: formatContext(),
         status: { members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(),
           interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter() },
-        draft, draft_bytes: draftByteUsage(draft.line), hint: currentHint(), completions: editor?.completionVisible && unreadReview === null ? completionsFor(draft) : [],
+        draft, hint: currentHint(), completions: editor?.completionVisible && unreadReview === null ? completionsFor(draft) : [],
         completion_index: editor?.completionIndex ?? 0, ...dimensions() });
         const height = Math.max(0, dimensions().rows - frame.lines.length);
         return { frame, visible: transcript.humanMessageRows(height, Math.max(1, dimensions().columns - 1), formatContext()).map(hit => hit.event_seq) };
@@ -4025,7 +4022,6 @@ export async function runChatSession(
           redraw();
         },
         onSubmit: submit,
-        canSubmit: canSubmitDraft,
         onClear: () => {
           hint = "type /quit to exit";
         },
@@ -4093,7 +4089,6 @@ export async function runChatSession(
           if (editor?.draft.line) interruptHint = null;
           drawComposer();
         },
-        canSubmit: canSubmitDraft,
         onSubmit: (line) => {
           eraseComposer();
           submit(line);
