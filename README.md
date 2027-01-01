@@ -156,8 +156,9 @@ registered keeper and flags unreachable ones. To designate a registered keeper f
 
 > Released `v0.53.0` predates Antigravity Desktop keeper support; install from `master` (or the next release) to use it.
 
-1. Write the sidecar manifest once (never edits `~/.gemini/config/config.json`): `rooms keeper setup-antigravity`
-2. In **Antigravity Desktop**, open **Automations**, find **Shrooms Keeper** under **Paused**, switch it on, and verify it shows **Up** under **Always on**:
+1. Open a dedicated **Antigravity Desktop** chat outside any room and ask it in plain English:
+   > "Use the `rooms-keeper` skill to set yourself up as my Shrooms keeper."
+2. The chat checks its own setup, writes the sidecar manifest if missing (never editing `~/.gemini/config/config.json`), and asks you **only** if **Shrooms Keeper** still needs to be switched on in **Automations** (under **Paused** -> toggle on -> verify **Up** under **Always on**):
 
    <p>
      <img src="docs/images/antigravity-automations-menu.png" width="255" alt="Antigravity Desktop sidebar showing the Automations menu item" />
@@ -166,10 +167,10 @@ registered keeper and flags unreachable ones. To designate a registered keeper f
      <img src="docs/images/antigravity-automations-enabled.png" width="750" alt="Antigravity Desktop Automations showing Shrooms Keeper enabled under Always on with an Up timer and blue toggle" />
    </p>
 
-3. In a dedicated Antigravity Desktop chat outside any room, run `rooms keeper register <alias>`, then run `rooms keeper register <alias> --verify <code>` using the one-time code delivered privately to that same chat (no relay).
+3. Once **Up**, tell the chat to continue: it registers itself, completes the private one-time verification code delivered to that same chat (no relay), and checks its inbox.
 4. Designate rooms separately from your operator shell (`rooms keeper set <alias> --in <room>`) or the portal.
 
-Full setup, security, and sandbox details: [Antigravity Desktop keeper guide](docs/keeper-antigravity.md).
+Manual CLI commands, optional `config.json` activation, security, and sandbox details: [Antigravity Desktop keeper guide](docs/keeper-antigravity.md).
 
 ## Turns and room roles
 

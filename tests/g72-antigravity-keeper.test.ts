@@ -7,6 +7,7 @@ import {
   antigravitySidecarManifestPath,
   deliverAntigravityApp,
   formatAntigravityKeeperHint,
+  inspectAntigravityKeeperSetup,
   installAntigravitySidecarManifest,
   pingAntigravitySidecar,
   sendAntigravityRegistrationChallenge,
@@ -750,6 +751,433 @@ describe("G72 Antigravity Desktop keeper", () => {
       assert.match(src, /delivery_state === "catch_up_only"/, `${rel} should handle catch_up_only`);
       assert.match(src, /catch-up only/, `${rel} should display catch-up only`);
       assert.match(src, /not enabled/, `${rel} should display not enabled`);
+    }
+  });
+
+  it("distinguishes every skill-driven --check state without creating a store or leaking secrets", async () => {
+    const dataDir = makeTempDir("shrooms-g72-chk-data-");
+    const homeDir = makeTempDir("shrooms-g72-chk-home-");
+    const convId = "eeee1111-2222-3333-4444-555555555555";
+    const desktopIdentity = {
+      agent_id: "agy:desk-chk",
+      process_metadata: {
+        host_id: "host-1",
+        pid: 777,
+        process_started_at: "2027-01-01T10:00:00Z",
+        harness_name: "antigravity",
+        harness_session_id: `harness:${convId}`,
+        harness_host_id: "host-1",
+        harness_pid: 777,
+        harness_process_started_at: "2027-01-01T10:00:00Z",
+        harness_surface: "desktop",
+        exact_conversation_id: true
+      }
+    };
+
+    // Neither ~/.gemini/config nor store exists -> setup: unknown, never creates rooms.sqlite!
+    const bothMissing = await inspectAntigravityKeeperSetup({
+      dataDir,
+      homeDir,
+      hostId: "host-1",
+      identity: desktopIdentity,
+      env: { ANTIGRAVITY_CONVERSATION_ID: convId }
+    });
+    assert.equal(bothMissing.setup, "unknown");
+    assert.equal(bothMissing.chat, "not_registered");
+    assert.equal(bothMissing.next, "approve_outside_sandbox");
+    assert.equal(fs.existsSync(path.join(dataDir, "rooms.sqlite")), false);
+    // Privacy check: conversation ID never appears in JSON output.
+    assert.ok(!JSON.stringify(bothMissing).includes(convId));
+
+    // Failed process inspection (e.g. setuid ps blocked under sandbox-exec) with exact convId -> chat: sandbox_blocked.
+    const psBlockedRes = await inspectAntigravityKeeperSetup({
+      dataDir,
+      homeDir,
+      hostId: "host-1",
+      identity: {
+        agent_id: "agy:desk-chk",
+        process_metadata: {
+          host_id: "host-1",
+          pid: 777,
+          process_started_at: null,
+          harness_name: "antigravity",
+          harness_session_id: `harness:${convId}`,
+          harness_surface: "unknown",
+          exact_conversation_id: true
+        }
+      },
+      env: { ANTIGRAVITY_CONVERSATION_ID: convId },
+      parentPid: 999999,
+      inspector: makeInspector({})
+    });
+    assert.equal(psBlockedRes.chat, "sandbox_blocked");
+    assert.equal(psBlockedRes.next, "approve_outside_sandbox");
+
+    // Wrong session (IDE / CLI / trajectory-only) reports chat: not_desktop.
+    const ideRes = await inspectAntigravityKeeperSetup({
+      dataDir,
+      homeDir,
+      hostId: "host-1",
+      identity: { ...desktopIdentity, process_metadata: { ...desktopIdentity.process_metadata, harness_surface: "ide" } },
+      env: { ANTIGRAVITY_CONVERSATION_ID: convId }
+    });
+    assert.equal(ideRes.chat, "not_desktop");
+    assert.equal(ideRes.next, "open_desktop_chat");
+
+    // Create ~/.gemini/config -> now manifest_missing.
+    fs.mkdirSync(path.join(homeDir, ".gemini", "config"), { recursive: true, mode: 0o700 });
+    const missingManifest = await inspectAntigravityKeeperSetup({
+      dataDir,
+      homeDir,
+      hostId: "host-1",
+      identity: desktopIdentity,
+      env: { ANTIGRAVITY_CONVERSATION_ID: convId }
+    });
+    assert.equal(missingManifest.setup, "manifest_missing");
+    assert.equal(missingManifest.next, "run_setup_antigravity");
+
+    // Malformed or wrong-dataDir manifest -> manifest_stale (even if sidecar is live!).
+    const fakeAgentApi: AgentApiRunner = async () => ({ ok: true, stdout: "{}", stderr: "", exitCode: 0 });
+    const sidecar = await startAntigravitySidecar({ dataDir, hostId: "host-1", agentapi: fakeAgentApi });
+    handles.push(sidecar);
+    installAntigravitySidecarManifest({
+      command: process.execPath,
+      args: ["antigravity-sidecar"],
+      dataDir: "/tmp/other-store-dir",
+      homeDir
+    });
+    const staleManifest = await inspectAntigravityKeeperSetup({
+      dataDir,
+      homeDir,
+      hostId: "host-1",
+      identity: desktopIdentity,
+      env: { ANTIGRAVITY_CONVERSATION_ID: convId }
+    });
+    assert.equal(staleManifest.setup, "manifest_stale");
+    assert.equal(staleManifest.next, "run_setup_antigravity");
+
+    // Valid manifest + sidecar stopped + not enabled in config -> off.
+    await sidecar.close();
+    installAntigravitySidecarManifest({
+      command: process.execPath,
+      args: ["antigravity-sidecar"],
+      dataDir,
+      homeDir
+    });
+    const offRes = await inspectAntigravityKeeperSetup({
+      dataDir,
+      homeDir,
+      hostId: "host-1",
+      identity: desktopIdentity,
+      env: { ANTIGRAVITY_CONVERSATION_ID: convId }
+    });
+    assert.equal(offRes.setup, "off");
+    assert.equal(offRes.next, "enable_in_automations");
+
+    // Enabled in config + no descriptor yet -> starting.
+    fs.writeFileSync(
+      path.join(homeDir, ".gemini", "config", "config.json"),
+      JSON.stringify({ sidecars: { "shrooms-keeper": { enabled: true } } }),
+      { mode: 0o600 }
+    );
+    const startingRes = await inspectAntigravityKeeperSetup({
+      dataDir,
+      homeDir,
+      hostId: "host-1",
+      identity: desktopIdentity,
+      env: { ANTIGRAVITY_CONVERSATION_ID: convId }
+    });
+    assert.equal(startingRes.setup, "starting");
+    assert.equal(startingRes.next, "wait_and_recheck");
+
+    // Enabled in config + stale descriptor -> unreachable.
+    fs.mkdirSync(path.join(dataDir, "antigravity-sidecar"), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(dataDir, "antigravity-sidecar", "bridge.json"),
+      JSON.stringify({
+        version: 1,
+        instance_id: "dead-inst",
+        pid: 999999,
+        process_started_at: "2027-01-01T10:00:00Z",
+        socket_path: path.join(dataDir, "antigravity-sidecar", "dead.sock"),
+        data_dir: dataDir,
+        started_at: "2027-01-01T10:00:00Z"
+      }),
+      { mode: 0o600 }
+    );
+    const unreachableRes = await inspectAntigravityKeeperSetup({
+      dataDir,
+      homeDir,
+      hostId: "host-1",
+      identity: desktopIdentity,
+      env: { ANTIGRAVITY_CONVERSATION_ID: convId }
+    });
+    assert.equal(unreachableRes.setup, "unreachable");
+    assert.equal(unreachableRes.next, "check_automations_up");
+
+    // Sandbox-blocked store (stat EACCES AND open SQLITE_CANTOPEN) -> chat: sandbox_blocked.
+    const db = openDatabase({ dataDir });
+    db.close();
+    const statBlockedRes = await inspectAntigravityKeeperSetup({
+      dataDir,
+      homeDir,
+      hostId: "host-1",
+      identity: desktopIdentity,
+      env: { ANTIGRAVITY_CONVERSATION_ID: convId },
+      statPath: () => {
+        throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+      }
+    });
+    assert.equal(statBlockedRes.chat, "sandbox_blocked");
+    assert.equal(statBlockedRes.next, "approve_outside_sandbox");
+
+    const sandboxRes = await inspectAntigravityKeeperSetup({
+      dataDir,
+      homeDir,
+      hostId: "host-1",
+      identity: desktopIdentity,
+      env: { ANTIGRAVITY_CONVERSATION_ID: convId },
+      openReadonlyDb: () => {
+        throw Object.assign(new Error("unable to open database file"), { code: "SQLITE_CANTOPEN" });
+      }
+    });
+    assert.equal(sandboxRes.chat, "sandbox_blocked");
+    assert.equal(sandboxRes.next, "approve_outside_sandbox");
+
+    // Socket connect EACCES in ping detail -> setup: sandbox_blocked (not unreachable).
+    const socketBlockedRes = await inspectAntigravityKeeperSetup({
+      dataDir,
+      homeDir,
+      hostId: "host-1",
+      identity: desktopIdentity,
+      env: { ANTIGRAVITY_CONVERSATION_ID: convId },
+      pingSidecar: async () => ({ live: false, error: "antigravity_sidecar_unavailable", detail: "connect:EACCES" })
+    });
+    assert.equal(socketBlockedRes.setup, "sandbox_blocked");
+    assert.equal(socketBlockedRes.next, "approve_outside_sandbox");
+
+    // Manifest with args: [] or directory command -> manifest_stale even with sidecar live.
+    const sidecar2 = await startAntigravitySidecar({ dataDir, hostId: "host-1", agentapi: fakeAgentApi });
+    handles.push(sidecar2);
+    installAntigravitySidecarManifest({ command: process.execPath, args: [], dataDir, homeDir });
+    const emptyArgsRes = await inspectAntigravityKeeperSetup({
+      dataDir,
+      homeDir,
+      hostId: "host-1",
+      identity: desktopIdentity,
+      env: { ANTIGRAVITY_CONVERSATION_ID: convId }
+    });
+    assert.equal(emptyArgsRes.setup, "manifest_stale");
+
+    installAntigravitySidecarManifest({ command: dataDir, args: ["antigravity-sidecar"], dataDir, homeDir });
+    const dirCmdRes = await inspectAntigravityKeeperSetup({
+      dataDir,
+      homeDir,
+      hostId: "host-1",
+      identity: desktopIdentity,
+      env: { ANTIGRAVITY_CONVERSATION_ID: convId }
+    });
+    assert.equal(dirCmdRes.setup, "manifest_stale");
+
+    // Malformed config.json with sidecar stopped -> setup: unknown (never off).
+    await sidecar2.close();
+    installAntigravitySidecarManifest({ command: process.execPath, args: ["antigravity-sidecar"], dataDir, homeDir });
+    fs.writeFileSync(path.join(homeDir, ".gemini", "config", "config.json"), "{broken json", { mode: 0o600 });
+    const badCfgRes = await inspectAntigravityKeeperSetup({
+      dataDir,
+      homeDir,
+      hostId: "host-1",
+      identity: desktopIdentity,
+      env: { ANTIGRAVITY_CONVERSATION_ID: convId }
+    });
+    assert.equal(badCfgRes.setup, "unknown");
+    assert.equal(badCfgRes.next, "inspect_config");
+    fs.writeFileSync(
+      path.join(homeDir, ".gemini", "config", "config.json"),
+      JSON.stringify({ sidecars: { "shrooms-keeper": { enabled: true } } }),
+      { mode: 0o600 }
+    );
+
+    // Sidecar live + unregistered -> setup: live, chat: not_registered, next: register.
+    const sidecar3 = await startAntigravitySidecar({ dataDir, hostId: "host-1", agentapi: fakeAgentApi });
+    handles.push(sidecar3);
+    const readyToReg = await inspectAntigravityKeeperSetup({
+      dataDir,
+      homeDir,
+      hostId: "host-1",
+      identity: desktopIdentity,
+      env: { ANTIGRAVITY_CONVERSATION_ID: convId }
+    });
+    assert.equal(readyToReg.setup, "live");
+    assert.equal(readyToReg.chat, "not_registered");
+    assert.equal(readyToReg.next, "register");
+  });
+
+  it("switches an existing Claude keeper alias to Antigravity Desktop via private challenge + operator takeover preserving rooms without unregister", async () => {
+    const dataDir = makeTempDir("shrooms-g72-switch-data-");
+    const homeDir = makeTempDir("shrooms-g72-switch-home-");
+    const roomA = makeTempDir("shrooms-g72-switch-roomA-");
+    const roomB = makeTempDir("shrooms-g72-switch-roomB-");
+    const nowMs = Date.parse("2027-01-01T14:00:00.000Z");
+
+    const sent: string[] = [];
+    const fakeAgentApi: AgentApiRunner = async (args) => {
+      if (args[0] === "send-message") sent.push(args[args.length - 1]!);
+      return { ok: true, stdout: '{"ok":true}', stderr: "", exitCode: 0 };
+    };
+
+    const service = new TalkingStickService({
+      dataDir,
+      hostId: "host-1",
+      now: () => new Date(nowMs),
+      processLivenessChecker: () => "alive",
+      antigravitySidecarChecker: () => ({ live: true, manifestInstalled: true, enabledInConfig: true })
+    });
+    const sidecar = await startAntigravitySidecar({
+      dataDir,
+      hostId: "host-1",
+      now: () => new Date(nowMs),
+      agentapi: fakeAgentApi
+    });
+    handles.push(sidecar);
+    installAntigravitySidecarManifest({ command: process.execPath, args: ["antigravity-sidecar"], dataDir, homeDir });
+    fs.mkdirSync(path.join(homeDir, ".gemini", "config"), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(homeDir, ".gemini", "config", "config.json"),
+      JSON.stringify({ sidecars: { "shrooms-keeper": { enabled: true } } }),
+      { mode: 0o600 }
+    );
+
+    try {
+      // 1. Existing Claude keeper owns alias "ops" and two rooms.
+      service.registerKeeper({
+        alias: "ops",
+        agent_id: "claude:oldkeeper",
+        endpoint: {
+          transport: "claude_inbox",
+          address: "/tmp/claude-old.sock",
+          secret: "old-secret",
+          harness_session_id: "harness:claude-sess-1",
+          host_id: "host-1",
+          pid: 400,
+          process_started_at: "2027-01-01T09:00:00Z"
+        }
+      });
+      const rA = service.joinPath({
+        context_path: roomA,
+        agent_id: "codex:workerA",
+        process_metadata: { host_id: "host-1", pid: 401, process_started_at: "2027-01-01T09:00:00Z" }
+      });
+      const rB = service.joinPath({
+        context_path: roomB,
+        agent_id: "codex:workerB",
+        process_metadata: { host_id: "host-1", pid: 402, process_started_at: "2027-01-01T09:00:00Z" }
+      });
+      service.setRoomKeeper({ room_id: rA.room_id, alias: "ops", agent_id: "human:operator" });
+      service.setRoomKeeper({ room_id: rB.room_id, alias: "ops", agent_id: "human:operator" });
+
+      // 2. Antigravity Desktop chat runs --check: must NOT see Claude's alias as registered_here!
+      const convDesktop = "ffff1111-2222-3333-4444-555555555555";
+      const desktopIdentity = {
+        agent_id: "agy:newkeeper",
+        process_metadata: {
+          host_id: "host-1",
+          pid: 777,
+          process_started_at: "2027-01-01T10:00:00Z",
+          harness_name: "antigravity",
+          harness_session_id: `harness:${convDesktop}`,
+          harness_host_id: "host-1",
+          harness_pid: 777,
+          harness_process_started_at: "2027-01-01T10:00:00Z",
+          harness_surface: "desktop",
+          exact_conversation_id: true
+        }
+      };
+      const beforeCheck = await inspectAntigravityKeeperSetup({
+        dataDir,
+        homeDir,
+        hostId: "host-1",
+        identity: desktopIdentity,
+        env: { ANTIGRAVITY_CONVERSATION_ID: convDesktop }
+      });
+      assert.equal(beforeCheck.setup, "live");
+      assert.equal(beforeCheck.chat, "not_registered");
+      assert.equal(beforeCheck.next, "register");
+
+      // 3. Explicit switch: private challenge -> verify hits keeper_alias_in_use -> operator takeover prompt -> commit.
+      const desktopEndpoint = {
+        transport: "antigravity_app" as const,
+        address: convDesktop,
+        secret: null,
+        harness_session_id: `harness:${convDesktop}`,
+        host_id: "host-1",
+        pid: 777,
+        process_started_at: "2027-01-01T10:00:00Z"
+      };
+      const ch = service.createAntigravityKeeperChallenge({
+        alias: "ops",
+        agent_id: "agy:newkeeper",
+        endpoint: desktopEndpoint
+      });
+      assert.equal(ch.already_registered, false);
+      if (ch.already_registered) return;
+      const delivered = await sendAntigravityRegistrationChallenge(dataDir, {
+        challenge_id: ch.challenge_id,
+        conversation_id: convDesktop
+      });
+      assert.equal(delivered.outcome, "queued");
+      const code = /--verify ([a-f0-9]+)/.exec(sent[0]!)![1]!;
+
+      assert.throws(
+        () => service.verifyAntigravityKeeperChallenge({ alias: "ops", agent_id: "agy:newkeeper", endpoint: desktopEndpoint, code }),
+        /already registered to another session/
+      );
+
+      // Prepare takeover without committing: old Claude keeper stays untouched.
+      const takeover = service.prepareKeeperTakeover({
+        alias: "ops",
+        agent_id: "agy:newkeeper",
+        endpoint: desktopEndpoint,
+        verification_code: code
+      });
+      assert.equal(takeover.request.rooms.length, 2);
+      assert.equal(service.getRoomKeeper(rA.room_id)?.agent_id, "claude:oldkeeper");
+
+      // Operator approves takeover (no unregister!). Both room bindings stay intact on ops.
+      takeover.commit();
+      assert.equal(service.getRoomKeeper(rA.room_id)?.agent_id, "agy:newkeeper");
+      assert.equal(service.getRoomKeeper(rB.room_id)?.agent_id, "agy:newkeeper");
+      assert.equal(service.getRoomKeeper(rA.room_id)?.transport, "antigravity_app");
+
+      // Now --check is idempotent: setup: live, chat: registered_here (2 rooms), next: check_inbox!
+      const afterCheck = await inspectAntigravityKeeperSetup({
+        dataDir,
+        homeDir,
+        hostId: "host-1",
+        identity: desktopIdentity,
+        env: { ANTIGRAVITY_CONVERSATION_ID: convDesktop }
+      });
+      assert.equal(afterCheck.setup, "live");
+      assert.equal(afterCheck.chat, "registered_here");
+      assert.equal(afterCheck.next, "check_inbox");
+      if (afterCheck.registration.status === "registered_here") {
+        assert.equal(afterCheck.registration.alias, "ops");
+        assert.equal(afterCheck.registration.rooms, 2);
+      }
+
+      // Even if sidecar later goes off, --check preserves chat: registered_here (never prompts second registration).
+      await sidecar.close();
+      const offlineRegCheck = await inspectAntigravityKeeperSetup({
+        dataDir,
+        homeDir,
+        hostId: "host-1",
+        identity: desktopIdentity,
+        env: { ANTIGRAVITY_CONVERSATION_ID: convDesktop }
+      });
+      assert.equal(offlineRegCheck.chat, "registered_here");
+      assert.equal(offlineRegCheck.setup, "starting");
+    } finally {
+      service.close();
     }
   });
 });

@@ -115,6 +115,14 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
     return;
   }
 
+  // Pure read-only Desktop setup check: runs before startup updates, worker service
+  // upgrades, skill sync, or DB creation/migration.
+  if (command.name === "keeper" && parsed.positionals[0] === "setup-antigravity" && hasOption(parsed, "check")) {
+    const { handleAntigravitySetupCheck } = await import("./cli/room-admin.js");
+    await handleAntigravitySetupCheck(parsed);
+    return;
+  }
+
   // Catch-up must also work against an existing Desktop profile before an
   // upgrade. No migration, startup maintenance, or unrelated wake flush.
   if (command.name === "keeper" && (parsed.positionals[0] === "inbox" || parsed.positionals[0] === "notice")) {

@@ -56,6 +56,7 @@ import type {
   UnregisterReceiverResult
 } from "./types.js";
 import { classifyAntigravitySurface, type DerivedIdentity } from "./identity.js";
+import { createSystemProcessInspector } from "./process-utils.js";
 
 export interface JoinPathCommandInput {
   context_path: string;
@@ -197,6 +198,9 @@ export class TalkingStickCommands {
         throw new ProtocolError("invalid_input", "Antigravity CLI (agy) sessions cannot register as an Antigravity Desktop keeper. Open a dedicated chat in Antigravity Desktop.");
       }
       if (surface !== "desktop") {
+        if (surface === "unknown" && !createSystemProcessInspector().inspect(process.ppid)) {
+          throw new ProtocolError("invalid_input", "Antigravity's sandbox blocked process inspection (`ps`). Approve running this same command outside the sandbox.");
+        }
         throw new ProtocolError("invalid_input", "Could not verify Antigravity Desktop process ancestry for this session. Run registration from a dedicated Antigravity Desktop chat.");
       }
     }
