@@ -969,6 +969,11 @@ export class ServerStore {
     });
   }
 
+  /** Releases only an exact, never-submitted bootstrap claim so the same generation can retry cleanly. */
+  releaseUnsentBootstrapClaim(workerId: string, inputId: string): void {
+    this.db.prepare("DELETE FROM bootstrap_sessions WHERE worker_id = ? AND input_id = ?").run(workerId, inputId);
+  }
+
   /** Explicit operator opt-in toggle for bounded auto-interrupt on model silence (room workers only). */
   setWorkerAutoInterruptStalled(workerId: string, enabled: boolean, actor: string, at: string): WorkerRow {
     return this.transaction(() => {
