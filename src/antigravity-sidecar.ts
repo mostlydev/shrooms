@@ -714,6 +714,7 @@ export type AntigravityChatStatus =
 export type AntigravitySetupNextStep =
   | "open_desktop_chat"
   | "approve_outside_sandbox"
+  | "inspect_config"
   | "run_setup_antigravity"
   | "enable_in_automations"
   | "wait_and_recheck"
@@ -1045,8 +1046,10 @@ export async function inspectAntigravityKeeperSetup(
   let next: AntigravitySetupNextStep;
   if (chat === "not_desktop") {
     next = "open_desktop_chat";
-  } else if (chat === "sandbox_blocked" || setup === "sandbox_blocked" || setup === "unknown") {
+  } else if (chat === "sandbox_blocked" || setup === "sandbox_blocked") {
     next = "approve_outside_sandbox";
+  } else if (setup === "unknown") {
+    next = configRead.kind === "malformed" ? "inspect_config" : "approve_outside_sandbox";
   } else if (setup === "manifest_missing" || setup === "manifest_stale") {
     next = "run_setup_antigravity";
   } else if (setup === "off") {

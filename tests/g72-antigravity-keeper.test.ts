@@ -991,6 +991,7 @@ describe("G72 Antigravity Desktop keeper", () => {
       env: { ANTIGRAVITY_CONVERSATION_ID: convId }
     });
     assert.equal(badCfgRes.setup, "unknown");
+    assert.equal(badCfgRes.next, "inspect_config");
     fs.writeFileSync(
       path.join(homeDir, ".gemini", "config", "config.json"),
       JSON.stringify({ sidecars: { "shrooms-keeper": { enabled: true } } }),
