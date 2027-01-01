@@ -533,8 +533,8 @@ describe("tt to a supervised worker", () => {
     const { event_seq: seq } = service.sendMessage({
       agent_id: OP, room_id: roomId, to_agent_id: "claude:wk", body: "large event"
     });
-    // Synthesize a stored event that cannot fit even on its own.
-    service.db.prepare("UPDATE room_events SET payload_json = json_set(payload_json, '$.body', ?) WHERE event_seq = ?")
+    // Synthesize a stored event that cannot fit even on its own. A long body becomes a reference; a long reason cannot.
+    service.db.prepare("UPDATE room_events SET reason = ? WHERE event_seq = ?")
       .run("x".repeat(NATIVE_EVENT_TEXT_MAX_BYTES), seq);
 
     await service.flushWakes();
@@ -546,6 +546,21 @@ describe("tt to a supervised worker", () => {
       ...identity(handle), room_id: roomId, after_event_seq: seq - 1, max_wait_ms: 0
     });
     expect(pulled.events.map(event => event.event_seq)).toContain(seq);
+  });
+
+  test("a supervised wake delivers a long message as one reference with its read command", async () => {
+    const { service, roomId, workerJoins, startWorker, batches } = await setup();
+    const handle = await startWorker();
+    workerJoins(handle);
+    const { event_seq: seq } = service.sendMessage({
+      agent_id: OP, room_id: roomId, to_agent_id: "claude:wk", body: "x".repeat(NATIVE_EVENT_TEXT_MAX_BYTES)
+    });
+    await service.flushWakes();
+    await until(() => handle.submitted.length === 1 && batches()[0]?.delivery_mode === "managed_written");
+    expect(handle.submitted[0].text).toContain(`tt msg read ${seq} --in ${roomId}`);
+    expect(handle.submitted[0].text).toContain("tt ack");
+    expect(Buffer.byteLength(handle.submitted[0].text)).toBeLessThanOrEqual(NATIVE_EVENT_TEXT_MAX_BYTES);
+    expect(JSON.parse(batches()[0].event_seqs_json)).toEqual([seq]);
   });
 
   test("peer room messages never reach the worker", async () => {
