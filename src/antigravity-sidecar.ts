@@ -639,7 +639,7 @@ function sendSidecarRequest(
 export async function pingAntigravitySidecar(
   dataDir: string,
   options: { env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}
-): Promise<{ live: true; instanceId: string; pid: number; processStartedAt: string } | { live: false; error: string }> {
+): Promise<{ live: true; instanceId: string; pid: number; processStartedAt: string } | { live: false; error: string; detail?: string }> {
   const res = await sendSidecarRequest(dataDir, { type: "ping" }, {
     env: options.env,
     timeoutMs: options.timeoutMs ?? SIDECAR_PING_TIMEOUT_MS
@@ -647,7 +647,11 @@ export async function pingAntigravitySidecar(
   if (res && res.ok && res.instance_id && typeof res.pid === "number" && typeof res.process_started_at === "string") {
     return { live: true, instanceId: res.instance_id, pid: res.pid, processStartedAt: res.process_started_at };
   }
-  return { live: false, error: res && !res.ok ? res.error : "antigravity_sidecar_unavailable" };
+  return {
+    live: false,
+    error: res && !res.ok ? res.error : "antigravity_sidecar_unavailable",
+    ...(res && !res.ok && res.detail ? { detail: res.detail } : {})
+  };
 }
 
 export async function sendAntigravityRegistrationChallenge(
@@ -746,6 +750,22 @@ export interface InspectAntigravitySetupOptions {
   pingSidecar?: typeof pingAntigravitySidecar;
   /** Optional read-only opener override for tests (e.g. simulating sandbox EACCES/SQLITE_CANTOPEN). */
   openReadonlyDb?: (dbPath: string) => ReturnType<typeof openSqlite>;
+  /** Optional stat override for tests (e.g. simulating EACCES on store lookup). */
+  statPath?: (targetPath: string) => fs.Stats;
+}
+
+function statPathChecked(
+  targetPath: string,
+  statFn: (p: string) => fs.Stats = fs.statSync
+): { kind: "exists"; stats: fs.Stats } | { kind: "missing" } | { kind: "blocked" } {
+  try {
+    return { kind: "exists", stats: statFn(targetPath) };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") return { kind: "missing" };
+    if (code === "EACCES" || code === "EPERM" || isAntigravitySandboxError(error)) return { kind: "blocked" };
+    return { kind: "missing" };
+  }
 }
 
 function readJsonFileChecked(filePath: string): { kind: "ok"; data: unknown } | { kind: "missing" } | { kind: "blocked" } | { kind: "malformed" } {
@@ -758,30 +778,72 @@ function readJsonFileChecked(filePath: string): { kind: "ok"; data: unknown } | 
     }
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
-    if (code === "ENOENT") return { kind: "missing" };
+    if (code === "ENOENT" || code === "ENOTDIR") return { kind: "missing" };
     if (code === "EACCES" || code === "EPERM" || isAntigravitySandboxError(error)) return { kind: "blocked" };
     return { kind: "malformed" };
   }
 }
 
-function validateSidecarManifest(data: unknown, expectedDataDir: string): { valid: boolean; reason?: string } {
-  if (!data || typeof data !== "object") return { valid: false, reason: "Shrooms Keeper sidecar manifest is malformed." };
+function validateSidecarManifest(
+  data: unknown,
+  expectedDataDir: string
+): { kind: "valid" } | { kind: "stale"; reason: string } | { kind: "blocked"; reason: string } {
+  if (!data || typeof data !== "object") return { kind: "stale", reason: "Shrooms Keeper sidecar manifest is malformed." };
   const obj = data as { command?: unknown; args?: unknown; env?: Record<string, unknown> };
   if (typeof obj.command !== "string" || !obj.command.trim() || !Array.isArray(obj.args)) {
-    return { valid: false, reason: "Shrooms Keeper sidecar manifest is missing command or args." };
+    return { kind: "stale", reason: "Shrooms Keeper sidecar manifest is missing command or args." };
   }
-  if (!fs.existsSync(obj.command)) {
-    return { valid: false, reason: "Shrooms Keeper sidecar manifest points to a missing executable. Re-run `rooms keeper setup-antigravity`." };
+  const command = obj.command.trim();
+  const cmdStat = statPathChecked(command);
+  if (cmdStat.kind === "blocked") {
+    return { kind: "blocked", reason: "Antigravity's sandbox blocked inspecting the sidecar command path. Approve running this same command outside the sandbox." };
   }
-  const firstArg = typeof obj.args[0] === "string" ? obj.args[0] : "";
-  if (firstArg && path.isAbsolute(firstArg) && !fs.existsSync(firstArg)) {
-    return { valid: false, reason: "Shrooms Keeper sidecar manifest points to a missing CLI script. Re-run `rooms keeper setup-antigravity`." };
+  if (cmdStat.kind === "missing" || !cmdStat.stats.isFile()) {
+    return { kind: "stale", reason: "Shrooms Keeper sidecar manifest points to a missing or non-file command. Re-run `rooms keeper setup-antigravity`." };
+  }
+  if (process.platform !== "win32") {
+    try {
+      fs.accessSync(command, fs.constants.X_OK);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === "EPERM") {
+        return { kind: "blocked", reason: "Antigravity's sandbox blocked checking the sidecar command. Approve running this same command outside the sandbox." };
+      }
+      return { kind: "stale", reason: "Shrooms Keeper sidecar manifest command is not executable. Re-run `rooms keeper setup-antigravity`." };
+    }
+  }
+  const args = obj.args.filter((entry): entry is string => typeof entry === "string");
+  if (args.length !== obj.args.length) {
+    return { kind: "stale", reason: "Shrooms Keeper sidecar manifest args must be strings. Re-run `rooms keeper setup-antigravity`." };
+  }
+  const validStandalone = args.length === 1 && args[0] === "antigravity-sidecar";
+  const validNodeScript = args.length === 2 && path.isAbsolute(args[0]!) && args[1] === "antigravity-sidecar";
+  if (!validStandalone && !validNodeScript) {
+    return { kind: "stale", reason: "Shrooms Keeper sidecar manifest does not invoke `antigravity-sidecar`. Re-run `rooms keeper setup-antigravity`." };
+  }
+  if (validNodeScript) {
+    const scriptStat = statPathChecked(args[0]!);
+    if (scriptStat.kind === "blocked") {
+      return { kind: "blocked", reason: "Antigravity's sandbox blocked inspecting the sidecar CLI script. Approve running this same command outside the sandbox." };
+    }
+    if (scriptStat.kind === "missing" || !scriptStat.stats.isFile()) {
+      return { kind: "stale", reason: "Shrooms Keeper sidecar manifest points to a missing or non-file CLI script. Re-run `rooms keeper setup-antigravity`." };
+    }
+    try {
+      fs.accessSync(args[0]!, fs.constants.R_OK);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === "EACCES" || code === "EPERM") {
+        return { kind: "blocked", reason: "Antigravity's sandbox blocked reading the sidecar CLI script. Approve running this same command outside the sandbox." };
+      }
+      return { kind: "stale", reason: "Shrooms Keeper sidecar manifest CLI script is unreadable. Re-run `rooms keeper setup-antigravity`." };
+    }
   }
   const manifestDataDir = typeof obj.env?.TALKING_STICK_DATA_DIR === "string" ? obj.env.TALKING_STICK_DATA_DIR.trim() : "";
   if (manifestDataDir && path.resolve(manifestDataDir) !== path.resolve(expectedDataDir)) {
-    return { valid: false, reason: "Shrooms Keeper sidecar manifest points to a different room store. Re-run `rooms keeper setup-antigravity`." };
+    return { kind: "stale", reason: "Shrooms Keeper sidecar manifest points to a different room store. Re-run `rooms keeper setup-antigravity`." };
   }
-  return { valid: true };
+  return { kind: "valid" };
 }
 
 /**
@@ -805,12 +867,21 @@ export async function inspectAntigravityKeeperSetup(
   const manifestPath = antigravitySidecarManifestPath(homeDir);
   const configPath = path.join(geminiConfigDir, "config.json");
 
+  const inspector = options.inspector ?? createSystemProcessInspector();
+  const parentPid = options.parentPid ?? process.ppid;
   const surface: AntigravitySurfaceKind =
     (options.identity.process_metadata.harness_surface as AntigravitySurfaceKind | undefined) ??
-    classifyAntigravitySurface(env, options.parentPid, options.inspector);
+    classifyAntigravitySurface(env, parentPid, inspector);
   const conversationId = env.ANTIGRAVITY_CONVERSATION_ID?.trim() || null;
   const exactConversationId =
     Boolean(conversationId) && options.identity.process_metadata.exact_conversation_id !== false;
+  // Inside macOS sandbox-exec, setuid `ps` fails completely so parent inspection returns null.
+  // Distinguish failed process inspection (sandbox_blocked) from a proven non-Desktop parent (not_desktop).
+  const processInspectionBlocked =
+    surface === "unknown" &&
+    exactConversationId &&
+    !options.identity.process_metadata.process_started_at &&
+    !inspector.inspect(parentPid);
 
   // 1. Inspect chat identity & exact registration (read-only, never creates a store).
   let chat: AntigravityChatStatus;
@@ -818,7 +889,11 @@ export async function inspectAntigravityKeeperSetup(
   let chatReason: string | undefined;
   let storeExists = false;
 
-  if (surface !== "desktop" || !exactConversationId) {
+  if (processInspectionBlocked) {
+    chat = "sandbox_blocked";
+    registration = { status: "not_registered" };
+    chatReason = "Antigravity's sandbox blocked process inspection (`ps`). Approve running this same command outside the sandbox.";
+  } else if (surface !== "desktop" || !exactConversationId) {
     chat = "not_desktop";
     registration = { status: "not_desktop" };
     chatReason =
@@ -834,9 +909,13 @@ export async function inspectAntigravityKeeperSetup(
   } else {
     chat = "not_registered";
     registration = { status: "not_registered" };
-    try {
-      storeExists = fs.existsSync(storePath);
-      if (storeExists) {
+    const storeStat = statPathChecked(storePath, options.statPath);
+    if (storeStat.kind === "blocked") {
+      chat = "sandbox_blocked";
+      chatReason = `Antigravity's sandbox blocked access to the rooms store (${storePath}). Approve running this command outside the sandbox.`;
+    } else if (storeStat.kind === "exists") {
+      storeExists = true;
+      try {
         const db = (
           options.openReadonlyDb ??
           ((p: string) => openSqlite(p, { readonly: true, fileMustExist: true, timeout: 1_000 }))
@@ -880,21 +959,24 @@ export async function inspectAntigravityKeeperSetup(
         } finally {
           db.close();
         }
-      }
-    } catch (error) {
-      if (isAntigravitySandboxError(error)) {
-        chat = "sandbox_blocked";
-        chatReason = `Antigravity's sandbox blocked access to the rooms store (${storePath}). Approve running this command outside the sandbox.`;
-      } else {
-        throw error;
+      } catch (error) {
+        if (isAntigravitySandboxError(error)) {
+          chat = "sandbox_blocked";
+          chatReason = `Antigravity's sandbox blocked access to the rooms store (${storePath}). Approve running this command outside the sandbox.`;
+        } else {
+          throw error;
+        }
       }
     }
   }
 
-  // 2. Inspect sidecar manifest, config.json (read-only), and live socket ping.
+  // 2. Inspect sidecar manifest, config.json (read-only), descriptor, and live socket ping.
   const manifestRead = readJsonFileChecked(manifestPath);
   const configRead = readJsonFileChecked(configPath);
-  const configDirExists = fs.existsSync(geminiConfigDir);
+  const configDirStat = statPathChecked(geminiConfigDir);
+  const configDirExists = configDirStat.kind === "exists";
+  const descriptorDirStat = statPathChecked(antigravitySidecarDir(dataDir, env));
+  const descriptorRead = readJsonFileChecked(antigravitySidecarDescriptorPath(dataDir, env));
   const enabledInConfig =
     configRead.kind === "ok" &&
     Boolean((configRead.data as { sidecars?: Record<string, { enabled?: unknown }> })?.sidecars?.[ANTIGRAVITY_SIDECAR_ID]?.enabled === true);
@@ -903,16 +985,31 @@ export async function inspectAntigravityKeeperSetup(
   const descriptor = readAntigravitySidecarDescriptor(dataDir, env);
   const ping = await (options.pingSidecar ?? pingAntigravitySidecar)(dataDir, { env });
   const sidecarLive = ping.live;
+  const pingBlocked =
+    !ping.live &&
+    Boolean(
+      ping.error?.includes("EACCES") ||
+        ping.error?.includes("EPERM") ||
+        ping.detail?.includes("EACCES") ||
+        ping.detail?.includes("EPERM")
+    );
 
   let setup: AntigravitySetupStatus;
   let setupReason: string | undefined;
 
-  if (manifestRead.kind === "blocked" || configRead.kind === "blocked" || (!sidecarLive && ping.error?.includes("EACCES")) || (!sidecarLive && ping.error?.includes("EPERM"))) {
+  if (
+    manifestRead.kind === "blocked" ||
+    configRead.kind === "blocked" ||
+    configDirStat.kind === "blocked" ||
+    descriptorDirStat.kind === "blocked" ||
+    descriptorRead.kind === "blocked" ||
+    pingBlocked
+  ) {
     setup = "sandbox_blocked";
-    setupReason = "Antigravity's sandbox blocked reading Antigravity configuration or the sidecar socket. Approve running this command outside the sandbox.";
+    setupReason = "Antigravity's sandbox blocked reading Antigravity configuration or the sidecar socket. Approve running this same command outside the sandbox.";
   } else if (manifestRead.kind === "missing" && !configDirExists && !storeExists && chat !== "sandbox_blocked") {
     setup = "unknown";
-    setupReason = "Neither the Antigravity config folder nor the rooms store is visible from this shell (possibly sandboxed). Approve running outside the sandbox and re-check.";
+    setupReason = "Neither the Antigravity config folder nor the rooms store is visible from this shell (possibly sandboxed). Approve running this same command outside the sandbox and re-check.";
   } else if (manifestRead.kind === "missing") {
     setup = "manifest_missing";
     setupReason = "Shrooms Keeper sidecar manifest is not installed yet. Run `rooms keeper setup-antigravity`.";
@@ -921,11 +1018,17 @@ export async function inspectAntigravityKeeperSetup(
     setupReason = "Shrooms Keeper sidecar manifest is malformed. Re-run `rooms keeper setup-antigravity`.";
   } else {
     const manifestCheck = validateSidecarManifest(manifestRead.data, dataDir);
-    if (!manifestCheck.valid) {
+    if (manifestCheck.kind === "blocked") {
+      setup = "sandbox_blocked";
+      setupReason = manifestCheck.reason;
+    } else if (manifestCheck.kind === "stale") {
       setup = "manifest_stale";
       setupReason = manifestCheck.reason;
     } else if (sidecarLive) {
       setup = "live";
+    } else if (configRead.kind === "malformed") {
+      setup = "unknown";
+      setupReason = "Antigravity config.json is malformed; inspect it before enabling Shrooms Keeper.";
     } else if (!enabledInConfig) {
       setup = "off";
       setupReason = "Shrooms Keeper is installed but not enabled. Switch it on in Antigravity Desktop > Automations (under Paused) and confirm it shows Up.";
