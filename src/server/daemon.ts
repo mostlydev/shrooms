@@ -2119,6 +2119,53 @@ export class Server {
     return { ...keeper, alias: registered };
   }
 
+  /**
+   * Checks durable keeper-alias ownership in `rooms.sqlite` before spawning,
+   * toggling remote control, or dispatching registration/bootstrap prompts.
+   * Resolves own renames via `keeperOf` first. Never overwrites an existing hold.
+   */
+  private checkKeeperAliasOwnership(
+    workerId: string,
+    spec: WorkerSpec,
+    liveHandle?: WorkerHandle
+  ): "ok" | "superseded" | "unavailable" {
+    const keeper = this.keeperOf(workerId);
+    if (!keeper || !this.bridge?.keeperAliasOwner) return "ok";
+    const processes = [...this.store.generationProcesses(workerId)];
+    if (liveHandle) {
+      const sid = liveHandle.sessionId();
+      if (sid && liveHandle.processStartedAt) {
+        processes.push({ session_id: sid, pid: liveHandle.pid, process_started_at: liveHandle.processStartedAt });
+      }
+    }
+    const expectedTransport: "claude_inbox" | "server_codex" =
+      spec.harness === "codex" ? "server_codex" : "claude_inbox";
+    let owner: "mine" | "absent" | "other" | "unavailable";
+    try {
+      owner = this.bridge.keeperAliasOwner({
+        alias: keeper.alias,
+        expected_transport: expectedTransport,
+        processes
+      });
+    } catch {
+      return "unavailable";
+    }
+    if (owner === "unavailable") return "unavailable";
+    if (owner === "other") {
+      const current = this.store.worker(workerId);
+      if (current && !current.hold_reason) {
+        const at = this.at();
+        this.store.hold(workerId, "keeper_superseded", at);
+        this.store.audit(at, "server", "keeper_superseded", workerId, {
+          alias: keeper.alias,
+          ...(liveHandle ? { generation: liveHandle.generation } : {})
+        });
+      }
+      return "superseded";
+    }
+    return "ok";
+  }
+
   private retireStoppedKeeper(workerId: string): void {
     const worker = this.store.worker(workerId);
     if (!worker || worker.desired !== "stopped" || this.handles.has(workerId) || this.starting.has(workerId) ||
@@ -2427,6 +2474,14 @@ export class Server {
       this.store.hold(worker.worker_id, "start_failed", this.at());
       return;
     }
+    if (spec.keeper) {
+      const ownership = this.checkKeeperAliasOwnership(worker.worker_id, spec);
+      if (ownership === "superseded") return;
+      if (ownership === "unavailable") {
+        this.store.setNextStart(worker.worker_id, new Date(this.now().getTime() + 5_000).toISOString());
+        return;
+      }
+    }
     if (spec.harness === "codex" && spec.keeper && (!this.bootstrap || !this.bridge?.codexKeeper ||
         !this.ownsKeeperServer() || !spec.keeper.profile_id || spec.keeper.remote_control || worker.fresh_next ||
         spec.resume_session_id !== undefined)) {
@@ -2721,7 +2776,18 @@ export class Server {
       this.recoverMembership(current, handle);
       this.store.updateGeneration(worker.worker_id, generation, { state: this.reportedState.get(worker.worker_id) ?? "idle" });
     }
-    if (spec.keeper) await this.enableKeeperRemote(worker.worker_id, spec.keeper, handle, current.desired_version);
+    if (spec.keeper) {
+      const ownership = this.checkKeeperAliasOwnership(worker.worker_id, spec, handle);
+      if (ownership === "superseded") {
+        await this.stopHandle(worker.worker_id, handle);
+        return;
+      }
+      if (ownership === "unavailable") {
+        this.settleFreshResetWithoutThreadModel(worker.worker_id, generation, this.at());
+        return;
+      }
+      await this.enableKeeperRemote(worker.worker_id, this.keeperOf(worker.worker_id) ?? spec.keeper, handle, current.desired_version);
+    }
     // An ACP fresh-session reset clears spec.model with no wire write and must not
     // fabricate a thread model if the harness did not report one during session/new.
     this.settleFreshResetWithoutThreadModel(worker.worker_id, generation, this.at());
@@ -2747,6 +2813,13 @@ export class Server {
     const keeper = this.keeperOf(worker.worker_id);
     if (!keeper || this.stopping.has(worker.worker_id) || this.keeperRemoteBusy.has(worker.worker_id) ||
         worker.desired !== "running" || worker.restart_next || worker.hold_reason) return;
+    const spec = JSON.parse(worker.spec_json) as WorkerSpec;
+    const ownership = this.checkKeeperAliasOwnership(worker.worker_id, spec, handle);
+    if (ownership === "superseded") {
+      void this.stopHandle(worker.worker_id, handle);
+      return;
+    }
+    if (ownership === "unavailable") return;
     const session = this.store.keeperSession(worker.worker_id);
     // Serialize with startup: wait until initial enableKeeperRemote recorded this generation.
     if (!session || session.generation !== handle.generation) return;
@@ -2989,7 +3062,16 @@ export class Server {
     const worker = this.store.worker(workerId);
     const keeper = worker ? this.keeperOf(workerId) : undefined;
     if (keeper) {
-      if (worker && (JSON.parse(worker.spec_json) as WorkerSpec).harness === "codex") {
+      const spec = worker ? (JSON.parse(worker.spec_json) as WorkerSpec) : undefined;
+      if (spec) {
+        const ownership = this.checkKeeperAliasOwnership(workerId, spec, handle);
+        if (ownership === "superseded") {
+          void this.stopHandle(workerId, handle);
+          return;
+        }
+        if (ownership === "unavailable") return;
+      }
+      if (worker && spec?.harness === "codex") {
         if (!this.bootstrap || this.shuttingDown || this.keeperPumps.has(handle) || this.stopping.has(workerId) ||
             this.probeUnknown.has(workerId) || worker.desired !== "running" || worker.hold_reason ||
             this.reportedState.get(workerId) !== "idle") return;

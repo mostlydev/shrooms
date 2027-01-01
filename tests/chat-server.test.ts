@@ -52,6 +52,7 @@ describe("headless worker state", () => {
       crash_loop: "tt server resume w1", executable_ready: "tt server resume w1",
       resume_failed: "tt server restart w1 --fresh",
       bootstrap_failed: "tt server restart w1 --fresh",
+      keeper_superseded: "This keeper alias is now kept by another session. Nothing to do, or run tt server stop w1 to remove this worker.",
       prior_generation_alive: "tt server status",
       prior_generation_unknown: "tt server status",
       overflow: "tt server status",
