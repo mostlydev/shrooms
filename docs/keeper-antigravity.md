@@ -39,6 +39,27 @@ Antigravity Desktop is kept distinct from **Antigravity IDE** and **Antigravity 
 
 > Other platforms (Linux, Windows) are currently untested for Antigravity Desktop sidecars.
 
+### Optional: Enable via `~/.gemini/config/config.json` (Terminal)
+
+Antigravity does not provide a dedicated `agy` or `agentapi` CLI command to enable global sidecars. If you prefer enabling **Shrooms Keeper** from a terminal instead of toggling it in the Automations UI:
+
+1. Run `rooms keeper setup-antigravity` and inspect `~/.gemini/config/sidecars/shrooms-keeper/sidecar.json` first. Editing `config.json` directly skips Antigravity Desktop's review dialog.
+2. Open `~/.gemini/config/config.json` in your editor and **merge** the `"shrooms-keeper"` entry into the existing `"sidecars"` object (preserving existing `projectId`, `schemaVersion`, and all other settings—never overwrite the file):
+
+   ```json
+   {
+     "sidecars": {
+       "shrooms-keeper": {
+         "enabled": true
+       }
+     }
+   }
+   ```
+
+3. With Antigravity Desktop running, verify **Shrooms Keeper** appears under **Always on** / **Up** in **Automations**.
+
+Shrooms never edits `~/.gemini/config/config.json` itself. See Antigravity's [User configuration (`config.json`)](https://antigravity.google/docs/sidecars/#user-configuration-configjson) documentation.
+
 ## Security and Delivery Model
 
 - **Fixed, content-free hints only:** The sidecar never accepts caller-supplied destinations, titles, or message bodies. On notification, it resolves the registered `conversation_id` read-only from `rooms.sqlite`, verifies binding/host, and calls plain `agentapi send-message` (never `--as-user`) with the fixed literal hint:
