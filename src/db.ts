@@ -1421,20 +1421,25 @@ export function resolveDatabasePath(options: OpenDatabaseOptions = {}): string {
   return path.join(dataDir, "rooms.sqlite");
 }
 
-export function wrapAntigravitySandboxError(error: unknown, dbPath: string): Error {
+export function isAntigravitySandboxError(error: unknown): boolean {
   const err = error instanceof Error ? error : new Error(String(error));
   const code = String((error as { code?: unknown })?.code ?? "");
   const msg = err.message ?? "";
-  const isAntigravity = Boolean(process.env.ANTIGRAVITY_CONVERSATION_ID || process.env.ANTIGRAVITY_AGENT === "1");
-  const isBlocked =
+  return (
     code === "EACCES" ||
     code === "EPERM" ||
     code === "EROFS" ||
     code === "SQLITE_CANTOPEN" ||
     code === "SQLITE_READONLY" ||
     code === "SQLITE_PERM" ||
-    /SQLITE_CANTOPEN|SQLITE_READONLY|SQLITE_PERM|unable to open database file|attempt to write a readonly database/i.test(msg);
-  if (isAntigravity && isBlocked) {
+    /SQLITE_CANTOPEN|SQLITE_READONLY|SQLITE_PERM|unable to open database file|attempt to write a readonly database/i.test(msg)
+  );
+}
+
+export function wrapAntigravitySandboxError(error: unknown, dbPath: string): Error {
+  const err = error instanceof Error ? error : new Error(String(error));
+  const isAntigravity = Boolean(process.env.ANTIGRAVITY_CONVERSATION_ID || process.env.ANTIGRAVITY_AGENT === "1");
+  if (isAntigravity && isAntigravitySandboxError(error)) {
     return new Error(
       `Antigravity's sandbox blocked access to the rooms store (${dbPath}). Approve running this command outside the sandbox.`
     );

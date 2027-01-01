@@ -1,4 +1,4 @@
-import { buildAntigravitySidecarManifest, installAntigravitySidecarManifest, sendAntigravityRegistrationChallenge } from "../antigravity-sidecar.js";
+import { buildAntigravitySidecarManifest, inspectAntigravityKeeperSetup, installAntigravitySidecarManifest, sendAntigravityRegistrationChallenge } from "../antigravity-sidecar.js";
 import { bridgeConfig, CanopyUnavailable } from "../canopy.js";
 import { staleKeeperHint } from "./keeper-guidance.js";
 import { changeRoomArchive } from "../room-archive.js";
@@ -145,7 +145,7 @@ export const KEEPER_USAGE = [
   "tt keeper list | register <alias> | unregister <alias> | rename <alias> <new-alias>",
   "tt keeper start <alias> [--harness claude|codex] [--model <id>] [--restricted|--full] [--no-remote] | sign-in <alias> (private Codex, macOS only) | stop <alias> | restart <alias> | remote <alias> on|off",
   "tt keeper open <alias> [--harness claude|codex|antigravity] [--print]",
-  "tt keeper setup-antigravity [--print] [--json]",
+  "tt keeper setup-antigravity [--check] [--print] [--json]",
   "tt keeper set <alias> [--in ROOM] | show [--in ROOM] | clear [--in ROOM]",
   "tt keeper set <alias> --set SET | show --set SET | clear --set SET"
 ].join("\n");
@@ -237,6 +237,33 @@ export function formatKeeperNotice(notice: ReturnType<Runtime["commands"]["keepe
     notice.reviewed_at ? `Manually reviewed at ${notice.reviewed_at}. Delivery remains failed.`
       : `After review, run tt keeper notice ${notice.event_seq} --mark-reviewed ${notice.fingerprint}`
   ].join("\n");
+}
+
+export async function handleAntigravitySetupCheck(parsed: ParsedCommand): Promise<void> {
+  const [, ...extra] = parsed.positionals;
+  if (extra.length) throw new Error("Usage: rooms keeper setup-antigravity --check [--json]");
+  for (const flag of parsed.options.keys()) {
+    if (!["check", "json", "text"].includes(flag)) {
+      throw new Error(`keeper setup-antigravity --check cannot be combined with --${flag}.`);
+    }
+  }
+  const dataDir = resolveDataDir();
+  const identity = deriveCliIdentity(parsed);
+  const result = await inspectAntigravityKeeperSetup({ dataDir, identity });
+  printResult(parsed, result, () => {
+    const reg =
+      result.registration.status === "registered_here"
+        ? `registered as ${result.registration.alias} (${result.registration.rooms} rooms, ${result.registration.sets} sets)`
+        : result.registration.status === "reattach_needed"
+          ? `reattach needed for ${result.registration.alias}`
+          : result.registration.status;
+    return [
+      `Antigravity Desktop keeper check: setup=${result.setup} · chat=${result.chat} · next=${result.next}`,
+      `  surface: ${result.surface} · conversation_id: ${result.exact_conversation_id ? "present" : "missing"} · registration: ${reg}`,
+      `  manifest: ${result.manifest_installed ? "installed" : "missing"} · enabled: ${result.enabled_in_config ? "yes" : "no"} · sidecar: ${result.sidecar_live ? "up" : "down"}`,
+      ...(result.reason ? [`  ${result.reason}`] : [])
+    ].join("\n");
+  });
 }
 
 export async function handleKeeperCommand(
@@ -379,15 +406,19 @@ ${item.external.body}`)
   }
   if (action === "open") return openKeeper(runtime, parsed, alias, rest);
   if (action === "setup-antigravity") {
-    if (alias || rest.length) throw new Error("Usage: rooms keeper setup-antigravity [--print] [--json]");
+    if (hasOption(parsed, "check")) {
+      await handleAntigravitySetupCheck(parsed);
+      return;
+    }
+    if (alias || rest.length) throw new Error("Usage: rooms keeper setup-antigravity [--check] [--print] [--json]");
     for (const flag of parsed.options.keys()) {
       if (!["print", "json", "text"].includes(flag)) throw new Error(`keeper setup-antigravity takes no --${flag}.`);
     }
+    const dataDir = resolveDataDir();
     const isStandalone = path.basename(process.execPath).toLowerCase() !== "node" && !process.execPath.endsWith("node.exe");
     const command = process.execPath;
     const cliScript = process.argv[1] ? path.resolve(process.argv[1]) : null;
     const args = isStandalone || !cliScript ? ["antigravity-sidecar"] : [cliScript, "antigravity-sidecar"];
-    const dataDir = resolveDataDir();
     if (hasOption(parsed, "print")) {
       const manifest = buildAntigravitySidecarManifest({ command, args, dataDir });
       printResult(parsed, { dry_run: true, manifest }, () => [

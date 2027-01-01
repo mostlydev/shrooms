@@ -6,15 +6,12 @@ Antigravity Desktop is kept distinct from **Antigravity IDE** and **Antigravity 
 
 ## Setup (macOS)
 
-1. Write the sidecar manifest once (never modifies `~/.gemini/config/config.json` or enables anything automatically):
+### Recommended: Ask your Antigravity Desktop chat
 
-   ```sh
-   rooms keeper setup-antigravity
-   ```
-
-   This writes `~/.gemini/config/sidecars/shrooms-keeper/sidecar.json` pointing to the installed `rooms antigravity-sidecar` subcommand.
-
-2. In **Antigravity Desktop**, open **Automations**, find **Shrooms Keeper** under **Paused**, switch it on, and verify it shows **Up** under **Always on**:
+1. Open a dedicated **Antigravity Desktop** chat outside any room and ask:
+   > "Use the `rooms-keeper` skill to set yourself up as my Shrooms keeper."
+2. The chat runs `rooms keeper setup-antigravity --check --json` (read-only), prepares `~/.gemini/config/sidecars/shrooms-keeper/sidecar.json` if missing (never editing `~/.gemini/config/config.json`), and asks you **only** if **Shrooms Keeper** is currently off in **Automations**.
+3. If asked, open **Antigravity Desktop > Automations**, find **Shrooms Keeper** under **Paused**, switch it on, and verify it shows **Up** under **Always on**:
 
    <p>
      <img src="images/antigravity-automations-menu.png" width="255" alt="Antigravity Desktop sidebar showing the Automations menu item" />
@@ -23,15 +20,25 @@ Antigravity Desktop is kept distinct from **Antigravity IDE** and **Antigravity 
      <img src="images/antigravity-automations-enabled.png" width="750" alt="Antigravity Desktop Automations showing Shrooms Keeper enabled under Always on with an Up timer and blue toggle" />
    </p>
 
-3. Open a dedicated Antigravity Desktop chat outside any room and run:
+4. Tell the chat to continue. It verifies sidecar liveness, registers a new alias (or runs the normal operator takeover approval if you explicitly asked to switch an existing alias), completes the private one-time verification code delivered to that same chat, and checks its inbox.
+5. Designate rooms or saved sets from your operator shell (`rooms keeper set <alias> --in <room>` or `--set <set>`) or the portal.
+
+### Optional: Manual CLI commands
+
+1. Write the sidecar manifest once (never modifies `~/.gemini/config/config.json` or enables anything automatically):
+
+   ```sh
+   rooms keeper setup-antigravity
+   ```
+
+   Check readiness at any time (read-only): `rooms keeper setup-antigravity --check --json`.
+
+2. Enable **Shrooms Keeper** in **Antigravity Desktop > Automations** (as shown above).
+
+3. In a dedicated Antigravity Desktop chat outside any room, register and verify privately in that same chat:
 
    ```sh
    rooms keeper register <alias>
-   ```
-
-   Shrooms creates a short-lived one-time verification code and sends it to that exact conversation via the sidecar. Complete registration from that same chat:
-
-   ```sh
    rooms keeper register <alias> --verify <code>
    ```
 
