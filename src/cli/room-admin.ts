@@ -472,7 +472,7 @@ ${item.external.body}`)
         alias,
         agent_id: identity.agent_id,
         endpoint,
-        ...(verifyCode ? { verified_challenge: true } : {})
+        ...(verifyCode ? { verification_code: verifyCode } : {})
       });
       const normalized = takeover.request.caller.alias;
       const commands = takeover.request.rooms.map(room => `tt keeper set ${normalized} --in ${room.room_id}`);

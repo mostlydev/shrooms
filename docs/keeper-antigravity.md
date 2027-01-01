@@ -41,7 +41,7 @@ Antigravity Desktop is kept distinct from **Antigravity IDE** and **Antigravity 
 - **Delivery vs. receipt:** `agentapi` exit `0` records `queued` only; receipt is recorded only when the registered chat runs `rooms ack <token>`. Missing sidecar socket is recorded as definitely unsent (retryable on sidecar startup); post-launch timeouts are `ambiguous` (never blindly resent).
 - **Honest states:**
   - `reachable`: Desktop host process and sidecar are both live. This means Shrooms can wake the chat, not that it can act unattended without terminal approval.
-  - `catch_up_only`: Registered Desktop chat whose sidecar or App is offline. Pending items stay durable and can be read via `rooms keeper inbox --json`.
+  - `catch_up_only`: Registered Desktop chat whose sidecar or App is offline. Pending items stay durable and can be read via `rooms keeper inbox --json` while the original Desktop host process is still running. After an Antigravity Desktop restart, re-register from the same chat (`rooms keeper register <alias>` -> `--verify <code>`) with normal operator approval to reattach in place and preserve room assignments and pending deliveries.
   - `not_enabled`: Sidecar manifest is missing or not enabled in Antigravity Desktop > **Automations**.
 - **Terminal sandbox note:** Antigravity Desktop's default terminal sandbox restricts access outside project folders. Shrooms never writes permission rules or creates a new store when blocked; if blocked, it reports the exact store path and asks to approve running outside the sandbox. By default, leave normal approval prompts active (do not add a broad `rooms` prefix allow rule). If unattended reading is desired, allow only the exact command `rooms keeper inbox --json`.
 

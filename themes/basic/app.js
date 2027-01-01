@@ -96,7 +96,13 @@
       li.className = "card";
       const badge = document.createElement("span");
       badge.className = `badge ${keeper.reachable ? "badge-ok" : "badge-warn"}`;
-      badge.textContent = keeper.reachable ? "reachable" : "unreachable";
+      badge.textContent = keeper.reachable
+        ? "reachable"
+        : keeper.delivery_state === "not_enabled"
+          ? "not enabled"
+          : keeper.delivery_state === "catch_up_only"
+            ? "catch-up only"
+            : "unreachable";
       const label = document.createElement("span");
       label.className = "card-title";
       label.textContent = `${keeper.alias} (${keeper.harness})`;

@@ -7377,6 +7377,33 @@ export class TalkingStickService {
    * ambiguous, acknowledged, revoked, or superseded rows.
    */
   private rearmAntigravitySidecarDeliveries(roomId?: string, agentId?: string): void {
+    // Fast read-only check before inspecting the sidecar or taking a write lock.
+    const hasEligibleFailed = Boolean(
+      this.db
+        .prepare<unknown[], { ok: number }>(
+          `SELECT 1 AS ok FROM keeper_deliveries
+           WHERE transport = 'antigravity_app' AND host_id = ? AND status = 'failed'
+             AND acknowledged_at IS NULL AND auto_rearm_eligible = 1
+             AND error IN ('antigravity_sidecar_unavailable', 'antigravity_agentapi_unavailable')
+             ${roomId ? "AND room_id = ?" : ""} ${agentId ? "AND agent_id = ?" : ""}
+           UNION ALL
+           SELECT 1 AS ok FROM visitor_reply_deliveries
+           WHERE transport = 'antigravity_app' AND host_id = ? AND status = 'failed'
+             AND acknowledged_at IS NULL AND auto_rearm_eligible = 1
+             AND error IN ('antigravity_sidecar_unavailable', 'antigravity_agentapi_unavailable')
+             ${roomId ? "AND room_id = ?" : ""} ${agentId ? "AND requester_agent_id = ?" : ""}
+           LIMIT 1`
+        )
+        .get(
+          this.hostId,
+          ...(roomId ? [roomId] : []),
+          ...(agentId ? [agentId] : []),
+          this.hostId,
+          ...(roomId ? [roomId] : []),
+          ...(agentId ? [agentId] : [])
+        )
+    );
+    if (!hasEligibleFailed) return;
     if (!this.antigravitySidecarState().live) return;
     this.writeTransaction(() => {
       const inboxes = this.db
@@ -7735,6 +7762,38 @@ export class TalkingStickService {
     });
   }
 
+  private findMatchingAntigravityChallenge(
+    inbox: KeeperInboxRow,
+    suppliedCode: string,
+    nowIso: string
+  ): { challenge_id: string } | null {
+    const supplied = suppliedCode.trim();
+    if (!supplied) return null;
+    const rows = this.db
+      .prepare<[string, string, string, string, string, number, string, string], { challenge_id: string; code: string }>(
+        `SELECT challenge_id, code FROM keeper_registration_challenges
+         WHERE alias = ? AND agent_id = ? AND conversation_id = ? AND harness_session_id = ?
+           AND host_id = ? AND pid = ? AND trim(process_started_at) = ?
+           AND dispatched_at IS NOT NULL AND used_at IS NULL AND expires_at > ?`
+      )
+      .all(
+        inbox.alias,
+        inbox.agent_id,
+        inbox.address,
+        inbox.harness_session_id,
+        inbox.host_id,
+        inbox.pid,
+        inbox.process_started_at.trim(),
+        nowIso
+      );
+    const suppliedBuf = Buffer.from(supplied, "utf8");
+    const matched = rows.find((row) => {
+      const expectedBuf = Buffer.from(row.code, "utf8");
+      return expectedBuf.length === suppliedBuf.length && timingSafeEqual(expectedBuf, suppliedBuf);
+    });
+    return matched ? { challenge_id: matched.challenge_id } : null;
+  }
+
   /**
    * Step 2 of Antigravity Desktop keeper registration: verifies the one-time
    * code returned by the chat against the exact bound session and completes
@@ -7758,28 +7817,7 @@ export class TalkingStickService {
     }
     return this.writeTransaction(() => {
       const nowIso = this.now().toISOString();
-      const rows = this.db
-        .prepare<[string, string, string, string, string, number, string, string], { challenge_id: string; code: string }>(
-          `SELECT challenge_id, code FROM keeper_registration_challenges
-           WHERE alias = ? AND agent_id = ? AND conversation_id = ? AND harness_session_id = ?
-             AND host_id = ? AND pid = ? AND trim(process_started_at) = ?
-             AND used_at IS NULL AND expires_at > ?`
-        )
-        .all(
-          inbox.alias,
-          inbox.agent_id,
-          inbox.address,
-          inbox.harness_session_id,
-          inbox.host_id,
-          inbox.pid,
-          inbox.process_started_at.trim(),
-          nowIso
-        );
-      const suppliedBuf = Buffer.from(supplied, "utf8");
-      const matched = rows.find((row) => {
-        const expectedBuf = Buffer.from(row.code, "utf8");
-        return expectedBuf.length === suppliedBuf.length && timingSafeEqual(expectedBuf, suppliedBuf);
-      });
+      const matched = this.findMatchingAntigravityChallenge(inbox, supplied, nowIso);
       if (!matched) {
         throw new ProtocolError(
           "invalid_input",
@@ -7788,7 +7826,6 @@ export class TalkingStickService {
       }
       const existing = this.keeperInbox(inbox.alias);
       if (existing && !this.sameKeeperIncarnation(inbox, existing) && !this.canReattachKeeper(existing, inbox, input.allow_reattach !== false)) {
-        // Leave challenge intact or consume? Consume only on registration commit, or throw keeper_alias_in_use so takeover approval can proceed.
         throw new ProtocolError("keeper_alias_in_use", "That alias is already registered to another session.");
       }
       this.db.prepare("UPDATE keeper_registration_challenges SET used_at = ? WHERE challenge_id = ?")
@@ -8593,14 +8630,21 @@ export class TalkingStickService {
       JOIN path_rooms p USING (room_id) WHERE r.inbox_id = ? ORDER BY room_id`).all(inboxId);
   }
 
-  prepareKeeperTakeover(input: { alias: string; agent_id: string; endpoint: VisitorReturnAddressInput; verified_challenge?: boolean }): PendingKeeperApproval {
+  prepareKeeperTakeover(input: { alias: string; agent_id: string; endpoint: VisitorReturnAddressInput; verification_code?: string }): PendingKeeperApproval {
     return this.writeTransaction(() => {
       const caller = this.verifiedKeeperInbox(input);
-      if (caller.transport === "antigravity_app" && !input.verified_challenge) {
-        throw new ProtocolError(
-          "invalid_input",
-          `Antigravity Desktop keeper takeover requires round-trip verification first. Run rooms keeper register ${caller.alias}.`
-        );
+      let boundChallengeId: string | null = null;
+      if (caller.transport === "antigravity_app") {
+        const matched = input.verification_code
+          ? this.findMatchingAntigravityChallenge(caller, input.verification_code, this.now().toISOString())
+          : null;
+        if (!matched) {
+          throw new ProtocolError(
+            "invalid_input",
+            `Antigravity Desktop keeper takeover requires a valid, dispatched verification code. Run rooms keeper register ${caller.alias}.`
+          );
+        }
+        boundChallengeId = matched.challenge_id;
       }
       const inbox = this.keeperInbox(caller.alias);
       if (!inbox || this.sameKeeperIncarnation(inbox, caller)) {
@@ -8634,6 +8678,29 @@ export class TalkingStickService {
         for (const room of rooms) this.assertKeeperIsNotMember(room.room_id, caller);
         const other = this.keeperInboxForSession(caller);
         if (other && other.inbox_id !== inbox.inbox_id) throw new ProtocolError("keeper_registered", "The requesting session already has another inbox.");
+        if (boundChallengeId) {
+          const nowIso = this.now().toISOString();
+          const consumed = this.db.prepare(`UPDATE keeper_registration_challenges
+            SET used_at = ?
+            WHERE challenge_id = ? AND alias = ? AND agent_id = ? AND conversation_id = ?
+              AND harness_session_id = ? AND host_id = ? AND pid = ? AND trim(process_started_at) = ?
+              AND dispatched_at IS NOT NULL AND used_at IS NULL AND expires_at > ?`)
+            .run(
+              nowIso,
+              boundChallengeId,
+              caller.alias,
+              caller.agent_id,
+              caller.address,
+              caller.harness_session_id,
+              caller.host_id,
+              caller.pid,
+              caller.process_started_at.trim(),
+              nowIso
+            );
+          if (consumed.changes !== 1) {
+            throw new ProtocolError("keeper_approval_stale", "The Antigravity Desktop verification code expired or was already used.");
+          }
+        }
         const sameContinuity = this.isSameKeeperContinuity(current, caller);
         const proofRoot = this.captureKeeperProofRoot(caller);
         if (!sameContinuity) {

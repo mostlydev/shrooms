@@ -683,8 +683,73 @@ describe("G72 Antigravity Desktop keeper", () => {
       const overdue = service.listOverdueBlockers({ room_id: joined.room_id });
       assert.equal(overdue.length, 1);
       assert.equal(overdue[0]!.keeper_reachable, false);
+
+      // Takeover binds to the exact dispatched challenge and consumes it atomically at commit:
+      // unregistering afterward must reject reusing the same code.
+      const convB = "dddd1111-2222-3333-4444-555555555555";
+      const endpointB = {
+        transport: "antigravity_app" as const,
+        address: convB,
+        secret: null,
+        harness_session_id: `harness:${convB}`,
+        host_id: "host-1",
+        pid: 777,
+        process_started_at: "2027-01-01T10:00:00Z"
+      };
+      const chB = service.createAntigravityKeeperChallenge({
+        alias: "deskoff",
+        agent_id: "agy:takeover-b",
+        endpoint: endpointB
+      });
+      assert.equal(chB.already_registered, false);
+      if (chB.already_registered) return;
+
+      // Undispatched challenge must be rejected even with the right code.
+      const wdb = openDatabase({ dataDir });
+      const rawCode = (
+        wdb.prepare("SELECT code FROM keeper_registration_challenges WHERE challenge_id = ?").get(chB.challenge_id) as { code: string }
+      ).code;
+      assert.throws(
+        () => service.verifyAntigravityKeeperChallenge({ alias: "deskoff", agent_id: "agy:takeover-b", endpoint: endpointB, code: rawCode }),
+        /invalid, expired, or does not match/
+      );
+
+      // Mark dispatched (as the sidecar does before send-message), verify throws keeper_alias_in_use, then takeover commits.
+      wdb.prepare("UPDATE keeper_registration_challenges SET dispatched_at = ? WHERE challenge_id = ?")
+        .run(new Date(nowMs).toISOString(), chB.challenge_id);
+      wdb.close();
+
+      assert.throws(
+        () => service.verifyAntigravityKeeperChallenge({ alias: "deskoff", agent_id: "agy:takeover-b", endpoint: endpointB, code: rawCode }),
+        /already registered to another session/
+      );
+      const takeover = service.prepareKeeperTakeover({
+        alias: "deskoff",
+        agent_id: "agy:takeover-b",
+        endpoint: endpointB,
+        verification_code: rawCode
+      });
+      takeover.commit();
+
+      // Operator unregisters deskoff; B must NOT be able to reuse the already-consumed takeover code.
+      assert.equal(service.unregisterKeeper({ alias: "deskoff", agent_id: "human:operator" }), true);
+      assert.throws(
+        () => service.verifyAntigravityKeeperChallenge({ alias: "deskoff", agent_id: "agy:takeover-b", endpoint: endpointB, code: rawCode }),
+        /invalid, expired, or does not match/
+      );
     } finally {
       service.close();
+    }
+  });
+
+  it("renders catch-up only and not enabled delivery states consistently across portal.js, Orrery, and basic themes", () => {
+    const repoRoot = path.resolve(import.meta.dirname, "..");
+    for (const rel of ["themes/portal.js", "themes/orrery/theme.js", "themes/basic/app.js"]) {
+      const src = fs.readFileSync(path.join(repoRoot, rel), "utf8");
+      assert.match(src, /delivery_state === "not_enabled"/, `${rel} should handle not_enabled`);
+      assert.match(src, /delivery_state === "catch_up_only"/, `${rel} should handle catch_up_only`);
+      assert.match(src, /catch-up only/, `${rel} should display catch-up only`);
+      assert.match(src, /not enabled/, `${rel} should display not enabled`);
     }
   });
 });
