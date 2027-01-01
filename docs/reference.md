@@ -768,7 +768,7 @@ hook opt-in. Without active-turn access or such a hook, delivery during a long t
 depends on the keeper checking the inbox.
 
 The keeper also receives one notice when a headless server worker in its room is held, such as
-`bootstrap_failed`, `wrong_auth_mode`, `resume_failed`, `crash_loop` or `folder_missing`. The
+`bootstrap_failed`, `keeper_superseded`, `wrong_auth_mode`, `resume_failed`, `crash_loop` or `folder_missing`. The
 notice names the worker, its folder, the hold reason and the one command that clears it. It
 arrives once for each worker generation and reason. Later ticks or a server restart don't repeat
 it. A worker only waiting for its previous process to exit (`prior_generation_alive`) is not

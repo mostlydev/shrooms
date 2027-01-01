@@ -8486,6 +8486,24 @@ export class TalkingStickService {
     return Boolean(inbox && this.serverKeeperProcess(inbox, [input]) && this.keeperAlive(inbox));
   }
 
+  /**
+   * Checks durable ownership of a keeper alias in `keeper_inboxes` without
+   * requiring process liveness. Returns `"mine"` when registered on this host
+   * with the expected transport by one of `processes`, `"absent"` when no inbox
+   * holds the alias, and `"other"` when any other session, host, or transport
+   * holds the alias (even if offline or dead).
+   */
+  keeperAliasOwner(input: {
+    alias: string;
+    expected_transport?: "claude_inbox" | "server_codex";
+    processes: ReadonlyArray<{ session_id: string; pid: number; process_started_at: string }>;
+  }): "mine" | "absent" | "other" {
+    const inbox = this.keeperInbox(input.alias.trim().toLowerCase());
+    if (!inbox) return "absent";
+    if (input.expected_transport && inbox.transport !== input.expected_transport) return "other";
+    return this.serverKeeperProcess(inbox, input.processes) ? "mine" : "other";
+  }
+
   /** Whether one of these local keeper processes, each paired with its own session, made this registration. */
   private serverKeeperProcess(inbox: KeeperInboxRow,
     processes: ReadonlyArray<{ session_id: string; pid: number; process_started_at: string }>): boolean {

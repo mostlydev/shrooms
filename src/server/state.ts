@@ -159,6 +159,8 @@ export type GenerationState =
 export type HoldReason =
   | "crash_loop" | "prior_generation_alive" | "prior_generation_unknown"
   | "resume_failed" | "overflow" | "start_failed" | "executable_ready" | "protocol_error" | "bootstrap_failed"
+  /** The keeper alias this server worker previously held is now registered to another session. */
+  | "keeper_superseded"
   /** Not on a subscription login: not signed in, or signed in with an API key or another provider. */
   | "auth_required" | "wrong_auth_mode"
   /** Structured provider usage/quota exhaustion reported on an ACP session/prompt rejection. */
@@ -965,6 +967,11 @@ export class ServerStore {
         .run(workerId, sessionId, inputId, at);
       return true;
     });
+  }
+
+  /** Releases only an exact, never-submitted bootstrap claim so the same generation can retry cleanly. */
+  releaseUnsentBootstrapClaim(workerId: string, inputId: string): void {
+    this.db.prepare("DELETE FROM bootstrap_sessions WHERE worker_id = ? AND input_id = ?").run(workerId, inputId);
   }
 
   /** Explicit operator opt-in toggle for bounded auto-interrupt on model silence (room workers only). */

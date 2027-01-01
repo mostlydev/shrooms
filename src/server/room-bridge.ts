@@ -87,6 +87,12 @@ export interface RoomBridge {
   };
   /** Whether a keeper the server runs has registered its inbox from this native session. */
   keeperRegistered?(input: { alias: string; session_id: string; pid: number; process_started_at: string }): boolean;
+  /** Durable ownership check for a keeper alias (independent of process liveness). */
+  keeperAliasOwner?(input: {
+    alias: string;
+    expected_transport?: "claude_inbox" | "server_codex";
+    processes: ReadonlyArray<{ session_id: string; pid: number; process_started_at: string }>;
+  }): "mine" | "absent" | "other" | "unavailable";
   /** The name on the inbox one of these processes registered: the keeper's name, whatever the server's record says. */
   serverKeeperAlias?(processes: ReadonlyArray<{ session_id: string; pid: number; process_started_at: string }>): string | null;
   /** Removes the inbox a stopped server-run keeper registered, unless the alias has moved to another session. */
@@ -412,6 +418,13 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
       claim: owner => service.claimCodexQuestion(owner)
     },
     keeperRegistered(input) { return service.keeperRegisteredTo(input); },
+    keeperAliasOwner(input) {
+      try {
+        return service.keeperAliasOwner(input);
+      } catch {
+        return "unavailable";
+      }
+    },
     unregisterKeeper(input) { return service.unregisterServerKeeper(input); },
     serverKeeperAlias(processes) { return service.serverKeeperAlias(processes); },
     withUnenrolled(input, stop) {

@@ -49,6 +49,9 @@ export function holdRemedy(workerId: string, reason: HoldReason, harness?: strin
   if (reason === "provider_exhausted") {
     return `restore ${harness ?? "provider"} usage/quota availability, then run tt server resume ${workerId} (does not replay uncertain inputs)`;
   }
+  if (reason === "keeper_superseded") {
+    return `This keeper alias is now kept by another session. Nothing to do, or run tt server stop ${workerId} to remove this worker.`;
+  }
   if (reason === "folder_missing") return "restore the folder; the server starts it again";
   if (RESUME_HOLDS.has(reason)) return `tt server resume ${workerId}`;
   if (FRESH_HOLDS.has(reason)) return `tt server restart ${workerId} --fresh`;
