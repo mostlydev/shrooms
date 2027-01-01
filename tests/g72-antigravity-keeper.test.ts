@@ -14,8 +14,8 @@ import {
   type AgentApiRunner,
   type AntigravitySidecarHandle
 } from "../src/antigravity-sidecar.js";
-import { openDatabase } from "../src/db.js";
-import { classifyAntigravitySurface } from "../src/identity.js";
+import { openDatabase, wrapAntigravitySandboxError } from "../src/db.js";
+import { classifyAntigravitySurface, deriveHarnessCliIdentity } from "../src/identity.js";
 import { renderKeeperApprovalPage } from "../src/keeper-approval-page.js";
 import { keeperOpenChoices, keeperOpenLines, openKeeperSession, planKeeperOpen } from "../src/keeper-open.js";
 import { createSystemNativeWakeTransport, detectVisitorReturnAddress } from "../src/native-wake.js";
@@ -76,11 +76,26 @@ describe("G72 Antigravity Desktop keeper", () => {
     const unknownInspector = makeInspector({
       203: { pid: 203, ppid: 1, startTime: "2027-01-01T10:00:00Z", command: "/bin/zsh" }
     });
+    const shellArgvSpoofInspector = makeInspector({
+      204: { pid: 204, ppid: 1, startTime: "2027-01-01T10:00:00Z", command: "/bin/zsh -c echo /Applications/Antigravity.app/Contents/MacOS/Antigravity" }
+    });
+    const nestedAgyUnderDesktopInspector = makeInspector({
+      205: { pid: 205, ppid: 105, startTime: "2027-01-01T10:00:00Z", command: "/bin/zsh -c rooms" },
+      105: { pid: 105, ppid: 100, startTime: "2027-01-01T09:30:00Z", command: "/Users/test/.local/bin/agy acp" },
+      100: {
+        pid: 100,
+        ppid: 1,
+        startTime: "2027-01-01T09:00:00Z",
+        command: "/Applications/Antigravity.app/Contents/Resources/bin/language_server --app_data_dir antigravity --enable_sidecars"
+      }
+    });
 
     assert.equal(classifyAntigravitySurface({}, 200, desktopInspector), "desktop");
     assert.equal(classifyAntigravitySurface({}, 201, ideInspector), "ide");
     assert.equal(classifyAntigravitySurface({}, 202, cliInspector), "cli");
     assert.equal(classifyAntigravitySurface({}, 203, unknownInspector), "unknown");
+    assert.equal(classifyAntigravitySurface({}, 204, shellArgvSpoofInspector), "unknown");
+    assert.equal(classifyAntigravitySurface({}, 205, nestedAgyUnderDesktopInspector), "cli");
     assert.equal(
       classifyAntigravitySurface({ TT_SERVER_ENDPOINT: "/tmp/s.sock", TT_SERVER_TOKEN: "tok" }, 200, desktopInspector),
       "managed"
@@ -430,7 +445,7 @@ describe("G72 Antigravity Desktop keeper", () => {
       });
       assert.equal(acked.status, "acknowledged");
 
-      // Offline catch-up: stop sidecar, report catch_up_only (never reachable), yet chat A can still read inbox.
+      // Offline catch-up: stop sidecar, report catch_up_only (never reachable), yet chat A can still read AND ACK offline.
       await sidecar.close();
       sidecarLive = false;
       const listed = service.listKeepers();
@@ -439,13 +454,76 @@ describe("G72 Antigravity Desktop keeper", () => {
       assert.equal(listed[0]!.delivery_state, "catch_up_only");
 
       service.addBlocker({
-        room_id: roomId,
+        room_id: joined.room_id,
         agent_id: "claude:worker1",
-        body: "Second blocker while sidecar offline"
+        body: "Second blocker while sidecar offline (acked before reconnect)"
+      });
+      service.addBlocker({
+        room_id: joined.room_id,
+        agent_id: "claude:worker1",
+        body: "Third blocker while sidecar offline (unacked until reconnect)"
       });
       await service.flushWakes(roomId, "agy:chat-a");
       const catchUp = service.keeperInboxCatchUp({ agent_id: "agy:chat-a", process_metadata: metaA });
-      assert.equal(catchUp.items.length, 1);
+      assert.equal(catchUp.items.length, 2);
+
+      // Subsequent commands from nested agy acp or TRAJECTORY_ID-only shell are rejected even with matching conversation ID.
+      const nestedCliMeta = { ...metaA, harness_surface: "cli", exact_conversation_id: true };
+      const trajOnlyMeta = { ...metaA, harness_surface: "desktop", exact_conversation_id: false };
+      assert.throws(() => service.keeperInboxCatchUp({ agent_id: "agy:chat-a", process_metadata: nestedCliMeta }), /keeper inbox|registered/i);
+      assert.throws(() => service.keeperInboxCatchUp({ agent_id: "agy:chat-a", process_metadata: trajOnlyMeta }), /keeper inbox|registered/i);
+      assert.throws(
+        () => service.acknowledgeNativeDelivery({
+          agent_id: "agy:chat-a",
+          token: catchUp.items[0]!.token,
+          harness_session_id: metaA.harness_session_id,
+          host_id: metaA.host_id,
+          process_metadata: nestedCliMeta
+        }),
+        /token/
+      );
+      assert.throws(
+        () => service.unregisterKeeper({
+          alias: "agydesk",
+          agent_id: "agy:chat-a",
+          harness_session_id: metaA.harness_session_id,
+          host_id: metaA.host_id,
+          process_metadata: trajOnlyMeta
+        }),
+        /Only the registered session/
+      );
+
+      // ACK the first offline blocker BEFORE reconnect; leave the second unacked.
+      const offlineAck = service.acknowledgeNativeDelivery({
+        agent_id: "agy:chat-a",
+        token: catchUp.items[0]!.token,
+        harness_session_id: metaA.harness_session_id,
+        host_id: metaA.host_id,
+        process_metadata: metaA
+      });
+      assert.equal(offlineAck.status, "acknowledged");
+
+      // Restart sidecar and flushWakes: acked item must NOT send, unacked item MUST send exactly 1 hint.
+      sentMessages.length = 0;
+      const restartedForFlush = await startAntigravitySidecar({
+        dataDir,
+        hostId: "host-1",
+        now: () => new Date(nowMs),
+        agentapi: fakeAgentApi
+      });
+      handles.push(restartedForFlush);
+      sidecarLive = true;
+      await service.flushWakes(undefined, "agy:chat-a");
+      assert.equal(sentMessages.length, 1);
+
+      // Re-sending an already dispatched challenge after sidecar restart must NOT replay send-message.
+      sentMessages.length = 0;
+      const replayChallenge = await sendAntigravityRegistrationChallenge(dataDir, {
+        challenge_id: challenge.challenge_id,
+        conversation_id: convA
+      });
+      assert.equal(replayChallenge.outcome, "failed");
+      assert.equal(sentMessages.length, 0);
 
       // Revocation: unregistering stops all future notifications.
       assert.equal(
@@ -453,17 +531,11 @@ describe("G72 Antigravity Desktop keeper", () => {
           alias: "agydesk",
           agent_id: "agy:chat-a",
           harness_session_id: `harness:${convA}`,
-          host_id: "host-1"
+          host_id: "host-1",
+          process_metadata: metaA
         }),
         true
       );
-      const restarted = await startAntigravitySidecar({
-        dataDir,
-        hostId: "host-1",
-        now: () => new Date(nowMs),
-        agentapi: fakeAgentApi
-      });
-      handles.push(restarted);
       const afterRevoke = await deliverAntigravityApp(dataDir, { alias: "agydesk", inbox_id: "any" });
       assert.equal(afterRevoke.outcome, "failed");
       assert.equal(afterRevoke.error, "keeper_not_found");
@@ -515,5 +587,104 @@ describe("G72 Antigravity Desktop keeper", () => {
       { route: "/approve", token: "tok", styleNonce: "nonce" }
     );
     assert.match(html, /Antigravity Desktop/);
+
+    // Sandbox error wrapping handles EACCES, SQLITE_CANTOPEN, and SQLITE_READONLY under Antigravity.
+    const prevConv = process.env.ANTIGRAVITY_CONVERSATION_ID;
+    process.env.ANTIGRAVITY_CONVERSATION_ID = "conv-sandbox-test";
+    try {
+      const cantOpen = wrapAntigravitySandboxError(
+        Object.assign(new Error("unable to open database file"), { code: "SQLITE_CANTOPEN" }),
+        "/Users/example/.local/share/talking-stick/rooms.sqlite"
+      );
+      assert.match(cantOpen.message, /Antigravity's sandbox blocked access to the rooms store/);
+      assert.match(cantOpen.message, /rooms\.sqlite/);
+
+      const readOnly = wrapAntigravitySandboxError(
+        Object.assign(new Error("attempt to write a readonly database"), { code: "SQLITE_READONLY" }),
+        "/Users/example/.local/share/talking-stick/rooms.sqlite"
+      );
+      assert.match(readOnly.message, /Antigravity's sandbox blocked access to the rooms store/);
+    } finally {
+      if (prevConv === undefined) delete process.env.ANTIGRAVITY_CONVERSATION_ID;
+      else process.env.ANTIGRAVITY_CONVERSATION_ID = prevConv;
+    }
+  });
+
+  it("blocks unverified approval bypass, drops unregistered Desktop askRoom return_address, and reports honest overdue keeper_reachable", async () => {
+    const dataDir = makeTempDir();
+    const roomDir = makeTempDir("shrooms-g72-room2-");
+    let nowMs = Date.parse("2027-01-01T12:00:00.000Z");
+    let sidecarLive = false;
+    const service = new TalkingStickService({
+      dataDir,
+      hostId: "host-1",
+      now: () => new Date(nowMs),
+      processLivenessChecker: () => "alive",
+      antigravitySidecarChecker: () => ({ live: sidecarLive, manifestInstalled: true, enabledInConfig: true })
+    });
+    try {
+      const joined = service.joinPath({
+        context_path: roomDir,
+        agent_id: "claude:worker1",
+        process_metadata: { host_id: "host-1", pid: 888, process_started_at: "2027-01-01T10:00:00Z" }
+      });
+      const convUnreg = "cccc1111-2222-3333-4444-555555555555";
+      const unregEndpoint = {
+        transport: "antigravity_app" as const,
+        address: convUnreg,
+        secret: null,
+        harness_session_id: `harness:${convUnreg}`,
+        host_id: "host-1",
+        pid: 777,
+        process_started_at: "2027-01-01T10:00:00Z"
+      };
+
+      // Automatic designation skips unregistered Desktop chat; manual designation refuses without registration.
+      const autoPrep = service.prepareKeeperDesignation({
+        room_id: joined.room_id,
+        alias: "unreg",
+        agent_id: "agy:unreg1",
+        endpoint: unregEndpoint,
+        automatic: true
+      });
+      assert.deepEqual(autoPrep, {});
+      assert.throws(
+        () =>
+          service.prepareKeeperDesignation({
+            room_id: joined.room_id,
+            alias: "unreg",
+            agent_id: "agy:unreg1",
+            endpoint: unregEndpoint,
+            automatic: false
+          }),
+        /Register this Antigravity Desktop keeper/
+      );
+
+      // Unregistered Desktop chat asking a room must NOT record an antigravity_app return address.
+      const asked = await service.askRoom({
+        room_id: joined.room_id,
+        agent_id: "agy:unreg1",
+        to: ["claude:worker1"],
+        body: "Question from unregistered Desktop chat",
+        return_address: unregEndpoint
+      });
+      assert.equal(asked.return_address, undefined);
+
+      // Registered keeper with sidecar off reports keeper_reachable: false in overdue blockers.
+      service.registerKeeper({
+        alias: "deskoff",
+        agent_id: "agy:unreg1",
+        endpoint: unregEndpoint,
+        verified_challenge: true
+      });
+      service.setRoomKeeper({ room_id: joined.room_id, alias: "deskoff", agent_id: "human:operator" });
+      service.addBlocker({ room_id: joined.room_id, agent_id: "claude:worker1", body: "Needs decision" });
+      nowMs += 20 * 60_000;
+      const overdue = service.listOverdueBlockers({ room_id: joined.room_id });
+      assert.equal(overdue.length, 1);
+      assert.equal(overdue[0]!.keeper_reachable, false);
+    } finally {
+      service.close();
+    }
   });
 });

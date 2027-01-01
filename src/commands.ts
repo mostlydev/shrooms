@@ -249,7 +249,8 @@ export class TalkingStickCommands {
     return this.service.unregisterKeeper({ alias, agent_id: identity.agent_id,
       ...(expectedInbox === undefined ? {} : { expected_inbox: expectedInbox }),
       harness_session_id: identity.process_metadata.harness_session_id,
-      host_id: identity.process_metadata.harness_host_id ?? identity.process_metadata.host_id });
+      host_id: identity.process_metadata.harness_host_id ?? identity.process_metadata.host_id,
+      process_metadata: identity.process_metadata });
   }
 
   unregisterStaleKeeper(identity: DerivedIdentity, input: { alias: string; incarnation: string }) {

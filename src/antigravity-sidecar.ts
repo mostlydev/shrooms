@@ -339,9 +339,27 @@ export async function startAntigravitySidecar(options: StartAntigravitySidecarOp
         .prepare<[string, string, string, string], { alias: string; code: string; conversation_id: string }>(
           `SELECT alias, code, conversation_id FROM keeper_registration_challenges
            WHERE challenge_id = ? AND conversation_id = ? AND host_id = ?
-             AND used_at IS NULL AND expires_at > ?`
+             AND used_at IS NULL AND dispatched_at IS NULL AND expires_at > ?`
         )
         .get(challengeId, conversationId, hostId, now().toISOString());
+    } finally {
+      db.close();
+    }
+  };
+
+  const claimChallengeForDispatch = (dbPath: string, challengeId: string, conversationId: string, expectedAlias: string, expectedCode: string): boolean => {
+    const db = openSqlite(dbPath, { timeout: 1_000 });
+    try {
+      const result = db
+        .prepare<[string, string, string, string, string, string, string]>(
+          `UPDATE keeper_registration_challenges
+           SET dispatched_at = ?
+           WHERE challenge_id = ? AND conversation_id = ? AND host_id = ?
+             AND alias = ? AND code = ?
+             AND used_at IS NULL AND dispatched_at IS NULL AND expires_at > ?`
+        )
+        .run(now().toISOString(), challengeId, conversationId, hostId, expectedAlias, expectedCode, now().toISOString());
+      return result.changes === 1;
     } finally {
       db.close();
     }
@@ -387,15 +405,16 @@ export async function startAntigravitySidecar(options: StartAntigravitySidecarOp
             detail: meta.spawnErrorCode ? `spawn:${meta.spawnErrorCode}` : `exit:${String(meta.exitCode ?? "unknown")}`
           };
         }
-        // Re-verify the challenge immediately before sending in case it was used, expired, or deleted during metadata lookup.
-        const currentRow = readActiveChallenge(dbPath, challengeId, conversationId);
-        if (!currentRow || currentRow.alias !== initialRow.alias || currentRow.code !== initialRow.code) {
+        // Atomically persist dispatched_at BEFORE launching agentapi send-message so a
+        // sidecar restart or concurrent request can never replay a possibly-sent challenge.
+        const claimed = claimChallengeForDispatch(dbPath, challengeId, conversationId, initialRow.alias, initialRow.code);
+        if (!claimed) {
           return { ok: false, instance_id: instanceId, outcome: "failed", error: "challenge_not_found" };
         }
         dispatched = true;
-        const text = formatAntigravityChallengeMessage(currentRow.alias, currentRow.code);
+        const text = formatAntigravityChallengeMessage(initialRow.alias, initialRow.code);
         const sent = await runner(
-          ["send-message", "--title", "Shrooms keeper verification", currentRow.conversation_id, text],
+          ["send-message", "--title", "Shrooms keeper verification", initialRow.conversation_id, text],
           { timeoutMs: AGENTAPI_TIMEOUT_MS }
         );
         if (sent.ok) {

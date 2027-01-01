@@ -144,14 +144,21 @@ export const KEEPER_USAGE = [
   "tt keeper inbox [--limit 1..100] [--timeout 0..60s] [--json] (registered session only)",
   "tt keeper list | register <alias> | unregister <alias> | rename <alias> <new-alias>",
   "tt keeper start <alias> [--harness claude|codex] [--model <id>] [--restricted|--full] [--no-remote] | sign-in <alias> (private Codex, macOS only) | stop <alias> | restart <alias> | remote <alias> on|off",
-  "tt keeper open <alias> [--harness claude|codex] [--print]",
+  "tt keeper open <alias> [--harness claude|codex|antigravity] [--print]",
+  "tt keeper setup-antigravity [--print] [--json]",
   "tt keeper set <alias> [--in ROOM] | show [--in ROOM] | clear [--in ROOM]",
   "tt keeper set <alias> --set SET | show --set SET | clear --set SET"
 ].join("\n");
 
 function formatKeeper(inbox: RoomKeeperSummary | null): string {
   if (!inbox) return "No keeper designated.";
-  const process = inbox.reachable ? "process live" : "process unverified";
+  const process = inbox.reachable
+    ? "process live"
+    : inbox.delivery_state === "not_enabled"
+      ? "not enabled"
+      : inbox.delivery_state === "catch_up_only"
+        ? "catch-up only"
+        : "process unverified";
   const recoverable = inbox.recoverable_failed ?? 0;
   const manual = inbox.manual_failed ?? 0;
   const legacy = inbox.legacy_failed ?? 0;
@@ -377,7 +384,7 @@ ${item.external.body}`)
       if (!["print", "json", "text"].includes(flag)) throw new Error(`keeper setup-antigravity takes no --${flag}.`);
     }
     const isStandalone = path.basename(process.execPath).toLowerCase() !== "node" && !process.execPath.endsWith("node.exe");
-    const command = isStandalone ? process.execPath : process.execPath;
+    const command = process.execPath;
     const cliScript = process.argv[1] ? path.resolve(process.argv[1]) : null;
     const args = isStandalone || !cliScript ? ["antigravity-sidecar"] : [cliScript, "antigravity-sidecar"];
     const dataDir = resolveDataDir();
@@ -461,7 +468,12 @@ ${item.external.body}`)
       if (!(error instanceof ProtocolError) || error.code !== "keeper_alias_in_use") throw error;
       const endpoint = detectVisitorReturnAddress(process.env, identity);
       if (!endpoint || !identity.process_metadata.harness_name || hasOption(parsed, "agent")) throw error;
-      const takeover = runtime.commands.prepareKeeperTakeover({ alias, agent_id: identity.agent_id, endpoint });
+      const takeover = runtime.commands.prepareKeeperTakeover({
+        alias,
+        agent_id: identity.agent_id,
+        endpoint,
+        ...(verifyCode ? { verified_challenge: true } : {})
+      });
       const normalized = takeover.request.caller.alias;
       const commands = takeover.request.rooms.map(room => `tt keeper set ${normalized} --in ${room.room_id}`);
       const fallback = takeover.request.same_session

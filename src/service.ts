@@ -445,7 +445,7 @@ function keeperDeliveryMatchesInbox(d: string, i: string): string {
 function keeperDeliveryDefinitelyUnsent(d: string): string {
   return `${d}.status = 'failed' AND ${d}.acknowledged_at IS NULL
     AND (${d}.error IS NULL OR ${d}.error NOT IN ('keeper_changed', 'keeper_changed_in_flight', 'superseded', 'digest_ineligible', 'digest_invalid', 'keeper_event_too_large'))
-    AND (${d}.error IN ('keeper_process_unverified', 'native_wake_unavailable') OR ${d}.error_detail LIKE 'connect:%')`;
+    AND (${d}.error IN ('keeper_process_unverified', 'native_wake_unavailable', 'antigravity_sidecar_unavailable', 'antigravity_agentapi_unavailable') OR ${d}.error_detail LIKE 'connect:%')`;
 }
 
 /** A keeper delivery that definitely never left, was recorded under post-fix eligibility, and is sendable. */
@@ -459,7 +459,7 @@ function keeperDeliveryRetryable(d: string): string {
 function visitorReplyDefinitelyUnsent(v: string): string {
   return `${v}.status = 'failed' AND ${v}.acknowledged_at IS NULL
     AND (${v}.error IS NULL OR ${v}.error NOT IN ('keeper_changed', 'keeper_changed_in_flight', 'superseded', 'request_not_found', 'return_host_mismatch'))
-    AND (${v}.error IN ('return_process_gone', 'keeper_process_unverified', 'native_wake_unavailable') OR ${v}.error_detail LIKE 'connect:%')`;
+    AND (${v}.error IN ('return_process_gone', 'keeper_process_unverified', 'native_wake_unavailable', 'antigravity_sidecar_unavailable', 'antigravity_agentapi_unavailable') OR ${v}.error_detail LIKE 'connect:%')`;
 }
 
 /**
@@ -5456,6 +5456,7 @@ export class TalkingStickService {
     const recovery = this.recoverUncertainSteering(roomId, agentId);
     if (recovery) await recovery;
     this.releaseStaleUnconfirmedWakes();
+    this.rearmAntigravitySidecarDeliveries(roomId, agentId);
     // An unscoped flush also sweeps pending rows another process queued but
     // never delivered (killed after commit, or a long wait that queued them).
     const rooms = roomId ? [roomId] : [...new Set([...this.wakeRooms,
@@ -6552,8 +6553,11 @@ export class TalkingStickService {
         keeper_alias: designatedAlias,
         ...(sourceKeeper ? { traffic_source_keeper: { inbox: sourceKeeper.inbox, alias: sourceKeeper.alias, cross_group: askCrossGroup } } : {})
       });
-      const returnAddr = this.normalizeVisitorReturnAddress(input.agent_id, input.return_address);
-      const returnKeeper = sourceKeeper && this.matchesKeeperReturnEndpoint(sourceKeeper.row, returnAddr) ? sourceKeeper : null;
+      const rawReturnAddr = this.normalizeVisitorReturnAddress(input.agent_id, input.return_address);
+      const returnKeeper = sourceKeeper && this.matchesKeeperReturnEndpoint(sourceKeeper.row, rawReturnAddr) ? sourceKeeper : null;
+      // The Antigravity Desktop sidecar only notifies registered keepers; never record an
+      // antigravity_app return address for an unregistered Desktop chat.
+      const returnAddr = rawReturnAddr?.transport === "antigravity_app" && !returnKeeper ? null : rawReturnAddr;
       const request: VisitorRequestRow = {
         request_id: requestId, room_id: room.room_id, requester_agent_id: input.agent_id,
         request_key: input.request_key ?? null, payload_digest: digest, event_seq: sent.event_seq,
@@ -7360,6 +7364,35 @@ export class TalkingStickService {
     };
   }
 
+  private isValidAntigravityDesktopCaller(metadata?: ProcessMetadata): boolean {
+    if (!metadata) return true;
+    if (metadata.harness_surface !== undefined && metadata.harness_surface !== "desktop") return false;
+    if (metadata.exact_conversation_id === false) return false;
+    return true;
+  }
+
+  /**
+   * Re-arms actionable antigravity_app deliveries that failed solely because the
+   * Desktop sidecar was offline once the sidecar is live again. Never replays
+   * ambiguous, acknowledged, revoked, or superseded rows.
+   */
+  private rearmAntigravitySidecarDeliveries(roomId?: string, agentId?: string): void {
+    if (!this.antigravitySidecarState().live) return;
+    this.writeTransaction(() => {
+      const inboxes = this.db
+        .prepare<unknown[], KeeperInboxRow>(
+          `SELECT * FROM keeper_inboxes
+           WHERE transport = 'antigravity_app' AND host_id = ?
+           ${agentId ? "AND agent_id = ?" : ""}`
+        )
+        .all(this.hostId, ...(agentId ? [agentId] : []));
+      for (const inbox of inboxes) {
+        if (!this.keeperAlive(inbox)) continue;
+        this.recoverSameSessionKeeperDeliveries(inbox, roomId);
+      }
+    });
+  }
+
   private keeperAlive(inbox: KeeperInboxRow): boolean {
     return this.keeperLiveness(inbox) === "alive";
   }
@@ -7415,6 +7448,7 @@ export class TalkingStickService {
     ).all(caller.agent_id, hostId, sessionId);
     const matched = candidates.filter((inbox) => {
       if (inbox.transport === "server_codex") return false;
+      if (inbox.transport === "antigravity_app" && !this.isValidAntigravityDesktopCaller(metadata)) return false;
       if (inbox.pid === pid && inbox.process_started_at.trim() === startedAt) {
         return this.keeperAlive(inbox);
       }
@@ -7477,6 +7511,7 @@ export class TalkingStickService {
         inbox.harness_session_id !== metadata.harness_session_id) {
       return false;
     }
+    if (inbox.transport === "antigravity_app" && !this.isValidAntigravityDesktopCaller(metadata)) return false;
     const pid = metadata.harness_pid ?? metadata.pid;
     const startedAt = (metadata.harness_process_started_at ?? metadata.process_started_at)?.trim();
     if (inbox.pid === pid && inbox.process_started_at.trim() === startedAt) return this.keeperAlive(inbox);
@@ -7639,7 +7674,7 @@ export class TalkingStickService {
         }
         throw new ProtocolError("keeper_alias_in_use", "That alias is already registered to another session.");
       }
-      this.insertKeeperInbox(inbox);
+      this.insertKeeperInbox(inbox, Boolean(input.verified_challenge));
       return this.publicKeeper(inbox);
     });
   }
@@ -7765,7 +7800,7 @@ export class TalkingStickService {
         }
         return this.reattachKeeperInbox(existing, inbox);
       }
-      this.insertKeeperInbox(inbox);
+      this.insertKeeperInbox(inbox, true);
       return this.publicKeeper(inbox);
     });
   }
@@ -8064,7 +8099,13 @@ export class TalkingStickService {
     });
   }
 
-  private insertKeeperInbox(inbox: KeeperInboxRow): void {
+  private insertKeeperInbox(inbox: KeeperInboxRow, verifiedChallenge = false): void {
+    if (inbox.transport === "antigravity_app" && !verifiedChallenge) {
+      throw new ProtocolError(
+        "invalid_input",
+        `Antigravity Desktop keeper registration requires round-trip verification. Run rooms keeper register ${inbox.alias} to receive a one-time code in this chat.`
+      );
+    }
     if (this.db.prepare("SELECT 1 FROM keeper_inboxes WHERE host_id = ? AND harness_session_id = ?")
       .get(inbox.host_id, inbox.harness_session_id)) {
       throw new ProtocolError("keeper_registered", "This session already has an inbox.");
@@ -8079,6 +8120,7 @@ export class TalkingStickService {
 
   unregisterKeeper(input: {
     alias: string; agent_id: string; harness_session_id?: string | null; host_id?: string | null;
+    process_metadata?: ProcessMetadata;
     /** The registration the caller was shown; another one under the same name is left alone. */
     expected_inbox?: string;
   }): boolean {
@@ -8089,7 +8131,8 @@ export class TalkingStickService {
         throw new ProtocolError("keeper_changed", "That keeper name now belongs to a different session. Check the keeper before removing it.");
       }
       if (!input.agent_id.startsWith("human:") && (inbox.transport === "server_codex" || input.agent_id !== inbox.agent_id ||
-          input.host_id !== inbox.host_id || input.harness_session_id !== inbox.harness_session_id)) {
+          input.host_id !== inbox.host_id || input.harness_session_id !== inbox.harness_session_id ||
+          (inbox.transport === "antigravity_app" && !this.isValidAntigravityDesktopCaller(input.process_metadata)))) {
         throw new ProtocolError("operator_only", "Only the registered session or operator can unregister this inbox.");
       }
       this.deleteKeeperInbox(inbox, input.agent_id);
@@ -8473,6 +8516,13 @@ export class TalkingStickService {
       if (registered && !this.sameKeeperIncarnation(registered, caller)) {
         throw new ProtocolError("keeper_alias_in_use", "This inbox belongs to another session. Request its transfer with tt keeper register.");
       }
+      if (!registered && caller.transport === "antigravity_app") {
+        if (input.automatic) return {};
+        throw new ProtocolError(
+          "invalid_input",
+          `Register this Antigravity Desktop keeper with \`rooms keeper register ${caller.alias}\` before designating it.`
+        );
+      }
       const inbox = registered ?? caller;
       if (!registered && this.keeperInbox(inbox.alias)) {
         throw new ProtocolError("keeper_alias_in_use", "That alias is already registered to another session.");
@@ -8528,7 +8578,7 @@ export class TalkingStickService {
     return {
       caller: { alias: inbox.alias, agent_id: inbox.agent_id, pid: inbox.pid, transport: inbox.transport },
       rooms: rooms.map(({ room_id, canonical_path }) => ({ room_id, canonical_path })),
-      ...(previous ? { previous: { agent_id: previous.agent_id, reachable: this.keeperAlive(previous), pid: previous.pid } } : {}),
+      ...(previous ? { previous: { agent_id: previous.agent_id, reachable: this.keeperReachable(previous), pid: previous.pid } } : {}),
       ...(sameSession ? { same_session: true } : {})
     };
   }
@@ -8543,9 +8593,15 @@ export class TalkingStickService {
       JOIN path_rooms p USING (room_id) WHERE r.inbox_id = ? ORDER BY room_id`).all(inboxId);
   }
 
-  prepareKeeperTakeover(input: { alias: string; agent_id: string; endpoint: VisitorReturnAddressInput }): PendingKeeperApproval {
+  prepareKeeperTakeover(input: { alias: string; agent_id: string; endpoint: VisitorReturnAddressInput; verified_challenge?: boolean }): PendingKeeperApproval {
     return this.writeTransaction(() => {
       const caller = this.verifiedKeeperInbox(input);
+      if (caller.transport === "antigravity_app" && !input.verified_challenge) {
+        throw new ProtocolError(
+          "invalid_input",
+          `Antigravity Desktop keeper takeover requires round-trip verification first. Run rooms keeper register ${caller.alias}.`
+        );
+      }
       const inbox = this.keeperInbox(caller.alias);
       if (!inbox || this.sameKeeperIncarnation(inbox, caller)) {
         throw new ProtocolError("keeper_approval_stale", "The alias registration changed. Run tt keeper register again.");
@@ -8723,6 +8779,25 @@ export class TalkingStickService {
       }
       if (registered && !this.sameKeeperIncarnation(registered, caller)) {
         throw new ProtocolError("keeper_alias_in_use", "This inbox belongs to another session. Request its transfer with tt keeper register.");
+      }
+      if (!registered && caller.transport === "antigravity_app") {
+        if (input.automatic) {
+          const approval = this.setKeeperRow(name);
+          const holder = approval ? this.keeperInboxById(approval.inbox_id) : undefined;
+          return {
+            kind: "preserved",
+            holder: holder?.alias ?? null,
+            outcome: {
+              set_name: name,
+              alias: caller.alias,
+              folders: this.planSetFolders(set, caller, null, null).map(({ room: _room, ...folder }) => folder)
+            }
+          };
+        }
+        throw new ProtocolError(
+          "invalid_input",
+          `Register this Antigravity Desktop keeper with \`rooms keeper register ${caller.alias}\` before designating it.`
+        );
       }
       const inbox = registered ?? caller;
       if (!registered && this.keeperInbox(inbox.alias)) {
@@ -11016,7 +11091,7 @@ export class TalkingStickService {
         continue;
       }
 
-      const keeperReachable = Boolean(inbox && this.keeperAlive(inbox));
+      const keeperReachable = Boolean(inbox && this.keeperReachable(inbox));
 
       // Inspect original blocker_added delivery for this exact designated keeper identity.
       let origDelivery: { status: string; delivery_mode: string | null; acknowledged_at: string | null } | undefined;
@@ -13588,8 +13663,28 @@ export class TalkingStickService {
       if (!batch) {
         const keeper = this.db.prepare<[string], KeeperDeliveryRow>("SELECT * FROM keeper_deliveries WHERE token = ?").get(input.token);
         if (keeper) {
-          if (keeper.agent_id !== input.agent_id || keeper.harness_session_id !== input.harness_session_id ||
-              keeper.host_id !== (input.host_id ?? this.hostId) || keeper.status === "pending" || keeper.status === "failed") {
+          const isAntigravityCatchUp =
+            keeper.transport === "antigravity_app" &&
+            (keeper.status === "pending" ||
+              (keeper.status === "failed" &&
+                keeper.auto_rearm_eligible === 1 &&
+                (keeper.error === "antigravity_sidecar_unavailable" || keeper.error === "antigravity_agentapi_unavailable"))) &&
+            Boolean(
+              this.db
+                .prepare(
+                  `SELECT 1 FROM keeper_inboxes i JOIN room_keepers k ON k.inbox_id = i.inbox_id
+                   WHERE i.inbox_id = ? AND i.agent_id = ? AND i.harness_session_id = ? AND i.host_id = ? AND i.transport = 'antigravity_app'
+                     AND k.room_id = ?`
+                )
+                .get(keeper.inbox_id, keeper.agent_id, keeper.harness_session_id, keeper.host_id, keeper.room_id)
+            );
+          if (
+            keeper.agent_id !== input.agent_id ||
+            keeper.harness_session_id !== input.harness_session_id ||
+            keeper.host_id !== (input.host_id ?? this.hostId) ||
+            (keeper.transport === "antigravity_app" && !this.isValidAntigravityDesktopCaller(input.process_metadata)) ||
+            (!isAntigravityCatchUp && (keeper.status === "pending" || keeper.status === "failed"))
+          ) {
             throw new ProtocolError("invalid_input", "Delivery token does not belong to this keeper session.");
           }
           if (keeper.acknowledged_at) return { status: "already_acknowledged", event_seqs: [keeper.event_seq] };
@@ -13634,11 +13729,27 @@ export class TalkingStickService {
         const visitorDelivery = this.db.prepare<[string], VisitorReplyDeliveryRow>(
           "SELECT * FROM visitor_reply_deliveries WHERE token = ?"
         ).get(input.token);
+        const isAntigravityVisitorCatchUp = Boolean(
+          visitorDelivery &&
+            visitorDelivery.transport === "antigravity_app" &&
+            (visitorDelivery.status === "pending" ||
+              (visitorDelivery.status === "failed" &&
+                visitorDelivery.auto_rearm_eligible === 1 &&
+                (visitorDelivery.error === "antigravity_sidecar_unavailable" || visitorDelivery.error === "antigravity_agentapi_unavailable"))) &&
+            visitorDelivery.keeper_inbox &&
+            this.db
+              .prepare(
+                `SELECT 1 FROM keeper_inboxes i
+                 WHERE i.agent_id = ? AND i.harness_session_id = ? AND i.host_id = ? AND i.transport = 'antigravity_app'`
+              )
+              .get(visitorDelivery.requester_agent_id, visitorDelivery.harness_session_id, visitorDelivery.host_id)
+        );
         if (!visitorDelivery ||
             visitorDelivery.requester_agent_id !== input.agent_id ||
             visitorDelivery.harness_session_id !== (input.harness_session_id ?? `member:${input.agent_id}`) ||
             visitorDelivery.host_id !== (input.host_id ?? this.hostId) ||
-            visitorDelivery.status === "failed") {
+            (visitorDelivery.transport === "antigravity_app" && !this.isValidAntigravityDesktopCaller(input.process_metadata)) ||
+            (!isAntigravityVisitorCatchUp && visitorDelivery.status === "failed")) {
           throw new ProtocolError("invalid_input", "Delivery token does not belong to this harness session.");
         }
         if (visitorDelivery.acknowledged_at) {

@@ -16,6 +16,8 @@ const PROCESS_MISMATCH = "process mismatch — needs attention";
 
 function keeperStatusText(keeper: KeeperListEntry): string {
   if (keeper.reachable) return "live";
+  if (keeper.delivery_state === "not_enabled") return "not enabled";
+  if (keeper.delivery_state === "catch_up_only") return "catch-up only";
   if (keeper.liveness_status === "unverified") return CANNOT_VERIFY;
   if (keeper.liveness_status === "process_mismatch") return PROCESS_MISMATCH;
   return UNREACHABLE;

@@ -38,6 +38,10 @@ export interface ProcessMetadata {
   harness_host_id?: string | null;
   harness_pid?: number | null;
   harness_process_started_at?: string | null;
+  /** Classified harness surface when applicable (e.g. desktop vs ide vs cli vs managed). */
+  harness_surface?: string | null;
+  /** True when Antigravity identity came from exact ANTIGRAVITY_CONVERSATION_ID (never TRAJECTORY_ID). */
+  exact_conversation_id?: boolean;
 }
 
 export type HandoffArtifactRole =

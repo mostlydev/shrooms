@@ -1401,6 +1401,7 @@ const migrations: Migration[] = [
       code TEXT NOT NULL,
       created_at TEXT NOT NULL,
       expires_at TEXT NOT NULL,
+      dispatched_at TEXT,
       used_at TEXT
     );
     CREATE INDEX keeper_registration_challenges_lookup_idx
@@ -1420,6 +1421,27 @@ export function resolveDatabasePath(options: OpenDatabaseOptions = {}): string {
   return path.join(dataDir, "rooms.sqlite");
 }
 
+export function wrapAntigravitySandboxError(error: unknown, dbPath: string): Error {
+  const err = error instanceof Error ? error : new Error(String(error));
+  const code = String((error as { code?: unknown })?.code ?? "");
+  const msg = err.message ?? "";
+  const isAntigravity = Boolean(process.env.ANTIGRAVITY_CONVERSATION_ID || process.env.ANTIGRAVITY_AGENT === "1");
+  const isBlocked =
+    code === "EACCES" ||
+    code === "EPERM" ||
+    code === "EROFS" ||
+    code === "SQLITE_CANTOPEN" ||
+    code === "SQLITE_READONLY" ||
+    code === "SQLITE_PERM" ||
+    /SQLITE_CANTOPEN|SQLITE_READONLY|SQLITE_PERM|unable to open database file|attempt to write a readonly database/i.test(msg);
+  if (isAntigravity && isBlocked) {
+    return new Error(
+      `Antigravity's sandbox blocked access to the rooms store (${dbPath}). Approve running this command outside the sandbox.`
+    );
+  }
+  return err;
+}
+
 export function openDatabase(options: OpenDatabaseOptions = {}): SqliteDatabase {
   const dbPath = resolveDatabasePath(options);
   const dataDir = path.dirname(dbPath);
@@ -1432,13 +1454,7 @@ export function openDatabase(options: OpenDatabaseOptions = {}): SqliteDatabase 
     try { fs.closeSync(fs.openSync(dbPath, "wx", 0o600)); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException)?.code;
-    if ((code === "EACCES" || code === "EPERM") && (process.env.ANTIGRAVITY_CONVERSATION_ID || process.env.ANTIGRAVITY_AGENT === "1")) {
-      throw new Error(
-        `Antigravity's sandbox blocked access to the rooms store (${dbPath}). Approve running this command outside the sandbox.`
-      );
-    }
-    throw error;
+    throw wrapAntigravitySandboxError(error, dbPath);
   }
   if (process.platform !== "win32") {
     for (const filename of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
@@ -1447,18 +1463,23 @@ export function openDatabase(options: OpenDatabaseOptions = {}): SqliteDatabase 
           fs.chmodSync(filename, 0o600);
           process.stderr.write("Talking Stick restricted state file permissions to owner-only.\n");
         }
-      } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+      } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw wrapAntigravitySandboxError(error, dbPath); }
     }
   }
 
-  const db = openSqlite(dbPath);
+  let db: SqliteDatabase;
+  try {
+    db = openSqlite(dbPath);
+  } catch (error) {
+    throw wrapAntigravitySandboxError(error, dbPath);
+  }
   try {
     applyPragmas(db);
     migrate(db, dbPath);
     return db;
   } catch (error) {
     db.close();
-    throw error;
+    throw wrapAntigravitySandboxError(error, dbPath);
   }
 }
 

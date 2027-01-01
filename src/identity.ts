@@ -192,7 +192,13 @@ export function deriveHarnessCliIdentity(
       harness_session_id: sessionId,
       harness_host_id: hostId,
       harness_pid: harnessProcess.pid,
-      harness_process_started_at: harnessProcess.startTime
+      harness_process_started_at: harnessProcess.startTime,
+      ...(signal.harness === "antigravity"
+        ? {
+            harness_surface: classifyAntigravitySurface(env, parentPid, inspector),
+            exact_conversation_id: Boolean(nonEmpty(env.ANTIGRAVITY_CONVERSATION_ID))
+          }
+        : {})
     }
   };
 }
@@ -558,11 +564,23 @@ function resolveSignalProcessRef(
 
 export type AntigravitySurfaceKind = "desktop" | "ide" | "cli" | "managed" | "unknown";
 
+function extractExecutablePath(command: string): string {
+  const trimmed = command.trim();
+  if (!trimmed) return "";
+  // macOS app bundles may contain spaces in the .app folder name itself
+  // (e.g. "/Applications/Antigravity IDE.app/Contents/..."), never across
+  // earlier path segments or shell arguments.
+  const appMatch = /^((?:\/[^\s/]+)*\/[^/\s][^/]*\.app\/Contents\/[^\s]+)/i.exec(trimmed);
+  if (appMatch) return appMatch[1]!;
+  return trimmed.split(/\s+/, 1)[0] ?? "";
+}
+
 /**
  * Classifies whether the current process is running inside Antigravity Desktop
  * (distinct from Antigravity IDE, agy CLI, or a server-managed worker).
- * Ancestry alone never proves which conversation is calling; it only rejects
- * non-Desktop contexts and provides clear diagnostics.
+ * Checks the nearest matching actual executable in ancestry (never arbitrary
+ * shell arguments), so a nested `agy` CLI/ACP process under Desktop is classified
+ * as `cli` and a shell mentioning `Antigravity.app` in argv is `unknown`.
  */
 export function classifyAntigravitySurface(
   env: NodeJS.ProcessEnv = process.env,
@@ -572,39 +590,38 @@ export function classifyAntigravitySurface(
   if (env.TT_SERVER_ENDPOINT?.trim() && env.TT_SERVER_TOKEN?.trim()) return "managed";
   let currentPid: number | null = parentPid;
   const visited = new Set<number>();
-  let sawDesktop = false;
-  let sawIde = false;
-  let sawCli = false;
   for (let hop = 0; hop < 20 && currentPid && currentPid > 1 && !visited.has(currentPid); hop += 1) {
     visited.add(currentPid);
     const info = inspector.inspect(currentPid);
     if (!info) break;
     const cmd = info.command ?? "";
-    const lower = cmd.toLowerCase();
+    const exe = extractExecutablePath(cmd).toLowerCase();
+    const base = path.basename(exe);
+    const lowerCmd = cmd.toLowerCase();
+
     if (
-      lower.includes("antigravity ide.app") ||
-      /--app_data_dir\s+antigravity-ide(?:\s|$)/.test(lower) ||
-      lower.includes(".gemini/antigravity-ide")
+      exe.includes("antigravity ide.app/contents/") ||
+      (base === "language_server" && /--app_data_dir\s+antigravity-ide(?:\s|$)/.test(lowerCmd))
     ) {
-      sawIde = true;
-    } else if (
-      /--app_data_dir\s+antigravity-cli(?:\s|$)/.test(lower) ||
-      lower.includes(".gemini/antigravity-cli") ||
-      /(?:^|\/|\s)agy(?:\s|$)/.test(lower)
+      return "ide";
+    }
+    if (
+      base === "agy" ||
+      exe.includes(".gemini/antigravity-cli/") ||
+      (base === "language_server" && /--app_data_dir\s+antigravity-cli(?:\s|$)/.test(lowerCmd))
     ) {
-      sawCli = true;
-    } else if (
-      lower.includes("antigravity.app") ||
-      /--app_data_dir\s+antigravity(?:\s|$)/.test(lower) ||
-      (lower.includes("language_server") && lower.includes("--override_ide_name antigravity") && lower.includes("--subclient_type hub"))
+      return "cli";
+    }
+    if (
+      exe.includes("antigravity.app/contents/") ||
+      (base === "language_server" &&
+        (/--app_data_dir\s+antigravity(?:\s|$)/.test(lowerCmd) ||
+          (lowerCmd.includes("--override_ide_name antigravity") && lowerCmd.includes("--subclient_type hub"))))
     ) {
-      sawDesktop = true;
+      return "desktop";
     }
     currentPid = info.ppid && info.ppid !== currentPid ? info.ppid : null;
   }
-  if (sawIde) return "ide";
-  if (sawCli && !sawDesktop) return "cli";
-  if (sawDesktop) return "desktop";
   return "unknown";
 }
 
