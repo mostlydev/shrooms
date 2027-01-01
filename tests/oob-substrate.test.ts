@@ -132,14 +132,6 @@ describe("out-of-band signaling substrate", () => {
       harness.service.sendMessage({
         agent_id: "codex:test",
         room_id: room.room_id,
-        body: "x".repeat(4097)
-      })
-    ).toThrowProtocolError("message_too_large");
-
-    expect(() =>
-      harness.service.sendMessage({
-        agent_id: "codex:test",
-        room_id: room.room_id,
         to_agent_id: "ghost:test",
         body: "hello"
       })

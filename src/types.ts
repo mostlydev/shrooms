@@ -204,6 +204,12 @@ export interface MessagePayload {
   dependency_actor?: string;
   dependency_id?: string;
   body: string;
+  /** Total UTF-8 byte length when returned in a bounded preview (e.g. tt wait, worker view, portal). */
+  body_bytes?: number;
+  /** True when `body` in this response is a bounded preview of a larger or NUL-containing stored body. */
+  body_truncated?: boolean;
+  /** Exact read command for retrieving the full stored body without acknowledging receipt. */
+  read_command?: string;
   /** Open blockers to review when this room resumes or reopens. */
   blocker_review_count?: number;
   delivery_hint: DeliveryHint;
@@ -226,6 +232,48 @@ export interface MessagePayload {
   keeper_alias?: string;
   /** Event-time verified registered keeper attribution for authorized traffic views; never grants room designation. */
   traffic_source_keeper?: { inbox: string; alias: string; cross_group?: boolean };
+}
+
+export interface ReadMessageBodyInput {
+  room_id: string;
+  event_seq: number;
+  agent_id: string;
+  process_metadata?: Partial<ProcessMetadata>;
+  offset?: number;
+  limit?: number;
+}
+
+export interface ReadMessageBodyResult {
+  room_id: string;
+  event_seq: number;
+  body: string;
+  body_bytes: number;
+  offset: number;
+  next_offset: number | null;
+  has_nul: boolean;
+  from_agent_id: string | null;
+  created_at: string;
+}
+
+export interface ReadKeeperConversationMessageInput {
+  seq: number;
+  agent_id: string;
+  process_metadata?: Partial<ProcessMetadata>;
+  offset?: number;
+  limit?: number;
+}
+
+export interface ReadKeeperConversationMessageResult {
+  seq: number;
+  request_id: string;
+  direction: "question" | "reply";
+  from_agent_id: string;
+  body: string;
+  body_bytes: number;
+  offset: number;
+  next_offset: number | null;
+  has_nul: boolean;
+  created_at: string;
 }
 
 export type InviteMode = "headless" | "pane";

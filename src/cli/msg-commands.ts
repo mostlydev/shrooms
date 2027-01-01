@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { deriveCliIdentity } from "./identity.js";
 import { readAllStdin, rejectTextWithStdin } from "./handoff.js";
 import { attachFile } from "../attachments.js";
@@ -10,6 +11,7 @@ import {
   type ParsedCommand
 } from "./parser.js";
 import { printResult } from "./output.js";
+import { briefTarget } from "./room-admin.js";
 import {
   resolveAgentSelector,
   runEventStream
@@ -25,7 +27,7 @@ export async function handleMsgCommand(
 ): Promise<void> {
   const [subcommand, ...rest] = parsed.positionals;
   if (!subcommand) {
-    throw new Error("Usage: tt msg <send|recv|reply|handoff> [...]. See `tt --help` for details.");
+    throw new Error("Usage: tt msg <send|recv|read|reply|handoff> [...]. See `tt --help` for details.");
   }
 
   const subParsed: ParsedCommand = {
@@ -41,6 +43,9 @@ export async function handleMsgCommand(
     case "recv":
       await handleMsgRecvCommand(runtime, subParsed);
       return;
+    case "read":
+      await handleMsgReadCommand(runtime, subParsed);
+      return;
     case "reply":
       await replyToRequest(runtime, subParsed, rest[0], rest.slice(1));
       return;
@@ -50,6 +55,118 @@ export async function handleMsgCommand(
     default:
       throw new Error(`Unknown msg subcommand: ${subcommand}`);
   }
+}
+
+export function parseReadSliceOptions(parsed: ParsedCommand): {
+  raw: boolean;
+  output: string | undefined;
+  offset: number | undefined;
+  limit: number | undefined;
+} {
+  const raw = hasOption(parsed, "raw");
+  const json = hasOption(parsed, "json");
+  const output = getStringOption(parsed, "output");
+  if (hasOption(parsed, "output") && (!output || !output.trim())) {
+    throw new ProtocolError("invalid_input", "--output requires a file path.");
+  }
+  if (raw && json) {
+    throw new ProtocolError("invalid_input", "Cannot combine --raw and --json.");
+  }
+  if (raw && output) {
+    throw new ProtocolError("invalid_input", "Cannot combine --raw and --output.");
+  }
+  const parseNonNegInt = (name: string): number | undefined => {
+    if (!hasOption(parsed, name)) return undefined;
+    const val = getStringOption(parsed, name);
+    if (val === undefined || !/^-?\d+$/.test(val.trim())) {
+      throw new ProtocolError("invalid_input", `--${name} must be an integer.`, { field: name });
+    }
+    const num = Number(val.trim());
+    if (!Number.isSafeInteger(num)) {
+      throw new ProtocolError("invalid_input", `--${name} must be a safe integer.`, { field: name });
+    }
+    return num;
+  };
+  return {
+    raw,
+    output,
+    offset: parseNonNegInt("offset"),
+    limit: parseNonNegInt("limit")
+  };
+}
+
+export async function emitReadBodyResult<T extends { body: string; body_bytes: number; offset: number; next_offset: number | null; has_nul: boolean }>(
+  parsed: ParsedCommand,
+  result: T,
+  opts: { raw: boolean; output?: string }
+): Promise<void> {
+  const bytes = Buffer.from(result.body, "utf8");
+  if (opts.output) {
+    // Open only after authorization & range validation have succeeded.
+    // Exclusive create with mode 0600; never overwrites an existing file or symlink.
+    const fd = fs.openSync(
+      opts.output,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
+      0o600
+    );
+    try {
+      let written = 0;
+      while (written < bytes.length) {
+        written += fs.writeSync(fd, bytes, written, bytes.length - written);
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    const { body: _omitted, ...meta } = result;
+    const summary = { ...meta, output: opts.output, written_bytes: bytes.length };
+    printResult(parsed, summary, () =>
+      `Wrote ${bytes.length} bytes to ${opts.output} (offset ${result.offset}/${result.body_bytes}${result.next_offset !== null ? `, next_offset ${result.next_offset}` : ", EOF"}).`
+    );
+    return;
+  }
+  if (opts.raw) {
+    await new Promise<void>((resolve, reject) => {
+      const onError = (err: Error) => {
+        process.stdout.off("error", onError);
+        reject(err);
+      };
+      process.stdout.once("error", onError);
+      process.stdout.write(bytes, (err) => {
+        process.stdout.off("error", onError);
+        if (err) reject(err);
+        else resolve();
+      });
+    });
+    return;
+  }
+  printResult(parsed, result, () => result.body);
+}
+
+async function handleMsgReadCommand(
+  runtime: Runtime,
+  parsed: ParsedCommand
+): Promise<void> {
+  const [seqRaw, ...extra] = parsed.positionals;
+  const roomSelector = getStringOption(parsed, "in");
+  if (!seqRaw || extra.length > 0 || !roomSelector) {
+    throw new Error(
+      "Usage: tt msg read <seq> --in <room> [--raw | --json] [--output FILE] [--offset N] [--limit N]"
+    );
+  }
+  if (!/^[1-9]\d*$/.test(seqRaw)) {
+    throw new ProtocolError("invalid_input", "Event sequence must be a positive integer.", { field: "event_seq" });
+  }
+  const eventSeq = Number(seqRaw);
+  const sliceOpts = parseReadSliceOptions(parsed);
+  const identity = deriveCliIdentity(parsed);
+  const room = briefTarget(runtime, parsed, roomSelector);
+  const result = runtime.commands.readMessageBody(identity, {
+    room_id: room.room_id,
+    event_seq: eventSeq,
+    ...(sliceOpts.offset !== undefined ? { offset: sliceOpts.offset } : {}),
+    ...(sliceOpts.limit !== undefined ? { limit: sliceOpts.limit } : {})
+  });
+  await emitReadBodyResult(parsed, result, sliceOpts);
 }
 
 async function handleMsgSendCommand(

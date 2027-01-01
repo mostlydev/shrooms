@@ -1,4 +1,3 @@
-import { MAX_MESSAGE_BODY_BYTES, MESSAGE_BODY_BYTE_WARNING } from "../message-limits.js";
 import { readUpdateStatus, updateStatusLines } from "../update-status.js";
 import { randomUUID } from "node:crypto";
 import { chatManagementKey, renderChatManagement, type ChatManagementItem, type ChatManagementMenu } from "./chat-management.js";
@@ -1747,18 +1746,8 @@ export async function runChatSession(
     }
     return statuses;
   };
-  const draftMessageBytes = (line: string): number => {
-    const parsed = parseChatInput(line);
-    return parsed.kind === "send" ? Buffer.byteLength(images.take(parsed.body).body, "utf8") : 0;
-  };
-  const draftByteUsage = (line: string) => {
-    const bytes = draftMessageBytes(line);
-    if (bytes < MAX_MESSAGE_BODY_BYTES - MESSAGE_BODY_BYTE_WARNING) return undefined;
-    const over = bytes > MAX_MESSAGE_BODY_BYTES;
-    return { over, label: over ? `${bytes - MAX_MESSAGE_BODY_BYTES} B over ${MAX_MESSAGE_BODY_BYTES}`
-      : `${bytes}/${MAX_MESSAGE_BODY_BYTES} B` };
-  };
-  const canSubmitDraft = (line: string) => draftMessageBytes(line) <= MAX_MESSAGE_BODY_BYTES;
+  const draftByteUsage = (_line: string): { over: boolean; label: string } | undefined => undefined;
+  const canSubmitDraft = (_line: string) => true;
   const currentHint = () => {
     if (interruptHint && Date.now() >= interruptHint.until) interruptHint = null;
     return interruptHint?.text ?? hint;
@@ -2537,10 +2526,6 @@ export async function runChatSession(
     }
     redraw();
     const outgoing = images.take(body);
-    if (Buffer.byteLength(outgoing.body, "utf8") > MAX_MESSAGE_BODY_BYTES) {
-      print(`! Message body exceeds ${MAX_MESSAGE_BODY_BYTES} bytes.`);
-      return;
-    }
     void runtime.commands.sendMessageAndWake(identity, {
       room_id: roomId,
       body: outgoing.body,

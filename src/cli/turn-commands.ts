@@ -19,6 +19,8 @@ import {
   hasCmuxCallerContext,
   resolveCmuxStandbyEndpoint
 } from "../wake.js";
+import { WAIT_EVENT_BODY_MAX_BYTES } from "../message-limits.js";
+import { boundEventForCompactView } from "../worker-view.js";
 import { waitForActionableSignal } from "../wait-loop.js";
 import {
   checkGuardianLiveness,
@@ -174,6 +176,14 @@ export async function handleWaitCommand(
     }
   }
   const returnedCursor = waitResult.cursor_event_seq ?? afterEventSeq;
+  if (Array.isArray(waitResult.events) && waitResult.events.length > 0) {
+    waitResult = {
+      ...waitResult,
+      events: waitResult.events.map((event) =>
+        boundEventForCompactView(event, joined.room_id, WAIT_EVENT_BODY_MAX_BYTES)
+      )
+    };
+  }
 
   const nextReminder =
     "Keep one `tt wait --json` running; a duplicate for this room member is rejected.";

@@ -37,6 +37,7 @@ import { keeperOpenLines, openKeeperSession, planKeeperOpen } from "../keeper-op
 import { keeperRenameLines, keeperRenameNoticeLine, renameKeeper, tellRenamedKeeper } from "../keeper-rename.js";
 import { signInServerKeeper, listServerKeepers, restartServerKeeper, serverKeeperLine, setServerKeeperRemoteControl, startServerKeeper, stopServerKeeper, type ServerKeeper } from "../keeper-server.js";
 import { readAllStdin, rejectTextWithStdin } from "./handoff.js";
+import { emitReadBodyResult, parseReadSliceOptions } from "./msg-commands.js";
 import { askRoom, readReplies } from "./visitor-commands.js";
 import { sanitizeChatText } from "./chat-format.js";
 import { keeperListLines } from "./keeper-picker.js";
@@ -141,6 +142,7 @@ async function sendResolution(runtime: Runtime, parsed: ParsedCommand, target: s
 export const KEEPER_USAGE = [
   "tt keeper canopy binding <alias> | rebind <private-config> <old-inbox> | sync <private-config> [--follow] | inbox <alias> | artifact <alias> <seq> <id> --json | reply|reply-file <alias> <seq> --stdin",
   "tt keeper notice <event-seq> [--mark-reviewed <fingerprint>] (registered session only)",
+  "tt keeper read <message-seq> [--raw | --json] [--output FILE] [--offset N] [--limit N] (registered session or operator)",
   "tt keeper inbox [--limit 1..100] [--timeout 0..60s] [--json] (registered session only)",
   "tt keeper list | register <alias> | unregister <alias> | rename <alias> <new-alias>",
   "tt keeper start <alias> [--harness claude|codex] [--model <id>] [--restricted|--full] [--no-remote] | sign-in <alias> (private Codex, macOS only) | stop <alias> | restart <alias> | remote <alias> on|off",
@@ -270,6 +272,23 @@ export async function handleKeeperCommand(
   runtime: Runtime, parsed: ParsedCommand, prompt: ApprovalPrompter = requestKeeperApproval
 ): Promise<void> {
   const [action, alias, ...rest] = parsed.positionals;
+  if (action === "read") {
+    if (!alias || rest.length > 0 || !/^[1-9]\d*$/.test(alias)) {
+      throw new Error("Usage: tt keeper read <message-seq> [--raw | --json] [--output FILE] [--offset N] [--limit N]");
+    }
+    if (hasOption(parsed, "agent")) {
+      throw new Error("A private keeper read requires the registered session or operator shell, without --agent.");
+    }
+    const sliceOpts = parseReadSliceOptions(parsed);
+    const identity = deriveCliIdentity(parsed);
+    const result = runtime.commands.readKeeperConversationMessage(identity, {
+      seq: Number(alias),
+      ...(sliceOpts.offset !== undefined ? { offset: sliceOpts.offset } : {}),
+      ...(sliceOpts.limit !== undefined ? { limit: sliceOpts.limit } : {})
+    });
+    await emitReadBodyResult(parsed, result, sliceOpts);
+    return;
+  }
   if (action === "canopy") {
     const identity = deriveCliIdentity(parsed);
     const [target, seq] = rest;

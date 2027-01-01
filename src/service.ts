@@ -8,7 +8,11 @@ import {
 } from "./antigravity-sidecar.js";
 import { verifyWorkerView, type ObservedRead, type ViewContext } from "./worker-view.js";
 import { managedEvents } from "./managed-work.js";
-import { MAX_MESSAGE_BODY_BYTES } from "./message-limits.js";
+import {
+  decodeSqliteTextColumn,
+  isStorageSizeError,
+  sliceUtf8Bytes
+} from "./message-limits.js";
 import { RoomMoveStore, type RoomMove, type RoomMovePlan } from "./room-move.js";
 import { readHeldDeliveries, type HeldDelivery } from "./held-delivery.js";
 import { registeredByProcess, type CodexKeeperOwner } from "./keeper-link.js";
@@ -28,6 +32,10 @@ import type {
   KeeperConversationMessage,
   KeeperListDeliveryIssues,
   KeeperLivenessStatus,
+  ReadKeeperConversationMessageInput,
+  ReadKeeperConversationMessageResult,
+  ReadMessageBodyInput,
+  ReadMessageBodyResult,
   KeeperOverdueBlockerSweepResult,
   KeeperRecoverySweepResult,
   ListPortalTrafficInput,
@@ -145,6 +153,7 @@ import {
   formatNativeWakeText,
   formatKeeperDigestText,
   formatNativeEventText,
+  formatPrivateKeeperEnvelope,
   newDeliveryToken,
   appendEnvelopeNote,
   NATIVE_EVENT_MAX_COUNT,
@@ -4898,15 +4907,6 @@ export class TalkingStickService {
       throw new ProtocolError("invalid_body", "Message body must not be empty.");
     }
 
-    const byteLength = Buffer.byteLength(body, "utf8");
-    if (byteLength > MAX_MESSAGE_BODY_BYTES) {
-      throw new ProtocolError(
-        "message_too_large",
-        `Message body exceeds ${MAX_MESSAGE_BODY_BYTES} bytes.`,
-        { supplied: byteLength }
-      );
-    }
-
     const deliveryHint: DeliveryHint = input.delivery_hint ?? "normal";
     if (deliveryHint !== "normal" && deliveryHint !== "interrupt") {
       throw new ProtocolError(
@@ -6887,7 +6887,7 @@ export class TalkingStickService {
     this.assertVisitorBody(input.body);
     const alias = input.alias.trim().toLowerCase();
     const requestId = `kp-${randomUUID()}`;
-    const inbox = this.writeTransaction(() => {
+    const created = this.writeTransaction(() => {
       const keeper = this.keeperInbox(alias);
       if (!keeper) throw new ProtocolError("keeper_not_found", "No keeper inbox has that alias.");
       if (keeper.transport === "server_codex" && !input.agent_id.startsWith("human:"))
@@ -6895,13 +6895,23 @@ export class TalkingStickService {
       if (input.expected_inbox !== undefined && this.keeperConversationInbox(keeper) !== input.expected_inbox) {
         throw new ProtocolError("keeper_changed", "That keeper name now belongs to a different session. Check the keeper before sending.");
       }
-      this.db.prepare(`INSERT INTO keeper_conversation_messages (
-        inbox_id, keeper_agent_id, keeper_session_id, keeper_host_id, request_id, direction, from_agent_id, body, created_at
-      ) VALUES (?, ?, ?, ?, ?, 'question', ?, ?, ?)`).run(
-        keeper.inbox_id, keeper.agent_id, keeper.harness_session_id, keeper.host_id, requestId, input.agent_id, input.body, this.now().toISOString()
-      );
-      return keeper;
+      let inserted;
+      try {
+        inserted = this.db.prepare(`INSERT INTO keeper_conversation_messages (
+          inbox_id, keeper_agent_id, keeper_session_id, keeper_host_id, request_id, direction, from_agent_id, body, created_at
+        ) VALUES (?, ?, ?, ?, ?, 'question', ?, ?, ?)`).run(
+          keeper.inbox_id, keeper.agent_id, keeper.harness_session_id, keeper.host_id, requestId, input.agent_id, input.body, this.now().toISOString()
+        );
+      } catch (error) {
+        if (isStorageSizeError(error)) {
+          throw new ProtocolError("message_too_large", "Message was not sent: body exceeds runtime or database storage capacity.");
+        }
+        throw error;
+      }
+      return { keeper, seq: Number(inserted.lastInsertRowid) };
     });
+    const inbox = created.keeper;
+    const messageSeq = created.seq;
     const isCurrent = () => {
       const current = this.keeperInbox(alias);
       return Boolean(current?.inbox_id === inbox.inbox_id && this.sameKeeperIncarnation(current, inbox) && this.keeperAlive(current));
@@ -6913,13 +6923,11 @@ export class TalkingStickService {
     };
     if (!isCurrent()) return finish("refused");
     if (inbox.transport === "server_codex") return finish("queued");
-    const envelope = [
-      "[talking-stick] private keeper message",
-      `  Operator via portal · reply: tt msg reply ${requestId} --stdin`,
-      ...input.body.replace(/\r\n?/g, "\n").split("\n").map(line => `  ${line}`),
-      "[/talking-stick]"
-    ].join("\n");
-    if (Buffer.byteLength(envelope, "utf8") > NATIVE_EVENT_TEXT_MAX_BYTES) return finish("refused");
+    const envelope = formatPrivateKeeperEnvelope({
+      seq: messageSeq,
+      requestId,
+      body: input.body
+    });
     const result = await this.deliverOutsideWake({
       transport: inbox.transport, address: inbox.address, secret: inbox.secret, text: envelope,
       ...(inbox.transport === "antigravity_app" ? { keeper_notify: { alias: inbox.alias, inbox_id: inbox.inbox_id } } : {})
@@ -6941,14 +6949,149 @@ export class TalkingStickService {
         throw new ProtocolError("request_not_found", "No keeper question is available to this session.");
       }
       const at = this.now().toISOString();
-      const inserted = this.db.prepare(`INSERT INTO keeper_conversation_messages (
-        inbox_id, keeper_agent_id, keeper_session_id, keeper_host_id, request_id, direction, from_agent_id, body, created_at
-      ) VALUES (?, ?, ?, ?, ?, 'reply', ?, ?, ?)`).run(
-        inbox.inbox_id, inbox.agent_id, inbox.harness_session_id, inbox.host_id, input.request_id, input.agent_id, input.body, at
-      );
+      let inserted;
+      try {
+        inserted = this.db.prepare(`INSERT INTO keeper_conversation_messages (
+          inbox_id, keeper_agent_id, keeper_session_id, keeper_host_id, request_id, direction, from_agent_id, body, created_at
+        ) VALUES (?, ?, ?, ?, ?, 'reply', ?, ?, ?)`).run(
+          inbox.inbox_id, inbox.agent_id, inbox.harness_session_id, inbox.host_id, input.request_id, input.agent_id, input.body, at
+        );
+      } catch (error) {
+        if (isStorageSizeError(error)) {
+          throw new ProtocolError("message_too_large", "Message was not sent: body exceeds runtime or database storage capacity.");
+        }
+        throw error;
+      }
       return { seq: Number(inserted.lastInsertRowid), alias: inbox.alias, inbox: this.keeperConversationInbox(inbox), request_id: input.request_id,
         direction: "reply", from: input.agent_id, body: input.body, at, delivery: null };
     });
+  }
+
+  /**
+   * Authorized, read-only exact-byte retrieval of a stored room message body.
+   * Never acknowledges receipt, never creates membership, never falls back to another room.
+   */
+  readMessageBody(input: ReadMessageBodyInput): ReadMessageBodyResult {
+    assertNonEmpty(input.room_id, "room_id");
+    assertNonEmpty(input.agent_id, "agent_id");
+    if (!Number.isSafeInteger(input.event_seq) || input.event_seq <= 0) {
+      throw new ProtocolError("invalid_input", "Event sequence must be a positive integer.", { field: "event_seq" });
+    }
+    this.requireRoom(input.room_id);
+    const isOperator = input.agent_id.startsWith("human:");
+    const isDesignatedKeeper = !isOperator && Boolean(this.verifiedKeeperAlias(input.room_id, input));
+    const isMember = !isOperator && !isDesignatedKeeper && Boolean(this.getMember(input.room_id, input.agent_id));
+    const row = this.db.prepare<[string, number], RoomEventRow>(
+      "SELECT * FROM room_events WHERE room_id = ? AND event_seq = ?"
+    ).get(input.room_id, input.event_seq);
+
+    if (!isOperator && !isDesignatedKeeper && !isMember) {
+      let visitorAuthorized = false;
+      if (row && row.payload_json) {
+        try {
+          const parsed = JSON.parse(row.payload_json) as { request_id?: unknown; in_reply_to?: unknown };
+          const reqId = typeof parsed.request_id === "string"
+            ? parsed.request_id
+            : typeof parsed.in_reply_to === "string" ? parsed.in_reply_to : null;
+          if (reqId) {
+            const req = this.db.prepare<[string, string], { requester_agent_id: string }>(
+              "SELECT requester_agent_id FROM visitor_requests WHERE request_id = ? AND room_id = ?"
+            ).get(reqId, input.room_id);
+            visitorAuthorized = Boolean(req && req.requester_agent_id === input.agent_id);
+          }
+        } catch {
+          visitorAuthorized = false;
+        }
+      }
+      if (!visitorAuthorized) {
+        throw new ProtocolError("not_authorized", "Not authorized to read messages in this room.", {
+          room_id: input.room_id
+        });
+      }
+    }
+
+    if (!row) {
+      throw new ProtocolError("event_not_found", `Event #${input.event_seq} was not found in this room.`, {
+        room_id: input.room_id
+      });
+    }
+
+    if (isMember && !this.isEventInWakeRecipientScope(row, input.agent_id) && row.from_agent_id !== input.agent_id) {
+      throw new ProtocolError("not_authorized", "Not authorized to read a directed message addressed to other members.", {
+        room_id: input.room_id
+      });
+    }
+
+    const payload = row.payload_json ? (JSON.parse(row.payload_json) as { body?: unknown }) : null;
+    if (!payload || typeof payload.body !== "string") {
+      throw new ProtocolError("invalid_input", `Event #${input.event_seq} has no message body.`);
+    }
+
+    const sliced = sliceUtf8Bytes(payload.body, input.offset, input.limit);
+    return {
+      room_id: input.room_id,
+      event_seq: row.event_seq,
+      ...sliced,
+      from_agent_id: row.from_agent_id,
+      created_at: row.created_at
+    };
+  }
+
+  /**
+   * Authorized, read-only exact-byte retrieval of a private keeper conversation message
+   * by its immutable `keeper_conversation_messages.seq`.
+   */
+  readKeeperConversationMessage(input: ReadKeeperConversationMessageInput): ReadKeeperConversationMessageResult {
+    assertNonEmpty(input.agent_id, "agent_id");
+    if (!Number.isSafeInteger(input.seq) || input.seq <= 0) {
+      throw new ProtocolError("invalid_input", "Keeper message ID must be a positive integer.", { field: "seq" });
+    }
+    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'keeper_conversation_messages'").get()) {
+      throw new ProtocolError("request_not_found", "No keeper message is available to this session.");
+    }
+    type Row = {
+      seq: number;
+      inbox_id: string;
+      keeper_agent_id: string;
+      keeper_session_id: string;
+      keeper_host_id: string;
+      request_id: string;
+      direction: "question" | "reply";
+      from_agent_id: string;
+      body_blob: Uint8Array | string;
+      created_at: string;
+    };
+    const row = this.db.prepare<[number], Row>(
+      `SELECT seq, inbox_id, keeper_agent_id, keeper_session_id, keeper_host_id,
+              request_id, direction, from_agent_id, CAST(body AS BLOB) AS body_blob, created_at
+       FROM keeper_conversation_messages WHERE seq = ?`
+    ).get(input.seq);
+    if (!row) {
+      throw new ProtocolError("request_not_found", "No keeper message is available to this session.");
+    }
+    const isOperator = input.agent_id.startsWith("human:");
+    if (!isOperator) {
+      const inbox = this.keeperInboxById(row.inbox_id);
+      if (
+        !inbox ||
+        row.keeper_agent_id !== inbox.agent_id ||
+        row.keeper_session_id !== inbox.harness_session_id ||
+        row.keeper_host_id !== inbox.host_id ||
+        !this.isVerifiedKeeper(inbox, input)
+      ) {
+        throw new ProtocolError("request_not_found", "No keeper message is available to this session.");
+      }
+    }
+    const body = decodeSqliteTextColumn(row.body_blob);
+    const sliced = sliceUtf8Bytes(body, input.offset, input.limit);
+    return {
+      seq: row.seq,
+      request_id: row.request_id,
+      direction: row.direction,
+      from_agent_id: row.from_agent_id,
+      ...sliced,
+      created_at: row.created_at
+    };
   }
 
   keeperConversationCursor(): number {
@@ -6976,10 +7119,10 @@ export class TalkingStickService {
   listKeeperConversation(input: { keeper?: Pick<KeeperInboxRow, "inbox_id" | "agent_id" | "harness_session_id" | "host_id">; after?: number; before?: number; limit: number }): KeeperConversationMessage[] {
     if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'keeper_conversation_messages'").get()) return [];
     const byKeeper = input.keeper;
-    type MessageRow = Omit<KeeperConversationMessage, "inbox"> &
+    type MessageRow = Omit<KeeperConversationMessage, "inbox" | "body"> & { body_blob: Uint8Array | string } &
       Pick<KeeperInboxRow, "inbox_id" | "agent_id" | "harness_session_id" | "host_id">;
     const rows = this.db.prepare<Array<string | number>, MessageRow>(`SELECT m.seq, i.alias, m.request_id,
-        m.direction, m.from_agent_id AS "from", m.body, m.created_at AS at, m.delivery,
+        m.direction, m.from_agent_id AS "from", CAST(m.body AS BLOB) AS body_blob, m.created_at AS at, m.delivery,
         i.inbox_id, i.agent_id, i.harness_session_id, i.host_id
       FROM keeper_conversation_messages m JOIN keeper_inboxes i ON i.inbox_id = m.inbox_id
         AND i.agent_id = m.keeper_agent_id AND i.harness_session_id = m.keeper_session_id AND i.host_id = m.keeper_host_id
@@ -6989,8 +7132,10 @@ export class TalkingStickService {
         ...(byKeeper ? [byKeeper.inbox_id, byKeeper.agent_id, byKeeper.harness_session_id, byKeeper.host_id] : [input.after ?? 0]),
         ...(byKeeper && input.before !== undefined ? [input.before] : []), input.limit
       );
-    return rows.map(({ inbox_id, agent_id, harness_session_id, host_id, ...message }) => ({
-      ...message, inbox: this.keeperConversationInbox({ inbox_id, agent_id, harness_session_id, host_id })
+    return rows.map(({ inbox_id, agent_id, harness_session_id, host_id, body_blob, ...message }) => ({
+      ...message,
+      body: decodeSqliteTextColumn(body_blob),
+      inbox: this.keeperConversationInbox({ inbox_id, agent_id, harness_session_id, host_id })
     }));
   }
 
@@ -8270,19 +8415,20 @@ export class TalkingStickService {
   claimCodexQuestion(owner: CodexKeeperOwner) {
     return this.writeTransaction(() => {
       const inbox = this.ownedCodexKeeper(owner);
-      const row = this.db.prepare<[string, string, string, string], { seq: number; request_id: string; body: string }>(
-        `SELECT seq, request_id, body FROM keeper_conversation_messages
+      const row = this.db.prepare<[string, string, string, string], { seq: number; request_id: string; body_blob: Uint8Array | string }>(
+        `SELECT seq, request_id, CAST(body AS BLOB) AS body_blob FROM keeper_conversation_messages
          WHERE inbox_id=? AND keeper_agent_id=? AND keeper_session_id=? AND keeper_host_id=?
            AND direction='question' AND delivery='queued' ORDER BY seq LIMIT 1`)
         .get(inbox.inbox_id, inbox.agent_id, inbox.harness_session_id, inbox.host_id);
       if (!row) return null;
+      const decodedBody = decodeSqliteTextColumn(row.body_blob);
       // Do not replay on crash or ambiguous submit. The operator can still see the held question.
       this.db.prepare("UPDATE keeper_conversation_messages SET delivery='held' WHERE seq=?").run(row.seq);
       const view = this.codexInboxView(inbox);
       const rooms = new Set([...view.items, ...view.overdue].map(item => item.room_id));
       return {
         request_id: row.request_id,
-        body: rooms.size ? row.body + "\n\nRead-only inbox references (up to 20 each): " + JSON.stringify(view) : row.body,
+        body: rooms.size ? decodedBody + "\n\nRead-only inbox references (up to 20 each): " + JSON.stringify(view) : decodedBody,
         // Revalidate scope immediately before sending. Once sent, bind only
         // to the held question and owner, regardless of later inbox traffic.
         canSend: () => this.checkCodexQuestion(owner, row.request_id, rooms),
@@ -12493,11 +12639,6 @@ export class TalkingStickService {
 
   private assertVisitorBody(body: string): void {
     if (body.length === 0) throw new ProtocolError("invalid_body", "Message body must not be empty.");
-    const byteLength = Buffer.byteLength(body, "utf8");
-    if (byteLength > MAX_MESSAGE_BODY_BYTES) {
-      throw new ProtocolError("message_too_large", `Message body exceeds ${MAX_MESSAGE_BODY_BYTES} bytes.`,
-        { supplied: byteLength });
-    }
   }
 
   private async dispatchInterrupt(row: InterruptDeliveryRow): Promise<void> {
@@ -13487,14 +13628,14 @@ export class TalkingStickService {
     }
     const path = this.requireRoom(roomId).canonical_path;
     const events = rows.map(row => this.mapEvent(row));
+    const envelopeBudget = Math.max(512, maxBytes);
     const format = (count: number) => formatNativeEventText({ token, room_id: roomId, path, recipient: agentId,
-      events: events.slice(0, count).sort((a, b) => a.event_seq - b.event_seq) });
+      events: events.slice(0, count).sort((a, b) => a.event_seq - b.event_seq), maxBytes: envelopeBudget });
     let included = events.length;
     let text = format(included);
-    if (managed && !text) {
-      // Managed writes fence what they put on the wire. Use the largest FIFO
-      // prefix that fits, rather than fencing unread events under a body-free
-      // prompt with no ack token. Each added event can only grow the envelope.
+    if (managed && !text && events.length > 1) {
+      // Use the largest FIFO prefix that fits, rather than fencing unread
+      // events under a body-free prompt with no ack token.
       included = 0;
       let low = 1;
       let high = events.length - 1;
@@ -13620,7 +13761,8 @@ export class TalkingStickService {
       const selected: RoomEventRow[] = [];
       for (const row of pending) {
         const candidate = formatNativeEventText({ token, room_id: room.room_id, path: room.canonical_path,
-          recipient: member.agent_id, events: [...selected, row].map(event => this.mapEvent(event)) });
+          recipient: member.agent_id, events: [...selected, row].map(event => this.mapEvent(event)),
+          maxBytes: HOOK_TEXT_MAX_BYTES });
         // Grok clips hook feedback at 10,000 characters. Bound UTF-8 bytes more
         // conservatively so the complete envelope and acknowledgement survive.
         if (!candidate || Buffer.byteLength(candidate, "utf8") > HOOK_TEXT_MAX_BYTES) break;
@@ -13672,7 +13814,8 @@ export class TalkingStickService {
         .filter(row => this.isEventInWakeRecipientScope(row, member.agent_id));
       if (!waiting.length) continue;
       const text = formatNativeEventText({ token: batch.token, room_id: room.room_id, path: room.canonical_path,
-        recipient: member.agent_id, events: waiting.map(row => this.mapEvent(row)) });
+        recipient: member.agent_id, events: waiting.map(row => this.mapEvent(row)),
+        maxBytes: Math.max(512, HOOK_TEXT_MAX_BYTES - bytes) });
       // Oldest first: what does not fit waits for a later step, or the server.
       const size = text ? Buffer.byteLength(text, "utf8") : Infinity;
       if (bytes + size > HOOK_TEXT_MAX_BYTES) {
@@ -16680,39 +16823,57 @@ export class TalkingStickService {
     invite?: RoomInviteEvent;
     keeper_alias?: string;
   }): number {
-    const result = this.db
-      .prepare(
-        `
-        INSERT INTO room_events (
-          event_id,
-          room_id,
-          turn_id,
-          event_type,
-          from_agent_id,
-          to_agent_id,
-          handoff_json,
-          reason,
-          created_at,
-          payload_json
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `
-      )
-      .run(
-        randomUUID(),
-        input.room_id,
-        input.turn_id,
-        input.event_type,
-        input.from_agent_id,
-        input.to_agent_id,
-        input.handoff ? JSON.stringify(input.handoff) : null,
-        input.reason,
-        input.created_at,
-        input.keeper_alias ? JSON.stringify({ ...(input.payload ?? input.goal ?? input.blocker ?? input.invite), keeper_alias: input.keeper_alias })
-          : input.payload || input.goal || input.blocker || input.invite
+    let payloadJson: string | null = null;
+    try {
+      payloadJson = input.keeper_alias
+        ? JSON.stringify({ ...(input.payload ?? input.goal ?? input.blocker ?? input.invite), keeper_alias: input.keeper_alias })
+        : input.payload || input.goal || input.blocker || input.invite
           ? JSON.stringify(input.payload ?? input.goal ?? input.blocker ?? input.invite)
-          : null
-      );
+          : null;
+    } catch (error) {
+      if (isStorageSizeError(error)) {
+        throw new ProtocolError("message_too_large", "Message was not sent: body exceeds runtime or database storage capacity.");
+      }
+      throw error;
+    }
+    let result;
+    try {
+      result = this.db
+        .prepare(
+          `
+          INSERT INTO room_events (
+            event_id,
+            room_id,
+            turn_id,
+            event_type,
+            from_agent_id,
+            to_agent_id,
+            handoff_json,
+            reason,
+            created_at,
+            payload_json
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `
+        )
+        .run(
+          randomUUID(),
+          input.room_id,
+          input.turn_id,
+          input.event_type,
+          input.from_agent_id,
+          input.to_agent_id,
+          input.handoff ? JSON.stringify(input.handoff) : null,
+          input.reason,
+          input.created_at,
+          payloadJson
+        );
+    } catch (error) {
+      if (isStorageSizeError(error)) {
+        throw new ProtocolError("message_too_large", "Message was not sent: body exceeds runtime or database storage capacity.");
+      }
+      throw error;
+    }
 
     return Number(result.lastInsertRowid);
   }
